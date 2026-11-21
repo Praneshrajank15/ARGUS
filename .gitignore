@@ -2,68 +2,37 @@
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
 *.egg-info/
-.installed.cfg
-*.egg
-
-# Virtual environments
+.eggs/
+build/
+dist/
+.venv/
 venv/
-env/
-ENV/
-.venv
-
-# Testing
 .pytest_cache/
+.pytest_tmp_root/
+.mypy_cache/
+.ruff_cache/
 .coverage
-.coverage.*
 htmlcov/
-.tox/
-.hypothesis/
+coverage.xml
 
-# IDEs
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
+# Node / Frontend caches
+node_modules/
+.vite/
 
-# OS
-.DS_Store
-Thumbs.db
-desktop.ini
-
-# Project specific
+# Local outputs & IDE state
 outputs/
 results/
-*.pkl
-*.log
-
-# Secrets — NEVER commit .env files with real credentials
-.env
-*.env
-!*.env.example
-
-# Cursor
+!benchmarks/results/
+!benchmarks/results/*.json
+.idea/
+.kiro/
 .cursor/
-
-# Project specific development artifacts
-.gemini/
-.claude/
-.mypy_cache/
-prd.json
-progress.txt
-prompt.md
+.agents/
+.qoder/
+**/.claude/worktrees/
+**/.claude/settings.local.json
+**/.claude/launch.json
+.env
+*.pem
+*.zip
