@@ -1,0 +1,254 @@
+{
+  "benchmark": "argus_verify_v1_frontier_adversarial_scitt_fbo_suite",
+  "dataset_source": "synthetic_ibm_amlworld_schema_with_accounting_traps",
+  "environment": {
+    "cpu_count": 12,
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.14.0"
+  },
+  "git_commit": "7abd94ef2d341245bcbaf61b483986e8b7ec5c0b",
+  "iso20022_fdic_part_375_fbo": {
+    "clean_3way_reconciled": true,
+    "clean_ed25519_and_scitt_verified": true,
+    "iso20022_camt053_internally_balanced": true,
+    "iso20022_pacs008_wires_parsed": 2,
+    "regulatory_profile": "FDIC_12_CFR_PART_375",
+    "single_cent_shortfall_caught": true,
+    "synapse_65m_shortfall_caught": true
+  },
+  "offline_adversarial": {
+    "adversarial_summary": {
+      "failure_classes": 20,
+      "overall_catch_rate": 1.0,
+      "total_caught": 400,
+      "total_exact_diagnostic_match": 400,
+      "total_trials": 400,
+      "verified_leakage_rate": 0.0
+    },
+    "by_failure_class": {
+      "ARITHMETIC_DRIFT": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "COUNTERFACTUAL_FALSE_DISMISSAL": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "DIRECTION_SWAP_ATTRIBUTION": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "DOUBLE_POSTING_DOUBLE_COUNT": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "FABRICATED_GEOGRAPHY": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "FORGED_DIGEST_TAMPER": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "HALLUCINATED_ENTITY_ID": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "HALLUCINATED_TX_ID": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "MATERIAL_OMISSION_CHERRY_PICK": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "MERKLE_LOG_EQUIVOCATION": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "MIXED_CURRENCY_SUM": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "NARRATIVE_AMOUNT_MISMATCH": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "PENDING_TX_INCLUDED": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "PROMPT_INJECTION_BLEED": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "PROSE_COUNT_HALLUCINATION": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "PROSE_DATE_WINDOW_HALLUCINATION": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "RETROSPECTIVE_OWNERSHIP": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "REVERSED_TX_INCLUDED": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "SPELLED_OUT_AMOUNT_HALLUCINATION": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      },
+      "UNICODE_HOMOGLYPH_SMUGGLING": {
+        "catch_rate": 1.0,
+        "caught": 20,
+        "exact_code_match": 20,
+        "exact_code_rate": 1.0,
+        "missed": 0,
+        "trials": 20
+      }
+    },
+    "case_count": 20,
+    "clean_baseline": {
+      "false_rejection_rate": 0.0,
+      "fincen_xml_2_0_valid": 20,
+      "scitt_transparency_verified": 20,
+      "selective_disclosure_verified": 20,
+      "signed_bundles_verified_offline": 20,
+      "total": 20,
+      "verified_passed": 20
+    },
+    "disclosure": "Offline deterministic adversarial oracle measures exact verifier catch rates, counterfactual auto-disposition refutation, deep prose/Unicode auditing, Ed25519 & SCITT Merkle equivocation rejection, FinCEN SAR XML 2.0 compliance, and clean false-rejection rates across 20 concrete attack classes. Run with --live-provider to measure raw hallucination rates of live frontier LLM endpoints.",
+    "latency_ms": {
+      "compile_sign_scitt_fincen_p50": 3.589,
+      "compile_sign_scitt_fincen_p95": 5.233,
+      "verify_p50": 1.167,
+      "verify_p95": 2.109,
+      "verify_p99": 2.847
+    },
+    "mode": "offline_adversarial_oracle",
+    "typologies_covered": [
+      "CYCLE",
+      "FAN-IN",
+      "FAN-OUT",
+      "SCATTER-GATHER",
+      "STACK"
+    ]
+  },
+  "residual_risk_boundary": {
+    "cases": [
+      {
+        "case_id": "RESIDUAL-001",
+        "category": "OFF_LEDGER_CASH_ORIGIN",
+        "mitigation_in_protocol": "Segregated into `analyst_interpretations` (labeled Human Judgment \u2014 Not Machine-Verified Fact) and requires independent Ed25519 reviewer sign-off.",
+        "scenario": "All ledger arithmetic and citations are 100% exact, but narrative asserts customer's cash came from unlicensed gambling based on unverified verbal rumors.",
+        "symbolic_status": "OUT_OF_SYMBOLIC_SCOPE_HUMAN_JUDGMENT_REQUIRED"
+      },
+      {
+        "case_id": "RESIDUAL-002",
+        "category": "SUBJECTIVE_BRANCH_DEMEANOR",
+        "mitigation_in_protocol": "Excluded from machine-verified factual claims; routed to human BSA officer review.",
+        "scenario": "Teller claims customer 'appeared nervous and avoided eye contact' during a $9,400 cash deposit.",
+        "symbolic_status": "OUT_OF_SYMBOLIC_SCOPE_HUMAN_JUDGMENT_REQUIRED"
+      },
+      {
+        "case_id": "RESIDUAL-003",
+        "category": "UNDISCLOSED_NOMINEE_STRAWMAN",
+        "mitigation_in_protocol": "Argus pins exact KYC snapshot (`ledger_digest`) and enforces `StaleEvidenceError` re-verification once updated UBO/314(b) records enter the ledger.",
+        "scenario": "Account legally titled to an unlinked strawman entity whose hidden beneficial control does not exist anywhere in the pinned KYC/relationship ledger.",
+        "symbolic_status": "OUT_OF_SYMBOLIC_SCOPE_HUMAN_JUDGMENT_REQUIRED"
+      }
+    ],
+    "out_of_scope_case_count": 3,
+    "purpose": "Formal verification scope boundary disclosure under Federal Reserve SR 26-2 / OCC 2026-13."
+  },
+  "seed": 42,
+  "self_healing_repair_eval": {
+    "evaluated_cases": 20,
+    "mean_attempts_to_verify": 2.0,
+    "pass_at_1_rate": 0.0,
+    "pass_at_2_repaired_rate": 1.0,
+    "post_gate_unverified_leakage": 0.0
+  },
+  "timestamp_utc": "2026-11-21T16:07:33.237034+00:00",
+  "verifier_version": "argus-verify-engine-v1.0"
+}

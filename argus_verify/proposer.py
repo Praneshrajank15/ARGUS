@@ -1,0 +1,176 @@
+"""Untrusted AI / LLM / Agent Proposal Schemas (Proposer-Verifier Boundary — v1.0).
+
+Supports BOTH high-value compliance workflows:
+  1. `SAR_ESCALATION_DRAFT` — AI/analyst draft escalating suspicious activity.
+  2. `AUTO_DISPOSITION_NO_SAR` — Autonomous AI alert dismissal ("False Positive / No SAR"),
+     subjected to exhaustive counterfactual refutation against the full pinned ledger.
+"""
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class SumByCurrencyClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(min_length=1, max_length=64)
+    operation: Literal["SUM_BY_CURRENCY"] = "SUM_BY_CURRENCY"
+    section: Literal["WHO", "WHAT", "WHERE", "WHEN", "WHY", "HOW"] = "WHAT"
+    statement: str = Field(min_length=1, max_length=2000)
+    cited_event_ids: list[str] = Field(min_length=1)
+    currency: str = Field(pattern=r"^[A-Z]{3,5}$")
+    claimed_total: str = Field(min_length=1, max_length=64)
+    claimed_count: int = Field(ge=1)
+
+
+class CountEventsClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(min_length=1, max_length=64)
+    operation: Literal["COUNT_EVENTS"] = "COUNT_EVENTS"
+    section: Literal["WHO", "WHAT", "WHERE", "WHEN", "WHY", "HOW"] = "WHY"
+    statement: str = Field(min_length=1, max_length=2000)
+    cited_event_ids: list[str] = Field(min_length=1)
+    claimed_count: int = Field(ge=1)
+
+
+class TimeWindowClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(min_length=1, max_length=64)
+    operation: Literal["TIME_WINDOW"] = "TIME_WINDOW"
+    section: Literal["WHO", "WHAT", "WHERE", "WHEN", "WHY", "HOW"] = "WHEN"
+    statement: str = Field(min_length=1, max_length=2000)
+    cited_event_ids: list[str] = Field(min_length=1)
+    claimed_start_utc: str = Field(min_length=1, max_length=64)
+    claimed_end_utc: str = Field(min_length=1, max_length=64)
+
+
+class TemporalOwnershipClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(min_length=1, max_length=64)
+    operation: Literal["TEMPORAL_OWNERSHIP"] = "TEMPORAL_OWNERSHIP"
+    section: Literal["WHO", "WHAT", "WHERE", "WHEN", "WHY", "HOW"] = "WHO"
+    statement: str = Field(min_length=1, max_length=2000)
+    account_id: str = Field(min_length=1, max_length=128)
+    entity_id: str = Field(min_length=1, max_length=128)
+    event_id: str | None = Field(default=None, max_length=128)
+    at_utc: str | None = Field(default=None, max_length=64)
+
+
+class FlowPathClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(min_length=1, max_length=64)
+    operation: Literal["FLOW_PATH"] = "FLOW_PATH"
+    section: Literal["WHO", "WHAT", "WHERE", "WHEN", "WHY", "HOW"] = "WHY"
+    statement: str = Field(min_length=1, max_length=2000)
+    cited_event_ids: list[str] = Field(min_length=2)
+    currency: str = Field(pattern=r"^[A-Z]{3,5}$")
+    claimed_start_amount: str | None = Field(default=None, max_length=64)
+    claimed_end_amount: str | None = Field(default=None, max_length=64)
+
+
+class ReconciliationStatusClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(min_length=1, max_length=64)
+    operation: Literal["RECONCILIATION_STATUS"] = "RECONCILIATION_STATUS"
+    section: Literal["WHO", "WHAT", "WHERE", "WHEN", "WHY", "HOW"] = "HOW"
+    statement: str = Field(min_length=1, max_length=2000)
+    claimed_status: Literal["RECONCILED", "MISMATCH", "UNVERIFIED"]
+
+
+class NoThresholdBreachClaim(BaseModel):
+    """Negative/benign assertion used by autonomous AI alert auto-dispositioning."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(min_length=1, max_length=64)
+    operation: Literal["NO_THRESHOLD_BREACH"] = "NO_THRESHOLD_BREACH"
+    section: Literal["WHO", "WHAT", "WHERE", "WHEN", "WHY", "HOW"] = "WHY"
+    statement: str = Field(min_length=1, max_length=2000)
+    account_ids: list[str] = Field(min_length=1)
+    currency: str = Field(pattern=r"^[A-Z]{3,5}$")
+    window_start_utc: str = Field(min_length=1, max_length=64)
+    window_end_utc: str = Field(min_length=1, max_length=64)
+    max_claimed_volume: str = Field(min_length=1, max_length=64)
+
+
+class ReversalClearanceClaim(BaseModel):
+    """Assertion that cited transactions were legitimately reversed by POSTED REVERSAL events."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str = Field(min_length=1, max_length=64)
+    operation: Literal["REVERSAL_CLEARANCE"] = "REVERSAL_CLEARANCE"
+    section: Literal["WHO", "WHAT", "WHERE", "WHEN", "WHY", "HOW"] = "WHY"
+    statement: str = Field(min_length=1, max_length=2000)
+    reversed_event_ids: list[str] = Field(min_length=1)
+
+
+FactualClaim = Annotated[
+    SumByCurrencyClaim
+    | CountEventsClaim
+    | TimeWindowClaim
+    | TemporalOwnershipClaim
+    | FlowPathClaim
+    | ReconciliationStatusClaim
+    | NoThresholdBreachClaim
+    | ReversalClearanceClaim,
+    Field(discriminator="operation"),
+]
+
+
+class NarrativeSections(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    who: str = Field(min_length=1, max_length=4000)
+    what: str = Field(min_length=1, max_length=4000)
+    where: str = Field(min_length=1, max_length=4000)
+    when: str = Field(min_length=1, max_length=4000)
+    why: str = Field(min_length=1, max_length=8000)
+    how: str = Field(min_length=1, max_length=4000)
+
+
+class AnalystInterpretation(BaseModel):
+    """Explicitly quarantined human judgment (never machine-verified as ledger fact)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    interpretation_id: str = Field(min_length=1, max_length=64)
+    author_id: str = Field(min_length=1, max_length=128)
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class ProposedInvestigation(BaseModel):
+    """Untrusted investigation, SAR draft, or autonomous No-SAR dismissal emitted by an AI agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    case_id: str = Field(min_length=1, max_length=128)
+    subject_id: str = Field(min_length=1, max_length=128)
+    disposition: Literal[
+        "SAR_ESCALATION_DRAFT",
+        "AUTO_DISPOSITION_NO_SAR",
+        "ESCALATE_HUMAN_REVIEW",
+    ] = "SAR_ESCALATION_DRAFT"
+    classification: Literal["PRE_SAR_INVESTIGATION", "BSA_PRIVILEGED_SAR_DRAFT"] = "PRE_SAR_INVESTIGATION"
+    typologies: list[str] = Field(default_factory=list)
+    proposer_model: str = Field(default="unknown-proposer", min_length=1, max_length=128)
+    proposer_prompt_digest: str | None = Field(default=None, max_length=64)
+    declared_window_start_utc: str | None = Field(default=None, max_length=64)
+    declared_window_end_utc: str | None = Field(default=None, max_length=64)
+    cited_event_ids: list[str] = Field(default_factory=list)
+    cited_entity_ids: list[str] = Field(default_factory=list)
+    cited_account_ids: list[str] = Field(default_factory=list)
+    excluded_event_explanations: dict[str, str] = Field(default_factory=dict)
+    factual_claims: list[FactualClaim] = Field(default_factory=list)
+    sections: NarrativeSections
+    interpretations: list[AnalystInterpretation] = Field(default_factory=list)
+    contributors: list[str] = Field(default_factory=list)
+    revision_number: int = Field(default=1, ge=1)
+    parent_bundle_digest: str | None = Field(default=None, max_length=64)

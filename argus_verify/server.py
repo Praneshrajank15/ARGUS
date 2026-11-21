@@ -1,0 +1,303 @@
+"""Optional Stateless FastAPI Verification Sidecar (`argus-verify serve`).
+
+Drops cleanly alongside any existing AML / LLM / agentic pipeline (Hummingbird,
+Sardine, Unit21, Verafin export, BaaS sponsor bank FBO batch jobs, or internal bank
+VPC LLM agents) without requiring a database migration or workflow rewrite.
+"""
+from __future__ import annotations
+
+import base64
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict
+
+from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
+from .bundle import (
+    VerificationFailedError,
+    compile_signed_bundle,
+    verify_bundle_files,
+)
+from .crypto import Ed25519Signer
+from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
+from .ledger import CanonicalLedger
+from .proposer import ProposedInvestigation
+from .reconciliation import reconcile_custodial_fbo
+from .repair import build_repair_feedback
+from .selective_disclosure import SaltedClaimTree, create_selective_disclosure
+from .transparency import InclusionProof, TransparencyLog
+from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
+
+
+class VerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ledger: dict[str, Any]
+    proposal: dict[str, Any]
+    strict_narrative_audit: bool = True
+    strict_geography_audit: bool = True
+
+
+class CompileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ledger: dict[str, Any]
+    proposal: dict[str, Any]
+    include_fincen_xml: bool = True
+    log_to_scitt: bool = True
+    institution: dict[str, Any] | None = None
+
+
+class VerifyXMLRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    xml_text: str
+
+
+class VerifyBundleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    narrative_b64: str
+    manifest_b64: str
+    signatures_b64: str
+    fincen_xml_b64: str | None = None
+    approval_b64: str | None = None
+    audit_receipt_b64: str | None = None
+    scitt_receipt_b64: str | None = None
+    compiler_public_key_pem: str | None = None
+    reviewer_public_key_pem: str | None = None
+    log_public_key_pem: str | None = None
+    require_approval: bool = False
+    require_scitt: bool = False
+
+
+class ReconcileFboRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    camt053_xml: str
+    owner_balances: list[dict[str, Any]]
+    pacs008_xml: str | None = None
+    sign: bool = True
+    log_to_scitt: bool = True
+
+
+class TransparencyAppendRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    leaf_payload: dict[str, Any]
+
+
+class SelectiveDiscloseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bundle_id: str
+    salts: dict[str, Any]
+    reveal_fields: list[str]
+    scitt_leaf_payload: dict[str, Any] | None = None
+    scitt_inclusion_proof: dict[str, Any] | None = None
+
+
+def create_sidecar_app(
+    *,
+    compiler_signer: Ed25519Signer | None = None,
+    transparency_log: TransparencyLog | None = None,
+) -> FastAPI:
+    """Create the stateless argus-verify v1.0 HTTP sidecar service."""
+    signer = compiler_signer or Ed25519Signer.generate()
+    tlog = transparency_log or TransparencyLog("argus-sidecar-log", Ed25519Signer.generate())
+
+    app = FastAPI(
+        title="argus-verify Verification Sidecar",
+        description=(
+            "Stateless Proof-Carrying AML Investigation, Counterfactual Auto-Disposition, "
+            "IETF SCITT Transparency, FDIC Part 375 FBO Reconciliation & FinCEN SAR XML 2.0 API"
+        ),
+        version="1.0.0",
+    )
+    app.state.compiler_signer = signer
+    app.state.transparency_log = tlog
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": "1.0.0",
+            "verifier_version": VERIFIER_VERSION,
+            "compiler_key_id": signer.key_id,
+            "log_id": tlog.log_id,
+            "log_key_id": tlog.signer.key_id,
+            "scitt_tree_size": tlog.tree_size,
+        }
+
+    @app.get("/v1/public-key")
+    def get_public_key() -> dict[str, str]:
+        return {
+            "key_id": signer.key_id,
+            "algorithm": signer.algorithm,
+            "public_key_pem": signer.public_key_pem().decode("utf-8"),
+            "log_id": tlog.log_id,
+            "log_key_id": tlog.signer.key_id,
+            "log_public_key_pem": tlog.signer.public_key_pem().decode("utf-8"),
+        }
+
+    @app.post("/v1/verify")
+    def verify_endpoint(req: VerifyRequest) -> dict[str, Any]:
+        try:
+            ledger = CanonicalLedger.from_dict(req.ledger)
+            proposal = ProposedInvestigation.model_validate(req.proposal)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid ledger or proposal schema: {exc}") from None
+        pol = VerificationPolicy(
+            strict_narrative_audit=req.strict_narrative_audit,
+            strict_geography_audit=req.strict_geography_audit,
+        )
+        res = verify_investigation(proposal, ledger, policy=pol)
+        return res.to_dict()
+
+    @app.post("/v1/verify-disposition")
+    def verify_disposition_endpoint(req: VerifyRequest) -> dict[str, Any]:
+        """Verify an AI investigation or autonomous No-SAR disposition and emit repair directives if rejected."""
+        try:
+            ledger = CanonicalLedger.from_dict(req.ledger)
+            proposal = ProposedInvestigation.model_validate(req.proposal)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid ledger or proposal schema: {exc}") from None
+        pol = VerificationPolicy(
+            strict_narrative_audit=req.strict_narrative_audit,
+            strict_geography_audit=req.strict_geography_audit,
+        )
+        res = verify_investigation(proposal, ledger, policy=pol)
+        out = res.to_dict()
+        out["disposition"] = proposal.disposition
+        if not res.passed:
+            fb = build_repair_feedback(1, res)
+            out["repair_directives"] = [d.to_dict() for d in fb.directives]
+        else:
+            out["repair_directives"] = []
+        return out
+
+    @app.post("/v1/compile")
+    def compile_endpoint(req: CompileRequest) -> dict[str, Any]:
+        try:
+            ledger = CanonicalLedger.from_dict(req.ledger)
+            proposal = ProposedInvestigation.model_validate(req.proposal)
+            inst = FilingInstitutionConfig(**req.institution) if req.institution else None
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid compile input: {exc}") from None
+
+        try:
+            bundle = compile_signed_bundle(
+                proposal,
+                ledger,
+                signer,
+                include_fincen_xml=req.include_fincen_xml,
+                institution=inst,
+                transparency_log=tlog if req.log_to_scitt else None,
+            )
+        except VerificationFailedError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "VERIFICATION_FAILED",
+                    "verification": exc.result.to_dict(),
+                },
+            ) from None
+
+        return {
+            "bundle_id": bundle.bundle_id,
+            "disposition": bundle.disposition,
+            "classification": bundle.classification,
+            "payload_digest": bundle.payload_digest,
+            "ledger_digest": bundle.ledger_digest,
+            "field_merkle_root": bundle.field_merkle_root,
+            "compiler_key_id": signer.key_id,
+            "verification": bundle.verification.to_dict(),
+            "audit_receipt": bundle.audit_receipt,
+            "signatures": bundle.signatures,
+            "scitt_inclusion_proof": bundle.scitt_inclusion_proof.to_dict() if bundle.scitt_inclusion_proof else None,
+            "salts": bundle.claim_tree.to_salts_dict(),
+            "narrative_b64": base64.b64encode(bundle.narrative_bytes).decode("ascii"),
+            "manifest_b64": base64.b64encode(bundle.manifest_bytes).decode("ascii"),
+            "signatures_b64": base64.b64encode(bundle.signatures_bytes).decode("ascii"),
+            "audit_receipt_b64": base64.b64encode(bundle.audit_receipt_bytes).decode("ascii"),
+            "fincen_xml_b64": base64.b64encode(bundle.fincen_xml_bytes).decode("ascii") if bundle.fincen_xml_bytes else None,
+        }
+
+    @app.post("/v1/verify-bundle")
+    def verify_bundle_endpoint(req: VerifyBundleRequest) -> dict[str, Any]:
+        try:
+            pub_pem = req.compiler_public_key_pem.encode("utf-8") if req.compiler_public_key_pem else signer.public_key_pem()
+            rev_pem = req.reviewer_public_key_pem.encode("utf-8") if req.reviewer_public_key_pem else None
+            log_pem = (
+                req.log_public_key_pem.encode("utf-8")
+                if req.log_public_key_pem
+                else (tlog.signer.public_key_pem() if req.scitt_receipt_b64 else None)
+            )
+            report = verify_bundle_files(
+                narrative_bytes=base64.b64decode(req.narrative_b64),
+                manifest_bytes=base64.b64decode(req.manifest_b64),
+                signatures_bytes=base64.b64decode(req.signatures_b64),
+                fincen_xml_bytes=base64.b64decode(req.fincen_xml_b64) if req.fincen_xml_b64 else None,
+                approval_bytes=base64.b64decode(req.approval_b64) if req.approval_b64 else None,
+                audit_receipt_bytes=base64.b64decode(req.audit_receipt_b64) if req.audit_receipt_b64 else None,
+                scitt_receipt_bytes=base64.b64decode(req.scitt_receipt_b64) if req.scitt_receipt_b64 else None,
+                compiler_public_key_pem=pub_pem,
+                reviewer_public_key_pem=rev_pem,
+                log_public_key_pem=log_pem,
+                require_approval=req.require_approval,
+                require_scitt=req.require_scitt,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Malformed bundle payload: {exc}") from None
+        return report.to_dict()
+
+    @app.post("/v1/fincen-xml/validate")
+    def validate_xml_endpoint(req: VerifyXMLRequest) -> dict[str, Any]:
+        res = validate_fincen_sar_xml(req.xml_text.encode("utf-8"))
+        return res.to_dict()
+
+    @app.post("/v1/reconcile/fbo")
+    def reconcile_fbo_endpoint(req: ReconcileFboRequest) -> dict[str, Any]:
+        try:
+            stmt = parse_iso20022_camt053(req.camt053_xml.encode("utf-8"))
+            wire_ledger = parse_iso20022_pacs008(req.pacs008_xml.encode("utf-8")) if req.pacs008_xml else None
+            att = reconcile_custodial_fbo(
+                stmt,
+                req.owner_balances,
+                wire_ledger=wire_ledger,
+                signer=signer if req.sign else None,
+                transparency_log=tlog if req.log_to_scitt else None,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid ISO 20022 or FBO reconciliation input: {exc}") from None
+        return att.to_dict()
+
+    @app.post("/v1/transparency/append")
+    def transparency_append_endpoint(req: TransparencyAppendRequest) -> dict[str, Any]:
+        try:
+            _, proof = tlog.append_digest_leaf(req.leaf_payload)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid transparency leaf payload: {exc}") from None
+        return proof.to_dict()
+
+    @app.get("/v1/transparency/sth")
+    def transparency_sth_endpoint() -> dict[str, Any]:
+        return tlog.current_sth().to_dict()
+
+    @app.post("/v1/disclose")
+    def disclose_endpoint(req: SelectiveDiscloseRequest) -> dict[str, Any]:
+        try:
+            tree = SaltedClaimTree.from_salts_dict(req.salts)
+            scitt_proof = InclusionProof.from_dict(req.scitt_inclusion_proof) if req.scitt_inclusion_proof else None
+            proof = create_selective_disclosure(
+                req.bundle_id,
+                tree,
+                req.reveal_fields,
+                scitt_leaf_payload=req.scitt_leaf_payload,
+                scitt_inclusion_proof=scitt_proof,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid selective disclosure request: {exc}") from None
+        return proof.to_dict()
+
+    return app
