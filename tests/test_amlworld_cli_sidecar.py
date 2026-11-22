@@ -186,9 +186,21 @@ def test_stateless_fastapi_sidecar_v1_endpoints():
     app = create_sidecar_app()
     client = TestClient(app)
 
+    root = client.get("/")
+    assert root.status_code == 200
+    root_body = root.json()
+    assert root_body["version"] == "1.1.0"
+    assert root_body["docs_url"] == "/docs"
+    assert root_body["health_url"] == "/health"
+
     health = client.get("/health")
     assert health.status_code == 200
     assert health.json()["version"] == "1.1.0"
+    assert health.json()["status"] == "ok"
+
+    api_health = client.get("/api/health")
+    assert api_health.status_code == 200
+    assert api_health.json() == health.json()
 
     pub_info = client.get("/v1/public-key").json()
     assert pub_info["algorithm"] == "Ed25519"

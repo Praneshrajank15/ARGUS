@@ -1,32 +1,33 @@
-# ═══════════════════════════════════════════════════════════════════
-# Green Financial Crime Agent — Docker Build Context Exclusions
-# The Panopticon Protocol v8.0
-#
-# Reduces build context from ~458MB to ~5MB without affecting
-# the final image contents. Only files NOT needed inside the
-# container are excluded.
-# ═══════════════════════════════════════════════════════════════════
+# =============================================================================
+# argus-verify v1.1.0 — Docker Build Context Exclusions
+# Keeps build context tiny (<1 MB) while retaining README.md for pyproject.toml
+# =============================================================================
 
-# Version control
+# Version control & CI
 .git
 .gitignore
+.github/
 
-# Virtual environments & frontend caches (installed fresh inside Docker stages)
+# Archived legacy prototypes & local datasets (never ship in container context)
+archive/
+data/
+benchmarks/results/
+
+# Virtual environments & caches
 .venv
 **/.venv
 **/node_modules
-argus-app/frontend/dist
-argus-app/eval/results
 .pytest_tmp_root
 .kiro
 
-# Test & coverage artifacts (not needed at runtime)
+# Test, lint & coverage artifacts
 tests/
 .pytest_cache/
 .coverage
 .coveragerc
 htmlcov/
 .mypy_cache/
+.ruff_cache/
 pytest.ini
 
 # IDE and editor artifacts
@@ -37,20 +38,26 @@ pytest.ini
 *.swp
 *.swo
 
-# Python bytecode (rebuilt in container)
+# Python bytecode & packaging build artifacts
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 *.egg-info/
+dist/
+build/
 
-# Docker-in-docker prevention
-docker-compose*.yml
-
-# Build artifacts and scenario configs
+# Keys, bundles, secrets & temporary outputs
+*.pem
+*.key
+*.zip
+.env
+.env.*
+outputs/
 results/
-scenarios/
 
-# Documentation (not needed at runtime)
+# Deployment manifests (not needed inside container)
+docker-compose*.yml
+render.yaml
+
+# Documentation (keep README.md because pyproject.toml declares readme = "README.md")
 *.md
-prd.json
-progress.txt
+!README.md

@@ -143,8 +143,7 @@ def create_sidecar_app(
     app.state.compiler_signer = signer
     app.state.transparency_log = tlog
 
-    @app.get("/health")
-    def health() -> dict[str, Any]:
+    def _health_payload() -> dict[str, Any]:
         return {
             "status": "ok",
             "version": "1.1.0",
@@ -155,6 +154,39 @@ def create_sidecar_app(
             "log_key_id": tlog.signer.key_id,
             "scitt_tree_size": tlog.tree_size,
         }
+
+    @app.get("/")
+    def index() -> dict[str, Any]:
+        return {
+            "service": "argus-verify Verification Sidecar",
+            "protocol": "ARGUS-PC-SAR",
+            "version": "1.1.0",
+            "verifier_version": VERIFIER_VERSION,
+            "smt_available": is_smt_available(),
+            "docs_url": "/docs",
+            "openapi_url": "/openapi.json",
+            "health_url": "/health",
+            "endpoints": [
+                "GET /health",
+                "GET /api/health",
+                "GET /v1/public-key",
+                "POST /v1/policy/check",
+                "POST /v1/verify",
+                "POST /v1/verify-disposition",
+                "POST /v1/compile",
+                "POST /v1/verify-bundle",
+                "POST /v1/fincen-xml/validate",
+                "POST /v1/reconcile/fbo",
+                "POST /v1/transparency/append",
+                "GET /v1/transparency/sth",
+                "POST /v1/disclose",
+            ],
+        }
+
+    @app.get("/health")
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return _health_payload()
 
     @app.get("/v1/public-key")
     def get_public_key() -> dict[str, str]:
