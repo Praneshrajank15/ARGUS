@@ -20,7 +20,8 @@ coverage.xml
 node_modules/
 .vite/
 
-# Local outputs & IDE state
+# Local outputs, downloaded datasets & IDE state
+data/
 outputs/
 results/
 !benchmarks/results/

@@ -1,28 +1,38 @@
-"""IBM AMLworld Adapter & Realistic Multi-Typology Benchmark Generator.
+"""IBM AMLworld Adapter, Bounded-RAM Streaming Symmetric k-Hop Slicer & Benchmark Generator.
 
 Natively parses the official IBM AMLworld / NeurIPS 2023 transaction CSV format:
   Timestamp,From Bank,Account,To Bank,Account.1,Amount Received,Receiving Currency,
   Amount Paid,Payment Currency,Payment Format,Is Laundering
 and ground-truth `*_Patterns.txt` blocks (`BEGIN LAUNDERING ATTEMPT - <TYPOLOGY>`).
 
-Also includes a deterministic IBM-AMLworld-schema generator augmented with real-world
-banking accounting traps (paired DEBIT/CREDIT double-postings, POSTED reversals,
-PENDING/CANCELLED rows, temporal ownership handoffs, multi-currency mixtures, and
-adversarial prompt-injected teller memos) for zero-download reproducible benchmarking.
+Provides three cleanly separated entrypoints:
+  1. `load_amlworld_dataset(...)`: backward-compatible streaming loader for small/medium CSVs
+     with multiset duplicate-edge matching and exact SHA-256 provenance.
+  2. `stream_extract_amlworld_cases(...)`: production bounded-RAM (<500 MB Peak RSS on the
+     5.07M-row / 476 MB Kaggle `HI-Small_Trans.csv`) multi-pass streaming slicer that extracts
+     stratified cases across all 8 laundering topologies (`FAN-IN`, `FAN-OUT`, `CYCLE`,
+     `SCATTER-GATHER`, `GATHER-SCATTER`, `STACK`, `BIPARTITE`, `RANDOM`) AND symmetric k-hop
+     temporal ego-graphs for activity-matched Hard Benign Controls with zero label leakage.
+  3. `generate_synthetic_amlworld_suite(...)`: deterministic zero-download IBM-AMLworld-schema
+     generator with banking accounting traps for CI and offline regression tests.
 """
 from __future__ import annotations
 
 import csv
-import io
+import gc
+import hashlib
 import re
+import sys
+import time
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from random import Random
 from typing import Any
 
-from ..canonical import decimal_string, sha256_hex
+from ..canonical import decimal_string, parse_utc_timestamp
 from ..ledger import (
     AccountRecord,
     CanonicalLedger,
@@ -32,7 +42,7 @@ from ..ledger import (
     TransactionRecord,
 )
 
-# Official IBM AMLworld currency display name -> ISO 4217 code mapping
+# Official IBM AMLworld currency display name -> ISO 4217 / ticker code mapping (all 15 currencies)
 AMLWORLD_CURRENCY_MAP: dict[str, str] = {
     "US Dollar": "USD",
     "Euro": "EUR",
@@ -53,9 +63,32 @@ AMLWORLD_CURRENCY_MAP: dict[str, str] = {
     "EUR": "EUR",
     "GBP": "GBP",
     "INR": "INR",
+    "CHF": "CHF",
+    "CNY": "CNY",
+    "JPY": "JPY",
+    "CAD": "CAD",
+    "AUD": "AUD",
+    "BTC": "BTC",
+    "RUB": "RUB",
+    "MXN": "MXN",
+    "BRL": "BRL",
+    "SAR": "SAR",
+    "ILS": "ILS",
 }
 
+ALL_AMLWORLD_TOPOLOGIES: tuple[str, ...] = (
+    "FAN-IN",
+    "FAN-OUT",
+    "CYCLE",
+    "SCATTER-GATHER",
+    "GATHER-SCATTER",
+    "STACK",
+    "BIPARTITE",
+    "RANDOM",
+)
+
 _PATTERN_HEADER_RE = re.compile(r"^BEGIN\s+LAUNDERING\s+ATTEMPT\s*-\s*(.+?)\s*$", re.IGNORECASE)
+_QUANT_10 = Decimal("0.0000000001")
 
 
 @dataclass(frozen=True)
@@ -84,6 +117,128 @@ class AMLWorldCase:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class StreamingExtractionStats:
+    """Empirical ingestion telemetry for bounded-RAM streaming Kaggle IBM AMLworld slicing."""
+
+    trans_csv_filename: str
+    trans_csv_size_bytes: int
+    trans_csv_sha256: str
+    patterns_txt_filename: str | None
+    patterns_txt_sha256: str | None
+    rows_scanned: int
+    laundering_rows_in_csv: int
+    fx_rows_in_csv: int
+    self_loop_rows_in_csv: int
+    skipped_zero_or_invalid_rows: int
+    duplicate_pattern_edges_matched: int
+    elapsed_seconds: float
+    rows_per_second: float
+    peak_rss_mb: float
+    ego_hops: int
+    window_pad_hours: int
+    max_bg_txs_per_case: int
+    topologies_found_in_patterns: dict[str, int]
+    laundering_cases_extracted: int
+    benign_controls_extracted: int
+    benign_ego_laundering_edge_overlap: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trans_csv_filename": self.trans_csv_filename,
+            "trans_csv_size_bytes": self.trans_csv_size_bytes,
+            "trans_csv_sha256": self.trans_csv_sha256,
+            "patterns_txt_filename": self.patterns_txt_filename,
+            "patterns_txt_sha256": self.patterns_txt_sha256,
+            "rows_scanned": self.rows_scanned,
+            "laundering_rows_in_csv": self.laundering_rows_in_csv,
+            "fx_rows_in_csv": self.fx_rows_in_csv,
+            "self_loop_rows_in_csv": self.self_loop_rows_in_csv,
+            "skipped_zero_or_invalid_rows": self.skipped_zero_or_invalid_rows,
+            "duplicate_pattern_edges_matched": self.duplicate_pattern_edges_matched,
+            "elapsed_seconds": round(self.elapsed_seconds, 3),
+            "rows_per_second": round(self.rows_per_second, 1),
+            "peak_rss_mb": round(self.peak_rss_mb, 2),
+            "ego_hops": self.ego_hops,
+            "window_pad_hours": self.window_pad_hours,
+            "max_bg_txs_per_case": self.max_bg_txs_per_case,
+            "topologies_found_in_patterns": dict(sorted(self.topologies_found_in_patterns.items())),
+            "laundering_cases_extracted": self.laundering_cases_extracted,
+            "benign_controls_extracted": self.benign_controls_extracted,
+            "benign_ego_laundering_edge_overlap": self.benign_ego_laundering_edge_overlap,
+        }
+
+
+@dataclass(frozen=True)
+class StreamingExtractionResult:
+    """Output of `stream_extract_amlworld_cases` containing laundering cases, benign controls & stats."""
+
+    laundering_cases: list[AMLWorldCase]
+    benign_controls: list[AMLWorldCase]
+    stats: StreamingExtractionStats
+
+
+def _get_peak_rss_mb() -> float:
+    """Return process Peak Working Set / Max RSS in MiB using OS stdlib/ctypes (zero external deps)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.K32GetProcessMemoryInfo.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+                wintypes.DWORD,
+            ]
+            k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+
+            pmc = PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+            handle = k32.GetCurrentProcess()
+            if k32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                return pmc.PeakWorkingSetSize / (1024.0 * 1024.0)
+        except Exception:
+            return 0.0
+    try:
+        import resource
+
+        raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS returns bytes; Linux returns KiB
+        return (raw / (1024.0 * 1024.0)) if sys.platform == "darwin" else (raw / 1024.0)
+    except Exception:
+        return 0.0
+
+
+def _stream_file_sha256(path: Path) -> tuple[str, int]:
+    """Compute SHA-256 hex digest and byte length of a file with O(1) 1 MiB buffer."""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
 def _normalize_amlworld_currency(raw: str) -> str:
     cleaned = raw.strip()
     if cleaned in AMLWORLD_CURRENCY_MAP:
@@ -91,6 +246,25 @@ def _normalize_amlworld_currency(raw: str) -> str:
     if re.fullmatch(r"[A-Z]{3,5}", cleaned):
         return cleaned
     return "USD"
+
+
+def _normalize_amlworld_amount(raw: str) -> str | None:
+    """Normalize raw CSV amount (including scientific notation or high-precision BTC) into plain positive decimal."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        val = Decimal(cleaned)
+    except InvalidOperation:
+        return None
+    if not val.is_finite() or val <= 0:
+        return None
+    exp = val.as_tuple().exponent
+    if isinstance(exp, int) and exp < -10:
+        val = val.quantize(_QUANT_10)
+        if val <= 0:
+            return None
+    return decimal_string(val)
 
 
 def _parse_amlworld_timestamp(raw: str) -> str:
@@ -105,6 +279,11 @@ def _parse_amlworld_timestamp(raw: str) -> str:
         except ValueError:
             continue
     raise ValueError(f"Unrecognized IBM AMLworld timestamp format: {raw!r}")
+
+
+def _to_amlworld_ts_key(dt: datetime) -> str:
+    """Format a UTC datetime as lexicographically comparable `YYYY/MM/DD HH:MM` string."""
+    return dt.astimezone(UTC).strftime("%Y/%m/%d %H:%M")
 
 
 def _make_acct_id(bank: str, acct: str) -> str:
@@ -150,88 +329,91 @@ def load_amlworld_dataset(
     max_rows: int = 50_000,
     namespace: str = "ibm_amlworld",
 ) -> tuple[CanonicalLedger, list[AMLWorldPattern]]:
-    """Ingest real IBM AMLworld CSV (`HI-Small_Trans.csv` etc.) and optional `*_Patterns.txt` into CanonicalLedger."""
-    raw_bytes = trans_csv_path.read_bytes()
-    file_sha = sha256_hex(raw_bytes)
+    """Stream-ingest an IBM AMLworld CSV (`HI-Small_Trans.csv` etc.) and optional `*_Patterns.txt` into CanonicalLedger.
+
+    Uses O(1) streaming file I/O for SHA-256 hashing and CSV reading, and multiset FIFO matching so
+    duplicate-signature parallel edges preserve distinct `IBM-xxxxxxx` transaction IDs.
+    """
+    file_sha, file_size = _stream_file_sha256(trans_csv_path)
     sf_meta = SourceFileMeta(
         source_file_id=f"sf-amlworld-{file_sha[:12]}",
         kind="transactions",
         filename=trans_csv_path.name,
         sha256=file_sha,
-        size=len(raw_bytes),
+        size=file_size,
     )
 
     entities: dict[str, EntityRecord] = {}
     accounts: dict[str, AccountRecord] = {}
     relationships: list[RelationshipRecord] = []
     transactions: list[TransactionRecord] = []
-    tx_lookup_by_signature: dict[tuple[str, str, str, str, str], str] = {}
+    tx_lookup_by_signature: dict[tuple[str, str, str, str, str], deque[str]] = {}
 
-    reader = csv.reader(io.StringIO(raw_bytes.decode("utf-8-sig"), newline=""))
-    header = next(reader, None)
-    if not header or len(header) < 10:
-        raise ValueError(f"Invalid IBM AMLworld transaction CSV header in {trans_csv_path}")
+    with trans_csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        if not header or len(header) < 10:
+            raise ValueError(f"Invalid IBM AMLworld transaction CSV header in {trans_csv_path}")
 
-    for idx, row in enumerate(reader, 1):
-        if idx > max_rows:
-            break
-        if len(row) < 10:
-            continue
-        ts_raw, from_bank, from_acct, to_bank, to_acct, amt_recv, cur_recv, amt_paid, cur_paid, pay_fmt = row[:10]
-        event_at = _parse_amlworld_timestamp(ts_raw)
-        src_id = _make_acct_id(from_bank, from_acct)
-        dst_id = _make_acct_id(to_bank, to_acct)
-        recv_iso = _normalize_amlworld_currency(cur_recv)
-        paid_iso = _normalize_amlworld_currency(cur_paid)
-        # Preserve exact decimal string from raw CSV (never float)
-        amt_str = decimal_string(Decimal(amt_paid.strip()))
-        if Decimal(amt_str) <= 0:
-            continue
+        for idx, row in enumerate(reader, 1):
+            if idx > max_rows:
+                break
+            if len(row) < 10:
+                continue
+            ts_raw, from_bank, from_acct, to_bank, to_acct, _amt_recv, cur_recv, amt_paid, cur_paid, pay_fmt = row[:10]
+            amt_str = _normalize_amlworld_amount(amt_paid)
+            if amt_str is None:
+                continue
+            event_at = _parse_amlworld_timestamp(ts_raw)
+            src_id = _make_acct_id(from_bank, from_acct)
+            dst_id = _make_acct_id(to_bank, to_acct)
+            recv_iso = _normalize_amlworld_currency(cur_recv)
+            paid_iso = _normalize_amlworld_currency(cur_paid)
 
-        for bank_code, acct_id, cur in ((from_bank, src_id, paid_iso), (to_bank, dst_id, recv_iso)):
-            if acct_id not in accounts:
-                accounts[acct_id] = AccountRecord(
-                    id=acct_id,
-                    account_type="CHECKING",
-                    currency=cur,
-                    bank_id=bank_code.strip(),
-                )
-                ent_id = f"ENT-{acct_id}"
-                entities[ent_id] = EntityRecord(
-                    id=ent_id,
-                    entity_type="UNKNOWN",
-                    name=f"Account Holder {acct_id}",
-                    country=None,  # IBM AMLworld does not carry country — never fabricate
-                )
-                relationships.append(
-                    RelationshipRecord(
-                        id=f"REL-{acct_id}",
-                        entity_id=ent_id,
-                        account_id=acct_id,
-                        role="OWNER",
-                        valid_from="2020-01-01T00:00:00Z",
-                        valid_to=None,
+            for bank_code, acct_id, cur in ((from_bank, src_id, paid_iso), (to_bank, dst_id, recv_iso)):
+                if acct_id not in accounts:
+                    accounts[acct_id] = AccountRecord(
+                        id=acct_id,
+                        account_type="CRYPTO" if cur == "BTC" else "CHECKING",
+                        currency=cur,
+                        bank_id=bank_code.strip(),
                     )
-                )
+                    ent_id = f"ENT-{acct_id}"
+                    entities[ent_id] = EntityRecord(
+                        id=ent_id,
+                        entity_type="UNKNOWN",
+                        name=f"Account Holder {acct_id}",
+                        country=None,  # IBM AMLworld does not carry country — never fabricate
+                    )
+                    relationships.append(
+                        RelationshipRecord(
+                            id=f"REL-{acct_id}",
+                            entity_id=ent_id,
+                            account_id=acct_id,
+                            role="OWNER",
+                            valid_from="2020-01-01T00:00:00Z",
+                            valid_to=None,
+                        )
+                    )
 
-        tx_id = f"IBM-{idx:07d}"
-        event_type = "FX_CONVERSION" if paid_iso != recv_iso else "TRANSFER"
-        tx = TransactionRecord(
-            id=tx_id,
-            event_type=event_type,
-            source_account_id=src_id,
-            target_account_id=dst_id,
-            amount=amt_str,
-            currency=paid_iso,
-            event_at=event_at,
-            posted_at=event_at,
-            status="POSTED",
-            payment_format=pay_fmt.strip()[:64] or None,
-            fx_counter_currency=recv_iso if paid_iso != recv_iso else None,
-        )
-        transactions.append(tx)
-        sig = (event_at, src_id, dst_id, amt_str, paid_iso)
-        tx_lookup_by_signature.setdefault(sig, tx_id)
+            tx_id = f"IBM-{idx:07d}"
+            event_type = "FX_CONVERSION" if paid_iso != recv_iso else "TRANSFER"
+            tx = TransactionRecord(
+                id=tx_id,
+                event_type=event_type,
+                source_account_id=src_id,
+                target_account_id=dst_id,
+                amount=amt_str,
+                currency=paid_iso,
+                event_at=event_at,
+                posted_at=event_at,
+                status="POSTED",
+                payment_format=pay_fmt.strip()[:64] or None,
+                fx_counter_currency=recv_iso if paid_iso != recv_iso else None,
+            )
+            transactions.append(tx)
+            sig = (event_at, src_id, dst_id, amt_str, paid_iso)
+            tx_lookup_by_signature.setdefault(sig, deque()).append(tx_id)
 
     ledger = CanonicalLedger.build(
         namespace=namespace,
@@ -251,13 +433,16 @@ def load_amlworld_dataset(
             accts: set[str] = set()
             curs: set[str] = set()
             for prow in blk["rows"]:
+                a_str = _normalize_amlworld_amount(prow[7])
+                if a_str is None:
+                    continue
                 ev_at = _parse_amlworld_timestamp(prow[0])
                 s_id = _make_acct_id(prow[1], prow[2])
                 d_id = _make_acct_id(prow[3], prow[4])
-                a_str = decimal_string(Decimal(prow[7].strip()))
                 c_iso = _normalize_amlworld_currency(prow[8])
-                tid = tx_lookup_by_signature.get((ev_at, s_id, d_id, a_str, c_iso))
-                if tid:
+                q = tx_lookup_by_signature.get((ev_at, s_id, d_id, a_str, c_iso))
+                if q:
+                    tid = q.popleft()
                     matched_txs.append(tid)
                     accts.update({s_id, d_id})
                     curs.add(c_iso)
@@ -273,6 +458,683 @@ def load_amlworld_dataset(
                 )
 
     return ledger, parsed_patterns
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Production Bounded-RAM Streaming Kaggle Slicer + Symmetric k-Hop Controls
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _choose_pattern_subject(typology: str, parsed_edges: list[tuple[datetime, str, str]]) -> str:
+    """Deterministically choose the structurally primary subject account of a pattern."""
+    out_deg: Counter[str] = Counter()
+    in_deg: Counter[str] = Counter()
+    for _, src, dst in parsed_edges:
+        out_deg[src] += 1
+        in_deg[dst] += 1
+
+    ordered = sorted(parsed_edges, key=lambda x: (x[0], x[1], x[2]))
+    if typology == "FAN-IN":
+        return max(in_deg, key=lambda a: (in_deg[a], -out_deg[a], a))
+    if typology in ("FAN-OUT", "SCATTER-GATHER", "BIPARTITE"):
+        return max(out_deg, key=lambda a: (out_deg[a], -in_deg[a], a))
+    if typology == "GATHER-SCATTER":
+        all_accts = set(out_deg) | set(in_deg)
+        return max(all_accts, key=lambda a: (min(in_deg[a], out_deg[a]), in_deg[a] + out_deg[a], a))
+    # CYCLE, STACK, RANDOM: start from chronological originator
+    return ordered[0][1]
+
+
+def _find_monotonic_flow_path(txs: list[TransactionRecord]) -> list[str]:
+    """Find a valid chronological, same-currency directed FlowPathClaim chain (>=2 hops) among pattern txs."""
+    ordered = sorted(txs, key=lambda t: (parse_utc_timestamp(t.event_at), t.id))
+    best: list[str] = []
+    for start_idx, first in enumerate(ordered):
+        if first.event_type != "TRANSFER" or not first.target_account_id:
+            continue
+        chain = [first]
+        for cand in ordered[start_idx + 1 :]:
+            prev = chain[-1]
+            if (
+                cand.event_type == "TRANSFER"
+                and cand.currency == prev.currency
+                and cand.source_account_id == prev.target_account_id
+                and parse_utc_timestamp(cand.event_at) >= parse_utc_timestamp(prev.event_at)
+            ):
+                chain.append(cand)
+        if len(chain) > len(best):
+            best = [t.id for t in chain]
+    return best if len(best) >= 2 else []
+
+
+def _build_slice_case(
+    *,
+    case_id: str,
+    typology: str,
+    subject_acct: str,
+    rows: list[tuple[int, str, str, str, str, str, str, str, str, str]],
+    gt_row_nums: set[int],
+    sf_meta: SourceFileMeta,
+    is_benign_control: bool,
+    ego_hops: int,
+    extra_meta: dict[str, Any] | None = None,
+) -> AMLWorldCase:
+    """Materialize a single bounded temporal ego-graph slice into a pinned CanonicalLedger."""
+    entities: dict[str, EntityRecord] = {}
+    accounts: dict[str, AccountRecord] = {}
+    relationships: list[RelationshipRecord] = []
+    transactions: list[TransactionRecord] = []
+
+    seen_row_nums: set[int] = set()
+    gt_tx_ids: list[str] = []
+    gt_accts: set[str] = {subject_acct}
+    fx_count = 0
+
+    for row in sorted(rows, key=lambda r: r[0]):
+        row_num, event_at, from_bank, src_id, to_bank, dst_id, amt_str, paid_iso, recv_iso, pay_fmt = row
+        if row_num in seen_row_nums:
+            continue
+        seen_row_nums.add(row_num)
+
+        for bank_code, acct_id, cur in ((from_bank, src_id, paid_iso), (to_bank, dst_id, recv_iso)):
+            if acct_id not in accounts:
+                accounts[acct_id] = AccountRecord(
+                    id=acct_id,
+                    account_type="CRYPTO" if cur == "BTC" else "CHECKING",
+                    currency=cur,
+                    bank_id=bank_code,
+                )
+                ent_id = f"ENT-{acct_id}"
+                entities[ent_id] = EntityRecord(
+                    id=ent_id,
+                    entity_type="UNKNOWN",
+                    name=f"Account Holder {acct_id}",
+                    country=None,  # IBM AMLworld has no jurisdiction column — never fabricate
+                )
+                relationships.append(
+                    RelationshipRecord(
+                        id=f"REL-{acct_id}",
+                        entity_id=ent_id,
+                        account_id=acct_id,
+                        role="OWNER",
+                        valid_from="2020-01-01T00:00:00Z",
+                        valid_to=None,
+                    )
+                )
+
+        tx_id = f"IBM-{row_num:07d}"
+        is_fx = paid_iso != recv_iso
+        if is_fx:
+            fx_count += 1
+        tx = TransactionRecord(
+            id=tx_id,
+            event_type="FX_CONVERSION" if is_fx else "TRANSFER",
+            source_account_id=src_id,
+            target_account_id=dst_id,
+            amount=amt_str,
+            currency=paid_iso,
+            event_at=event_at,
+            posted_at=event_at,
+            status="POSTED",
+            payment_format=pay_fmt[:64] or None,
+            fx_counter_currency=recv_iso if is_fx else None,
+        )
+        transactions.append(tx)
+        if row_num in gt_row_nums:
+            gt_tx_ids.append(tx_id)
+            gt_accts.add(src_id)
+            gt_accts.add(dst_id)
+
+    # Ensure subject account always exists even in degenerate empty-slice edge cases
+    if subject_acct not in accounts:
+        accounts[subject_acct] = AccountRecord(id=subject_acct, account_type="CHECKING", currency="USD")
+        subj_ent = f"ENT-{subject_acct}"
+        entities[subj_ent] = EntityRecord(
+            id=subj_ent, entity_type="UNKNOWN", name=f"Account Holder {subject_acct}", country=None
+        )
+        relationships.append(
+            RelationshipRecord(
+                id=f"REL-{subject_acct}",
+                entity_id=subj_ent,
+                account_id=subject_acct,
+                role="OWNER",
+                valid_from="2020-01-01T00:00:00Z",
+                valid_to=None,
+            )
+        )
+
+    ledger = CanonicalLedger.build(
+        namespace=f"kaggle_amlworld_{case_id.lower()}",
+        entities=list(entities.values()),
+        accounts=list(accounts.values()),
+        relationships=relationships,
+        transactions=transactions,
+        source_files=[sf_meta],
+        validate_references=True,
+    )
+
+    if is_benign_control:
+        # For benign controls, ground_truth_event_ids are eligible subject-touching events in the slice
+        gt_tx_ids = sorted(
+            tx.id
+            for tx in transactions
+            if ledger.eligibility(tx.id)[0]
+            and (tx.source_account_id == subject_acct or tx.target_account_id == subject_acct)
+        )
+        for tid in gt_tx_ids:
+            tx = ledger.transactions[tid]
+            if tx.source_account_id:
+                gt_accts.add(tx.source_account_id)
+            if tx.target_account_id:
+                gt_accts.add(tx.target_account_id)
+
+    gt_tx_objs = [ledger.transactions[tid] for tid in gt_tx_ids if tid in ledger.transactions]
+    flow_ids = _find_monotonic_flow_path(gt_tx_objs) if not is_benign_control else []
+    gt_ent_ids = sorted(f"ENT-{a}" for a in gt_accts if f"ENT-{a}" in ledger.entities)
+
+    meta: dict[str, Any] = {
+        "is_benign_control": is_benign_control,
+        "ego_hops": ego_hops,
+        "slice_total_transactions": len(transactions),
+        "slice_bg_transactions": len(transactions) - len(gt_row_nums),
+        "slice_fx_transactions": fx_count,
+        "flow_tx_ids": flow_ids,
+        "currencies": sorted({tx.currency for tx in gt_tx_objs}),
+    }
+    if extra_meta:
+        meta.update(extra_meta)
+
+    return AMLWorldCase(
+        case_id=case_id,
+        typology=typology,
+        subject_entity_id=f"ENT-{subject_acct}",
+        subject_account_id=subject_acct,
+        ledger=ledger,
+        ground_truth_event_ids=gt_tx_ids,
+        ground_truth_entity_ids=gt_ent_ids,
+        ground_truth_account_ids=sorted(gt_accts),
+        metadata=meta,
+    )
+
+
+def stream_extract_amlworld_cases(
+    trans_csv_path: Path,
+    patterns_path: Path,
+    *,
+    cases_per_typology: int = 5,
+    benign_control_count: int = 50,
+    ego_hops: int = 2,
+    window_pad_hours: int = 24,
+    max_bg_txs_per_case: int = 250,
+    max_frontier_per_case: int = 40,
+    seed: int = 42,
+) -> StreamingExtractionResult:
+    """Bounded-RAM multi-pass streaming extractor for real Kaggle IBM AMLworld CSVs (`HI-Small_Trans.csv`).
+
+    Guarantees:
+      - O(1) per-line CSV streaming buffer (never calls `read_bytes()` on multi-hundred-MB files).
+      - Exact SHA-256 of raw CSV + Patterns files recorded in telemetry.
+      - Stratified extraction across all 8 topologies (`FAN-IN`, `FAN-OUT`, `CYCLE`, `SCATTER-GATHER`,
+        `GATHER-SCATTER`, `STACK`, `BIPARTITE`, `RANDOM`).
+      - Multiset signature matching so duplicate-timestamp parallel edges are never silently dropped.
+      - Symmetric k-hop temporal ego-graphs extracted identically for BOTH laundering cases AND
+        strictly-clean (`Is Laundering == 0` across all edges) high-volume Hard Benign Controls.
+      - Zero `Is Laundering` label leakage into any `CanonicalLedger` record.
+    """
+    if ego_hops < 1 or ego_hops > 4:
+        raise ValueError("ego_hops must be in [1, 4]")
+    if cases_per_typology < 1:
+        raise ValueError("cases_per_typology must be >= 1")
+    if benign_control_count < 0:
+        raise ValueError("benign_control_count must be >= 0")
+
+    t0 = time.perf_counter()
+    rng = Random(seed)
+
+    # ── Pass 0: Parse & stratify ground-truth patterns across all 8 topologies ──
+    patterns_sha, _ = _stream_file_sha256(patterns_path)
+    raw_blocks = parse_amlworld_patterns(patterns_path.read_text(encoding="utf-8-sig"))
+    by_typology: dict[str, list[dict[str, Any]]] = {}
+    for blk in raw_blocks:
+        by_typology.setdefault(blk["typology"], []).append(blk)
+
+    topologies_found = {typ: len(blks) for typ, blks in sorted(by_typology.items())}
+
+    selected_blocks: list[dict[str, Any]] = []
+    ordered_typs = [t for t in ALL_AMLWORLD_TOPOLOGIES if t in by_typology] + sorted(
+        t for t in by_typology if t not in ALL_AMLWORLD_TOPOLOGIES
+    )
+    for typ in ordered_typs:
+        pool = list(by_typology[typ])
+        rng.shuffle(pool)
+        # Prefer patterns with >= 2 rows when available so multi-event claims & topologies are well-represented
+        pool.sort(key=lambda b: (0 if len(b["rows"]) >= 2 else 1))
+        selected_blocks.extend(pool[:cases_per_typology])
+
+    # Pre-compile exact multiset edge signatures for each selected laundering case
+    # Signature: (ts_raw_norm, src_id, dst_id, amt_str, paid_iso, recv_iso)
+    laund_meta: list[dict[str, Any]] = []
+    # sig -> list of [case_idx, remaining_needed_count, require_laund_flag]
+    needed_sigs: dict[tuple[str, str, str, str, str, str], list[list[int]]] = {}
+    needed_triples: set[tuple[str, str, str]] = set()
+    laund_spans_hours: list[float] = []
+
+    for blk in selected_blocks:
+        parsed_edges: list[tuple[datetime, str, str]] = []
+        sig_counts: Counter[tuple[str, str, str, str, str, str, int]] = Counter()
+        pat_accts: set[str] = set()
+        for prow in blk["rows"]:
+            amt_str = _normalize_amlworld_amount(prow[7])
+            if amt_str is None:
+                continue
+            ev_iso = _parse_amlworld_timestamp(prow[0])
+            ev_dt = parse_utc_timestamp(ev_iso)
+            src_id = _make_acct_id(prow[1], prow[2])
+            dst_id = _make_acct_id(prow[3], prow[4])
+            recv_iso = _normalize_amlworld_currency(prow[6])
+            paid_iso = _normalize_amlworld_currency(prow[8])
+            req_laund = 1 if (len(prow) >= 11 and prow[10].strip() == "1") else 0
+            ts_clean = prow[0].strip()
+            sig_counts[(ts_clean, src_id, dst_id, amt_str, paid_iso, recv_iso, req_laund)] += 1
+            parsed_edges.append((ev_dt, src_id, dst_id))
+            pat_accts.add(src_id)
+            pat_accts.add(dst_id)
+
+        if not parsed_edges:
+            continue
+
+        subj_acct = _choose_pattern_subject(blk["typology"], parsed_edges)
+        min_dt = min(e[0] for e in parsed_edges)
+        max_dt = max(e[0] for e in parsed_edges)
+        laund_spans_hours.append((max_dt - min_dt).total_seconds() / 3600.0)
+        win_start_dt = min_dt - timedelta(hours=window_pad_hours)
+        win_end_dt = max_dt + timedelta(hours=window_pad_hours)
+
+        case_idx = len(laund_meta)
+        for full_sig, cnt in sig_counts.items():
+            sig6 = full_sig[:6]
+            req_laund = full_sig[6]
+            needed_sigs.setdefault(sig6, []).append([case_idx, cnt, req_laund])
+            needed_triples.add((sig6[0], sig6[1], sig6[2]))
+
+        laund_meta.append({
+            "case_id": f"KAGGLE-{blk['typology']}-{blk['pattern_id']}",
+            "typology": blk["typology"],
+            "pattern_id": blk["pattern_id"],
+            "subject_acct": subj_acct,
+            "seed_accts": set(pat_accts),
+            "win_start_dt": win_start_dt,
+            "win_end_dt": win_end_dt,
+            "win_start_key": _to_amlworld_ts_key(win_start_dt),
+            "win_end_key": _to_amlworld_ts_key(win_end_dt),
+            "matched_rows": [],
+            "matched_row_nums": set(),
+            "expected_edge_count": sum(sig_counts.values()),
+        })
+
+    num_laund = len(laund_meta)
+    median_span_hours = (
+        sorted(laund_spans_hours)[len(laund_spans_hours) // 2] if laund_spans_hours else 48.0
+    )
+
+    # ── Pass 1: Stream full CSV once -> exact SHA-256 + multiset pattern matching + clean account stats ──
+    sha = hashlib.sha256()
+    file_size = 0
+    rows_scanned = 0
+    laundering_rows_in_csv = 0
+    fx_rows_in_csv = 0
+    self_loop_rows_in_csv = 0
+    skipped_zero_or_invalid_rows = 0
+    duplicate_pattern_edges_matched = 0
+
+    dirty_accounts: set[str] = set()
+    # Lightweight per-account degree counters for activity-matched benign control selection
+    acct_in_cnt: dict[str, int] = {}
+    acct_out_cnt: dict[str, int] = {}
+    acct_anchor_ts: dict[str, str] = {}
+
+    with trans_csv_path.open("rb") as fb:
+        header_raw = fb.readline()
+        if not header_raw:
+            raise ValueError(f"Empty IBM AMLworld transaction CSV: {trans_csv_path}")
+        sha.update(header_raw)
+        file_size += len(header_raw)
+        header_str = header_raw.decode("utf-8-sig")
+        if len(header_str.split(",")) < 10:
+            raise ValueError(f"Invalid IBM AMLworld transaction CSV header in {trans_csv_path}")
+
+        row_num = 0
+        for raw_line in fb:
+            sha.update(raw_line)
+            file_size += len(raw_line)
+            if not raw_line.strip():
+                continue
+            row_num += 1
+            rows_scanned += 1
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            parts = line.split(",")
+            if len(parts) < 10:
+                skipped_zero_or_invalid_rows += 1
+                continue
+
+            ts_raw = parts[0].strip()
+            from_bank = parts[1].strip()
+            from_acct = parts[2].strip()
+            to_bank = parts[3].strip()
+            to_acct = parts[4].strip()
+            cur_recv_raw = parts[6].strip()
+            amt_paid_raw = parts[7].strip()
+            cur_paid_raw = parts[8].strip()
+            pay_fmt = parts[9].strip()
+            is_laund_flag = len(parts) >= 11 and parts[10].strip() == "1"
+
+            is_self = from_bank == to_bank and from_acct == to_acct
+            is_fx = cur_paid_raw != cur_recv_raw
+            if is_self:
+                self_loop_rows_in_csv += 1
+            if is_fx:
+                fx_rows_in_csv += 1
+
+            src_id = f"B{from_bank}_{from_acct}"
+            dst_id = f"B{to_bank}_{to_acct}"
+
+            if is_laund_flag:
+                laundering_rows_in_csv += 1
+                dirty_accounts.add(src_id)
+                dirty_accounts.add(dst_id)
+
+            if not amt_paid_raw or amt_paid_raw[0] == "-" or amt_paid_raw in ("0", "0.0", "0.00", "0.000000"):
+                skipped_zero_or_invalid_rows += 1
+                continue
+
+            # Track non-self-loop, non-FX account activity for Hard Benign Control selection
+            if benign_control_count > 0 and not is_self and not is_fx:
+                src_k = sys.intern(src_id)
+                dst_k = sys.intern(dst_id)
+                acct_out_cnt[src_k] = acct_out_cnt.get(src_k, 0) + 1
+                acct_in_cnt[dst_k] = acct_in_cnt.get(dst_k, 0) + 1
+                if src_k not in acct_anchor_ts:
+                    acct_anchor_ts[src_k] = ts_raw
+
+            # O(1) fast pre-filter before Decimal parsing: only parse rows whose (ts, src, dst) matches a selected pattern
+            if needed_sigs and (ts_raw, src_id, dst_id) in needed_triples:
+                amt_norm = _normalize_amlworld_amount(amt_paid_raw)
+                if amt_norm is None:
+                    skipped_zero_or_invalid_rows += 1
+                    continue
+                paid_iso = AMLWORLD_CURRENCY_MAP.get(cur_paid_raw) or _normalize_amlworld_currency(cur_paid_raw)
+                recv_iso = AMLWORLD_CURRENCY_MAP.get(cur_recv_raw) or _normalize_amlworld_currency(cur_recv_raw)
+                sig = (ts_raw, src_id, dst_id, amt_norm, paid_iso, recv_iso)
+                waiters = needed_sigs.get(sig)
+                if waiters:
+                    ev_iso = _parse_amlworld_timestamp(ts_raw)
+                    row_tuple = (row_num, ev_iso, from_bank, src_id, to_bank, dst_id, amt_norm, paid_iso, recv_iso, pay_fmt)
+                    still_waiting: list[list[int]] = []
+                    matched_here = False
+                    for entry in waiters:
+                        cidx, rem, req_laund = entry
+                        if not matched_here and rem > 0 and (is_laund_flag or req_laund == 0 or len(parts) < 11):
+                            prev_sigs = laund_meta[cidx].setdefault("_matched_sigs", set())
+                            if sig in prev_sigs:
+                                duplicate_pattern_edges_matched += 1
+                            prev_sigs.add(sig)
+                            laund_meta[cidx]["matched_rows"].append(row_tuple)
+                            laund_meta[cidx]["matched_row_nums"].add(row_num)
+                            rem -= 1
+                            matched_here = True
+                        if rem > 0:
+                            still_waiting.append([cidx, rem, req_laund])
+                    if still_waiting:
+                        needed_sigs[sig] = still_waiting
+                    else:
+                        del needed_sigs[sig]
+
+    trans_sha = sha.hexdigest()
+    sf_meta = SourceFileMeta(
+        source_file_id=f"sf-amlworld-{trans_sha[:12]}",
+        kind="transactions",
+        filename=trans_csv_path.name,
+        sha256=trans_sha,
+        size=file_size,
+    )
+
+    # ── Select Hard Benign High-Volume Controls (strictly Is Laundering == 0 across ALL edges) ──
+    benign_meta: list[dict[str, Any]] = []
+    if benign_control_count > 0:
+        all_seen_accts = sorted((set(acct_out_cnt) | set(acct_in_cnt)) - dirty_accounts)
+        # Tier 1: truly hard high-activity bidirectional accounts (matching laundering hub volume)
+        tier1 = [
+            a for a in all_seen_accts
+            if acct_out_cnt.get(a, 0) >= 3
+            and acct_in_cnt.get(a, 0) >= 3
+            and 6 <= (acct_out_cnt.get(a, 0) + acct_in_cnt.get(a, 0)) <= 120
+            and a in acct_anchor_ts
+        ]
+        benign_rng = Random(seed + 101)
+        benign_rng.shuffle(tier1)
+        chosen_benign = list(tier1[:benign_control_count])
+        if len(chosen_benign) < benign_control_count:
+            tier1_set = set(tier1)
+            tier2 = [
+                a for a in all_seen_accts
+                if a not in tier1_set
+                and (acct_out_cnt.get(a, 0) + acct_in_cnt.get(a, 0)) >= 2
+                and a in acct_anchor_ts
+            ]
+            benign_rng.shuffle(tier2)
+            chosen_benign.extend(tier2[: benign_control_count - len(chosen_benign)])
+            if len(chosen_benign) < benign_control_count:
+                taken_set = tier1_set | set(tier2)
+                tier3 = [a for a in all_seen_accts if a not in taken_set and a in acct_anchor_ts]
+                benign_rng.shuffle(tier3)
+                chosen_benign.extend(tier3[: benign_control_count - len(chosen_benign)])
+
+        for b_idx, bacct in enumerate(chosen_benign, 1):
+            anchor_dt = parse_utc_timestamp(_parse_amlworld_timestamp(acct_anchor_ts[bacct]))
+            win_start_dt = anchor_dt - timedelta(hours=window_pad_hours)
+            win_end_dt = anchor_dt + timedelta(hours=max(24.0, median_span_hours) + window_pad_hours)
+            benign_meta.append({
+                "case_id": f"KAGGLE-BENIGN-CTRL-{b_idx:03d}",
+                "typology": "BENIGN_CONTROL",
+                "subject_acct": bacct,
+                "seed_accts": {bacct},
+                "win_start_dt": win_start_dt,
+                "win_end_dt": win_end_dt,
+                "win_start_key": _to_amlworld_ts_key(win_start_dt),
+                "win_end_key": _to_amlworld_ts_key(win_end_dt),
+                "in_count_full_csv": acct_in_cnt.get(bacct, 0),
+                "out_count_full_csv": acct_out_cnt.get(bacct, 0),
+                "matched_rows": [],
+                "matched_row_nums": set(),
+            })
+
+    # Release Pass 1 full-graph counters immediately to keep Peak RSS bounded
+    del acct_in_cnt, acct_out_cnt, acct_anchor_ts, dirty_accounts
+    gc.collect()
+
+    # ── Unified Symmetric k-Hop Temporal Ego-Graph Extraction (Pass 2 .. Pass k+1) ──
+    all_specs = laund_meta + benign_meta
+    num_total = len(all_specs)
+    case_bg_rows: list[list[tuple[int, str, str, str, str, str, str, str, str, str]]] = [[] for _ in range(num_total)]
+    case_seen_rows: list[set[int]] = [set(s["matched_row_nums"]) for s in all_specs]
+    case_visited_accts: list[set[str]] = [set(s["seed_accts"]) for s in all_specs]
+    case_frontier: list[set[str]] = [set(s["seed_accts"]) for s in all_specs]
+    benign_ego_laund_overlap = 0
+
+    def _ts_in_window(ts_raw: str, spec: dict[str, Any]) -> bool:
+        if len(ts_raw) == 16 and ts_raw[4] == "/":
+            return spec["win_start_key"] <= ts_raw <= spec["win_end_key"]
+        dt = parse_utc_timestamp(_parse_amlworld_timestamp(ts_raw))
+        return spec["win_start_dt"] <= dt <= spec["win_end_dt"]
+
+    for hop in range(1, ego_hops + 1):
+        acct_to_cases: dict[str, list[int]] = {}
+        for cidx in range(num_total):
+            if len(case_bg_rows[cidx]) >= max_bg_txs_per_case:
+                continue
+            for acct in case_frontier[cidx]:
+                acct_to_cases.setdefault(acct, []).append(cidx)
+        if not acct_to_cases:
+            break
+
+        next_frontier: list[set[str]] = [set() for _ in range(num_total)]
+        with trans_csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            next(fh, None)  # skip header
+            row_num = 0
+            for raw_line in fh:
+                if not raw_line.strip():
+                    continue
+                row_num += 1
+                parts = raw_line.rstrip("\r\n").split(",")
+                if len(parts) < 10:
+                    continue
+                from_bank = parts[1].strip()
+                from_acct = parts[2].strip()
+                to_bank = parts[3].strip()
+                to_acct = parts[4].strip()
+
+                # On hop >= 2, skip self-loops so background budget captures true multi-hop edges
+                if hop >= 2 and from_bank == to_bank and from_acct == to_acct:
+                    continue
+
+                src_id = f"B{from_bank}_{from_acct}"
+                dst_id = f"B{to_bank}_{to_acct}"
+
+                # Hop 1 captures both incoming & outgoing edges on seed accounts;
+                # Hop 2+ follows directed outgoing flow from frontier accounts (exact k-hop layering/scatter-gather)
+                matched_cidxs: set[int] = set()
+                if src_id in acct_to_cases:
+                    matched_cidxs.update(acct_to_cases[src_id])
+                if hop == 1 and dst_id in acct_to_cases:
+                    matched_cidxs.update(acct_to_cases[dst_id])
+                if not matched_cidxs:
+                    continue
+
+                ts_raw = parts[0].strip()
+                is_laund_flag = len(parts) >= 11 and parts[10].strip() == "1"
+                row_tuple: tuple[int, str, str, str, str, str, str, str, str, str] | None = None
+
+                for cidx in matched_cidxs:
+                    if row_num in case_seen_rows[cidx]:
+                        continue
+                    if len(case_bg_rows[cidx]) >= max_bg_txs_per_case:
+                        continue
+                    spec = all_specs[cidx]
+                    if not _ts_in_window(ts_raw, spec):
+                        continue
+
+                    if row_tuple is None:
+                        amt_norm = _normalize_amlworld_amount(parts[7])
+                        if amt_norm is None:
+                            break
+                        paid_iso = AMLWORLD_CURRENCY_MAP.get(parts[8].strip()) or _normalize_amlworld_currency(parts[8])
+                        recv_iso = AMLWORLD_CURRENCY_MAP.get(parts[6].strip()) or _normalize_amlworld_currency(parts[6])
+                        ev_iso = _parse_amlworld_timestamp(ts_raw)
+                        row_tuple = (
+                            row_num,
+                            ev_iso,
+                            from_bank,
+                            src_id,
+                            to_bank,
+                            dst_id,
+                            amt_norm,
+                            paid_iso,
+                            recv_iso,
+                            parts[9].strip(),
+                        )
+
+                    case_seen_rows[cidx].add(row_num)
+                    case_bg_rows[cidx].append(row_tuple)
+                    if cidx >= num_laund and is_laund_flag:
+                        benign_ego_laund_overlap += 1
+
+                    # Expand symmetric frontier for next hop (non-self, same-currency transfers)
+                    if hop < ego_hops and src_id != dst_id and row_tuple[7] == row_tuple[8]:
+                        if len(next_frontier[cidx]) < max_frontier_per_case:
+                            if dst_id not in case_visited_accts[cidx]:
+                                next_frontier[cidx].add(dst_id)
+                                case_visited_accts[cidx].add(dst_id)
+                            if hop == 1 and src_id not in case_visited_accts[cidx] and len(next_frontier[cidx]) < max_frontier_per_case:
+                                next_frontier[cidx].add(src_id)
+                                case_visited_accts[cidx].add(src_id)
+
+        case_frontier = next_frontier
+
+    # ── Materialize compact CanonicalLedger slices ──
+    laundering_cases: list[AMLWorldCase] = []
+    for cidx, spec in enumerate(laund_meta):
+        if not spec["matched_rows"]:
+            continue
+        combined = list(spec["matched_rows"]) + case_bg_rows[cidx]
+        laundering_cases.append(
+            _build_slice_case(
+                case_id=spec["case_id"],
+                typology=spec["typology"],
+                subject_acct=spec["subject_acct"],
+                rows=combined,
+                gt_row_nums=spec["matched_row_nums"],
+                sf_meta=sf_meta,
+                is_benign_control=False,
+                ego_hops=ego_hops,
+                extra_meta={
+                    "pattern_id": spec["pattern_id"],
+                    "expected_pattern_edges": spec["expected_edge_count"],
+                    "matched_pattern_edges": len(spec["matched_rows"]),
+                },
+            )
+        )
+
+    benign_controls: list[AMLWorldCase] = []
+    for offset, spec in enumerate(benign_meta):
+        cidx = num_laund + offset
+        if not case_bg_rows[cidx]:
+            continue
+        benign_controls.append(
+            _build_slice_case(
+                case_id=spec["case_id"],
+                typology="BENIGN_CONTROL",
+                subject_acct=spec["subject_acct"],
+                rows=case_bg_rows[cidx],
+                gt_row_nums=set(),
+                sf_meta=sf_meta,
+                is_benign_control=True,
+                ego_hops=ego_hops,
+                extra_meta={
+                    "full_csv_in_count": spec["in_count_full_csv"],
+                    "full_csv_out_count": spec["out_count_full_csv"],
+                },
+            )
+        )
+
+    elapsed = time.perf_counter() - t0
+    stats = StreamingExtractionStats(
+        trans_csv_filename=trans_csv_path.name,
+        trans_csv_size_bytes=file_size,
+        trans_csv_sha256=trans_sha,
+        patterns_txt_filename=patterns_path.name,
+        patterns_txt_sha256=patterns_sha,
+        rows_scanned=rows_scanned,
+        laundering_rows_in_csv=laundering_rows_in_csv,
+        fx_rows_in_csv=fx_rows_in_csv,
+        self_loop_rows_in_csv=self_loop_rows_in_csv,
+        skipped_zero_or_invalid_rows=skipped_zero_or_invalid_rows,
+        duplicate_pattern_edges_matched=duplicate_pattern_edges_matched,
+        elapsed_seconds=elapsed,
+        rows_per_second=(rows_scanned / elapsed) if elapsed > 0 else 0.0,
+        peak_rss_mb=_get_peak_rss_mb(),
+        ego_hops=ego_hops,
+        window_pad_hours=window_pad_hours,
+        max_bg_txs_per_case=max_bg_txs_per_case,
+        topologies_found_in_patterns=topologies_found,
+        laundering_cases_extracted=len(laundering_cases),
+        benign_controls_extracted=len(benign_controls),
+        benign_ego_laundering_edge_overlap=benign_ego_laund_overlap,
+    )
+    return StreamingExtractionResult(
+        laundering_cases=laundering_cases,
+        benign_controls=benign_controls,
+        stats=stats,
+    )
 
 
 def generate_synthetic_amlworld_suite(

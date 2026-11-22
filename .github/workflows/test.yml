@@ -7,7 +7,7 @@ on:
     branches: [main, master]
 
 jobs:
-  verify:
+  verify-core-4deps:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -17,20 +17,47 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install package with dev & sidecar extras
+      - name: Install core package with dev & sidecar extras (NO Z3)
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,sidecar]"
+          python -c "import importlib.util; assert importlib.util.find_spec('z3') is None, 'z3 must not be installed in core 4-dep job'"
       - name: Lint with ruff
         run: ruff check argus_verify benchmarks tests
-      - name: Run test suite with coverage (>=88%)
+      - name: Run core test suite without Z3
         env:
           PYTHONHASHSEED: "0"
-        run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=88 -v
+        run: pytest tests/ -v
+      - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark (pure-Python core)
+        env:
+          PYTHONHASHSEED: "0"
+        run: argus-verify benchmark --output /tmp/adversarial_benchmark_core.json --cases-per-typology 4
+
+  verify-smt-z3:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package with dev, sidecar & smt (Z3) extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,sidecar,smt]"
+          python -c "import z3; print('Z3 version:', z3.get_version_string())"
+      - name: Lint with ruff
+        run: ruff check argus_verify benchmarks tests
+      - name: Run full test suite with Z3 SMT and coverage (>=89%)
+        env:
+          PYTHONHASHSEED: "0"
+        run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=89 -v
       - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark
         env:
           PYTHONHASHSEED: "0"
-        run: argus-verify benchmark --output /tmp/adversarial_benchmark.json --cases-per-typology 4
+        run: argus-verify benchmark --output /tmp/adversarial_benchmark_smt.json --cases-per-typology 4
 
   security-sbom:
     runs-on: ubuntu-latest
@@ -39,7 +66,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Audit runtime dependencies & emit CycloneDX SBOM
+      - name: Audit 4 core runtime dependencies & emit CycloneDX SBOM
         run: |
           python -m pip install --upgrade pip
           pip install -e . pip-audit cyclonedx-bom

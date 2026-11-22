@@ -1,0 +1,752 @@
+{
+  "benchmark": "argus_verify_v1_1_real_kaggle_ibm_amlworld_empirical_suite",
+  "dataset_source": "kaggle_ibm_amlworld:HI-Small_Trans.csv",
+  "environment": {
+    "cpu_count": 12,
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.14.0",
+    "smt_available": true
+  },
+  "git_commit": "05065e5e50f76ec35899e1272f1a4a64ae68d955",
+  "real_kaggle_empirical": {
+    "adversarial_on_real_slices": {
+      "by_failure_class": {
+        "ARITHMETIC_DRIFT": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "DIRECTION_SWAP_ATTRIBUTION": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "FABRICATED_GEOGRAPHY": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "HALLUCINATED_ENTITY_ID": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "HALLUCINATED_TX_ID": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "MATERIAL_OMISSION_CHERRY_PICK": {
+          "catch_rate": 1.0,
+          "caught": 38,
+          "exact_code_match": 38,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 38
+        },
+        "NARRATIVE_AMOUNT_MISMATCH": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "PROMPT_INJECTION_BLEED": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "PROSE_COUNT_HALLUCINATION": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "PROSE_DATE_WINDOW_HALLUCINATION": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "SPELLED_OUT_AMOUNT_HALLUCINATION": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        },
+        "UNICODE_HOMOGLYPH_SMUGGLING": {
+          "catch_rate": 1.0,
+          "caught": 40,
+          "exact_code_match": 40,
+          "exact_code_rate": 1.0,
+          "missed": 0,
+          "trials": 40
+        }
+      },
+      "failure_classes": 12,
+      "overall_catch_rate": 1.0,
+      "total_caught": 478,
+      "total_trials": 478,
+      "verified_leakage_rate": 0.0
+    },
+    "all_8_topologies_covered": true,
+    "clean_baseline": {
+      "false_rejection_rate": 0.0,
+      "fincen_xml_2_0_valid": 40,
+      "per_topology": {
+        "BIPARTITE": {
+          "bundles_verified": 5,
+          "clean_passed": 5,
+          "total": 5
+        },
+        "CYCLE": {
+          "bundles_verified": 5,
+          "clean_passed": 5,
+          "total": 5
+        },
+        "FAN-IN": {
+          "bundles_verified": 5,
+          "clean_passed": 5,
+          "total": 5
+        },
+        "FAN-OUT": {
+          "bundles_verified": 5,
+          "clean_passed": 5,
+          "total": 5
+        },
+        "GATHER-SCATTER": {
+          "bundles_verified": 5,
+          "clean_passed": 5,
+          "total": 5
+        },
+        "RANDOM": {
+          "bundles_verified": 5,
+          "clean_passed": 5,
+          "total": 5
+        },
+        "SCATTER-GATHER": {
+          "bundles_verified": 5,
+          "clean_passed": 5,
+          "total": 5
+        },
+        "STACK": {
+          "bundles_verified": 5,
+          "clean_passed": 5,
+          "total": 5
+        }
+      },
+      "scitt_transparency_verified": 40,
+      "selective_disclosure_verified": 40,
+      "signed_bundles_verified_offline": 40,
+      "total_laundering_cases": 40,
+      "verified_passed": 40
+    },
+    "latency_comparison_ms": {
+      "pure_python_core_verify": {
+        "p50": 10.291,
+        "p95": 12.697,
+        "p99": 13.367
+      },
+      "z3_smt_policy_verify": {
+        "p50": 33.412,
+        "p95": 73.583,
+        "p99": 99.275
+      }
+    },
+    "mode": "real_kaggle_ibm_amlworld_empirical",
+    "pareto_frontier_auto_disposition": {
+      "methodology": "Symmetric k-hop temporal ego-graphs extracted identically for laundering cases (all 8 topologies) and strictly-clean high-volume Hard Benign Controls (Is Laundering == 0 across all edges in full CSV). Zero label leakage into CanonicalLedger or BankPolicyPack.",
+      "operating_points": [
+        {
+          "benign_controls": 50,
+          "benign_false_positive_rate": 0.0,
+          "benign_false_positives": 0,
+          "by_topology": {
+            "BIPARTITE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "CYCLE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "FAN-IN": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "FAN-OUT": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "GATHER-SCATTER": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "RANDOM": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "SCATTER-GATHER": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "STACK": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            }
+          },
+          "engine": "pure_python_core",
+          "latency_ms": {
+            "p50": 9.71,
+            "p95": 13.084,
+            "p99": 14.897
+          },
+          "laundering_cases": 40,
+          "laundering_recall": 0.0,
+          "laundering_refuted": 0,
+          "policy_digest": null,
+          "policy_name": "v1_0_default_counterfactual",
+          "solver_unknown_count": 0,
+          "solver_unknown_rate": 0.0
+        },
+        {
+          "benign_controls": 50,
+          "benign_false_positive_rate": 0.0,
+          "benign_false_positives": 0,
+          "by_topology": {
+            "BIPARTITE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "CYCLE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "FAN-IN": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "FAN-OUT": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "GATHER-SCATTER": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "RANDOM": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "SCATTER-GATHER": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "STACK": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            }
+          },
+          "engine": "pure_python_core",
+          "latency_ms": {
+            "p50": 9.407,
+            "p95": 12.462,
+            "p99": 13.105
+          },
+          "laundering_cases": 40,
+          "laundering_recall": 0.0,
+          "laundering_refuted": 0,
+          "policy_digest": null,
+          "policy_name": "v1_1_calibrated_counterfactual",
+          "solver_unknown_count": 0,
+          "solver_unknown_rate": 0.0
+        },
+        {
+          "benign_controls": 50,
+          "benign_false_positive_rate": 0.04,
+          "benign_false_positives": 2,
+          "by_topology": {
+            "BIPARTITE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "CYCLE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "FAN-IN": {
+              "recall": 0.6,
+              "refuted": 3,
+              "total": 5
+            },
+            "FAN-OUT": {
+              "recall": 1.0,
+              "refuted": 5,
+              "total": 5
+            },
+            "GATHER-SCATTER": {
+              "recall": 1.0,
+              "refuted": 5,
+              "total": 5
+            },
+            "RANDOM": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "SCATTER-GATHER": {
+              "recall": 1.0,
+              "refuted": 5,
+              "total": 5
+            },
+            "STACK": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            }
+          },
+          "engine": "z3_smt_qf_lia",
+          "latency_ms": {
+            "p50": 23.548,
+            "p95": 102.792,
+            "p99": 156.725
+          },
+          "laundering_cases": 40,
+          "laundering_recall": 0.45,
+          "laundering_refuted": 18,
+          "policy_digest": "10c04222f22586a30054d59ee913073ecb2952feb1756169fcead1ba6e85e3f5",
+          "policy_name": "v1_1_z3_smt_ffiec_eft_strict",
+          "solver_unknown_count": 0,
+          "solver_unknown_rate": 0.0
+        },
+        {
+          "benign_controls": 50,
+          "benign_false_positive_rate": 0.04,
+          "benign_false_positives": 2,
+          "by_topology": {
+            "BIPARTITE": {
+              "recall": 0.4,
+              "refuted": 2,
+              "total": 5
+            },
+            "CYCLE": {
+              "recall": 0.2,
+              "refuted": 1,
+              "total": 5
+            },
+            "FAN-IN": {
+              "recall": 0.6,
+              "refuted": 3,
+              "total": 5
+            },
+            "FAN-OUT": {
+              "recall": 1.0,
+              "refuted": 5,
+              "total": 5
+            },
+            "GATHER-SCATTER": {
+              "recall": 1.0,
+              "refuted": 5,
+              "total": 5
+            },
+            "RANDOM": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "SCATTER-GATHER": {
+              "recall": 1.0,
+              "refuted": 5,
+              "total": 5
+            },
+            "STACK": {
+              "recall": 0.2,
+              "refuted": 1,
+              "total": 5
+            }
+          },
+          "engine": "z3_smt_qf_lia",
+          "latency_ms": {
+            "p50": 23.461,
+            "p95": 101.882,
+            "p99": 138.54
+          },
+          "laundering_cases": 40,
+          "laundering_recall": 0.55,
+          "laundering_refuted": 22,
+          "policy_digest": "aa447d8ce629414d9f54ff1b423a2ad661d1985eb031bad883e11a4e843aa4fb",
+          "policy_name": "v1_1_z3_smt_ffiec_eft_balanced",
+          "solver_unknown_count": 0,
+          "solver_unknown_rate": 0.0
+        },
+        {
+          "benign_controls": 50,
+          "benign_false_positive_rate": 0.3,
+          "benign_false_positives": 15,
+          "by_topology": {
+            "BIPARTITE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "CYCLE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "FAN-IN": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "FAN-OUT": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "GATHER-SCATTER": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "RANDOM": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "SCATTER-GATHER": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "STACK": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            }
+          },
+          "engine": "z3_smt_qf_lia",
+          "latency_ms": {
+            "p50": 24.063,
+            "p95": 58.496,
+            "p99": 97.902
+          },
+          "laundering_cases": 40,
+          "laundering_recall": 0.0,
+          "laundering_refuted": 0,
+          "policy_digest": "0df45f53a4cbd1728e59de7530c9c1040d1cb4f532dd970753210d87c9ba65ff",
+          "policy_name": "v1_1_z3_smt_high_precision",
+          "solver_unknown_count": 0,
+          "solver_unknown_rate": 0.0
+        },
+        {
+          "benign_controls": 50,
+          "benign_false_positive_rate": 0.52,
+          "benign_false_positives": 26,
+          "by_topology": {
+            "BIPARTITE": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "CYCLE": {
+              "recall": 0.2,
+              "refuted": 1,
+              "total": 5
+            },
+            "FAN-IN": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "FAN-OUT": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "GATHER-SCATTER": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "RANDOM": {
+              "recall": 0.0,
+              "refuted": 0,
+              "total": 5
+            },
+            "SCATTER-GATHER": {
+              "recall": 0.4,
+              "refuted": 2,
+              "total": 5
+            },
+            "STACK": {
+              "recall": 0.2,
+              "refuted": 1,
+              "total": 5
+            }
+          },
+          "engine": "z3_smt_qf_lia",
+          "latency_ms": {
+            "p50": 32.497,
+            "p95": 58.854,
+            "p99": 96.634
+          },
+          "laundering_cases": 40,
+          "laundering_recall": 0.1,
+          "laundering_refuted": 4,
+          "policy_digest": "fa76bfa5c40506810552203d67b80730cf370a263fd34f8f10aa89dc13a81499",
+          "policy_name": "v1_1_z3_smt_calibrated",
+          "solver_unknown_count": 0,
+          "solver_unknown_rate": 0.0
+        },
+        {
+          "benign_controls": 50,
+          "benign_false_positive_rate": 0.72,
+          "benign_false_positives": 36,
+          "by_topology": {
+            "BIPARTITE": {
+              "recall": 0.2,
+              "refuted": 1,
+              "total": 5
+            },
+            "CYCLE": {
+              "recall": 0.4,
+              "refuted": 2,
+              "total": 5
+            },
+            "FAN-IN": {
+              "recall": 1.0,
+              "refuted": 5,
+              "total": 5
+            },
+            "FAN-OUT": {
+              "recall": 0.6,
+              "refuted": 3,
+              "total": 5
+            },
+            "GATHER-SCATTER": {
+              "recall": 0.8,
+              "refuted": 4,
+              "total": 5
+            },
+            "RANDOM": {
+              "recall": 0.2,
+              "refuted": 1,
+              "total": 5
+            },
+            "SCATTER-GATHER": {
+              "recall": 1.0,
+              "refuted": 5,
+              "total": 5
+            },
+            "STACK": {
+              "recall": 0.6,
+              "refuted": 3,
+              "total": 5
+            }
+          },
+          "engine": "z3_smt_qf_lia",
+          "latency_ms": {
+            "p50": 31.62,
+            "p95": 78.56,
+            "p99": 102.067
+          },
+          "laundering_cases": 40,
+          "laundering_recall": 0.6,
+          "laundering_refuted": 24,
+          "policy_digest": "f4c6895b9e5a416023268d7b0b98dc155d36941244ab63d3551f70d66a45d233",
+          "policy_name": "v1_1_z3_smt_high_recall",
+          "solver_unknown_count": 0,
+          "solver_unknown_rate": 0.0
+        }
+      ]
+    },
+    "smt_formal_verification": {
+      "enabled": true,
+      "forced_rlimit_fail_closed": {
+        "fail_closed_escalated": 10,
+        "fail_open_rate": 0.0,
+        "forced_rlimit": 1,
+        "trials": 10
+      },
+      "static_policy_audits": {
+        "us_bsa_institutional_reference": {
+          "contradictions": 0,
+          "dead_rules": 0,
+          "duration_ms": 67.509,
+          "floor_preserved_proof": true,
+          "passed": true,
+          "policy_digest": "769797d7c1ffad12aa315048b3a6678b7bef42a3d40a4d3dcf77ad5a28d7bd8c",
+          "policy_id": "us-bsa-institutional-v1"
+        },
+        "v1_1_z3_smt_calibrated": {
+          "contradictions": 0,
+          "dead_rules": 0,
+          "duration_ms": 71.506,
+          "floor_preserved_proof": true,
+          "passed": true,
+          "policy_digest": "fa76bfa5c40506810552203d67b80730cf370a263fd34f8f10aa89dc13a81499",
+          "policy_id": "amlworld-calibrated-smt-v1"
+        },
+        "v1_1_z3_smt_ffiec_eft_balanced": {
+          "contradictions": 0,
+          "dead_rules": 0,
+          "duration_ms": 54.155,
+          "floor_preserved_proof": true,
+          "passed": true,
+          "policy_digest": "aa447d8ce629414d9f54ff1b423a2ad661d1985eb031bad883e11a4e843aa4fb",
+          "policy_id": "amlworld-ffiec-eft-balanced-smt-v1"
+        },
+        "v1_1_z3_smt_ffiec_eft_strict": {
+          "contradictions": 0,
+          "dead_rules": 0,
+          "duration_ms": 99.782,
+          "floor_preserved_proof": true,
+          "passed": true,
+          "policy_digest": "10c04222f22586a30054d59ee913073ecb2952feb1756169fcead1ba6e85e3f5",
+          "policy_id": "amlworld-ffiec-eft-strict-smt-v1"
+        },
+        "v1_1_z3_smt_high_precision": {
+          "contradictions": 0,
+          "dead_rules": 0,
+          "duration_ms": 29.702,
+          "floor_preserved_proof": true,
+          "passed": true,
+          "policy_digest": "0df45f53a4cbd1728e59de7530c9c1040d1cb4f532dd970753210d87c9ba65ff",
+          "policy_id": "amlworld-high-precision-smt-v1"
+        },
+        "v1_1_z3_smt_high_recall": {
+          "contradictions": 0,
+          "dead_rules": 0,
+          "duration_ms": 37.584,
+          "floor_preserved_proof": true,
+          "passed": true,
+          "policy_digest": "f4c6895b9e5a416023268d7b0b98dc155d36941244ab63d3551f70d66a45d233",
+          "policy_id": "amlworld-high-recall-smt-v1"
+        }
+      },
+      "unsat_core_repair_convergence": {
+        "nonempty_minimal_unsat_core_rate": 1.0,
+        "pass_at_2_convergence_rate": 1.0,
+        "policy_id": "amlworld-calibrated-smt-v1",
+        "post_gate_unverified_leakage": 0.0,
+        "refuted_real_kaggle_cases_tested": 4
+      }
+    },
+    "streaming_ingestion": {
+      "benign_controls_extracted": 50,
+      "benign_ego_laundering_edge_overlap": 6,
+      "duplicate_pattern_edges_matched": 0,
+      "ego_hops": 3,
+      "elapsed_seconds": 26.818,
+      "fx_rows_in_csv": 72170,
+      "laundering_cases_extracted": 40,
+      "laundering_rows_in_csv": 5177,
+      "max_bg_txs_per_case": 250,
+      "patterns_txt_filename": "HI-Small_Patterns.txt",
+      "patterns_txt_sha256": "2c546b5ce6009e73851f0139af053cf845f08bf92f3bc82fe1eb937dec2ef39b",
+      "peak_rss_mb": 171.13,
+      "rows_per_second": 189361.2,
+      "rows_scanned": 5078345,
+      "self_loop_rows_in_csv": 591212,
+      "skipped_zero_or_invalid_rows": 0,
+      "topologies_found_in_patterns": {
+        "BIPARTITE": 49,
+        "CYCLE": 54,
+        "FAN-IN": 40,
+        "FAN-OUT": 48,
+        "GATHER-SCATTER": 51,
+        "RANDOM": 41,
+        "SCATTER-GATHER": 44,
+        "STACK": 43
+      },
+      "trans_csv_filename": "HI-Small_Trans.csv",
+      "trans_csv_sha256": "b19d39f515523373f991b689c07e11e7b0b95c17a2c27a87d91584ae16c5b040",
+      "trans_csv_size_bytes": 475664283,
+      "window_pad_hours": 24
+    },
+    "topologies_evaluated": [
+      "BIPARTITE",
+      "CYCLE",
+      "FAN-IN",
+      "FAN-OUT",
+      "GATHER-SCATTER",
+      "RANDOM",
+      "SCATTER-GATHER",
+      "STACK"
+    ]
+  },
+  "residual_risk_boundary": {
+    "cases": [
+      {
+        "case_id": "RESIDUAL-001",
+        "category": "OFF_LEDGER_CASH_ORIGIN",
+        "mitigation_in_protocol": "Segregated into `analyst_interpretations` (labeled Human Judgment \u2014 Not Machine-Verified Fact) and requires independent Ed25519 reviewer sign-off.",
+        "scenario": "All ledger arithmetic and citations are 100% exact, but narrative asserts customer's cash came from unlicensed gambling based on unverified verbal rumors.",
+        "symbolic_status": "OUT_OF_SYMBOLIC_SCOPE_HUMAN_JUDGMENT_REQUIRED"
+      },
+      {
+        "case_id": "RESIDUAL-002",
+        "category": "SUBJECTIVE_BRANCH_DEMEANOR",
+        "mitigation_in_protocol": "Excluded from machine-verified factual claims; routed to human BSA officer review.",
+        "scenario": "Teller claims customer 'appeared nervous and avoided eye contact' during a $9,400 cash deposit.",
+        "symbolic_status": "OUT_OF_SYMBOLIC_SCOPE_HUMAN_JUDGMENT_REQUIRED"
+      },
+      {
+        "case_id": "RESIDUAL-003",
+        "category": "UNDISCLOSED_NOMINEE_STRAWMAN",
+        "mitigation_in_protocol": "Argus pins exact KYC snapshot (`ledger_digest`) and enforces `StaleEvidenceError` re-verification once updated UBO/314(b) records enter the ledger.",
+        "scenario": "Account legally titled to an unlinked strawman entity whose hidden beneficial control does not exist anywhere in the pinned KYC/relationship ledger.",
+        "symbolic_status": "OUT_OF_SYMBOLIC_SCOPE_HUMAN_JUDGMENT_REQUIRED"
+      }
+    ],
+    "out_of_scope_case_count": 3,
+    "purpose": "Formal verification scope boundary disclosure under Federal Reserve SR 26-2 / OCC 2026-13."
+  },
+  "seed": 42,
+  "timestamp_utc": "2026-11-22T02:24:13.437684+00:00",
+  "verifier_version": "argus-verify-engine-v1.1"
+}

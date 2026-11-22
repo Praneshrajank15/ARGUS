@@ -63,6 +63,46 @@ def test_prose_evasion_attacks_caught_by_verifier():
         assert expected_code in codes, f"{attack_name}: expected {expected_code}, got {codes}"
 
 
+def test_bidirectional_account_amount_direction_swap_caught():
+    """On real bidirectional accounts (A->B EUR 9301.71 AND B->A EUR 10813.95), swapping amount direction MUST fail."""
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.prose_ast import audit_prose_directions
+
+    ledger = CanonicalLedger.build(
+        namespace="bidir_direction_test",
+        entities=[
+            {"id": "ENT-A", "entity_type": "BUSINESS", "name": "Alpha", "country": None},
+            {"id": "ENT-B", "entity_type": "BUSINESS", "name": "Beta", "country": None},
+        ],
+        accounts=[
+            {"id": "ACCT-A", "account_type": "CHECKING", "currency": "EUR"},
+            {"id": "ACCT-B", "account_type": "CHECKING", "currency": "EUR"},
+        ],
+        relationships=[
+            {"id": "REL-A", "entity_id": "ENT-A", "account_id": "ACCT-A", "role": "OWNER", "valid_from": "2022-01-01T00:00:00Z"},
+            {"id": "REL-B", "entity_id": "ENT-B", "account_id": "ACCT-B", "role": "OWNER", "valid_from": "2022-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {
+                "id": "TX-AB", "event_type": "TRANSFER", "source_account_id": "ACCT-A", "target_account_id": "ACCT-B",
+                "amount": "9301.71", "currency": "EUR", "event_at": "2022-09-04T17:25:00Z", "posted_at": "2022-09-04T17:25:00Z",
+            },
+            {
+                "id": "TX-BA", "event_type": "TRANSFER", "source_account_id": "ACCT-B", "target_account_id": "ACCT-A",
+                "amount": "10813.95", "currency": "EUR", "event_at": "2022-09-08T00:07:00Z", "posted_at": "2022-09-08T00:07:00Z",
+            },
+        ],
+    )
+    cited = {"TX-AB", "TX-BA"}
+    # True directions + amounts pass cleanly
+    assert audit_prose_directions("WHY", "ACCT-A wired EUR 9301.71 to ACCT-B.", ledger, cited) == []
+    assert audit_prose_directions("WHY", "ACCT-B wired EUR 10813.95 to ACCT-A.", ledger, cited) == []
+    # Swapped amount direction on bidirectional pair MUST be caught!
+    swapped = audit_prose_directions("WHY", "ACCT-B wired EUR 9301.71 to ACCT-A.", ledger, cited)
+    assert len(swapped) == 1
+    assert swapped[0].code == "NARRATIVE_DIRECTION_SWAP"
+
+
 def test_proof_carrying_prose_ast_compiler_produces_verified_sections_and_exact_span_proofs():
     case = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=1)[0]
     clean = build_clean_proposal(case)

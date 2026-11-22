@@ -23,6 +23,7 @@ from .completeness import (
     verify_disposition_claims_and_counterfactuals,
 )
 from .ledger import CanonicalLedger
+from .policy import BankPolicyPack
 from .proposer import (
     CountEventsClaim,
     FlowPathClaim,
@@ -41,8 +42,9 @@ from .prose_ast import (
     extract_spelled_amounts,
     scan_unicode_smuggling,
 )
+from .smt_policy import SMTConfig, verify_proposal_with_policy_smt
 
-VERIFIER_VERSION = "argus-verify-engine-v1.0"
+VERIFIER_VERSION = "argus-verify-engine-v1.1"
 
 _CURRENCY_SYMBOL_MAP = {
     "$": "USD",
@@ -63,6 +65,14 @@ _CURRENCY_SYMBOL_MAP = {
     "CAD": "CAD",
     "AUD": "AUD",
     "BTC": "BTC",
+    "₽": "RUB",
+    "RUB": "RUB",
+    "MXN": "MXN",
+    "R$": "BRL",
+    "BRL": "BRL",
+    "SAR": "SAR",
+    "₪": "ILS",
+    "ILS": "ILS",
 }
 _MULTIPLIER_MAP = {
     "k": Decimal("1000"),
@@ -74,12 +84,12 @@ _MULTIPLIER_MAP = {
 }
 
 _PREFIX_MONEY_RE = re.compile(
-    r"(?<!\w)(US\$|\$|€|£|₹|Rs\.?|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC)\s*"
+    r"(?<!\w)(US\$|R\$|\$|€|£|₹|₽|₪|Rs\.?|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\s*"
     r"([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]+)(?:\.([0-9]{1,10}))?([kKmMbB])?(?![0-9A-Za-z_])"
 )
 _SUFFIX_MONEY_RE = re.compile(
     r"(?<!\w)([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]+)(?:\.([0-9]{1,10}))?([kKmMbB])?\s*"
-    r"(USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC)\b"
+    r"(USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\b"
 )
 
 _FALSE_FILING_PATTERNS = [
@@ -127,6 +137,8 @@ class VerificationPolicy:
     require_at_least_one_claim: bool = True
     completeness: CompletenessPolicy = field(default_factory=CompletenessPolicy)
     counterfactual: CounterfactualPolicy = field(default_factory=CounterfactualPolicy)
+    bank_policy_pack: BankPolicyPack | None = None
+    smt_config: SMTConfig | None = None
     allowed_reference_amounts: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {
             "USD": ("10000",),
@@ -184,6 +196,11 @@ class VerificationResult:
     violations: list[Violation]
     duration_ms: float
     completeness: CompletenessReport | None = None
+    policy_digest: str | None = None
+    smt_status: str | None = None
+    smt_unsat_core: list[str] = field(default_factory=list)
+    smt_witness_event_ids: list[str] = field(default_factory=list)
+    smt_triggered_rule_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -191,6 +208,11 @@ class VerificationResult:
             "status": self.status,
             "verifier_version": self.verifier_version,
             "ledger_digest": self.ledger_digest,
+            "policy_digest": self.policy_digest,
+            "smt_status": self.smt_status,
+            "smt_unsat_core": list(self.smt_unsat_core),
+            "smt_witness_event_ids": list(self.smt_witness_event_ids),
+            "smt_triggered_rule_ids": list(self.smt_triggered_rule_ids),
             "claims_checked": self.claims_checked,
             "narrative_amounts_checked": self.narrative_amounts_checked,
             "computed_totals_by_currency": self.computed_totals_by_currency,
@@ -671,6 +693,35 @@ def verify_investigation(
     for fv in cf_viols:
         violations.append(Violation(code=fv.code, field=fv.field, message=fv.message, expected=fv.expected, observed=fv.observed))
 
+    # ── 3b. Optional Z3 Formal SMT Custom Bank Policy Verification (`argus-verify[smt]`) ──
+    policy_digest: str | None = None
+    smt_status: str | None = None
+    smt_unsat_core: list[str] = []
+    smt_witness_event_ids: list[str] = []
+    smt_triggered_rule_ids: list[str] = []
+    if pol.bank_policy_pack is not None:
+        policy_digest = pol.bank_policy_pack.policy_digest()
+        smt_res = verify_proposal_with_policy_smt(
+            proposal,
+            ledger,
+            pol.bank_policy_pack,
+            config=pol.smt_config,
+        )
+        smt_status = smt_res.status
+        smt_unsat_core = list(smt_res.smt_unsat_core)
+        smt_witness_event_ids = list(smt_res.smt_witness_event_ids)
+        smt_triggered_rule_ids = list(smt_res.triggered_rule_ids)
+        for sv in smt_res.violations:
+            violations.append(
+                Violation(
+                    code=sv.code,
+                    field=sv.field,
+                    message=sv.message,
+                    expected=sv.expected,
+                    observed=sv.observed,
+                )
+            )
+
     # ── 4. Free-Form Narrative Hallucination & Semantic Prose Audit ──
     narrative_amounts_checked = 0
     section_map = {
@@ -920,4 +971,9 @@ def verify_investigation(
         violations=violations,
         duration_ms=duration_ms,
         completeness=completeness_report,
+        policy_digest=policy_digest,
+        smt_status=smt_status,
+        smt_unsat_core=smt_unsat_core,
+        smt_witness_event_ids=smt_witness_event_ids,
+        smt_triggered_rule_ids=smt_triggered_rule_ids,
     )

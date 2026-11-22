@@ -1,7 +1,8 @@
-"""Production CLI for `argus-verify` v1.0.
+"""Production CLI for `argus-verify` v1.1.
 
 Commands:
   argus-verify keygen                  Generate Ed25519 signing keypair (PKCS#8 + SPKI PEM)
+  argus-verify policy-check            Formally audit a BankPolicyPack via Z3 SMT (+ optional regression diff)
   argus-verify verify-proposal         Verify an untrusted AI/analyst proposal JSON against a ledger
   argus-verify compile                 Verify & compile an Ed25519-signed RFC-8785 Evidence Bundle (.zip)
   argus-verify approve                 Sign an independent reviewer approval envelope over a bundle (.zip)
@@ -13,7 +14,7 @@ Commands:
   argus-verify verify-disclosure       Independently verify a SelectiveDisclosureProof (+ optional SCITT)
   argus-verify ingest-iso20022         Parse ISO 20022 pacs.008 XML into a pinned CanonicalLedger JSON
   argus-verify reconcile-fbo           Run FDIC 12 CFR Part 375 3-way custodial FBO reconciliation
-  argus-verify benchmark               Run IBM AMLworld + 20-Class Adversarial, SCITT & FBO Benchmark
+  argus-verify benchmark               Run IBM AMLworld (synthetic or real Kaggle) + Adversarial, SMT, SCITT & FBO Benchmark
   argus-verify serve                   Start the optional stateless FastAPI verification sidecar
 """
 from __future__ import annotations
@@ -36,6 +37,7 @@ from .bundle import (
 from .crypto import Ed25519Signer
 from .fincen_xml import validate_fincen_sar_xml
 from .ledger import CanonicalLedger
+from .policy import BankPolicyPack
 from .proposer import ProposedInvestigation
 from .reconciliation import reconcile_custodial_fbo
 from .selective_disclosure import (
@@ -43,6 +45,12 @@ from .selective_disclosure import (
     SelectiveDisclosureProof,
     create_selective_disclosure,
     verify_selective_disclosure,
+)
+from .smt_policy import (
+    SMTConfig,
+    SMTUnavailableError,
+    check_policy_regression_smt,
+    verify_policy_pack_smt,
 )
 from .transparency import (
     ConsistencyProof,
@@ -52,7 +60,7 @@ from .transparency import (
     TransparencyLog,
     verify_consistency_proof,
 )
-from .verifier import verify_investigation
+from .verifier import VerificationPolicy, verify_investigation
 
 
 def _load_ledger(ledger_path: Path, namespace: str = "cli_ledger") -> CanonicalLedger:
@@ -60,6 +68,12 @@ def _load_ledger(ledger_path: Path, namespace: str = "cli_ledger") -> CanonicalL
         return load_canonical_csv_dir(ledger_path, namespace)
     data = json.loads(ledger_path.read_text(encoding="utf-8"))
     return CanonicalLedger.from_dict(data)
+
+
+def _load_policy_pack(pack_path: str | None) -> BankPolicyPack | None:
+    if not pack_path:
+        return None
+    return BankPolicyPack.model_validate_json(Path(pack_path).read_text(encoding="utf-8"))
 
 
 def _cmd_keygen(args: argparse.Namespace) -> int:
@@ -79,10 +93,37 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_policy_check(args: argparse.Namespace) -> int:
+    pack = _load_policy_pack(args.policy_pack)
+    assert pack is not None
+    cfg = SMTConfig(rlimit=args.rlimit, timeout_ms=args.timeout_ms)
+    try:
+        audit = verify_policy_pack_smt(pack, config=cfg)
+        out: dict[str, object] = {"static_audit": audit.to_dict()}
+        ok = audit.passed
+        if args.diff_against:
+            baseline = _load_policy_pack(args.diff_against)
+            assert baseline is not None
+            diff = check_policy_regression_smt(baseline, pack, config=cfg)
+            out["regression_diff"] = diff.to_dict()
+            ok = ok and not diff.regression_detected
+    except SMTUnavailableError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0 if ok else 1
+
+
 def _cmd_verify_proposal(args: argparse.Namespace) -> int:
     ledger = _load_ledger(Path(args.ledger), namespace=args.namespace)
     proposal = ProposedInvestigation.model_validate_json(Path(args.proposal).read_text(encoding="utf-8"))
-    res = verify_investigation(proposal, ledger)
+    pack = _load_policy_pack(args.policy_pack)
+    pol = VerificationPolicy(bank_policy_pack=pack) if pack is not None else None
+    try:
+        res = verify_investigation(proposal, ledger, policy=pol)
+    except SMTUnavailableError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
     return 0 if res.passed else 1
 
@@ -91,6 +132,8 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     ledger = _load_ledger(Path(args.ledger), namespace=args.namespace)
     proposal = ProposedInvestigation.model_validate_json(Path(args.proposal).read_text(encoding="utf-8"))
     signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
+    pack = _load_policy_pack(args.policy_pack)
+    pol = VerificationPolicy(bank_policy_pack=pack) if pack is not None else None
 
     tlog: TransparencyLog | None = None
     if args.log_file:
@@ -105,9 +148,13 @@ def _cmd_compile(args: argparse.Namespace) -> int:
             proposal,
             ledger,
             signer,
+            policy=pol,
             include_fincen_xml=not args.no_fincen_xml,
             transparency_log=tlog,
         )
+    except SMTUnavailableError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except VerificationFailedError as exc:
         print(json.dumps(exc.result.to_dict(), indent=2, sort_keys=True), file=sys.stderr)
         return 1
@@ -121,6 +168,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         "classification": bundle.classification,
         "payload_digest": bundle.payload_digest,
         "ledger_digest": bundle.ledger_digest,
+        "policy_digest": bundle.policy_digest,
         "field_merkle_root": bundle.field_merkle_root,
         "compiler_key_id": signer.key_id,
         "scitt_leaf_index": bundle.scitt_inclusion_proof.leaf_index if bundle.scitt_inclusion_proof else None,
@@ -154,15 +202,21 @@ def _cmd_verify_bundle(args: argparse.Namespace) -> int:
     rev_pub = Path(args.reviewer_pub).read_bytes() if args.reviewer_pub else None
     log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
     src_dir = Path(args.source_dir) if args.source_dir else None
-    report = verify_bundle_zip(
-        Path(args.bundle),
-        compiler_public_key_pem=comp_pub,
-        reviewer_public_key_pem=rev_pub,
-        log_public_key_pem=log_pub,
-        source_dir=src_dir,
-        require_approval=args.require_approval,
-        require_scitt=args.require_scitt,
-    )
+    pack = _load_policy_pack(args.policy_pack)
+    try:
+        report = verify_bundle_zip(
+            Path(args.bundle),
+            compiler_public_key_pem=comp_pub,
+            reviewer_public_key_pem=rev_pub,
+            log_public_key_pem=log_pub,
+            source_dir=src_dir,
+            policy_pack=pack,
+            require_approval=args.require_approval,
+            require_scitt=args.require_scitt,
+        )
+    except SMTUnavailableError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0 if report.verified else 1
 
@@ -333,6 +387,10 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         cases_per_typology=args.cases_per_typology,
         amlworld_trans=Path(args.amlworld_trans) if args.amlworld_trans else None,
         amlworld_patterns=Path(args.amlworld_patterns) if args.amlworld_patterns else None,
+        benign_controls=args.benign_controls,
+        max_bg_txs=args.max_bg_txs,
+        ego_hops=args.ego_hops,
+        compare_smt_policy=args.compare_smt_policy,
         live_provider=args.live_provider,
         live_model=args.live_model,
         live_limit=args.live_limit,
@@ -369,9 +427,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_key.add_argument("--name", default="compiler", help="Base filename prefix")
     p_key.set_defaults(func=_cmd_keygen)
 
+    p_pc = sub.add_parser("policy-check", help="Formally verify a declarative BankPolicyPack via Z3 SMT")
+    p_pc.add_argument("--policy-pack", required=True, help="Path to BankPolicyPack JSON file")
+    p_pc.add_argument("--diff-against", default=None, help="Optional baseline BankPolicyPack JSON for regression diff")
+    p_pc.add_argument("--rlimit", type=int, default=2_000_000, help="Deterministic Z3 resource limit")
+    p_pc.add_argument("--timeout-ms", type=int, default=2_000, help="Wall-clock Z3 solver timeout in ms")
+    p_pc.set_defaults(func=_cmd_policy_check)
+
     p_vp = sub.add_parser("verify-proposal", help="Deterministically verify an untrusted proposal JSON")
     p_vp.add_argument("--ledger", required=True, help="Path to canonical ledger JSON or CSV directory")
     p_vp.add_argument("--proposal", required=True, help="Path to proposal JSON")
+    p_vp.add_argument("--policy-pack", default=None, help="Optional BankPolicyPack JSON for Z3 SMT policy enforcement")
     p_vp.add_argument("--namespace", default="cli_ledger")
     p_vp.set_defaults(func=_cmd_verify_proposal)
 
@@ -380,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--proposal", required=True, help="Path to proposal JSON")
     p_cmp.add_argument("--key", required=True, help="Path to Ed25519 compiler private key PEM")
     p_cmp.add_argument("--out", required=True, help="Destination .zip path")
+    p_cmp.add_argument("--policy-pack", default=None, help="Optional BankPolicyPack JSON pinned into policy_digest")
     p_cmp.add_argument("--namespace", default="cli_ledger")
     p_cmp.add_argument("--no-fincen-xml", action="store_true", help="Omit FinCEN SAR XML 2.0 artifact")
     p_cmp.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
@@ -402,6 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vb.add_argument("--reviewer-pub", default=None, help="Path to reviewer Ed25519 public key PEM")
     p_vb.add_argument("--log-pub", default=None, help="Path to SCITT transparency log Ed25519 public key PEM")
     p_vb.add_argument("--source-dir", default=None, help="Optional directory containing original source CSVs")
+    p_vb.add_argument("--policy-pack", default=None, help="Optional BankPolicyPack JSON to verify pinned policy_digest & re-check")
     p_vb.add_argument("--require-approval", action="store_true")
     p_vb.add_argument("--require-scitt", action="store_true")
     p_vb.set_defaults(func=_cmd_verify_bundle)
@@ -457,12 +525,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_fbo.add_argument("--out", default=None, help="Optional output attestation JSON path")
     p_fbo.set_defaults(func=_cmd_reconcile_fbo)
 
-    p_bm = sub.add_parser("benchmark", help="Run IBM AMLworld + 20-Class Adversarial, SCITT & FBO Benchmark")
+    p_bm = sub.add_parser("benchmark", help="Run IBM AMLworld + Adversarial, SMT, SCITT & FBO Benchmark")
     p_bm.add_argument("--output", required=True, help="Output JSON report path")
     p_bm.add_argument("--seed", type=int, default=42)
     p_bm.add_argument("--cases-per-typology", type=int, default=4)
     p_bm.add_argument("--amlworld-trans", default=None, help="Optional real IBM AMLworld *_Trans.csv path")
     p_bm.add_argument("--amlworld-patterns", default=None, help="Optional real IBM AMLworld *_Patterns.txt path")
+    p_bm.add_argument("--benign-controls", type=int, default=50, help="Hard benign controls to slice symmetrically from real Kaggle CSV")
+    p_bm.add_argument("--max-bg-txs", type=int, default=250, help="Max background transactions per sliced ego-graph case")
+    p_bm.add_argument("--ego-hops", type=int, default=2, help="Symmetric k-hop temporal neighborhood depth for real Kaggle slicing")
+    p_bm.add_argument("--compare-smt-policy", action="store_true", help="Include Z3 SMT custom policy pack Pareto evaluation")
     p_bm.add_argument("--live-provider", default=None, choices=("openai", "anthropic", "gemini"))
     p_bm.add_argument("--live-model", default=None)
     p_bm.add_argument("--live-limit", type=int, default=10)

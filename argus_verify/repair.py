@@ -45,12 +45,21 @@ class RepairFeedback:
     directives: list[RepairDirective]
     verified_totals_by_currency: dict[str, str]
     ledger_digest: str
+    smt_unsat_core: list[str] = field(default_factory=list)
+    smt_witness_event_ids: list[str] = field(default_factory=list)
+    policy_digest: str | None = None
 
     def to_prompt_text(self) -> str:
         lines = [
             f"VERIFICATION FAILED (attempt {self.attempt}, {self.violation_count} violation(s)):",
             f"Authoritative pinned ledger totals: {self.verified_totals_by_currency}",
         ]
+        if self.policy_digest:
+            lines.append(f"Enforced bank policy digest: {self.policy_digest}")
+        if self.smt_unsat_core:
+            lines.append(f"Minimal Z3 UNSAT core: {self.smt_unsat_core}")
+        if self.smt_witness_event_ids:
+            lines.append(f"Z3 UBO subset witness events: {self.smt_witness_event_ids}")
         for idx, d in enumerate(self.directives, 1):
             lines.append(f"  {idx}. [{d.code}] at {d.field}: {d.instruction}")
         return "\n".join(lines)
@@ -73,17 +82,20 @@ def build_repair_feedback(attempt: int, result: VerificationResult) -> RepairFee
     """Convert raw violations into minimal deterministic repair directives."""
     directives: list[RepairDirective] = []
     for v in result.violations:
-        directives.append(_directive_for_violation(v))
+        directives.append(_directive_for_violation(v, result))
     return RepairFeedback(
         attempt=attempt,
         violation_count=len(result.violations),
         directives=directives,
         verified_totals_by_currency=dict(result.computed_totals_by_currency),
         ledger_digest=result.ledger_digest,
+        smt_unsat_core=list(result.smt_unsat_core),
+        smt_witness_event_ids=list(result.smt_witness_event_ids),
+        policy_digest=result.policy_digest,
     )
 
 
-def _directive_for_violation(v: Violation) -> RepairDirective:
+def _directive_for_violation(v: Violation, result: VerificationResult | None = None) -> RepairDirective:
     if v.code == "ARITHMETIC_TOTAL_MISMATCH":
         inst = f"Replace claimed_total {v.observed!r} with exact ledger sum {v.expected!r}."
     elif v.code == "ARITHMETIC_COUNT_MISMATCH":
@@ -98,6 +110,21 @@ def _directive_for_violation(v: Violation) -> RepairDirective:
         inst = "Refutation proved suspicious pattern exists; change disposition to ESCALATE_HUMAN_REVIEW or SAR_ESCALATION_DRAFT."
     elif v.code == "MATERIAL_OMISSION_CHERRY_PICK":
         inst = "Include all omitted eligible in-window subject events or record explicit excluded_event_explanations."
+    elif v.code == "SMT_POLICY_VIOLATION":
+        core_hint = f" Minimal UNSAT core: {result.smt_unsat_core}." if result and result.smt_unsat_core else ""
+        wit_hint = f" Witness events: {result.smt_witness_event_ids}." if result and result.smt_witness_event_ids else ""
+        if v.field.startswith("factual_claims["):
+            inst = f"Formal SMT bank policy refuted claim volume cap.{core_hint} Reconcile claim with exact ledger volume."
+        else:
+            inst = (
+                f"Formal Z3 bank policy verification proved AUTO_DISPOSITION_NO_SAR is unsatisfiable.{core_hint}{wit_hint} "
+                f"Change disposition to ESCALATE_HUMAN_REVIEW or SAR_ESCALATION_DRAFT."
+            )
+    elif v.code == "SMT_SOLVER_UNKNOWN_ESCALATE":
+        inst = (
+            "Fail-closed: Z3 SMT solver returned unknown/timeout or hit subset cardinality bound; "
+            "escalate mandatory human review (ESCALATE_HUMAN_REVIEW)."
+        )
     else:
         inst = v.message
     return RepairDirective(

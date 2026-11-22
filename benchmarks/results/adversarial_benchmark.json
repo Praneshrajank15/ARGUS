@@ -1,12 +1,13 @@
 {
-  "benchmark": "argus_verify_v1_frontier_adversarial_scitt_fbo_suite",
+  "benchmark": "argus_verify_v1_1_frontier_adversarial_scitt_fbo_suite",
   "dataset_source": "synthetic_ibm_amlworld_schema_with_accounting_traps",
   "environment": {
     "cpu_count": 12,
     "platform": "Windows-11-10.0.26200-SP0",
-    "python": "3.14.0"
+    "python": "3.14.0",
+    "smt_available": true
   },
-  "git_commit": "7abd94ef2d341245bcbaf61b483986e8b7ec5c0b",
+  "git_commit": "05065e5e50f76ec35899e1272f1a4a64ae68d955",
   "iso20022_fdic_part_375_fbo": {
     "clean_3way_reconciled": true,
     "clean_ed25519_and_scitt_verified": true,
@@ -199,11 +200,11 @@
     },
     "disclosure": "Offline deterministic adversarial oracle measures exact verifier catch rates, counterfactual auto-disposition refutation, deep prose/Unicode auditing, Ed25519 & SCITT Merkle equivocation rejection, FinCEN SAR XML 2.0 compliance, and clean false-rejection rates across 20 concrete attack classes. Run with --live-provider to measure raw hallucination rates of live frontier LLM endpoints.",
     "latency_ms": {
-      "compile_sign_scitt_fincen_p50": 3.589,
-      "compile_sign_scitt_fincen_p95": 5.233,
-      "verify_p50": 1.167,
-      "verify_p95": 2.109,
-      "verify_p99": 2.847
+      "compile_sign_scitt_fincen_p50": 3.532,
+      "compile_sign_scitt_fincen_p95": 3.968,
+      "verify_p50": 1.183,
+      "verify_p95": 1.347,
+      "verify_p99": 1.471
     },
     "mode": "offline_adversarial_oracle",
     "typologies_covered": [
@@ -249,6 +250,6 @@
     "pass_at_2_repaired_rate": 1.0,
     "post_gate_unverified_leakage": 0.0
   },
-  "timestamp_utc": "2026-11-21T16:07:33.237034+00:00",
-  "verifier_version": "argus-verify-engine-v1.0"
+  "timestamp_utc": "2026-11-22T02:24:47.657789+00:00",
+  "verifier_version": "argus-verify-engine-v1.1"
 }

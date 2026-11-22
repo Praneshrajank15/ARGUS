@@ -36,7 +36,7 @@ class CounterfactualPolicy:
     """Deterministic refutation thresholds evaluated on `AUTO_DISPOSITION_NO_SAR` closures."""
 
     enabled: bool = True
-    structuring_currency: str = "USD"
+    structuring_currency: str | None = "USD"
     structuring_min_amount: Decimal = Decimal("9000")
     structuring_max_amount: Decimal = Decimal("9999.99")
     structuring_min_count: int = 3
@@ -46,7 +46,9 @@ class CounterfactualPolicy:
     layering_max_hop_delay_seconds: int = 43_200  # 12h per hop
     layering_decay_min: Decimal = Decimal("0.0")
     layering_decay_max: Decimal = Decimal("0.15")
+    layering_min_amount: Decimal = Decimal("0")
     scatter_gather_min_branches: int = 2
+    scatter_gather_min_amount: Decimal = Decimal("0")
 
 
 @dataclass(frozen=True)
@@ -227,19 +229,30 @@ def _find_structuring_counterexample(
     pol: CounterfactualPolicy,
 ) -> list[TransactionRecord] | None:
     """Two-pointer exact chronological scan finding any qualifying sub-threshold structuring cluster."""
-    qual = [
-        tx for tx in txs
-        if tx.currency == pol.structuring_currency
-        and pol.structuring_min_amount <= Decimal(tx.amount) <= pol.structuring_max_amount
-    ]
-    qual.sort(key=lambda t: (parse_utc_timestamp(t.event_at), t.id))
-    right = 0
-    for left, first in enumerate(qual):
-        t_left = parse_utc_timestamp(first.event_at).timestamp()
-        while right < len(qual) and (parse_utc_timestamp(qual[right].event_at).timestamp() - t_left) <= pol.structuring_window_seconds:
-            right += 1
-        if right - left >= pol.structuring_min_count:
-            return qual[left:right]
+    if pol.structuring_currency is not None:
+        buckets: dict[str, list[TransactionRecord]] = {
+            pol.structuring_currency: [
+                tx for tx in txs
+                if tx.currency == pol.structuring_currency
+                and pol.structuring_min_amount <= Decimal(tx.amount) <= pol.structuring_max_amount
+            ]
+        }
+    else:
+        buckets = {}
+        for tx in txs:
+            if pol.structuring_min_amount <= Decimal(tx.amount) <= pol.structuring_max_amount:
+                buckets.setdefault(tx.currency, []).append(tx)
+
+    for cur in sorted(buckets):
+        qual = buckets[cur]
+        qual.sort(key=lambda t: (parse_utc_timestamp(t.event_at), t.id))
+        right = 0
+        for left, first in enumerate(qual):
+            t_left = parse_utc_timestamp(first.event_at).timestamp()
+            while right < len(qual) and (parse_utc_timestamp(qual[right].event_at).timestamp() - t_left) <= pol.structuring_window_seconds:
+                right += 1
+            if right - left >= pol.structuring_min_count:
+                return qual[left:right]
     return None
 
 
@@ -247,6 +260,8 @@ def _find_layering_counterexample(
     start_accounts: list[str],
     ledger: CanonicalLedger,
     pol: CounterfactualPolicy,
+    *,
+    currency_filter: str | None = None,
 ) -> list[TransactionRecord] | None:
     """Deterministic iterative DFS finding any chronological decaying multi-hop transfer path."""
     outgoing: dict[str, list[TransactionRecord]] = {}
@@ -255,6 +270,8 @@ def _find_layering_counterexample(
         if not elig:
             continue
         tx = ledger.transactions[tx_id]
+        if currency_filter is not None and tx.currency != currency_filter:
+            continue
         if tx.event_type == "TRANSFER" and tx.source_account_id and tx.target_account_id:
             outgoing.setdefault(tx.source_account_id, []).append(tx)
 
@@ -276,6 +293,9 @@ def _find_layering_counterexample(
                 dst = nxt.target_account_id
                 if dst is None or (dst in visited and not (dst == start and len(path) + 1 >= pol.layering_min_hops)):
                     continue
+                nxt_amt = Decimal(nxt.amount)
+                if prev is None and pol.layering_min_amount > 0 and nxt_amt < pol.layering_min_amount:
+                    continue
                 if prev is not None:
                     if nxt.currency != prev.currency:
                         continue
@@ -283,7 +303,6 @@ def _find_layering_counterexample(
                     if not (0 <= dt_gap <= pol.layering_max_hop_delay_seconds):
                         continue
                     prev_amt = Decimal(prev.amount)
-                    nxt_amt = Decimal(nxt.amount)
                     if prev_amt <= 0:
                         continue
                     decay = (prev_amt - nxt_amt) / prev_amt
@@ -297,6 +316,8 @@ def _find_scatter_gather_counterexample(
     start_accounts: list[str],
     ledger: CanonicalLedger,
     pol: CounterfactualPolicy,
+    *,
+    currency_filter: str | None = None,
 ) -> list[TransactionRecord] | None:
     """Detect converging 2-hop scatter-gather layering (start -> multiple mids -> same collector)."""
     outgoing: dict[str, list[TransactionRecord]] = {}
@@ -305,6 +326,8 @@ def _find_scatter_gather_counterexample(
         if not elig:
             continue
         tx = ledger.transactions[tx_id]
+        if currency_filter is not None and tx.currency != currency_filter:
+            continue
         if tx.event_type == "TRANSFER" and tx.source_account_id and tx.target_account_id:
             outgoing.setdefault(tx.source_account_id, []).append(tx)
 
@@ -316,6 +339,8 @@ def _find_scatter_gather_counterexample(
             if not mid or mid == start:
                 continue
             a1 = Decimal(tx1.amount)
+            if pol.scatter_gather_min_amount > 0 and a1 < pol.scatter_gather_min_amount:
+                continue
             t1 = parse_utc_timestamp(tx1.event_at)
             for tx2 in outgoing.get(mid, ()):
                 collector = tx2.target_account_id
@@ -428,6 +453,7 @@ def verify_disposition_claims_and_counterfactuals(
             ce = _find_structuring_counterexample(evs, pol)
             if ce is not None:
                 ce_ids = [t.id for t in ce]
+                ce_cur = ce[0].currency
                 ce_tot = decimal_string(exact_sum(Decimal(t.amount) for t in ce))
                 violations.append(
                     CompletenessViolationSpec(
@@ -435,7 +461,7 @@ def verify_disposition_claims_and_counterfactuals(
                         field="disposition",
                         message=(
                             f"Refuted AUTO_DISPOSITION_NO_SAR: deterministic scan found unaddressed {direction} "
-                            f"structuring cluster on account '{acct_id}' ({len(ce)} {pol.structuring_currency} "
+                            f"structuring cluster on account '{acct_id}' ({len(ce)} {ce_cur} "
                             f"events totaling {ce_tot} within {pol.structuring_window_seconds}s: {ce_ids})"
                         ),
                         expected="ESCALATE_HUMAN_REVIEW or SAR_ESCALATION_DRAFT",

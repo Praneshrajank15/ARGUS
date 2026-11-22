@@ -42,8 +42,10 @@ from .ledger import (
     RelationshipRecord,
     TransactionRecord,
 )
+from .policy import BankPolicyPack
 from .proposer import ProposedInvestigation
 from .selective_disclosure import SaltedClaimTree
+from .smt_policy import SMTConfig
 from .transparency import InclusionProof, TransparencyLog, verify_inclusion_proof
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
@@ -96,6 +98,7 @@ class CompiledBundle:
     claim_tree: SaltedClaimTree
     verification: VerificationResult
     scitt_inclusion_proof: InclusionProof | None = None
+    policy_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,12 +131,16 @@ class OfflineAuditReport:
     disposition: str
     errors: list[str]
     verification_limits: str
+    policy_digest: str | None = None
+    policy_status: str = "NOT_PINNED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "verified": self.verified,
             "payload_digest": self.payload_digest,
             "ledger_digest": self.ledger_digest,
+            "policy_digest": self.policy_digest,
+            "policy_status": self.policy_status,
             "field_merkle_root": self.field_merkle_root,
             "compiler_signature_status": self.compiler_signature_status,
             "reviewer_signature_status": self.reviewer_signature_status,
@@ -309,6 +316,14 @@ def compile_signed_bundle(
         key=lambda x: (x["kind"], x["source_file_id"]),
     )
 
+    policy_meta: dict[str, Any] | None = None
+    if policy is not None and policy.bank_policy_pack is not None:
+        policy_meta = {
+            "policy_id": policy.bank_policy_pack.policy_id,
+            "policy_version": policy.bank_policy_pack.policy_version,
+            "policy_digest": ver.policy_digest,
+        }
+
     contributors = sorted(set(proposal.contributors))
     manifest: dict[str, Any] = {
         "spec_version": BUNDLE_SPEC_VERSION,
@@ -335,9 +350,15 @@ def compile_signed_bundle(
             "ledger_digest": ver.ledger_digest,
             "reconciliation": ledger.reconciliation,
         },
+        "policy": policy_meta,
         "verification": {
             "verifier_version": ver.verifier_version,
             "status": ver.status,
+            "policy_digest": ver.policy_digest,
+            "smt_status": ver.smt_status,
+            "smt_unsat_core": list(ver.smt_unsat_core),
+            "smt_witness_event_ids": list(ver.smt_witness_event_ids),
+            "smt_triggered_rule_ids": list(ver.smt_triggered_rule_ids),
             "claims_checked": ver.claims_checked,
             "narrative_amounts_checked": ver.narrative_amounts_checked,
             "computed_totals_by_currency": ver.computed_totals_by_currency,
@@ -374,6 +395,7 @@ def compile_signed_bundle(
         "claims_checked": ver.claims_checked,
         "computed_totals_by_currency": ver.computed_totals_by_currency,
         "ledger_digest": ver.ledger_digest,
+        "policy_digest": ver.policy_digest,
         "payload_digest": payload_digest,
         "proposer_model": proposal.proposer_model,
     }
@@ -391,6 +413,7 @@ def compile_signed_bundle(
         "spec_version": BUNDLE_SPEC_VERSION,
         "bundle_id": bundle_id,
         "payload_digest": payload_digest,
+        "policy_digest": ver.policy_digest,
         "narrative_sha256": narrative_hash,
         "manifest_sha256": manifest_hash,
         "fincen_xml_sha256": fincen_xml_hash,
@@ -407,6 +430,7 @@ def compile_signed_bundle(
         "compiled_at_utc": compiled_at,
         "payload_digest": payload_digest,
         "ledger_digest": ver.ledger_digest,
+        "policy_digest": ver.policy_digest,
         "field_merkle_root": claim_tree.field_merkle_root,
         "claims_checked": ver.claims_checked,
         "narrative_amounts_checked": ver.narrative_amounts_checked,
@@ -455,6 +479,7 @@ def compile_signed_bundle(
         claim_tree=claim_tree,
         verification=ver,
         scitt_inclusion_proof=scitt_proof,
+        policy_digest=ver.policy_digest,
     )
 
 
@@ -502,6 +527,7 @@ def sign_approval_envelope(
         "revision_number": (bundle.manifest.get("case") or {}).get("revision_number"),
         "payload_digest": bundle.payload_digest,
         "ledger_digest": bundle.ledger_digest,
+        "policy_digest": bundle.policy_digest,
         "field_merkle_root": bundle.field_merkle_root,
         "decision": decision,
         "reviewer_id": reviewer_id,
@@ -614,6 +640,7 @@ def add_approval_to_bundle_zip(
         claim_tree=claim_tree,
         verification=VerificationResult(True, "PASSED", "", "", 0, 0, {}, [], 0.0),
         scitt_inclusion_proof=scitt_proof,
+        policy_digest=(manifest.get("verification") or {}).get("policy_digest"),
     )
     approval = sign_approval_envelope(
         reconstructed,
@@ -641,6 +668,9 @@ def verify_bundle_files(
     reviewer_public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
     source_files_by_id: dict[str, bytes] | None = None,
+    policy_pack: BankPolicyPack | None = None,
+    expected_policy_digest: str | None = None,
+    smt_config: SMTConfig | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
 ) -> OfflineAuditReport:
@@ -683,6 +713,9 @@ def verify_bundle_files(
         errors.append(f"Invalid signatures.json: {exc}")
 
     ledger_digest = str((manifest.get("ledger") or {}).get("ledger_digest", ""))
+    manifest_policy_digest = (manifest.get("verification") or {}).get("policy_digest")
+    if manifest_policy_digest is None and isinstance(manifest.get("policy"), dict):
+        manifest_policy_digest = manifest["policy"].get("policy_digest")
     field_merkle_root = str(signatures.get("field_merkle_root", ""))
     classification = str(manifest.get("classification", "UNKNOWN"))
     disposition = str(manifest.get("disposition", "SAR_ESCALATION_DRAFT"))
@@ -693,8 +726,41 @@ def verify_bundle_files(
         errors.append("Manifest fincen_xml_sha256 does not match fincen_sar.xml presence/bytes")
     if signatures.get("payload_digest") != computed_payload_digest:
         errors.append("signatures.json payload_digest does not match recomputed bundle digest")
+    if "policy_digest" in signatures and signatures.get("policy_digest") != manifest_policy_digest:
+        errors.append("signatures.json policy_digest does not match manifest policy_digest")
     if manifest.get("filing_status") != "REVIEW_PACKAGE_NOT_FILED":
         errors.append("Manifest missing explicit REVIEW_PACKAGE_NOT_FILED status")
+
+    # Policy digest pinning check against audit_receipt.json and caller expectations
+    policy_status = "PINNED_NOT_RECHECKED" if manifest_policy_digest else "NOT_PINNED"
+    if audit_receipt_bytes is not None:
+        try:
+            _rcpt_check = json.loads(audit_receipt_bytes.decode("utf-8"))
+            if "policy_digest" in _rcpt_check and _rcpt_check.get("policy_digest") != manifest_policy_digest:
+                policy_status = "FAILED"
+                errors.append("audit_receipt.json policy_digest does not match manifest policy_digest")
+        except Exception as exc:
+            errors.append(f"Malformed audit_receipt.json: {exc}")
+
+    if expected_policy_digest is not None:
+        if manifest_policy_digest != expected_policy_digest:
+            policy_status = "FAILED"
+            errors.append(
+                f"Bundle policy_digest ({manifest_policy_digest}) does not match expected policy_digest ({expected_policy_digest})"
+            )
+        elif policy_status != "FAILED":
+            policy_status = "VERIFIED"
+
+    if policy_pack is not None:
+        supplied_policy_digest = policy_pack.policy_digest()
+        if manifest_policy_digest is None:
+            policy_status = "FAILED"
+            errors.append("Bundle has no pinned policy_digest, but offline verification required a BankPolicyPack")
+        elif manifest_policy_digest != supplied_policy_digest:
+            policy_status = "FAILED"
+            errors.append(
+                f"Bundle policy_digest ({manifest_policy_digest}) does not match supplied BankPolicyPack digest ({supplied_policy_digest})"
+            )
 
     # 2. Compiler Ed25519 signature
     compiler_sig = signatures.get("compiler_signature") or {}
@@ -844,12 +910,21 @@ def verify_bundle_files(
             "revision_number": case_meta.get("revision_number", 1),
             "parent_bundle_digest": case_meta.get("parent_bundle_digest"),
         })
-        recheck = verify_investigation(proposal, embedded_ledger)
+        recheck_policy = (
+            VerificationPolicy(bank_policy_pack=policy_pack, smt_config=smt_config)
+            if policy_pack is not None
+            else None
+        )
+        recheck = verify_investigation(proposal, embedded_ledger, policy=recheck_policy)
         claims_checked = recheck.claims_checked
         if recheck.passed:
             claim_status = "VERIFIED"
+            if policy_pack is not None and policy_status != "FAILED":
+                policy_status = "VERIFIED"
         else:
             claim_status = "FAILED"
+            if policy_pack is not None:
+                policy_status = "FAILED"
             for viol in recheck.violations:
                 errors.append(f"Claim/narrative re-verification failed [{viol.code}]: {viol.message}")
     except Exception as exc:
@@ -939,6 +1014,8 @@ def verify_bundle_files(
             "key custody, original source verification (--source-dir), and human judgment over off-ledger "
             "facts remain operational requirements."
         ),
+        policy_digest=manifest_policy_digest,
+        policy_status=policy_status,
     )
 
 
@@ -949,6 +1026,9 @@ def verify_bundle_zip(
     reviewer_public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
     source_dir: Path | None = None,
+    policy_pack: BankPolicyPack | None = None,
+    expected_policy_digest: str | None = None,
+    smt_config: SMTConfig | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
 ) -> OfflineAuditReport:
@@ -986,6 +1066,9 @@ def verify_bundle_zip(
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
         source_files_by_id=source_map,
+        policy_pack=policy_pack,
+        expected_policy_digest=expected_policy_digest,
+        smt_config=smt_config,
         require_approval=require_approval,
         require_scitt=require_scitt,
     )

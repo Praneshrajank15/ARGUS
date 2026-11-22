@@ -86,10 +86,36 @@ _ISO_DATE_RE = re.compile(r"\b(20[0-9]{2})-([01][0-9])-([0-3][0-9])\b")
 _CAL_DATE_MDY_RE = re.compile(rf"\b({_MONTH_ALT})\.?\s+([0-3]?[0-9])(?:st|nd|rd|th)?,?\s+(20[0-9]{{2}})\b", re.IGNORECASE)
 _CAL_DATE_DMY_RE = re.compile(rf"\b([0-3]?[0-9])(?:st|nd|rd|th)?\s+({_MONTH_ALT})\.?,?\s+(20[0-9]{{2}})\b", re.IGNORECASE)
 
+_DIR_CURRENCY_MAP: dict[str, str] = {
+    "$": "USD",
+    "US$": "USD",
+    "USD": "USD",
+    "€": "EUR",
+    "EUR": "EUR",
+    "£": "GBP",
+    "GBP": "GBP",
+    "₹": "INR",
+    "INR": "INR",
+    "₽": "RUB",
+    "RUB": "RUB",
+    "R$": "BRL",
+    "BRL": "BRL",
+    "₪": "ILS",
+    "ILS": "ILS",
+    "CHF": "CHF",
+    "JPY": "JPY",
+    "CNY": "CNY",
+    "CAD": "CAD",
+    "AUD": "AUD",
+    "BTC": "BTC",
+    "MXN": "MXN",
+    "SAR": "SAR",
+}
+
 _DIRECTION_VERB_RE = re.compile(
     r"\b([A-Za-z][A-Za-z0-9_-]{2,64})\s+"
     r"(?:wired|sent|transferred|paid|remitted)\s+"
-    r"(?:(?:US\$|\$|€|£|₹|USD|EUR|GBP|INR)\s*[0-9,]+(?:\.[0-9]+)?\s+)?"
+    r"(?:(US\$|\$|€|£|₹|₽|R\$|₪|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\s*([0-9,]+(?:\.[0-9]+)?)\s+)?"
     r"to\s+([A-Za-z][A-Za-z0-9_-]{2,64})\b",
     re.IGNORECASE,
 )
@@ -263,18 +289,70 @@ def audit_prose_directions(
         return {rel.account_id for rel in ledger.relationships if rel.entity_id == identifier}
 
     cited_edges: set[tuple[str, str]] = set()
+    edge_amts_by_pair_cur: dict[tuple[str, str, str], list[Decimal]] = {}
     for tid in eligible_cited_ids:
         tx = ledger.transactions[tid]
         if tx.source_account_id and tx.target_account_id:
             cited_edges.add((tx.source_account_id, tx.target_account_id))
+            edge_amts_by_pair_cur.setdefault(
+                (tx.source_account_id, tx.target_account_id, tx.currency), []
+            ).append(Decimal(tx.amount))
+
+    def _allowed_pair_amounts(src_set: set[str], dst_set: set[str], cur: str) -> set[Decimal]:
+        allowed: set[Decimal] = set()
+        combined: list[Decimal] = []
+        for s in src_set:
+            for d in dst_set:
+                vals = edge_amts_by_pair_cur.get((s, d, cur))
+                if vals:
+                    allowed.update(vals)
+                    combined.extend(vals)
+        if combined:
+            allowed.add(exact_sum(combined))
+        return allowed
 
     for m in _DIRECTION_VERB_RE.finditer(text):
-        src_tok, dst_tok = m.group(1), m.group(2)
+        src_tok, cur_tok, amt_tok, dst_tok = m.group(1), m.group(2), m.group(3), m.group(4)
         if src_tok not in known_ids or dst_tok not in known_ids:
             continue
         src_accts = _to_accounts(src_tok)
         dst_accts = _to_accounts(dst_tok)
         forward_exists = any((s, d) in cited_edges for s in src_accts for d in dst_accts)
+
+        # If prose specifies a currency + amount, verify exact amount attribution on that direction too
+        # (catches direction swaps on bidirectional accounts where both A->B and B->A exist with different amounts)
+        if cur_tok and amt_tok:
+            norm_cur = _DIR_CURRENCY_MAP.get(cur_tok.upper())
+            try:
+                claimed_amt = Decimal(amt_tok.replace(",", ""))
+            except Exception:
+                claimed_amt = None
+            if norm_cur and claimed_amt is not None:
+                fwd_amts = _allowed_pair_amounts(src_accts, dst_accts, norm_cur)
+                if claimed_amt not in fwd_amts:
+                    rev_amts = _allowed_pair_amounts(dst_accts, src_accts, norm_cur)
+                    rev_has_amt = claimed_amt in rev_amts
+                    msg = (
+                        f"Direction swap in prose: claims {src_tok} -> {dst_tok} for {norm_cur} {decimal_string(claimed_amt)}, "
+                        f"but cited transfer of that amount flows in reverse ({dst_tok} -> {src_tok})"
+                        if rev_has_amt
+                        else (
+                            f"Unverified directed transfer amount in prose: no cited eligible transfer "
+                            f"{src_tok} -> {dst_tok} matches {norm_cur} {decimal_string(claimed_amt)}"
+                        )
+                    )
+                    diags.append(
+                        ProseDiagnostic(
+                            code="NARRATIVE_DIRECTION_SWAP",
+                            field=f"sections.{section_name.lower()}",
+                            message=msg,
+                            expected=f"{dst_tok} -> {src_tok}" if rev_has_amt else "Verified cited transfer direction & amount",
+                            observed=f"{src_tok} -> {dst_tok} ({norm_cur} {decimal_string(claimed_amt)})",
+                            span=m.span(),
+                        )
+                    )
+                continue
+
         if not forward_exists:
             reverse_exists = any((d, s) in cited_edges for s in src_accts for d in dst_accts)
             msg = (

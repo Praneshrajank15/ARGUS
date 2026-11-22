@@ -10,7 +10,7 @@ import base64
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
 from .bundle import (
@@ -21,10 +21,18 @@ from .bundle import (
 from .crypto import Ed25519Signer
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .ledger import CanonicalLedger
+from .policy import BankPolicyPack
 from .proposer import ProposedInvestigation
 from .reconciliation import reconcile_custodial_fbo
 from .repair import build_repair_feedback
 from .selective_disclosure import SaltedClaimTree, create_selective_disclosure
+from .smt_policy import (
+    SMTConfig,
+    SMTUnavailableError,
+    check_policy_regression_smt,
+    is_smt_available,
+    verify_policy_pack_smt,
+)
 from .transparency import InclusionProof, TransparencyLog
 from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
 
@@ -36,6 +44,18 @@ class VerifyRequest(BaseModel):
     proposal: dict[str, Any]
     strict_narrative_audit: bool = True
     strict_geography_audit: bool = True
+    policy_pack: dict[str, Any] | None = None
+    smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
+    smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
+
+
+class PolicyCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    policy_pack: dict[str, Any]
+    baseline_policy_pack: dict[str, Any] | None = None
+    smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
+    smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
 
 class CompileRequest(BaseModel):
@@ -46,6 +66,9 @@ class CompileRequest(BaseModel):
     include_fincen_xml: bool = True
     log_to_scitt: bool = True
     institution: dict[str, Any] | None = None
+    policy_pack: dict[str, Any] | None = None
+    smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
+    smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
 
 class VerifyXMLRequest(BaseModel):
@@ -67,6 +90,8 @@ class VerifyBundleRequest(BaseModel):
     compiler_public_key_pem: str | None = None
     reviewer_public_key_pem: str | None = None
     log_public_key_pem: str | None = None
+    policy_pack: dict[str, Any] | None = None
+    expected_policy_digest: str | None = None
     require_approval: bool = False
     require_scitt: bool = False
 
@@ -102,7 +127,7 @@ def create_sidecar_app(
     compiler_signer: Ed25519Signer | None = None,
     transparency_log: TransparencyLog | None = None,
 ) -> FastAPI:
-    """Create the stateless argus-verify v1.0 HTTP sidecar service."""
+    """Create the stateless argus-verify v1.1 HTTP sidecar service."""
     signer = compiler_signer or Ed25519Signer.generate()
     tlog = transparency_log or TransparencyLog("argus-sidecar-log", Ed25519Signer.generate())
 
@@ -110,9 +135,10 @@ def create_sidecar_app(
         title="argus-verify Verification Sidecar",
         description=(
             "Stateless Proof-Carrying AML Investigation, Counterfactual Auto-Disposition, "
-            "IETF SCITT Transparency, FDIC Part 375 FBO Reconciliation & FinCEN SAR XML 2.0 API"
+            "Z3 Formal Bank Policy SMT Verification, IETF SCITT Transparency, "
+            "FDIC Part 375 FBO Reconciliation & FinCEN SAR XML 2.0 API"
         ),
-        version="1.0.0",
+        version="1.1.0",
     )
     app.state.compiler_signer = signer
     app.state.transparency_log = tlog
@@ -121,8 +147,9 @@ def create_sidecar_app(
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "verifier_version": VERIFIER_VERSION,
+            "smt_available": is_smt_available(),
             "compiler_key_id": signer.key_id,
             "log_id": tlog.log_id,
             "log_key_id": tlog.signer.key_id,
@@ -140,18 +167,48 @@ def create_sidecar_app(
             "log_public_key_pem": tlog.signer.public_key_pem().decode("utf-8"),
         }
 
+    @app.post("/v1/policy/check")
+    def policy_check_endpoint(req: PolicyCheckRequest) -> dict[str, Any]:
+        """Formally audit a BankPolicyPack via Z3 SMT (+ optional baseline regression diff)."""
+        try:
+            pack = BankPolicyPack.model_validate(req.policy_pack)
+            baseline = (
+                BankPolicyPack.model_validate(req.baseline_policy_pack)
+                if req.baseline_policy_pack is not None
+                else None
+            )
+            cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid BankPolicyPack or SMT config: {exc}") from None
+        try:
+            audit = verify_policy_pack_smt(pack, config=cfg)
+            out: dict[str, Any] = {"static_audit": audit.to_dict()}
+            if baseline is not None:
+                diff = check_policy_regression_smt(baseline, pack, config=cfg)
+                out["regression_diff"] = diff.to_dict()
+            return out
+        except SMTUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+
     @app.post("/v1/verify")
     def verify_endpoint(req: VerifyRequest) -> dict[str, Any]:
         try:
             ledger = CanonicalLedger.from_dict(req.ledger)
             proposal = ProposedInvestigation.model_validate(req.proposal)
+            pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
+            smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid ledger or proposal schema: {exc}") from None
+            raise HTTPException(status_code=400, detail=f"Invalid ledger, proposal, or policy pack schema: {exc}") from None
         pol = VerificationPolicy(
             strict_narrative_audit=req.strict_narrative_audit,
             strict_geography_audit=req.strict_geography_audit,
+            bank_policy_pack=pack,
+            smt_config=smt_cfg,
         )
-        res = verify_investigation(proposal, ledger, policy=pol)
+        try:
+            res = verify_investigation(proposal, ledger, policy=pol)
+        except SMTUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
         return res.to_dict()
 
     @app.post("/v1/verify-disposition")
@@ -160,13 +217,20 @@ def create_sidecar_app(
         try:
             ledger = CanonicalLedger.from_dict(req.ledger)
             proposal = ProposedInvestigation.model_validate(req.proposal)
+            pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
+            smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid ledger or proposal schema: {exc}") from None
+            raise HTTPException(status_code=400, detail=f"Invalid ledger, proposal, or policy pack schema: {exc}") from None
         pol = VerificationPolicy(
             strict_narrative_audit=req.strict_narrative_audit,
             strict_geography_audit=req.strict_geography_audit,
+            bank_policy_pack=pack,
+            smt_config=smt_cfg,
         )
-        res = verify_investigation(proposal, ledger, policy=pol)
+        try:
+            res = verify_investigation(proposal, ledger, policy=pol)
+        except SMTUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
         out = res.to_dict()
         out["disposition"] = proposal.disposition
         if not res.passed:
@@ -182,18 +246,24 @@ def create_sidecar_app(
             ledger = CanonicalLedger.from_dict(req.ledger)
             proposal = ProposedInvestigation.model_validate(req.proposal)
             inst = FilingInstitutionConfig(**req.institution) if req.institution else None
+            pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
+            smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid compile input: {exc}") from None
 
+        pol = VerificationPolicy(bank_policy_pack=pack, smt_config=smt_cfg) if pack is not None else None
         try:
             bundle = compile_signed_bundle(
                 proposal,
                 ledger,
                 signer,
+                policy=pol,
                 include_fincen_xml=req.include_fincen_xml,
                 institution=inst,
                 transparency_log=tlog if req.log_to_scitt else None,
             )
+        except SMTUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
         except VerificationFailedError as exc:
             raise HTTPException(
                 status_code=422,
@@ -209,6 +279,7 @@ def create_sidecar_app(
             "classification": bundle.classification,
             "payload_digest": bundle.payload_digest,
             "ledger_digest": bundle.ledger_digest,
+            "policy_digest": bundle.policy_digest,
             "field_merkle_root": bundle.field_merkle_root,
             "compiler_key_id": signer.key_id,
             "verification": bundle.verification.to_dict(),
@@ -233,6 +304,7 @@ def create_sidecar_app(
                 if req.log_public_key_pem
                 else (tlog.signer.public_key_pem() if req.scitt_receipt_b64 else None)
             )
+            pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             report = verify_bundle_files(
                 narrative_bytes=base64.b64decode(req.narrative_b64),
                 manifest_bytes=base64.b64decode(req.manifest_b64),
@@ -244,9 +316,13 @@ def create_sidecar_app(
                 compiler_public_key_pem=pub_pem,
                 reviewer_public_key_pem=rev_pem,
                 log_public_key_pem=log_pem,
+                policy_pack=pack,
+                expected_policy_digest=req.expected_policy_digest,
                 require_approval=req.require_approval,
                 require_scitt=req.require_scitt,
             )
+        except SMTUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Malformed bundle payload: {exc}") from None
         return report.to_dict()

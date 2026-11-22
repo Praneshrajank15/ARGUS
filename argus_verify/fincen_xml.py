@@ -46,8 +46,11 @@ TYPOLOGY_TO_FINCEN_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "FAN_OUT": ("11", "1105"),
     "CYCLE": ("11", "1105"),
     "SCATTER-GATHER": ("11", "1105"),
+    "GATHER-SCATTER": ("11", "1105"),
+    "GATHER_SCATTER": ("11", "1105"),
     "STACK": ("11", "1105"),
     "BIPARTITE": ("11", "1105"),
+    "RANDOM": ("11", "1105"),
     "WIRE_FRAUD": ("4", "403"),        # Fraud -> Wire
     "TERRORIST_FINANCING": ("2", "201"),
     "OTHER_SUSPICIOUS": ("12", "1299"),
