@@ -37,3 +37,6 @@ results/
 .env
 *.pem
 *.zip
+
+# Local session handoff prompts (kept out of git on purpose)
+knowledge_base/handoffs/
