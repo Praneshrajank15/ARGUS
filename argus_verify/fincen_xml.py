@@ -27,9 +27,7 @@ from .proposer import ProposedInvestigation
 
 FINCEN_NS = "www.fincen.gov/base"
 XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
-FINCEN_SCHEMA_LOCATION = (
-    "www.fincen.gov/base https://www.fincen.gov/sites/default/files/schema/base/EFL_FinCEN%20SARXBatchSchema.xsd"
-)
+FINCEN_SCHEMA_LOCATION = "www.fincen.gov/base EFL_FinCEN_SARXBatchSchema.xsd"
 
 MAX_NARRATIVE_BLOCK_CHARS = 4000
 MAX_NARRATIVE_BLOCKS = 5
@@ -175,6 +173,14 @@ def compile_fincen_sar_xml(
 
     narrative_chunks = chunk_narrative_for_fincen(narrative_text)
 
+    # Resolve deduplicated Subject entities BEFORE emitting batch root so @PartyCount is exact
+    candidate_subject_ids = sorted(
+        set(proposal.cited_entity_ids)
+        | ({proposal.subject_id} if proposal.subject_id in ledger.entities else set())
+    )
+    subject_entities = [ledger.entities[eid] for eid in candidate_subject_ids if eid in ledger.entities]
+    exact_party_count = 4 + (len(subject_entities) if subject_entities else 1)
+
     root = ET.Element(
         _q("EFilingBatchXML"),
         {
@@ -182,7 +188,7 @@ def compile_fincen_sar_xml(
             "SeqNum": "1",
             "ActivityCount": "1",
             "TotalAmount": decimal_string(rounded_usd),
-            "PartyCount": str(4 + max(1, len(proposal.cited_entity_ids) or 1)),
+            "PartyCount": str(exact_party_count),
             "ActivityAttachmentCount": "0",
             "AttachmentCount": "0",
         },
@@ -190,17 +196,17 @@ def compile_fincen_sar_xml(
     form_code = ET.SubElement(root, _q("FormTypeCode"))
     form_code.text = "SARX"
 
-    activity = ET.SubElement(root, _q("Activity"), {"SeqNum": "1"})
+    activity = ET.SubElement(root, _q("Activity"), {"SeqNum": "2"})
     filing_date = ET.SubElement(activity, _q("FilingDateText"))
     filing_date.text = today_yyyymmdd
 
-    assoc = ET.SubElement(activity, _q("ActivityAssociation"), {"SeqNum": "2"})
+    assoc = ET.SubElement(activity, _q("ActivityAssociation"), {"SeqNum": "3"})
     init_ind = ET.SubElement(assoc, _q("InitialReportIndicator"))
     init_ind.text = "N" if inst.is_continuing_activity else "Y"
     cont_ind = ET.SubElement(assoc, _q("ContinuingActivityReportIndicator"))
     cont_ind.text = "Y" if inst.is_continuing_activity else "N"
 
-    seq = 3
+    seq = 4
 
     def _add_party(party_type: str, legal_name: str, *, entity_ind: bool = True, tin: str | None = None, accounts: list[str] | None = None) -> None:
         nonlocal seq
@@ -230,6 +236,11 @@ def compile_fincen_sar_xml(
                 seq += 1
                 acct_num = ET.SubElement(acct_el, _q("AccountNumberText"))
                 acct_num.text = aid[:40]
+                if party_type == "33":
+                    paa = ET.SubElement(acct_el, _q("PartyAccountAssociation"), {"SeqNum": str(seq)})
+                    seq += 1
+                    paa_code = ET.SubElement(paa, _q("PartyAccountAssociationTypeCode"))
+                    paa_code.text = "7"  # Part I Item 27 Subject-to-Account association
 
     # Mandatory FinCEN Party blocks: 35 Transmitter, 37 Contact, 30 Filing Inst, 34 Activity Inst
     _add_party("35", inst.transmitter_name, entity_ind=True, tin=inst.transmitter_tin)
@@ -237,16 +248,17 @@ def compile_fincen_sar_xml(
     _add_party("30", inst.filing_institution_name, entity_ind=True, tin=inst.filing_institution_tin)
     _add_party("34", inst.activity_institution_name, entity_ind=True)
 
-    # Subject Party blocks (ActivityPartyTypeCode = 33)
-    subject_entity_ids = sorted(set(proposal.cited_entity_ids) | ({proposal.subject_id} if proposal.subject_id in ledger.entities else set()))
-    if subject_entity_ids:
-        for ent_id in subject_entity_ids:
-            ent = ledger.entities.get(ent_id)
-            if ent is None:
-                continue
+    # Subject Party blocks (ActivityPartyTypeCode = 33), filtered to relationships active in [dts[0], dts[-1]]
+    if subject_entities:
+        for ent in subject_entities:
+            active_rels = (
+                ledger.active_relationships_in_window(dts[0], dts[-1], entity_id=ent.id)
+                if dts
+                else [rel for rel in ledger.relationships if rel.entity_id == ent.id]
+            )
             owned_accounts = sorted({
-                rel.account_id for rel in ledger.relationships
-                if rel.entity_id == ent_id and (not proposal.cited_account_ids or rel.account_id in proposal.cited_account_ids)
+                rel.account_id for rel in active_rels
+                if not proposal.cited_account_ids or rel.account_id in proposal.cited_account_ids
             })
             _add_party(
                 "33",
@@ -262,19 +274,20 @@ def compile_fincen_sar_xml(
             accounts=[proposal.subject_id] if proposal.subject_id in ledger.accounts else None,
         )
 
-    # SuspiciousActivity sibling container
+    # SuspiciousActivity sibling container in strict FinCEN SAR XML 2.0 XSD child sequence:
+    # AmountUnknownIndicator -> SuspiciousActivityFromDateText -> SuspiciousActivityToDateText -> TotalSuspiciousAmountText -> SuspiciousActivityClassification
     susp = ET.SubElement(activity, _q("SuspiciousActivity"), {"SeqNum": str(seq)})
     seq += 1
-    if rounded_usd > 0:
-        amt_el = ET.SubElement(susp, _q("TotalSuspiciousAmountText"))
-        amt_el.text = decimal_string(rounded_usd)
-    else:
+    if rounded_usd <= 0:
         no_amt = ET.SubElement(susp, _q("AmountUnknownIndicator"))
         no_amt.text = "Y"
     from_el = ET.SubElement(susp, _q("SuspiciousActivityFromDateText"))
     from_el.text = from_yyyymmdd
     to_el = ET.SubElement(susp, _q("SuspiciousActivityToDateText"))
     to_el.text = to_yyyymmdd
+    if rounded_usd > 0:
+        amt_el = ET.SubElement(susp, _q("TotalSuspiciousAmountText"))
+        amt_el.text = decimal_string(rounded_usd)
 
     class_meta: list[dict[str, str]] = []
     for type_id, subtype_id in classifications:
@@ -308,12 +321,46 @@ def compile_fincen_sar_xml(
     )
 
 
+_ACTIVITY_CHILD_RANKS: dict[str, int] = {
+    _q("FilingDateText"): 0,
+    _q("ActivityAssociation"): 1,
+    _q("Party"): 2,
+    _q("SuspiciousActivity"): 3,
+    _q("ActivityNarrativeInformation"): 4,
+}
+_REPEATABLE_ACTIVITY_TAGS: frozenset[str] = frozenset({
+    _q("Party"),
+    _q("ActivityNarrativeInformation"),
+})
+_PARTY_CHILD_RANKS: dict[str, int] = {
+    _q("ActivityPartyTypeCode"): 0,
+    _q("IndividualEntityIndicator"): 1,
+    _q("PartyName"): 2,
+    _q("PartyIdentification"): 3,
+    _q("Account"): 4,
+}
+_REPEATABLE_PARTY_TAGS: frozenset[str] = frozenset({
+    _q("PartyName"),
+    _q("PartyIdentification"),
+    _q("Account"),
+})
+_SUSP_CHILD_RANKS: dict[str, int] = {
+    _q("AmountUnknownIndicator"): 0,
+    _q("NoAmountInvolvedIndicator"): 0,
+    _q("CumulativeTotalViolationAmountText"): 1,
+    _q("SuspiciousActivityFromDateText"): 2,
+    _q("SuspiciousActivityToDateText"): 3,
+    _q("TotalSuspiciousAmountText"): 4,
+    _q("SuspiciousActivityClassification"): 5,
+}
+
+
 def validate_fincen_sar_xml(
     xml_bytes: bytes,
     *,
     expected_exact_usd_total: Decimal | None = None,
 ) -> FinCENXMLValidationResult:
-    """Strictly validate FinCEN SAR XML Schema 2.0 structure, cardinality, and business rules."""
+    """Strictly validate FinCEN SAR XML Schema 2.0 structure, XSD sequence, cardinality, and business rules."""
     errors: list[str] = []
     if b"<!DOCTYPE" in xml_bytes or b"<!ENTITY" in xml_bytes:
         return FinCENXMLValidationResult(valid=False, errors=["DTD/ENTITY declarations are forbidden (XXE defense)"])
@@ -335,18 +382,69 @@ def validate_fincen_sar_xml(
         errors.append("EFilingBatchXML must contain at least one fc2:Activity")
         return FinCENXMLValidationResult(valid=False, errors=errors)
 
+    act_count_attr = (root.attrib.get("ActivityCount") or "").strip()
+    if not act_count_attr.isdigit() or int(act_count_attr) != len(activities):
+        errors.append(
+            f"EFilingBatchXML @ActivityCount ({act_count_attr!r}) does not match Activity element count ({len(activities)})"
+        )
+
+    # Document-wide @SeqNum positive numeric & uniqueness validation per FinCEN XML 2.0 User Guide
+    seen_seq_nums: set[int] = set()
+    for elem in root.iter():
+        if "SeqNum" in elem.attrib:
+            raw_seq = elem.attrib["SeqNum"].strip()
+            if not raw_seq.isdigit() or len(raw_seq) > 19 or int(raw_seq) <= 0:
+                errors.append(f"Element {elem.tag} has invalid @SeqNum ({raw_seq!r}); expected positive integer <= 19 digits")
+            else:
+                seq_int = int(raw_seq)
+                if seq_int in seen_seq_nums:
+                    errors.append(
+                        f"Duplicate @SeqNum={seq_int} on element {elem.tag} (FinCEN XML 2.0 requires batch-unique SeqNum)"
+                    )
+                seen_seq_nums.add(seq_int)
+
     party_codes: list[str] = []
+    total_party_elements = 0
+    batch_amount_sum = Decimal("0")
     total_amount_text: str | None = None
     total_blocks = 0
     total_chars = 0
 
     for a_idx, act in enumerate(activities, 1):
+        act_chars = 0
+        # Enforce top-level <fc2:Activity> XSD child element sequence
+        prev_act_rank = -1
+        for child in act:
+            rank = _ACTIVITY_CHILD_RANKS.get(child.tag)
+            if rank is None:
+                errors.append(f"Activity {a_idx}: unsupported child element {child.tag}")
+                continue
+            if rank < prev_act_rank or (rank == prev_act_rank and child.tag not in _REPEATABLE_ACTIVITY_TAGS):
+                errors.append(
+                    f"Activity {a_idx}: child element {child.tag} violates FinCEN SAR XML 2.0 <Activity> XSD sequence"
+                )
+            prev_act_rank = max(prev_act_rank, rank)
+
         fdate = act.findtext(_q("FilingDateText"), default="").strip()
         if len(fdate) != 8 or not fdate.isdigit():
             errors.append(f"Activity {a_idx}: FilingDateText must be YYYYMMDD, got {fdate!r}")
 
         act_party_codes: set[str] = set()
-        for p_idx, party in enumerate(act.findall(_q("Party")), 1):
+        act_parties = act.findall(_q("Party"))
+        total_party_elements += len(act_parties)
+        for p_idx, party in enumerate(act_parties, 1):
+            prev_party_rank = -1
+            for pchild in party:
+                prank = _PARTY_CHILD_RANKS.get(pchild.tag)
+                if prank is None:
+                    errors.append(f"Activity {a_idx} Party {p_idx}: unsupported Party child element {pchild.tag}")
+                    continue
+                if prank < prev_party_rank or (prank == prev_party_rank and pchild.tag not in _REPEATABLE_PARTY_TAGS):
+                    errors.append(
+                        f"Activity {a_idx} Party {p_idx}: element {pchild.tag} violates FinCEN SAR XML 2.0 <Party> XSD sequence"
+                    )
+                prev_party_rank = max(prev_party_rank, prank)
+
             code = party.findtext(_q("ActivityPartyTypeCode"), default="").strip()
             if not code:
                 errors.append(f"Activity {a_idx} Party {p_idx}: missing ActivityPartyTypeCode")
@@ -362,6 +460,17 @@ def validate_fincen_sar_xml(
                 errors.append(
                     f"Activity {a_idx} Party {p_idx} (type {code}): must have exactly 1 legal PartyName ('L'), found {len(legal_names)}"
                 )
+            for acct_idx, acct_node in enumerate(party.findall(_q("Account")), 1):
+                acct_num_txt = acct_node.findtext(_q("AccountNumberText"), default="").strip()
+                if not acct_num_txt:
+                    errors.append(f"Activity {a_idx} Party {p_idx} Account {acct_idx}: missing AccountNumberText")
+                if code == "33":
+                    paa_node = acct_node.find(_q("PartyAccountAssociation"))
+                    paa_type = paa_node.findtext(_q("PartyAccountAssociationTypeCode"), default="").strip() if paa_node is not None else ""
+                    if paa_type != "7":
+                        errors.append(
+                            f"Activity {a_idx} Subject Party {p_idx} Account {acct_idx}: missing PartyAccountAssociationTypeCode '7'"
+                        )
 
         for req_code in ("35", "37", "30", "34", "33"):
             if req_code not in act_party_codes:
@@ -371,6 +480,21 @@ def validate_fincen_sar_xml(
         if susp is None:
             errors.append(f"Activity {a_idx}: missing SuspiciousActivity element")
         else:
+            # Enforce strict FinCEN SAR XML 2.0 <fc2:SuspiciousActivity> XSD sequence
+            prev_susp_rank = -1
+            for schild in susp:
+                srank = _SUSP_CHILD_RANKS.get(schild.tag)
+                if srank is None:
+                    errors.append(f"Activity {a_idx}: unsupported SuspiciousActivity child element {schild.tag}")
+                    continue
+                is_repeatable_cls = schild.tag == _q("SuspiciousActivityClassification")
+                if srank < prev_susp_rank or (srank == prev_susp_rank and not is_repeatable_cls):
+                    errors.append(
+                        f"Activity {a_idx}: element {schild.tag} violates FinCEN SAR XML 2.0 <SuspiciousActivity> XSD sequence "
+                        "(expected AmountUnknownIndicator/FromDateText -> ToDateText -> TotalSuspiciousAmountText -> SuspiciousActivityClassification)"
+                    )
+                prev_susp_rank = max(prev_susp_rank, srank)
+
             from_d = susp.findtext(_q("SuspiciousActivityFromDateText"), default="").strip()
             to_d = susp.findtext(_q("SuspiciousActivityToDateText"), default="").strip()
             if len(from_d) != 8 or not from_d.isdigit() or len(to_d) != 8 or not to_d.isdigit():
@@ -378,20 +502,37 @@ def validate_fincen_sar_xml(
             elif from_d > to_d:
                 errors.append(f"Activity {a_idx}: SuspiciousActivityFromDateText ({from_d}) > ToDateText ({to_d})")
 
+            amt_unknown = susp.findtext(_q("AmountUnknownIndicator"))
+            no_amt_inv = susp.findtext(_q("NoAmountInvolvedIndicator"))
             amt_txt = susp.findtext(_q("TotalSuspiciousAmountText"))
+            if amt_txt is not None and (amt_unknown is not None or no_amt_inv is not None):
+                errors.append(
+                    f"Activity {a_idx}: TotalSuspiciousAmountText is mutually exclusive with AmountUnknownIndicator/NoAmountInvolvedIndicator"
+                )
+            elif amt_txt is None and amt_unknown is None and no_amt_inv is None:
+                errors.append(
+                    f"Activity {a_idx}: SuspiciousActivity requires TotalSuspiciousAmountText or AmountUnknownIndicator"
+                )
+
             if amt_txt is not None:
                 total_amount_text = amt_txt.strip()
                 if not total_amount_text.isdigit():
                     errors.append(
                         f"Activity {a_idx}: TotalSuspiciousAmountText must be whole dollars only (no decimals), got {total_amount_text!r}"
                     )
-                elif expected_exact_usd_total is not None:
-                    expected_whole = decimal_string(fincen_whole_dollar_ceiling(expected_exact_usd_total))
-                    if total_amount_text != expected_whole:
-                        errors.append(
-                            f"Activity {a_idx}: TotalSuspiciousAmountText ({total_amount_text}) does not match "
-                            f"FinCEN ceiling of exact USD total ({expected_whole})"
-                        )
+                else:
+                    batch_amount_sum += Decimal(total_amount_text)
+                    if expected_exact_usd_total is not None:
+                        expected_whole = decimal_string(fincen_whole_dollar_ceiling(expected_exact_usd_total))
+                        if total_amount_text != expected_whole:
+                            errors.append(
+                                f"Activity {a_idx}: TotalSuspiciousAmountText ({total_amount_text}) does not match "
+                                f"FinCEN ceiling of exact USD total ({expected_whole})"
+                            )
+            elif expected_exact_usd_total is not None and fincen_whole_dollar_ceiling(expected_exact_usd_total) > 0:
+                errors.append(
+                    f"Activity {a_idx}: missing TotalSuspiciousAmountText for positive expected USD total ({expected_exact_usd_total})"
+                )
 
             seen_subtypes: set[tuple[str, str]] = set()
             cls_nodes = susp.findall(_q("SuspiciousActivityClassification"))
@@ -422,10 +563,23 @@ def validate_fincen_sar_xml(
             if len(ntext) > MAX_NARRATIVE_BLOCK_CHARS:
                 errors.append(f"Activity {a_idx}: narrative block {idx} length {len(ntext)} > {MAX_NARRATIVE_BLOCK_CHARS}")
             total_blocks += 1
+            act_chars += len(ntext)
             total_chars += len(ntext)
 
-        if total_chars > MAX_NARRATIVE_TOTAL_CHARS:
-            errors.append(f"Activity {a_idx}: total narrative length {total_chars} > {MAX_NARRATIVE_TOTAL_CHARS}")
+        if act_chars > MAX_NARRATIVE_TOTAL_CHARS:
+            errors.append(f"Activity {a_idx}: total narrative length {act_chars} > {MAX_NARRATIVE_TOTAL_CHARS}")
+
+    party_count_attr = (root.attrib.get("PartyCount") or "").strip()
+    if not party_count_attr.isdigit() or int(party_count_attr) != total_party_elements:
+        errors.append(
+            f"EFilingBatchXML @PartyCount ({party_count_attr!r}) does not match actual Party element count ({total_party_elements})"
+        )
+
+    batch_total_attr = (root.attrib.get("TotalAmount") or "").strip()
+    if not batch_total_attr.isdigit() or Decimal(batch_total_attr) != batch_amount_sum:
+        errors.append(
+            f"EFilingBatchXML @TotalAmount ({batch_total_attr!r}) does not match sum of Activity suspicious amounts ({decimal_string(batch_amount_sum)})"
+        )
 
     return FinCENXMLValidationResult(
         valid=len(errors) == 0,

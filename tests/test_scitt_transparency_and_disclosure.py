@@ -1,6 +1,7 @@
 """Tests for Pillar 3: IETF SCITT (RFC 9942/9943) Merkle Transparency Log & Salted Selective Disclosure."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -15,16 +16,20 @@ from argus_verify.selective_disclosure import (
     verify_selective_disclosure,
 )
 from argus_verify.transparency import (
+    InclusionProof,
     JsonlFileLogStore,
     SignedTreeHead,
     TransparencyLog,
+    compute_merkle_root,
+    merkle_leaf_hash,
+    merkle_node_hash,
     verify_consistency_proof,
     verify_inclusion_proof,
 )
 from benchmarks.amlworld_benchmark import build_clean_proposal
 
 
-def test_rfc9162_inclusion_proofs_exhaustive_sizes_1_to_16():
+def test_rfc9162_inclusion_proofs_exhaustive_sizes_1_to_16() -> None:
     signer = Ed25519Signer.generate()
     pub_pem = signer.public_key_pem()
     tlog = TransparencyLog("argus-exhaustive-inc", signer)
@@ -45,7 +50,7 @@ def test_rfc9162_inclusion_proofs_exhaustive_sizes_1_to_16():
     assert not ok_bad
 
 
-def test_rfc9162_consistency_proofs_exhaustive_all_pairs_and_equivocation_rejection():
+def test_rfc9162_consistency_proofs_exhaustive_all_pairs_and_equivocation_rejection() -> None:
     signer = Ed25519Signer.generate()
     pub_pem = signer.public_key_pem()
     tlog = TransparencyLog("argus-exhaustive-cons", signer)
@@ -83,7 +88,7 @@ def test_rfc9162_consistency_proofs_exhaustive_all_pairs_and_equivocation_reject
     assert not ok_wrong_key
 
 
-def test_jsonl_persistent_log_scitt_bundle_and_salted_selective_disclosure(tmp_path: Path):
+def test_jsonl_persistent_log_scitt_bundle_and_salted_selective_disclosure(tmp_path: Path) -> None:
     case = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=1)[0]
     clean = build_clean_proposal(case)
 
@@ -152,3 +157,47 @@ def test_jsonl_persistent_log_scitt_bundle_and_salted_selective_disclosure(tmp_p
     t1 = SaltedClaimTree.build({"disposition": "SAR_ESCALATION_DRAFT"})
     t2 = SaltedClaimTree.build({"disposition": "SAR_ESCALATION_DRAFT"})
     assert t1.field_merkle_root != t2.field_merkle_root
+
+
+def test_m10_rfc9162_known_answer_vectors_and_leaf_vs_node_second_preimage_resistance() -> None:
+    # 1. RFC 9162 Section 2.1.1 empty tree (n=0) == SHA-256("")
+    assert compute_merkle_root([]).hex() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    # 2. RFC 9162 single-leaf empty-bytes vector: MTH({""}) == SHA-256(0x00)
+    h_empty_leaf = merkle_leaf_hash(b"")
+    assert h_empty_leaf.hex() == "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+    assert compute_merkle_root([h_empty_leaf]) == h_empty_leaf
+
+    # 3. Exact 2-leaf and 3-leaf interior node domain-separation vectors (0x01 prefix != 0x00 prefix)
+    h0 = merkle_leaf_hash(b"leaf-0")
+    h1 = merkle_leaf_hash(b"leaf-1")
+    h2 = merkle_leaf_hash(b"leaf-2")
+
+    expected_n2 = hashlib.sha256(b"\x01" + h0 + h1).digest()
+    forged_0x00_n2 = hashlib.sha256(b"\x00" + h0 + h1).digest()
+    assert merkle_node_hash(h0, h1) == expected_n2
+    assert compute_merkle_root([h0, h1]) == expected_n2
+    assert compute_merkle_root([h0, h1]) != forged_0x00_n2
+
+    expected_n3 = hashlib.sha256(b"\x01" + expected_n2 + h2).digest()
+    assert compute_merkle_root([h0, h1, h2]) == expected_n3
+
+    # 4. Second-preimage collision resistance: 64-byte leaf (h0 || h1) CANNOT collide with 2-leaf root!
+    signer = Ed25519Signer.generate()
+    tlog = TransparencyLog("rfc9162-2nd-preimage", signer)
+    tlog.append_digest_leaf({"k": "0"})
+    _, proof2 = tlog.append_digest_leaf({"k": "1"})
+    real_leaves = [merkle_leaf_hash(e) for e in tlog.store.load_entries()]
+    concatenated_children = real_leaves[0] + real_leaves[1]
+    assert merkle_leaf_hash(concatenated_children).hex() != proof2.sth.root_hash
+
+    forged_single_leaf_proof = InclusionProof(
+        log_id=proof2.log_id,
+        leaf_index=0,
+        tree_size=1,
+        leaf_hash=merkle_leaf_hash(concatenated_children).hex(),
+        audit_path=[],
+        sth=proof2.sth,
+    )
+    ok_forged, _ = verify_inclusion_proof(concatenated_children, forged_single_leaf_proof, signer.public_key_pem())
+    assert ok_forged is False

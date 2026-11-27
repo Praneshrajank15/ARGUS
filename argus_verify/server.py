@@ -7,7 +7,7 @@ VPC LLM agents) without requiring a database migration or workflow rewrite.
 from __future__ import annotations
 
 import base64
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +22,7 @@ from .crypto import Ed25519Signer
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .ledger import CanonicalLedger
 from .policy import BankPolicyPack
+from .policy_compiler import compile_sop_policy
 from .proposer import ProposedInvestigation
 from .reconciliation import reconcile_custodial_fbo
 from .repair import build_repair_feedback
@@ -52,8 +53,12 @@ class VerifyRequest(BaseModel):
 class PolicyCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    policy_pack: dict[str, Any]
+    policy_pack: dict[str, Any] | None = None
     baseline_policy_pack: dict[str, Any] | None = None
+    sop_source: str | None = None
+    sop_format: Literal["JSON", "CSV", "YAML"] | None = None
+    baseline_sop_source: str | None = None
+    baseline_sop_format: Literal["JSON", "CSV", "YAML"] | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -104,6 +109,8 @@ class ReconcileFboRequest(BaseModel):
     pacs008_xml: str | None = None
     sign: bool = True
     log_to_scitt: bool = True
+    regulatory_profile: str = "PROPOSED_FDIC_12_CFR_PART_375_FBO"
+    allow_overcollateralization: bool | None = None
 
 
 class TransparencyAppendRequest(BaseModel):
@@ -201,17 +208,30 @@ def create_sidecar_app(
 
     @app.post("/v1/policy/check")
     def policy_check_endpoint(req: PolicyCheckRequest) -> dict[str, Any]:
-        """Formally audit a BankPolicyPack via Z3 SMT (+ optional baseline regression diff)."""
+        """Formally audit a BankPolicyPack or raw JSON/YAML/CSV SOP via Z3 SMT (+ optional baseline diff)."""
         try:
-            pack = BankPolicyPack.model_validate(req.policy_pack)
-            baseline = (
-                BankPolicyPack.model_validate(req.baseline_policy_pack)
-                if req.baseline_policy_pack is not None
-                else None
-            )
+            if req.policy_pack is not None:
+                pack = BankPolicyPack.model_validate(req.policy_pack)
+            elif req.sop_source is not None:
+                pack = compile_sop_policy(
+                    req.sop_source, fmt=req.sop_format, require_smt_audit=False
+                ).pack
+            else:
+                raise ValueError("Provide either 'policy_pack' or 'sop_source'")
+
+            if req.baseline_policy_pack is not None:
+                baseline: BankPolicyPack | None = BankPolicyPack.model_validate(req.baseline_policy_pack)
+            elif req.baseline_sop_source is not None:
+                baseline = compile_sop_policy(
+                    req.baseline_sop_source,
+                    fmt=req.baseline_sop_format,
+                    require_smt_audit=False,
+                ).pack
+            else:
+                baseline = None
             cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid BankPolicyPack or SMT config: {exc}") from None
+            raise HTTPException(status_code=400, detail=f"Invalid BankPolicyPack, SOP source, or SMT config: {exc}") from None
         try:
             audit = verify_policy_pack_smt(pack, config=cfg)
             out: dict[str, Any] = {"static_audit": audit.to_dict()}
@@ -375,6 +395,8 @@ def create_sidecar_app(
                 wire_ledger=wire_ledger,
                 signer=signer if req.sign else None,
                 transparency_log=tlog if req.log_to_scitt else None,
+                regulatory_profile=req.regulatory_profile,
+                allow_overcollateralization=req.allow_overcollateralization,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid ISO 20022 or FBO reconciliation input: {exc}") from None

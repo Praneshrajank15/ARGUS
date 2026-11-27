@@ -6,9 +6,10 @@ and non-retroactive temporal relationship resolution.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
-from decimal import Decimal
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -31,6 +32,10 @@ _ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3,5}$")
 
 class LedgerError(ValueError):
     """Raised when ledger records violate accounting or referential invariants."""
+
+
+class LedgerIntegrityError(LedgerError):
+    """Raised when reversals, cross-currency legs, or referential constraints violate conservation."""
 
 
 class _BaseRecord(BaseModel):
@@ -70,7 +75,9 @@ class EntityRecord(_BaseRecord):
 
 
 class AccountRecord(_BaseRecord):
-    account_type: Literal["CHECKING", "SAVINGS", "CASH", "WIRE", "CRYPTO", "OTHER", "UNKNOWN"] = "CHECKING"
+    account_type: Literal[
+        "CHECKING", "SAVINGS", "CASH", "WIRE", "CRYPTO", "STABLECOIN", "FBO", "OTHER", "UNKNOWN"
+    ] = "CHECKING"
     currency: str = Field(pattern=r"^[A-Z]{3,5}$")
     bank_id: str | None = Field(default=None, max_length=64)
     institution_name: str | None = Field(default=None, max_length=255)
@@ -123,6 +130,7 @@ class TransactionRecord(_BaseRecord):
     posting_group_id: str | None = Field(default=None, max_length=128)
     posting_leg: Literal["DEBIT", "CREDIT", "PAIRED"] | None = None
     payment_format: str | None = Field(default=None, max_length=64)
+    fx_counter_amount: str | None = None
     fx_counter_currency: str | None = None
     fx_rate: str | None = None
 
@@ -153,6 +161,13 @@ class TransactionRecord(_BaseRecord):
     def _nullable_leg(cls, value: Any) -> str | None:
         return None if value in (None, "") else str(value)
 
+    @field_validator("fx_counter_amount", mode="before")
+    @classmethod
+    def _nullable_fx_amt(cls, value: Any) -> str | None:
+        if value in (None, ""):
+            return None
+        return decimal_string(parse_positive_money(str(value)))
+
     @field_validator("fx_counter_currency", mode="before")
     @classmethod
     def _nullable_fx_cur(cls, value: Any) -> str | None:
@@ -176,7 +191,7 @@ class TransactionRecord(_BaseRecord):
             valid = bool(self.target_account_id and not self.source_account_id)
         elif self.event_type == "CASH_WITHDRAWAL":
             valid = bool(self.source_account_id and not self.target_account_id)
-        elif self.event_type in ("FX_CONVERSION", "UNSUPPORTED"):
+        elif self.event_type in ("FX_CONVERSION", "UNSUPPORTED", "REVERSAL"):
             valid = bool(self.source_account_id or self.target_account_id)
         else:
             valid = bool(self.source_account_id and self.target_account_id)
@@ -186,6 +201,22 @@ class TransactionRecord(_BaseRecord):
             raise ValueError(f"Transaction {self.id}: REVERSAL requires related_event_id")
         if self.event_type != "REVERSAL" and self.related_event_id:
             raise ValueError(f"Transaction {self.id}: only REVERSAL may set related_event_id")
+        if self.event_type not in ("FX_CONVERSION", "REVERSAL") and (
+            self.fx_counter_amount is not None
+            or self.fx_counter_currency is not None
+            or self.fx_rate is not None
+        ):
+            raise ValueError(
+                f"Transaction {self.id}: FX counter fields are only valid for FX_CONVERSION or REVERSAL"
+            )
+        if self.fx_counter_amount is not None and self.fx_counter_currency is None:
+            raise ValueError(
+                f"Transaction {self.id}: fx_counter_amount requires fx_counter_currency"
+            )
+        if self.fx_counter_currency is not None and self.fx_counter_currency == self.currency:
+            raise ValueError(
+                f"Transaction {self.id}: fx_counter_currency ({self.fx_counter_currency}) must differ from currency ({self.currency})"
+            )
         if bool(self.posting_group_id) != bool(self.posting_leg):
             raise ValueError(f"Transaction {self.id}: posting_group_id and posting_leg must be paired")
         return self
@@ -222,6 +253,18 @@ class RecordProvenance:
     record_digest: str
 
 
+def is_conserved_fx(tx: TransactionRecord) -> bool:
+    """Return True when an FX_CONVERSION record conserves both source and destination currency legs."""
+    return (
+        tx.event_type == "FX_CONVERSION"
+        and bool(tx.source_account_id)
+        and bool(tx.target_account_id)
+        and tx.fx_counter_amount is not None
+        and tx.fx_counter_currency is not None
+        and tx.fx_counter_currency != tx.currency
+    )
+
+
 def base_analysis_eligibility(tx: TransactionRecord) -> tuple[bool, str | None]:
     """Determine single-record analysis eligibility (before cross-event reversal linkage)."""
     if tx.status == "PENDING":
@@ -229,7 +272,9 @@ def base_analysis_eligibility(tx: TransactionRecord) -> tuple[bool, str | None]:
     if tx.status == "CANCELLED":
         return False, "CANCELLED_EVENT"
     if tx.event_type == "FX_CONVERSION":
-        return False, "FX_EVENT_UNSUPPORTED"
+        if not is_conserved_fx(tx):
+            return False, "FX_EVENT_UNSUPPORTED"
+        return True, None
     if tx.event_type == "UNSUPPORTED":
         return False, "UNSUPPORTED_EVENT_TYPE"
     if tx.event_type == "REVERSAL":
@@ -242,7 +287,8 @@ def collapse_double_postings(
 ) -> tuple[list[TransactionRecord], dict[str, list[str]]]:
     """Collapse paired DEBIT+CREDIT legs sharing posting_group_id into single economic events.
 
-    Returns (normalized_transactions, collapsed_leg_ids_by_group).
+    Supports both same-currency paired legs and cross-currency conserved FX_CONVERSION
+    DEBIT+CREDIT leg pairs. Returns (normalized_transactions, collapsed_leg_ids_by_group).
     """
     grouped: dict[str, list[TransactionRecord]] = {}
     standalone: list[TransactionRecord] = []
@@ -262,6 +308,7 @@ def collapse_double_postings(
         "posted_at",
         "status",
         "related_event_id",
+        "fx_counter_amount",
         "fx_counter_currency",
         "fx_rate",
     )
@@ -272,19 +319,172 @@ def collapse_double_postings(
             raise LedgerError(f"Double-posting group '{group_id}' must contain exactly 2 legs (got {len(legs)})")
         if {leg.posting_leg for leg in legs} != {"DEBIT", "CREDIT"}:
             raise LedgerError(f"Double-posting group '{group_id}' must contain one DEBIT and one CREDIT leg")
-        first, second = legs[0], legs[1]
-        for fname in compare_fields:
-            if getattr(first, fname) != getattr(second, fname):
-                raise LedgerError(f"Conflicting {fname} between DEBIT and CREDIT legs in group '{group_id}'")
-        paired_payload = {
-            **first.model_dump(exclude={"supersedes_hash"}),
-            "id": group_id,
-            "posting_group_id": group_id,
-            "posting_leg": "PAIRED",
-        }
+        debit_leg = legs[0] if legs[0].posting_leg == "DEBIT" else legs[1]
+        credit_leg = legs[1] if legs[0].posting_leg == "DEBIT" else legs[0]
+
+        if (
+            debit_leg.event_type == "FX_CONVERSION"
+            and credit_leg.event_type == "FX_CONVERSION"
+            and debit_leg.currency != credit_leg.currency
+        ):
+            for fname in ("event_at", "posted_at", "status", "related_event_id"):
+                if getattr(debit_leg, fname) != getattr(credit_leg, fname):
+                    raise LedgerError(f"Conflicting {fname} between FX DEBIT and CREDIT legs in group '{group_id}'")
+            if (
+                debit_leg.source_account_id
+                and credit_leg.source_account_id
+                and debit_leg.source_account_id != credit_leg.source_account_id
+            ):
+                raise LedgerError(f"Conflicting source_account_id between FX legs in group '{group_id}'")
+            if (
+                debit_leg.target_account_id
+                and credit_leg.target_account_id
+                and debit_leg.target_account_id != credit_leg.target_account_id
+            ):
+                raise LedgerError(f"Conflicting target_account_id between FX legs in group '{group_id}'")
+            src_acct = debit_leg.source_account_id or credit_leg.source_account_id
+            dst_acct = credit_leg.target_account_id or debit_leg.target_account_id
+            if not src_acct or not dst_acct:
+                raise LedgerIntegrityError(
+                    f"Cross-currency FX double-posting group '{group_id}' requires source_account_id on DEBIT and target_account_id on CREDIT"
+                )
+            paired_payload = {
+                **debit_leg.model_dump(exclude={"supersedes_hash"}),
+                "id": group_id,
+                "source_account_id": src_acct,
+                "target_account_id": dst_acct,
+                "amount": debit_leg.amount,
+                "currency": debit_leg.currency,
+                "fx_counter_amount": credit_leg.amount,
+                "fx_counter_currency": credit_leg.currency,
+                "fx_rate": debit_leg.fx_rate or credit_leg.fx_rate,
+                "payment_format": debit_leg.payment_format or credit_leg.payment_format,
+                "posting_group_id": group_id,
+                "posting_leg": "PAIRED",
+            }
+        else:
+            first, second = legs[0], legs[1]
+            for fname in compare_fields:
+                if getattr(first, fname) != getattr(second, fname):
+                    raise LedgerError(f"Conflicting {fname} between DEBIT and CREDIT legs in group '{group_id}'")
+            paired_payload = {
+                **first.model_dump(exclude={"supersedes_hash"}),
+                "id": group_id,
+                "posting_group_id": group_id,
+                "posting_leg": "PAIRED",
+            }
         collapsed.append(TransactionRecord.model_validate(paired_payload))
         leg_map[group_id] = sorted(leg.id for leg in legs)
     return collapsed, leg_map
+
+
+def _compute_reversal_state(
+    tx_map: Mapping[str, TransactionRecord],
+    *,
+    validate_references: bool = True,
+) -> tuple[set[str], dict[str, Decimal], dict[str, Decimal]]:
+    """Validate reversal conservation invariants and separate full vs. partial reversals.
+
+    Returns (fully_reversed_event_ids, partial_reversed_totals_by_target_id, partial_counter_totals_by_target_id).
+    """
+    posted_revs_by_target: dict[str, list[Decimal]] = {}
+    posted_counter_revs_by_target: dict[str, list[Decimal]] = {}
+    for tid in sorted(tx_map):
+        t = tx_map[tid]
+        if t.event_type != "REVERSAL":
+            continue
+        target = tx_map.get(t.related_event_id or "")
+        if target is None:
+            if validate_references:
+                raise LedgerIntegrityError(
+                    f"Reversal '{t.id}' references invalid original event '{t.related_event_id}'"
+                )
+            continue
+        if target.id == t.id or target.event_type in ("REVERSAL", "UNSUPPORTED"):
+            raise LedgerIntegrityError(
+                f"Reversal '{t.id}' references invalid original event '{t.related_event_id}'"
+            )
+        if t.status == "POSTED" and target.status != "POSTED":
+            raise LedgerIntegrityError(
+                f"Posted reversal '{t.id}' cannot reverse non-posted event '{target.id}' (status={target.status})"
+            )
+        if t.currency != target.currency:
+            raise LedgerIntegrityError(
+                f"Reversal '{t.id}' currency '{t.currency}' mismatches original event '{target.id}' currency '{target.currency}'"
+            )
+        if (t.source_account_id, t.target_account_id) != (target.target_account_id, target.source_account_id):
+            raise LedgerIntegrityError(
+                f"Reversal '{t.id}' endpoints {(t.source_account_id, t.target_account_id)} "
+                f"do not invert original event '{target.id}' endpoints {(target.source_account_id, target.target_account_id)}"
+            )
+        if parse_utc_timestamp(t.event_at) < parse_utc_timestamp(target.event_at):
+            raise LedgerIntegrityError(
+                f"Reversal '{t.id}' timestamp ({t.event_at}) precedes original event '{target.id}' ({target.event_at})"
+            )
+        if parse_utc_timestamp(t.posted_at) < parse_utc_timestamp(target.posted_at):
+            raise LedgerIntegrityError(
+                f"Reversal '{t.id}' posted_at ({t.posted_at}) precedes original event '{target.id}' posted_at ({target.posted_at})"
+            )
+        rev_amt = Decimal(t.amount)
+        orig_amt = Decimal(target.amount)
+        if rev_amt > orig_amt:
+            raise LedgerIntegrityError(
+                f"Reversal '{t.id}' amount ({t.amount}) exceeds original event '{target.id}' amount ({target.amount})"
+            )
+        if t.fx_counter_amount is not None or t.fx_counter_currency is not None:
+            if (
+                target.event_type != "FX_CONVERSION"
+                or target.fx_counter_amount is None
+                or target.fx_counter_currency is None
+            ):
+                raise LedgerIntegrityError(
+                    f"Reversal '{t.id}' specifies FX counter-leg for non-conserved-FX event '{target.id}'"
+                )
+            if t.fx_counter_currency != target.fx_counter_currency or t.fx_counter_amount is None:
+                raise LedgerIntegrityError(
+                    f"Reversal '{t.id}' FX counter-currency '{t.fx_counter_currency}' mismatches '{target.fx_counter_currency}'"
+                )
+            rev_c_amt = Decimal(t.fx_counter_amount)
+            orig_c_amt = Decimal(target.fx_counter_amount)
+            if rev_c_amt > orig_c_amt:
+                raise LedgerIntegrityError(
+                    f"Reversal '{t.id}' fx_counter_amount ({t.fx_counter_amount}) exceeds original ({target.fx_counter_amount})"
+                )
+            if t.status == "POSTED":
+                posted_counter_revs_by_target.setdefault(target.id, []).append(rev_c_amt)
+        if t.status == "POSTED":
+            posted_revs_by_target.setdefault(target.id, []).append(rev_amt)
+
+    fully_reversed: set[str] = set()
+    partial_totals: dict[str, Decimal] = {}
+    partial_counter_totals: dict[str, Decimal] = {}
+    for target_id, rev_amts in sorted(posted_revs_by_target.items()):
+        target_tx = tx_map[target_id]
+        orig_amt = Decimal(target_tx.amount)
+        total_rev = exact_sum(rev_amts)
+        if total_rev > orig_amt:
+            raise LedgerIntegrityError(
+                f"Cumulative posted reversals ({decimal_string(total_rev)}) exceed original event '{target_id}' amount ({target_tx.amount})"
+            )
+        counter_revs = posted_counter_revs_by_target.get(target_id)
+        if counter_revs:
+            orig_c_amt = Decimal(target_tx.fx_counter_amount or "0")
+            total_c_rev = exact_sum(counter_revs)
+            if total_c_rev > orig_c_amt:
+                raise LedgerIntegrityError(
+                    f"Cumulative posted FX counter-reversals ({decimal_string(total_c_rev)}) exceed original '{target_id}' ({target_tx.fx_counter_amount})"
+                )
+            if total_rev == orig_amt and len(counter_revs) == len(rev_amts) and total_c_rev != orig_c_amt:
+                raise LedgerIntegrityError(
+                    f"Full reversal of FX event '{target_id}' must also fully reverse fx_counter_amount ({decimal_string(total_c_rev)} != {target_tx.fx_counter_amount})"
+                )
+            if total_rev < orig_amt and total_c_rev > 0:
+                partial_counter_totals[target_id] = total_c_rev
+        if total_rev == orig_amt:
+            fully_reversed.add(target_id)
+        elif total_rev > 0:
+            partial_totals[target_id] = total_rev
+    return fully_reversed, partial_totals, partial_counter_totals
 
 
 def evaluate_reconciliation(
@@ -304,11 +504,8 @@ def evaluate_reconciliation(
     norm_by_cur: dict[str, list[Decimal]] = {}
     eligible_count = 0
     excluded_count = 0
-    reversed_ids = {
-        tx.related_event_id
-        for tx in normalized_transactions
-        if tx.event_type == "REVERSAL" and tx.status == "POSTED" and tx.related_event_id
-    }
+    norm_map = {tx.id: tx for tx in normalized_transactions}
+    reversed_ids, _, _ = _compute_reversal_state(norm_map, validate_references=False)
     for tx in normalized_transactions:
         norm_by_cur.setdefault(tx.currency, []).append(Decimal(tx.amount))
         elig, _ = base_analysis_eligibility(tx)
@@ -418,11 +615,11 @@ class CanonicalLedger:
     schema_version: str = LEDGER_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        self._reversed_event_ids: set[str] = {
-            tx.related_event_id
-            for tx in self.transactions.values()
-            if tx.event_type == "REVERSAL" and tx.status == "POSTED" and tx.related_event_id
-        }
+        (
+            self._reversed_event_ids,
+            self._partial_reversed_amounts,
+            self._partial_reversed_counter_amounts,
+        ) = _compute_reversal_state(self.transactions, validate_references=False)
         self._rels_by_account: dict[str, list[RelationshipRecord]] = {}
         for rel in self.relationships:
             self._rels_by_account.setdefault(rel.account_id, []).append(rel)
@@ -435,19 +632,19 @@ class CanonicalLedger:
         cls,
         *,
         namespace: str,
-        entities: list[EntityRecord | dict[str, Any]],
-        accounts: list[AccountRecord | dict[str, Any]],
-        relationships: list[RelationshipRecord | dict[str, Any]],
-        transactions: list[TransactionRecord | dict[str, Any]],
+        entities: Sequence[EntityRecord | Mapping[str, Any]],
+        accounts: Sequence[AccountRecord | Mapping[str, Any]],
+        relationships: Sequence[RelationshipRecord | Mapping[str, Any]],
+        transactions: Sequence[TransactionRecord | Mapping[str, Any]],
         controls: dict[str, Any] | None = None,
-        source_files: list[SourceFileMeta] | None = None,
-        provenance: dict[tuple[str, str], RecordProvenance] | None = None,
+        source_files: Sequence[SourceFileMeta] | None = None,
+        provenance: Mapping[tuple[str, str], RecordProvenance] | None = None,
         validate_references: bool = True,
     ) -> CanonicalLedger:
-        ent_objs = [e if isinstance(e, EntityRecord) else EntityRecord.model_validate(e) for e in entities]
-        acct_objs = [a if isinstance(a, AccountRecord) else AccountRecord.model_validate(a) for a in accounts]
-        rel_objs = [r if isinstance(r, RelationshipRecord) else RelationshipRecord.model_validate(r) for r in relationships]
-        raw_txs = [t if isinstance(t, TransactionRecord) else TransactionRecord.model_validate(t) for t in transactions]
+        ent_objs = [e if isinstance(e, EntityRecord) else EntityRecord.model_validate(dict(e)) for e in entities]
+        acct_objs = [a if isinstance(a, AccountRecord) else AccountRecord.model_validate(dict(a)) for a in accounts]
+        rel_objs = [r if isinstance(r, RelationshipRecord) else RelationshipRecord.model_validate(dict(r)) for r in relationships]
+        raw_txs = [t if isinstance(t, TransactionRecord) else TransactionRecord.model_validate(dict(t)) for t in transactions]
 
         ent_map: dict[str, EntityRecord] = {}
         for e in ent_objs:
@@ -476,19 +673,14 @@ class CanonicalLedger:
         if validate_references:
             for r in rel_objs:
                 if r.entity_id not in ent_map:
-                    raise LedgerError(f"Relationship '{r.id}' references unknown entity '{r.entity_id}'")
+                    raise LedgerIntegrityError(f"Relationship '{r.id}' references unknown entity '{r.entity_id}'")
                 if r.account_id not in acct_map:
-                    raise LedgerError(f"Relationship '{r.id}' references unknown account '{r.account_id}'")
+                    raise LedgerIntegrityError(f"Relationship '{r.id}' references unknown account '{r.account_id}'")
             for t in tx_map.values():
                 for aid in (t.source_account_id, t.target_account_id):
                     if aid is not None and aid not in acct_map:
-                        raise LedgerError(f"Transaction '{t.id}' references unknown account '{aid}'")
-                if t.event_type == "REVERSAL":
-                    target = tx_map.get(t.related_event_id or "")
-                    if target is None or target.id == t.id or target.event_type == "REVERSAL":
-                        raise LedgerError(f"Reversal '{t.id}' references invalid original event '{t.related_event_id}'")
-                    if target.currency != t.currency or parse_utc_timestamp(target.event_at) > parse_utc_timestamp(t.event_at):
-                        raise LedgerError(f"Reversal '{t.id}' currency or chronology mismatch with '{target.id}'")
+                        raise LedgerIntegrityError(f"Transaction '{t.id}' references unknown account '{aid}'")
+        _compute_reversal_state(tx_map, validate_references=validate_references)
 
         reconciliation = evaluate_reconciliation(raw_txs, list(tx_map.values()), namespace, controls)
         prov = dict(provenance or {})
@@ -541,6 +733,95 @@ class CanonicalLedger:
             return False, "REVERSED_ORIGINAL_EVENT"
         return True, None
 
+    def net_amount(self, tx_id: str) -> Decimal:
+        """Return exact conserved net exposure (`target.amount - sum(partial_reversals)`) for an eligible event, or 0."""
+        elig, _ = self.eligibility(tx_id)
+        if not elig:
+            return Decimal("0")
+        tx = self.transactions[tx_id]
+        gross = Decimal(tx.amount)
+        partial = self._partial_reversed_amounts.get(tx_id, Decimal("0"))
+        return gross - partial
+
+    def net_counter_amount(self, tx_id: str) -> Decimal | None:
+        """Return conserved FX counter-currency amount for an eligible FX_CONVERSION event, if present."""
+        elig, _ = self.eligibility(tx_id)
+        if not elig:
+            return None
+        tx = self.transactions[tx_id]
+        if tx.event_type != "FX_CONVERSION" or tx.fx_counter_amount is None:
+            return None
+        counter_gross = Decimal(tx.fx_counter_amount)
+        if tx_id in self._partial_reversed_counter_amounts:
+            res = counter_gross - self._partial_reversed_counter_amounts[tx_id]
+            return Decimal(decimal_string(res)) if res > 0 else Decimal("0")
+        partial = self._partial_reversed_amounts.get(tx_id, Decimal("0"))
+        if partial == 0:
+            return counter_gross
+        gross = Decimal(tx.amount)
+        with localcontext() as ctx:
+            ctx.prec = 64
+            scaled = ((counter_gross * (gross - partial)) / gross).quantize(
+                Decimal("0.0000000001"), rounding=ROUND_HALF_EVEN
+            )
+        return Decimal(decimal_string(scaled))
+
+    def as_of(self, knowledge_cutoff_utc: datetime | str) -> CanonicalLedger:
+        """Project a non-clairvoyant bi-temporal ledger snapshot as of `knowledge_cutoff_utc`.
+
+        Retains only transactions settled by `posted_at <= cutoff_dt` and relationships effective by
+        `valid_from <= cutoff_dt` (masking future `valid_to > cutoff_dt` terminations to `None` so future
+        events or T+1 reversals cannot leak backward into historical dispositions).
+        """
+        if isinstance(knowledge_cutoff_utc, str):
+            cutoff_dt = parse_utc_timestamp(knowledge_cutoff_utc)
+        else:
+            if knowledge_cutoff_utc.tzinfo is None or knowledge_cutoff_utc.utcoffset() is None:
+                raise LedgerError("knowledge_cutoff_utc must carry an explicit timezone offset")
+            cutoff_dt = knowledge_cutoff_utc.astimezone(UTC)
+
+        visible_txs = [
+            tx for _, tx in sorted(self.transactions.items())
+            if parse_utc_timestamp(tx.posted_at) <= cutoff_dt
+        ]
+        visible_rels: list[RelationshipRecord] = []
+        for rel in self.relationships:
+            if parse_utc_timestamp(rel.valid_from) > cutoff_dt:
+                continue
+            if rel.valid_to is not None and parse_utc_timestamp(rel.valid_to) > cutoff_dt:
+                visible_rels.append(rel.model_copy(update={"valid_to": None}))
+            else:
+                visible_rels.append(rel)
+
+        projected_prov: dict[tuple[str, str], RecordProvenance] = {}
+        visible_tx_ids = {t.id for t in visible_txs}
+        visible_rel_by_id = {r.id: r for r in visible_rels}
+        for (kind, rec_id), prov in self.provenance.items():
+            if kind == "transactions" and rec_id not in visible_tx_ids:
+                continue
+            if kind == "relationships":
+                rel_obj = visible_rel_by_id.get(rec_id)
+                if rel_obj is None:
+                    continue
+                projected_prov[(kind, rec_id)] = RecordProvenance(
+                    source_file_id=prov.source_file_id,
+                    row_number=prov.row_number,
+                    record_digest=canonical_digest(rel_obj.model_dump(exclude={"supersedes_hash"})),
+                )
+            else:
+                projected_prov[(kind, rec_id)] = prov
+
+        return CanonicalLedger.build(
+            namespace=self.namespace,
+            entities=list(self.entities.values()),
+            accounts=list(self.accounts.values()),
+            relationships=visible_rels,
+            transactions=visible_txs,
+            source_files=self.source_files,
+            provenance=projected_prov,
+            validate_references=False,
+        )
+
     def owners_at(self, account_id: str, event_dt: datetime) -> list[str]:
         """Return sorted entity IDs holding an effective relationship on account_id at event_dt."""
         owners: set[str] = set()
@@ -550,6 +831,53 @@ class CanonicalLedger:
             if start <= event_dt and (end is None or event_dt < end):
                 owners.add(rel.entity_id)
         return sorted(owners)
+
+    def active_relationships_in_window(
+        self,
+        start_dt: datetime | str,
+        end_dt: datetime | str,
+        *,
+        entity_id: str | None = None,
+        account_id: str | None = None,
+    ) -> list[RelationshipRecord]:
+        """Return relationships whose `[valid_from, valid_to)` interval overlaps `[start_dt, end_dt)`.
+
+        Enforces `valid_from < end_dt` and `(valid_to is None or valid_to > start_dt)` for positive-length
+        windows, and matches `owners_at(start_dt)` (`valid_from <= start_dt < valid_to`) when `start_dt == end_dt`.
+        """
+        if isinstance(start_dt, str):
+            s_dt = parse_utc_timestamp(start_dt)
+        else:
+            if start_dt.tzinfo is None or start_dt.utcoffset() is None:
+                raise LedgerError("Window start_dt must carry an explicit timezone offset")
+            s_dt = start_dt.astimezone(UTC)
+
+        if isinstance(end_dt, str):
+            e_dt = parse_utc_timestamp(end_dt)
+        else:
+            if end_dt.tzinfo is None or end_dt.utcoffset() is None:
+                raise LedgerError("Window end_dt must carry an explicit timezone offset")
+            e_dt = end_dt.astimezone(UTC)
+
+        if s_dt > e_dt:
+            raise LedgerError(f"Window start_dt ({s_dt.isoformat()}) must not follow end_dt ({e_dt.isoformat()})")
+
+        candidates = (
+            self._rels_by_account.get(account_id, [])
+            if account_id is not None
+            else self.relationships
+        )
+        matched: list[RelationshipRecord] = []
+        for rel in candidates:
+            if entity_id is not None and rel.entity_id != entity_id:
+                continue
+            r_start = parse_utc_timestamp(rel.valid_from)
+            r_end = parse_utc_timestamp(rel.valid_to) if rel.valid_to else None
+            starts_before_end = (r_start <= e_dt) if s_dt == e_dt else (r_start < e_dt)
+            ends_after_start = r_end is None or r_end > s_dt
+            if starts_before_end and ends_after_start:
+                matched.append(rel)
+        return sorted(matched, key=lambda r: r.id)
 
     def record_payload(self, kind: str, record_id: str) -> dict[str, Any]:
         if kind == "entities":

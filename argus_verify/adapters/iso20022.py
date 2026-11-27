@@ -16,8 +16,9 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from ..canonical import (
     canonical_digest,
@@ -166,13 +167,18 @@ def parse_iso20022_pacs008(
 
     entities: dict[str, EntityRecord] = {}
     accounts: dict[str, AccountRecord] = {}
-    relationships: dict[tuple[str, str], RelationshipRecord] = {}
+    rel_first_seen: dict[tuple[str, str], int] = {}
+    observed_dts: list[datetime] = []
+    if hdr_cre_dt:
+        observed_dts.append(parse_utc_timestamp(_normalize_iso_dt(hdr_cre_dt)))
+    if hdr_sttlm_dt:
+        observed_dts.append(parse_utc_timestamp(_normalize_iso_dt(hdr_sttlm_dt)))
     transactions: list[TransactionRecord] = []
     provenance: dict[tuple[str, str], RecordProvenance] = {}
 
     def _upsert_entity(ent_id: str, name: str, country: str | None, is_org: bool, row_num: int) -> None:
         existing = entities.get(ent_id)
-        ent_type = "BUSINESS" if is_org else "UNKNOWN"
+        ent_type: Literal["BUSINESS", "UNKNOWN"] = "BUSINESS" if is_org else "UNKNOWN"
         merged_country = country or (existing.country if existing else None)
         merged_name = name if name != "Unknown Party" or not existing else existing.name
         rec = EntityRecord(id=ent_id, entity_type=ent_type, name=merged_name, country=merged_country)
@@ -205,24 +211,10 @@ def parse_iso20022_pacs008(
             record_digest=canonical_digest(rec.model_dump(exclude={"supersedes_hash"})),
         )
 
-    def _upsert_relationship(ent_id: str, acct_id: str, row_num: int) -> None:
+    def _record_relationship(ent_id: str, acct_id: str, row_num: int) -> None:
         key = (ent_id, acct_id)
-        if key in relationships:
-            return
-        rel_id = f"REL-{len(relationships) + 1:05d}"
-        rec = RelationshipRecord(
-            id=rel_id,
-            entity_id=ent_id,
-            account_id=acct_id,
-            role="OWNER",
-            valid_from="2020-01-01T00:00:00+00:00",
-        )
-        relationships[key] = rec
-        provenance[("relationships", rel_id)] = RecordProvenance(
-            source_file_id=sf_id,
-            row_number=row_num,
-            record_digest=canonical_digest(rec.model_dump(exclude={"supersedes_hash"})),
-        )
+        if key not in rel_first_seen:
+            rel_first_seen[key] = row_num
 
     for idx, node in enumerate(tx_nodes, 1):
         pmt_id = _find(node, "PmtId")
@@ -246,6 +238,8 @@ def parse_iso20022_pacs008(
         tx_cdt_dt = _text(node, "SttlmTmIndctn", "CdtDtTm") or _text(node, "SttlmTmIndctn", "DbtDtTm")
         event_at = _normalize_iso_dt(tx_cdt_dt or hdr_cre_dt or tx_sttlm_dt)
         posted_at = _normalize_iso_dt(tx_sttlm_dt or tx_cdt_dt or hdr_cre_dt)
+        observed_dts.append(parse_utc_timestamp(event_at))
+        observed_dts.append(parse_utc_timestamp(posted_at))
 
         dbtr = _find(node, "Dbtr")
         dbtr_acct = _find(node, "DbtrAcct")
@@ -271,8 +265,8 @@ def parse_iso20022_pacs008(
         _upsert_entity(dst_ent_id, dst_name, dst_ctry, dst_is_org, idx)
         _upsert_account(src_acct_id, currency, src_bic, src_inst, idx)
         _upsert_account(dst_acct_id, currency, dst_bic, dst_inst, idx)
-        _upsert_relationship(src_ent_id, src_acct_id, idx)
-        _upsert_relationship(dst_ent_id, dst_acct_id, idx)
+        _record_relationship(src_ent_id, src_acct_id, idx)
+        _record_relationship(dst_ent_id, dst_acct_id, idx)
 
         tx = TransactionRecord(
             id=tx_id,
@@ -293,11 +287,29 @@ def parse_iso20022_pacs008(
             record_digest=canonical_digest(tx.model_dump(exclude={"supersedes_hash"})),
         )
 
+    earliest_valid_from = min(observed_dts).isoformat()
+    relationships: list[RelationshipRecord] = []
+    for rel_idx, ((ent_id, acct_id), row_num) in enumerate(rel_first_seen.items(), 1):
+        rel_id = f"REL-{rel_idx:05d}"
+        rel_rec = RelationshipRecord(
+            id=rel_id,
+            entity_id=ent_id,
+            account_id=acct_id,
+            role="OWNER",
+            valid_from=earliest_valid_from,
+        )
+        relationships.append(rel_rec)
+        provenance[("relationships", rel_id)] = RecordProvenance(
+            source_file_id=sf_id,
+            row_number=row_num,
+            record_digest=canonical_digest(rel_rec.model_dump(exclude={"supersedes_hash"})),
+        )
+
     return CanonicalLedger.build(
         namespace=namespace,
         entities=list(entities.values()),
         accounts=list(accounts.values()),
-        relationships=list(relationships.values()),
+        relationships=relationships,
         transactions=transactions,
         source_files=[source_meta],
         provenance=provenance,

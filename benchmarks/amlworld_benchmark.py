@@ -65,7 +65,11 @@ from argus_verify.reconciliation import (
     reconcile_custodial_fbo,
     verify_fbo_attestation,
 )
-from argus_verify.repair import RepairFeedback, verify_and_repair
+from argus_verify.repair import (
+    RepairFeedback,
+    apply_deterministic_repair_directives,
+    verify_and_repair,
+)
 from argus_verify.selective_disclosure import create_selective_disclosure, verify_selective_disclosure
 from argus_verify.smt_policy import (
     SMTConfig,
@@ -269,6 +273,8 @@ def build_clean_proposal(case: AMLWorldCase) -> ProposedInvestigation:
         classification="BSA_PRIVILEGED_SAR_DRAFT",
         typologies=[case.typology],
         proposer_model="benchmark-clean-oracle",
+        declared_window_start_utc=start_iso,
+        declared_window_end_utc=end_iso,
         cited_event_ids=eligible_gt_ids,
         cited_entity_ids=list(case.ground_truth_entity_ids),
         cited_account_ids=list(case.ground_truth_account_ids),
@@ -773,13 +779,13 @@ def run_repair_loop_benchmark(cases: list[AMLWorldCase]) -> dict[str, Any]:
             attempt: int,
             feedback: RepairFeedback | None,
             _broken: ProposedInvestigation = broken,
-            _clean: ProposedInvestigation = clean,
+            _ledger: Any = case.ledger,
         ) -> ProposedInvestigation:
             if attempt == 1:
                 return _broken
-            # Turn 2: model consumes structured RepairFeedback directives and emits grounded draft
+            # Turn 2: deterministically patch broken proposal using structured RepairFeedback directives
             assert feedback is not None and feedback.violation_count >= 1
-            return _clean
+            return apply_deterministic_repair_directives(_broken, _ledger, feedback)
 
         run = verify_and_repair(_simulated_llm, case.ledger, max_retries=3)
         total_attempts += run.attempts_used
@@ -943,7 +949,7 @@ def run_iso20022_fbo_benchmark() -> dict[str, Any]:
     synapse_att = reconcile_custodial_fbo(stmt, synapse_owners, wire_ledger=wire_ledger)
 
     return {
-        "regulatory_profile": "FDIC_12_CFR_PART_375",
+        "regulatory_profile": clean_att.regulatory_profile,
         "iso20022_pacs008_wires_parsed": len(wire_ledger.transactions),
         "iso20022_camt053_internally_balanced": stmt.internally_balanced,
         "clean_3way_reconciled": clean_att.status == "RECONCILED" and clean_att.wires_matched == 2,
@@ -1008,7 +1014,10 @@ def _call_live_llm_proposal(
         )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
-        return json.loads(content)
+        parsed_openai = json.loads(content)
+        if not isinstance(parsed_openai, dict):
+            raise ValueError("OpenAI JSON response was not an object")
+        return dict(parsed_openai)
 
     if provider == "anthropic":
         api_key = os.environ["ANTHROPIC_API_KEY"]
@@ -1027,7 +1036,10 @@ def _call_live_llm_proposal(
         text = resp.json()["content"][0]["text"]
         start = text.find("{")
         end = text.rfind("}") + 1
-        return json.loads(text[start:end])
+        parsed_anthropic = json.loads(text[start:end])
+        if not isinstance(parsed_anthropic, dict):
+            raise ValueError("Anthropic JSON response was not an object")
+        return dict(parsed_anthropic)
 
     if provider == "gemini":
         api_key = os.environ["GEMINI_API_KEY"]
@@ -1041,7 +1053,10 @@ def _call_live_llm_proposal(
         )
         resp.raise_for_status()
         text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return json.loads(text)
+        parsed_gemini = json.loads(text)
+        if not isinstance(parsed_gemini, dict):
+            raise ValueError("Gemini JSON response was not an object")
+        return dict(parsed_gemini)
 
     raise ValueError(f"Unsupported live provider: {provider}")
 
@@ -1583,7 +1598,7 @@ def run_real_kaggle_empirical_benchmark(
         repair_trials = 0
         repair_pass_at_2 = 0
         repair_mus_nonempty = 0
-        for case, clean, nosar in zip(laund_cases, clean_proposals, laund_nosar_props, strict=True):
+        for case, _clean, nosar in zip(laund_cases, clean_proposals, laund_nosar_props, strict=True):
             probe_res = verify_investigation(nosar, case.ledger, policy=cal_pol)
             if probe_res.passed:
                 continue
@@ -1593,12 +1608,12 @@ def run_real_kaggle_empirical_benchmark(
                 attempt: int,
                 fb: RepairFeedback | None,
                 _nosar: ProposedInvestigation = nosar,
-                _clean: ProposedInvestigation = clean,
+                _ledger: Any = case.ledger,
             ) -> ProposedInvestigation:
                 if attempt == 1:
                     return _nosar
                 assert fb is not None and len(fb.smt_unsat_core) >= 1
-                return _clean
+                return apply_deterministic_repair_directives(_nosar, _ledger, fb)
 
             rrun = verify_and_repair(_z3_repair_proposer, case.ledger, max_retries=3, policy=cal_pol)
             if probe_res.smt_unsat_core:

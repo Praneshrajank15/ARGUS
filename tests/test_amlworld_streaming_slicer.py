@@ -111,7 +111,7 @@ def _write_synthetic_8_topology_csv_and_patterns(tmp_path: Path) -> tuple[Path, 
     return trans_csv, patterns_txt
 
 
-def test_streaming_slicer_all_8_topologies_duplicates_btc_and_symmetric_benign_controls(tmp_path: Path):
+def test_streaming_slicer_all_8_topologies_duplicates_btc_and_symmetric_benign_controls(tmp_path: Path) -> None:
     trans_csv, patterns_txt = _write_synthetic_8_topology_csv_and_patterns(tmp_path)
     expected_csv_sha = hashlib.sha256(trans_csv.read_bytes()).hexdigest()
     expected_pat_sha = hashlib.sha256(patterns_txt.read_bytes()).hexdigest()
@@ -193,7 +193,7 @@ def test_streaming_slicer_all_8_topologies_duplicates_btc_and_symmetric_benign_c
     assert len(bench["pareto_frontier_auto_disposition"]["operating_points"]) >= 2
 
 
-def test_load_amlworld_dataset_streams_and_matches_duplicate_edges(tmp_path: Path):
+def test_load_amlworld_dataset_streams_and_matches_duplicate_edges(tmp_path: Path) -> None:
     trans_csv, patterns_txt = _write_synthetic_8_topology_csv_and_patterns(tmp_path)
     ledger, patterns = load_amlworld_dataset(trans_csv, patterns_path=patterns_txt, max_rows=1000)
     fan_in_pat = next(p for p in patterns if p.typology == "FAN-IN")
@@ -201,3 +201,38 @@ def test_load_amlworld_dataset_streams_and_matches_duplicate_edges(tmp_path: Pat
     assert len(set(fan_in_pat.transaction_ids)) == 3
     assert len(ledger.source_files) == 1
     assert ledger.source_files[0].sha256 == hashlib.sha256(trans_csv.read_bytes()).hexdigest()
+
+
+def test_bug10a_benign_ego_excludes_hop2_laundering_edges_and_conserves_fx_counter_amount(tmp_path: Path) -> None:
+    trans_csv, patterns_txt = _write_synthetic_8_topology_csv_and_patterns(tmp_path)
+    # Inject a laundering-flagged hop-2 outgoing edge from BEN_MID_0_0 -> LAUND_MULE_HOP2
+    extra_laund_line = (
+        "2022/09/01 08:30,032,BEN_MID_0_0,099,LAUND_MULE_HOP2,9500.00,US Dollar,9500.00,US Dollar,Wire,1\n"
+    )
+    trans_csv.write_text(trans_csv.read_text(encoding="utf-8") + extra_laund_line, encoding="utf-8")
+
+    res = stream_extract_amlworld_cases(
+        trans_csv,
+        patterns_txt,
+        cases_per_typology=1,
+        benign_control_count=3,
+        ego_hops=2,
+        window_pad_hours=12,
+        max_bg_txs_per_case=100,
+        seed=42,
+    )
+    assert res.stats.benign_ego_laundering_edge_overlap == 0
+    for bc in res.benign_controls:
+        assert "B099_LAUND_MULE_HOP2" not in bc.ledger.accounts
+        for tx in bc.ledger.transactions.values():
+            assert tx.target_account_id != "B099_LAUND_MULE_HOP2"
+
+    # Verify FX_CONVERSION row in FAN-IN slice preserves Amount Received (fx_counter_amount = 1000 EUR)
+    fan_in = next(c for c in res.laundering_cases if c.typology == "FAN-IN")
+    fx_txs = [tx for tx in fan_in.ledger.transactions.values() if tx.event_type == "FX_CONVERSION"]
+    assert len(fx_txs) == 1
+    assert fx_txs[0].amount == "1080"
+    assert fx_txs[0].currency == "USD"
+    assert fx_txs[0].fx_counter_amount == "1000"
+    assert fx_txs[0].fx_counter_currency == "EUR"
+    assert fan_in.ledger.eligibility(fx_txs[0].id) == (True, None)

@@ -7,18 +7,22 @@ installing `z3-solver`. Formal SMT verification and bounded subset witness synth
 
 Hard Security & Mathematical Invariants:
   - Zero `eval()`, `exec()`, or `ast.parse()`.
-  - All monetary thresholds are plain non-scientific exact decimal strings (never IEEE float).
+  - All monetary thresholds and FX reference rates are plain non-scientific exact decimal strings.
   - Hard AST bounds (`MAX_POLICY_RULES=64`, `MAX_AST_DEPTH=8`, `MAX_AST_NODES=256`) prevent DoS.
-  - Safe-harbor / exemption attributes derive strictly from pinned ledger metadata and the
-    bank-signed `BankPolicyPack` registries — never from untrusted LLM proposal prose.
+  - Chronological FIFO inflow-bucket capacity matching guarantees
+    `0 <= rapid_pass_through_outflow <= in_window_inflow <= min(total_inflow, total_outflow)`.
+  - Temporal ownership resolution uses `active_relationships_in_window` / `owners_at(event_dt)`.
+  - Multi-currency USD-equivalent snapshot (`USD_EQUIV`) + `fx_rates_to_usd` pinned in `policy_digest`.
 """
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from fractions import Fraction
+from typing import Annotated, Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -31,16 +35,20 @@ from .canonical import (
     parse_utc_timestamp,
 )
 from .completeness import (
+    DEFAULT_FX_RATES_TO_USD,
+    CompletenessReport,
     CounterfactualPolicy,
-    _find_layering_counterexample,
+    _find_layering_counterexample_with_status,
     _find_scatter_gather_counterexample,
+    _infer_ledger_activity_window,
     check_material_completeness,
+    convert_amount_to_usd_exact,
     resolve_subject_accounts,
 )
 from .ledger import CanonicalLedger, TransactionRecord
 from .proposer import ProposedInvestigation
 
-POLICY_SCHEMA_VERSION = "argus-policy-v1"
+POLICY_SCHEMA_VERSION: Literal["argus-policy-v1"] = "argus-policy-v1"
 POLICY_DIGEST_DOMAIN = b"argus.policy.pack.v1"
 
 MAX_POLICY_RULES = 64
@@ -114,7 +122,7 @@ PolicyMetricName = Literal[
     "scatter_gather_branches",
 ]
 
-# Standard FFIEC electronic funds transfer / digital clearing rail formats (distinct from retail card/cheque/reinvestment)
+# Standard FFIEC electronic funds transfer & GENIUS Act (Pub. L. 119-27) digital/agentic payment rails
 _EFT_RAIL_FORMATS: frozenset[str] = frozenset({
     "ach",
     "wire",
@@ -123,6 +131,13 @@ _EFT_RAIL_FORMATS: frozenset[str] = frozenset({
     "fedwire",
     "sepa",
     "crypto",
+    "usdc",
+    "pyusd",
+    "acp",
+    "mpp",
+    "x402",
+    "upi",
+    "rtp",
 })
 
 PolicyAttributeName = Literal[
@@ -337,7 +352,7 @@ class PolicyRule(BaseModel):
 class UBOSubsetRule(BaseModel):
     """Bounded 0-1 integer linear subset-witness rule across a UBO's accounts.
 
-    Finds exact subsets of eligible transactions across one or multiple accounts controlled by
+    Finds exact subsets of eligible external-boundary transactions across accounts controlled by
     the same UBO/entity whose exact sum meets `min_subset_total` within `window_seconds`.
     """
 
@@ -412,6 +427,9 @@ class BankPolicyPack(BaseModel):
     layering_max_hop_delay_seconds: int = Field(default=43_200, ge=60, le=604_800)
     layering_decay_max: str = Field(default="0.15", min_length=1, max_length=64)
 
+    # Pinned institutional FX reference rates (1 unit of CCY -> USD) committed into policy_digest
+    fx_rates_to_usd: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_FX_RATES_TO_USD))
+
     # Bank-signed safe-harbor & risk registries (never populated from LLM prose)
     exempt_entity_ids: list[str] = Field(default_factory=list)
     verified_payroll_entities: list[str] = Field(default_factory=list)
@@ -447,6 +465,21 @@ class BankPolicyPack(BaseModel):
             raise ValueError("layering_decay_max must be < 1")
         self.layering_decay_max = decimal_string(decay)
 
+        # Normalize and validate deterministic FX reference rates
+        norm_fx: dict[str, str] = {}
+        for raw_cur, raw_rate in sorted(self.fx_rates_to_usd.items()):
+            cur = str(raw_cur).strip().upper()
+            if not _ISO_CURRENCY_RE.fullmatch(cur):
+                raise ValueError(f"Invalid currency code in fx_rates_to_usd: {raw_cur!r}")
+            if isinstance(raw_rate, float):
+                raise ValueError(f"FX rate for {cur} must be a plain decimal string, never float")
+            rate_dec = parse_positive_money(str(raw_rate))
+            norm_fx[cur] = decimal_string(rate_dec)
+        norm_fx.setdefault("USD", "1")
+        if norm_fx["USD"] != "1":
+            raise ValueError("fx_rates_to_usd['USD'] must equal '1'")
+        self.fx_rates_to_usd = dict(sorted(norm_fx.items()))
+
         self.exempt_entity_ids = sorted(set(self.exempt_entity_ids))
         self.verified_payroll_entities = sorted(set(self.verified_payroll_entities))
         self.verified_merchant_entities = sorted(set(self.verified_merchant_entities))
@@ -477,7 +510,7 @@ class BankPolicyPack(BaseModel):
         return self.model_dump(mode="json")
 
     def policy_digest(self) -> str:
-        """Compute RFC-8785 domain-separated SHA-256 digest pinning every rule and registry."""
+        """Compute RFC-8785 domain-separated SHA-256 digest pinning every rule, FX rate, and registry."""
         return canonical_digest(self.canonical_dict(), domain=POLICY_DIGEST_DOMAIN)
 
 
@@ -678,7 +711,7 @@ def parse_policy_expr(text: str) -> PolicyExpr:
 
 @dataclass(frozen=True)
 class SubjectMetricSnapshot:
-    """Exact-Decimal ledger metric vector for a subject in one currency."""
+    """Exact-Decimal ledger metric vector for a subject in one currency (or `USD_EQUIV`)."""
 
     subject_id: str
     currency: str
@@ -701,33 +734,62 @@ class SubjectMetricSnapshot:
         }
 
 
-def resolve_ubo_cluster_accounts(subject_id: str, ledger: CanonicalLedger) -> tuple[list[str], set[str]]:
-    """Resolve all accounts and owner entities in the subject's UBO/ownership cluster."""
-    subject_accts = set(resolve_subject_accounts(subject_id, ledger))
+def resolve_ubo_cluster_accounts(
+    subject_id: str,
+    ledger: CanonicalLedger,
+    *,
+    window_start: datetime | str | None = None,
+    window_end: datetime | str | None = None,
+) -> tuple[list[str], set[str]]:
+    """Resolve all accounts and owner entities in the subject's temporally active UBO cluster."""
+    w_start: datetime | None = (
+        parse_utc_timestamp(window_start) if isinstance(window_start, str) else window_start
+    )
+    w_end: datetime | None = (
+        parse_utc_timestamp(window_end) if isinstance(window_end, str) else window_end
+    )
+    if w_start is not None and w_end is None:
+        w_end = w_start
+    elif w_end is not None and w_start is None:
+        w_start = w_end
+    if w_start is None or w_end is None:
+        inferred = _infer_ledger_activity_window(ledger)
+        if inferred is not None:
+            w_start, w_end = inferred
+
+    subject_accts = set(
+        resolve_subject_accounts(subject_id, ledger, window_start=w_start, window_end=w_end)
+    )
+    active_rels = (
+        ledger.active_relationships_in_window(w_start, w_end)
+        if (w_start is not None and w_end is not None)
+        else list(ledger.relationships)
+    )
+
     owner_entities: set[str] = set()
     if subject_id in ledger.entities:
         owner_entities.add(subject_id)
-    for rel in ledger.relationships:
+    for rel in active_rels:
         if rel.account_id in subject_accts and rel.entity_id in ledger.entities:
             owner_entities.add(rel.entity_id)
     ubo_accts = set(subject_accts)
-    for rel in ledger.relationships:
+    for rel in active_rels:
         if rel.entity_id in owner_entities and rel.account_id in ledger.accounts:
             ubo_accts.add(rel.account_id)
     return sorted(ubo_accts), owner_entities
 
 
 def _rolling_structuring_stats(
-    txs: Iterable[TransactionRecord],
+    txs: Iterable[tuple[TransactionRecord, Decimal]],
     min_amt: Decimal,
     max_amt: Decimal,
     window_seconds: int,
 ) -> tuple[int, Decimal]:
     """Two-pointer exact scan returning `(max_count, max_volume)` in any rolling window."""
     qual = [
-        (parse_utc_timestamp(tx.event_at).timestamp(), tx.id, Decimal(tx.amount))
-        for tx in txs
-        if min_amt <= Decimal(tx.amount) <= max_amt
+        (parse_utc_timestamp(tx.event_at).timestamp(), tx.id, amt)
+        for tx, amt in txs
+        if min_amt <= amt <= max_amt
     ]
     qual.sort(key=lambda item: (item[0], item[1]))
     best_count = 0
@@ -745,70 +807,283 @@ def _rolling_structuring_stats(
 
 
 def _rapid_pass_through_outflow(
-    incoming: list[TransactionRecord],
-    outgoing: list[TransactionRecord],
+    incoming: list[tuple[TransactionRecord, Decimal]],
+    outgoing: list[tuple[TransactionRecord, Decimal]],
     window_seconds: int,
 ) -> Decimal:
-    """Exact sum of outgoing transactions occurring within `window_seconds` after any incoming credit."""
+    """Chronological FIFO inflow-bucket capacity matcher conserving rapid pass-through flow.
+
+    Each incoming credit `(t_in, a_in)` opens a remaining capacity bucket `r_i = a_in` valid on
+    `[t_in, t_in + window_seconds]`. Each outgoing transfer `(t_out, a_out)` consumes chronologically
+    from active buckets satisfying `t_in <= t_out <= t_in + window_seconds` up to `a_out`.
+    Guarantees universally: `0 <= rapid_pass_through_outflow <= in_window_inflow <= min(total_inflow, total_outflow)`.
+    """
     if not incoming or not outgoing:
         return Decimal("0")
-    in_times = sorted(parse_utc_timestamp(tx.event_at).timestamp() for tx in incoming)
-    matched: list[Decimal] = []
-    idx = 0
-    for tx in sorted(outgoing, key=lambda t: (parse_utc_timestamp(t.event_at), t.id)):
-        t_out = parse_utc_timestamp(tx.event_at).timestamp()
-        while idx + 1 < len(in_times) and in_times[idx + 1] <= t_out:
+
+    sorted_in = sorted(incoming, key=lambda item: (parse_utc_timestamp(item[0].event_at), item[0].id))
+    sorted_out = sorted(outgoing, key=lambda item: (parse_utc_timestamp(item[0].event_at), item[0].id))
+
+    in_times: list[float] = []
+    in_remaining: list[Decimal] = []
+    for tx, amt in sorted_in:
+        if amt > 0:
+            in_times.append(parse_utc_timestamp(tx.event_at).timestamp())
+            in_remaining.append(amt)
+
+    if not in_times:
+        return Decimal("0")
+
+    consumed_parts: list[Decimal] = []
+    head = 0
+    n_in = len(in_times)
+    for tx_out, out_amt in sorted_out:
+        if out_amt <= 0:
+            continue
+        t_out = parse_utc_timestamp(tx_out.event_at).timestamp()
+        while head < n_in and ((t_out - in_times[head]) > window_seconds or in_remaining[head] <= 0):
+            head += 1
+        rem_out = out_amt
+        idx = head
+        while idx < n_in and in_times[idx] <= t_out and rem_out > 0:
+            avail = in_remaining[idx]
+            if avail > 0:
+                take = avail if avail <= rem_out else rem_out
+                in_remaining[idx] = avail - take
+                rem_out -= take
+                consumed_parts.append(take)
             idx += 1
-        if in_times[idx] <= t_out and (t_out - in_times[idx]) <= window_seconds:
-            matched.append(Decimal(tx.amount))
-    return exact_sum(matched)
+    return exact_sum(consumed_parts)
+
+
+def _build_snapshot_from_pairs(
+    *,
+    subject_id: str,
+    cur_label: str,
+    subject_accts: list[str],
+    subject_acct_set: set[str],
+    ubo_accts: list[str],
+    stxs: list[tuple[TransactionRecord, Decimal]],
+    utxs: list[tuple[TransactionRecord, Decimal]],
+    subject_distinct_currencies: int,
+    omitted_vol: Decimal,
+    layering_hops: int,
+    layering_vol: Decimal,
+    sg_branches: int,
+    sg_vol: Decimal,
+    pack: BankPolicyPack,
+    base_attributes: dict[str, bool],
+) -> SubjectMetricSnapshot:
+    s_min = Decimal(pack.structuring_min_amount)
+    s_max = Decimal(pack.structuring_max_amount)
+
+    in_txs = [(tx, amt) for tx, amt in stxs if tx.target_account_id in subject_acct_set]
+    out_txs = [(tx, amt) for tx, amt in stxs if tx.source_account_id in subject_acct_set]
+
+    total_in = exact_sum(amt for _, amt in in_txs)
+    total_out = exact_sum(amt for _, amt in out_txs)
+    total_vol = exact_sum(amt for _, amt in stxs)
+    max_amt = max((amt for _, amt in stxs), default=Decimal("0"))
+    ubo_vol = exact_sum(amt for _, amt in utxs)
+    cash_vol = exact_sum(
+        amt
+        for tx, amt in stxs
+        if tx.event_type in ("CASH_DEPOSIT", "CASH_WITHDRAWAL")
+        or (tx.payment_format or "").strip().lower() == "cash"
+    )
+    eft_txs = [
+        (tx, amt)
+        for tx, amt in stxs
+        if (tx.payment_format or "").strip().lower() in _EFT_RAIL_FORMATS
+    ]
+    eft_vol = exact_sum(amt for _, amt in eft_txs)
+
+    in_sc, in_sv = _rolling_structuring_stats(in_txs, s_min, s_max, pack.structuring_window_seconds)
+    out_sc, out_sv = _rolling_structuring_stats(out_txs, s_min, s_max, pack.structuring_window_seconds)
+    if out_sc > in_sc or (out_sc == in_sc and out_sv > in_sv):
+        struct_cnt, struct_vol = out_sc, out_sv
+    else:
+        struct_cnt, struct_vol = in_sc, in_sv
+
+    rapid_out = _rapid_pass_through_outflow(in_txs, out_txs, pack.rapid_pass_through_window_seconds)
+    rapid_out = min(rapid_out, total_in, total_out)
+
+    counterparties: set[str] = set()
+    for tx, _ in stxs:
+        if tx.source_account_id and tx.source_account_id not in subject_acct_set:
+            counterparties.add(tx.source_account_id)
+        if tx.target_account_id and tx.target_account_id not in subject_acct_set:
+            counterparties.add(tx.target_account_id)
+
+    if len(stxs) >= 2:
+        dts = sorted(parse_utc_timestamp(tx.event_at) for tx, _ in stxs)
+        span_sec = Decimal(str((dts[-1] - dts[0]).total_seconds()))
+        win_hours = (span_sec / Decimal("3600")).quantize(Decimal("0.0001"))
+    else:
+        win_hours = Decimal("0")
+
+    clamped_layer_vol = min(layering_vol, total_vol) if layering_hops > 0 else Decimal("0")
+    clamped_layer_hops = layering_hops if clamped_layer_vol > 0 else 0
+    clamped_sg_vol = min(sg_vol, total_vol) if sg_branches > 0 else Decimal("0")
+    clamped_sg_branches = sg_branches if clamped_sg_vol > 0 else 0
+    om_vol = min(omitted_vol, total_vol)
+
+    metrics: dict[str, Decimal | int] = {
+        "total_inflow": total_in,
+        "total_outflow": total_out,
+        "total_volume": total_vol,
+        "max_tx_amount": max_amt,
+        "rolling_48h_structuring_volume": struct_vol,
+        "ubo_aggregated_volume": max(ubo_vol, total_vol),
+        "cash_volume": cash_vol,
+        "eft_rail_volume": eft_vol,
+        "rapid_pass_through_outflow": rapid_out,
+        "layering_chain_volume": clamped_layer_vol,
+        "scatter_gather_volume": clamped_sg_vol,
+        "omitted_volume": om_vol,
+        "window_hours": win_hours,
+        "tx_count": len(stxs),
+        "inflow_count": len(in_txs),
+        "outflow_count": len(out_txs),
+        "eft_rail_count": len(eft_txs),
+        "distinct_currencies": subject_distinct_currencies if stxs else 0,
+        "unique_counterparties": len(counterparties),
+        "rolling_48h_structuring_count": struct_cnt,
+        "ubo_account_count": len(ubo_accts),
+        "layering_max_hops": clamped_layer_hops,
+        "scatter_gather_branches": clamped_sg_branches,
+    }
+    return SubjectMetricSnapshot(
+        subject_id=subject_id,
+        currency=cur_label,
+        subject_accounts=subject_accts,
+        ubo_accounts=ubo_accts,
+        metrics=metrics,
+        attributes=dict(base_attributes),
+    )
 
 
 def extract_subject_policy_metrics(
     proposal: ProposedInvestigation,
     ledger: CanonicalLedger,
     pack: BankPolicyPack,
+    *,
+    max_dfs_expansions: int = 10_000,
+    completeness_report: CompletenessReport | None = None,
 ) -> dict[str, SubjectMetricSnapshot]:
-    """Deterministically extract exact-Decimal subject metrics per active currency from pinned ledger."""
-    subject_accts = resolve_subject_accounts(proposal.subject_id, ledger)
+    """Deterministically extract exact-Decimal subject metrics per currency + USD_EQUIV from pinned ledger."""
+    w_start = proposal.declared_window_start_utc
+    w_end = proposal.declared_window_end_utc
+    subject_accts = resolve_subject_accounts(
+        proposal.subject_id, ledger, window_start=w_start, window_end=w_end
+    )
     subject_acct_set = set(subject_accts)
-    ubo_accts, owner_entities = resolve_ubo_cluster_accounts(proposal.subject_id, ledger)
+    ubo_accts, owner_entities = resolve_ubo_cluster_accounts(
+        proposal.subject_id, ledger, window_start=w_start, window_end=w_end
+    )
     ubo_acct_set = set(ubo_accts)
 
-    # All eligible transactions touching subject accounts & UBO cluster accounts
-    subj_txs_by_cur: dict[str, list[TransactionRecord]] = {}
-    ubo_txs_by_cur: dict[str, list[TransactionRecord]] = {}
+    subj_txs_by_cur: dict[str, list[tuple[TransactionRecord, Decimal]]] = {}
+    ubo_txs_by_cur: dict[str, list[tuple[TransactionRecord, Decimal]]] = {}
+    subj_usd_equiv: list[tuple[TransactionRecord, Decimal]] = []
+    ubo_usd_equiv: list[tuple[TransactionRecord, Decimal]] = []
+
     has_crypto = any(
-        ledger.accounts[a].account_type == "CRYPTO" for a in ubo_accts if a in ledger.accounts
+        ledger.accounts[a].account_type in ("CRYPTO", "STABLECOIN") for a in ubo_accts if a in ledger.accounts
     )
     has_fx = False
+    has_non_usd = False
+    counterparty_entities: set[str] = set()
+
+    def _acct_active_for_subject(aid: str | None, at_dt: datetime) -> bool:
+        if aid is None or aid not in subject_acct_set:
+            return False
+        if proposal.subject_id == aid:
+            return True
+        if proposal.subject_id in ledger.entities:
+            return proposal.subject_id in ledger.owners_at(aid, at_dt)
+        return True
+
+    def _acct_active_for_ubo(aid: str | None, at_dt: datetime) -> bool:
+        if aid is None or aid not in ubo_acct_set:
+            return False
+        if proposal.subject_id == aid:
+            return True
+        if owner_entities:
+            return bool(set(ledger.owners_at(aid, at_dt)) & owner_entities)
+        return True
 
     for tx_id in sorted(ledger.transactions):
         tx = ledger.transactions[tx_id]
-        touches_subj = (
-            tx.source_account_id in subject_acct_set or tx.target_account_id in subject_acct_set
-        )
-        touches_ubo = tx.source_account_id in ubo_acct_set or tx.target_account_id in ubo_acct_set
+        ev_dt = parse_utc_timestamp(tx.event_at)
+
+        touches_subj = _acct_active_for_subject(tx.source_account_id, ev_dt) or _acct_active_for_subject(tx.target_account_id, ev_dt)
+        touches_ubo = _acct_active_for_ubo(tx.source_account_id, ev_dt) or _acct_active_for_ubo(tx.target_account_id, ev_dt)
+
         if touches_ubo and tx.event_type == "FX_CONVERSION":
             has_fx = True
-        if touches_ubo and tx.currency == "BTC":
+        if touches_ubo and tx.currency in ("BTC", "USDC", "PYUSD"):
             has_crypto = True
         if not ledger.eligibility(tx_id)[0]:
             continue
+
+        net_src = ledger.net_amount(tx_id)
         if touches_subj:
-            subj_txs_by_cur.setdefault(tx.currency, []).append(tx)
+            if (
+                tx.event_type == "FX_CONVERSION"
+                and tx.fx_counter_currency
+                and tx.fx_counter_amount
+                and tx.target_account_id in subject_acct_set
+                and tx.source_account_id not in subject_acct_set
+            ):
+                eff_cur = tx.fx_counter_currency
+                eff_amt = ledger.net_counter_amount(tx_id) or Decimal("0")
+            else:
+                eff_cur = tx.currency
+                eff_amt = net_src
+            subj_txs_by_cur.setdefault(eff_cur, []).append((tx, eff_amt))
+            if eff_cur != "USD":
+                has_non_usd = True
+            usd_val = convert_amount_to_usd_exact(eff_amt, eff_cur, pack.fx_rates_to_usd)
+            if usd_val is not None:
+                subj_usd_equiv.append((tx, usd_val))
+
         if touches_ubo:
-            ubo_txs_by_cur.setdefault(tx.currency, []).append(tx)
+            if (
+                tx.event_type == "FX_CONVERSION"
+                and tx.fx_counter_currency
+                and tx.fx_counter_amount
+                and tx.target_account_id in ubo_acct_set
+                and tx.source_account_id not in ubo_acct_set
+            ):
+                u_cur = tx.fx_counter_currency
+                u_amt = ledger.net_counter_amount(tx_id) or Decimal("0")
+            else:
+                u_cur = tx.currency
+                u_amt = net_src
+            ubo_txs_by_cur.setdefault(u_cur, []).append((tx, u_amt))
+            if u_cur != "USD":
+                has_non_usd = True
+            u_usd = convert_amount_to_usd_exact(u_amt, u_cur, pack.fx_rates_to_usd)
+            if u_usd is not None:
+                ubo_usd_equiv.append((tx, u_usd))
+
+            # Temporal counterparty owner lookup strictly at tx.event_at (BUG_3 fix)
+            if tx.source_account_id and tx.source_account_id not in ubo_acct_set:
+                counterparty_entities.update(ledger.owners_at(tx.source_account_id, ev_dt))
+            if tx.target_account_id and tx.target_account_id not in ubo_acct_set:
+                counterparty_entities.update(ledger.owners_at(tx.target_account_id, ev_dt))
 
     active_currencies = sorted(set(subj_txs_by_cur) | set(ubo_txs_by_cur))
     if not active_currencies:
         active_currencies = [pack.default_currency or "USD"]
 
-    # Completeness omission check (exact per-currency omitted volume)
-    comp_report, _ = check_material_completeness(proposal, ledger)
+    if completeness_report is None:
+        comp_report, _ = check_material_completeness(proposal, ledger)
+    else:
+        comp_report = completeness_report
     omitted_by_cur = {c: Decimal(v) for c, v in comp_report.omitted_volume_by_currency.items()}
 
-    # Layering & scatter-gather detection bounded by pack parameters (including min dollar floor!)
     cf_pol = CounterfactualPolicy(
         enabled=True,
         structuring_min_amount=Decimal(pack.structuring_min_amount),
@@ -819,23 +1094,11 @@ def extract_subject_policy_metrics(
         layering_decay_max=Decimal(pack.layering_decay_max),
         layering_min_amount=Decimal(pack.layering_min_amount),
         scatter_gather_min_amount=Decimal(pack.layering_min_amount),
+        max_dfs_expansions=max_dfs_expansions,
+        fx_rates_to_usd=dict(pack.fx_rates_to_usd),
     )
 
-    # Entity attributes derived strictly from pinned ledger + BankPolicyPack registries
-    # (NEVER from untrusted proposal.cited_entity_ids)
     all_subject_ids = {proposal.subject_id} | owner_entities | subject_acct_set
-    counterparty_accts: set[str] = set()
-    for txs in ubo_txs_by_cur.values():
-        for tx in txs:
-            if tx.source_account_id and tx.source_account_id not in ubo_acct_set:
-                counterparty_accts.add(tx.source_account_id)
-            if tx.target_account_id and tx.target_account_id not in ubo_acct_set:
-                counterparty_accts.add(tx.target_account_id)
-    counterparty_entities: set[str] = set()
-    for rel in ledger.relationships:
-        if rel.account_id in counterparty_accts and rel.entity_id in ledger.entities:
-            counterparty_entities.add(rel.entity_id)
-
     ent_countries: set[str] = set()
     for eid in owner_entities | counterparty_entities:
         ent = ledger.entities.get(eid)
@@ -861,67 +1124,21 @@ def extract_subject_policy_metrics(
         "reconciled_ledger": ledger.reconciliation.get("status") == "RECONCILED",
     }
 
-    s_min = Decimal(pack.structuring_min_amount)
-    s_max = Decimal(pack.structuring_max_amount)
+    subject_distinct_currencies = len(subj_txs_by_cur)
     snapshots: dict[str, SubjectMetricSnapshot] = {}
 
     for cur in active_currencies:
         stxs = subj_txs_by_cur.get(cur, [])
         utxs = ubo_txs_by_cur.get(cur, [])
 
-        in_txs = [tx for tx in stxs if tx.target_account_id in subject_acct_set]
-        out_txs = [tx for tx in stxs if tx.source_account_id in subject_acct_set]
-
-        total_in = exact_sum(Decimal(tx.amount) for tx in in_txs)
-        total_out = exact_sum(Decimal(tx.amount) for tx in out_txs)
-        total_vol = exact_sum(Decimal(tx.amount) for tx in stxs)
-        max_amt = max((Decimal(tx.amount) for tx in stxs), default=Decimal("0"))
-        ubo_vol = exact_sum(Decimal(tx.amount) for tx in utxs)
-        cash_vol = exact_sum(
-            Decimal(tx.amount)
-            for tx in stxs
-            if tx.event_type in ("CASH_DEPOSIT", "CASH_WITHDRAWAL")
-            or (tx.payment_format or "").strip().lower() == "cash"
-        )
-        eft_txs = [
-            tx
-            for tx in stxs
-            if (tx.payment_format or "").strip().lower() in _EFT_RAIL_FORMATS
-        ]
-        eft_vol = exact_sum(Decimal(tx.amount) for tx in eft_txs)
-        subject_distinct_currencies = len(subj_txs_by_cur)
-
-        # Rolling structuring across incoming & outgoing (take worst-case direction)
-        in_sc, in_sv = _rolling_structuring_stats(in_txs, s_min, s_max, pack.structuring_window_seconds)
-        out_sc, out_sv = _rolling_structuring_stats(out_txs, s_min, s_max, pack.structuring_window_seconds)
-        if out_sc > in_sc or (out_sc == in_sc and out_sv > in_sv):
-            struct_cnt, struct_vol = out_sc, out_sv
-        else:
-            struct_cnt, struct_vol = in_sc, in_sv
-
-        rapid_out = _rapid_pass_through_outflow(in_txs, out_txs, pack.rapid_pass_through_window_seconds)
-
-        # Unique external counterparties
-        counterparties: set[str] = set()
-        for tx in stxs:
-            if tx.source_account_id and tx.source_account_id not in subject_acct_set:
-                counterparties.add(tx.source_account_id)
-            if tx.target_account_id and tx.target_account_id not in subject_acct_set:
-                counterparties.add(tx.target_account_id)
-
-        # Window span in hours (quantized cleanly to 4 decimals)
-        if len(stxs) >= 2:
-            dts = sorted(parse_utc_timestamp(tx.event_at) for tx in stxs)
-            span_sec = Decimal(str((dts[-1] - dts[0]).total_seconds()))
-            win_hours = (span_sec / Decimal("3600")).quantize(Decimal("0.0001"))
-        else:
-            win_hours = Decimal("0")
-
-        # Currency-filtered layering and scatter-gather metrics
-        layering_ce = _find_layering_counterexample(subject_accts, ledger, cf_pol, currency_filter=cur)
-        if layering_ce:
-            layering_hops = len(layering_ce)
-            layering_vol = min(Decimal(layering_ce[0].amount), total_vol)
+        layer_res = _find_layering_counterexample_with_status(subject_accts, ledger, cf_pol, currency_filter=cur)
+        if layer_res.budget_exceeded:
+            raise PolicyError(
+                f"Layering DFS exceeded expansion budget ({cf_pol.max_dfs_expansions}) for currency {cur}"
+            )
+        if layer_res.path:
+            layering_hops = len(layer_res.path)
+            layering_vol = ledger.net_amount(layer_res.path[0].id)
         else:
             layering_hops = 0
             layering_vol = Decimal("0")
@@ -929,49 +1146,226 @@ def extract_subject_policy_metrics(
         sg_ce = _find_scatter_gather_counterexample(subject_accts, ledger, cf_pol, currency_filter=cur)
         if sg_ce:
             sg_branches = len(sg_ce) // 2
-            # First-hop sum touching subject accounts (bounded by total_vol to satisfy accounting axiom)
             sg_first_hops = [tx for tx in sg_ce if tx.source_account_id in subject_acct_set]
-            sg_vol = min(exact_sum(Decimal(tx.amount) for tx in sg_first_hops), total_vol)
+            sg_vol = exact_sum(ledger.net_amount(tx.id) for tx in sg_first_hops)
         else:
             sg_branches = 0
             sg_vol = Decimal("0")
 
-        om_vol = min(omitted_by_cur.get(cur, Decimal("0")), total_vol)
-
-        metrics: dict[str, Decimal | int] = {
-            "total_inflow": total_in,
-            "total_outflow": total_out,
-            "total_volume": total_vol,
-            "max_tx_amount": max_amt,
-            "rolling_48h_structuring_volume": struct_vol,
-            "ubo_aggregated_volume": max(ubo_vol, total_vol),
-            "cash_volume": cash_vol,
-            "eft_rail_volume": eft_vol,
-            "rapid_pass_through_outflow": min(rapid_out, total_out),
-            "layering_chain_volume": layering_vol,
-            "scatter_gather_volume": sg_vol,
-            "omitted_volume": om_vol,
-            "window_hours": win_hours,
-            "tx_count": len(stxs),
-            "inflow_count": len(in_txs),
-            "outflow_count": len(out_txs),
-            "eft_rail_count": len(eft_txs),
-            "distinct_currencies": subject_distinct_currencies if stxs else 0,
-            "unique_counterparties": len(counterparties),
-            "rolling_48h_structuring_count": struct_cnt,
-            "ubo_account_count": len(ubo_accts),
-            "layering_max_hops": layering_hops,
-            "scatter_gather_branches": sg_branches,
-        }
-        snapshots[cur] = SubjectMetricSnapshot(
+        snapshots[cur] = _build_snapshot_from_pairs(
             subject_id=proposal.subject_id,
-            currency=cur,
-            subject_accounts=subject_accts,
-            ubo_accounts=ubo_accts,
-            metrics=metrics,
-            attributes=dict(base_attributes),
+            cur_label=cur,
+            subject_accts=subject_accts,
+            subject_acct_set=subject_acct_set,
+            ubo_accts=ubo_accts,
+            stxs=stxs,
+            utxs=utxs,
+            subject_distinct_currencies=subject_distinct_currencies,
+            omitted_vol=omitted_by_cur.get(cur, Decimal("0")),
+            layering_hops=layering_hops,
+            layering_vol=layering_vol,
+            sg_branches=sg_branches,
+            sg_vol=sg_vol,
+            pack=pack,
+            base_attributes=base_attributes,
         )
+
+    # Emit exact USD_EQUIV projection whenever non-USD activity exists (BUG_11 multi-currency fix)
+    if has_non_usd and (subj_usd_equiv or ubo_usd_equiv):
+        layer_usd_res = _find_layering_counterexample_with_status(
+            subject_accts, ledger, cf_pol, use_usd_equiv=True
+        )
+        if layer_usd_res.budget_exceeded:
+            raise PolicyError(
+                f"USD-equivalent layering DFS exceeded expansion budget ({cf_pol.max_dfs_expansions})"
+            )
+        if layer_usd_res.path:
+            l_usd_hops = len(layer_usd_res.path)
+            l_usd_vol = (
+                convert_amount_to_usd_exact(
+                    ledger.net_amount(layer_usd_res.path[0].id),
+                    layer_usd_res.path[0].currency,
+                    pack.fx_rates_to_usd,
+                )
+                or Decimal("0")
+            )
+        else:
+            l_usd_hops = 0
+            l_usd_vol = Decimal("0")
+
+        sg_usd_ce = _find_scatter_gather_counterexample(
+            subject_accts, ledger, cf_pol, use_usd_equiv=True
+        )
+        if sg_usd_ce:
+            sg_usd_branches = len(sg_usd_ce) // 2
+            sg_usd_first = [tx for tx in sg_usd_ce if tx.source_account_id in subject_acct_set]
+            sg_usd_vol = exact_sum(
+                convert_amount_to_usd_exact(ledger.net_amount(tx.id), tx.currency, pack.fx_rates_to_usd)
+                or Decimal("0")
+                for tx in sg_usd_first
+            )
+        else:
+            sg_usd_branches = 0
+            sg_usd_vol = Decimal("0")
+
+        om_usd_parts: list[Decimal] = []
+        for oc, oval in omitted_by_cur.items():
+            ov_usd = convert_amount_to_usd_exact(oval, oc, pack.fx_rates_to_usd)
+            if ov_usd is not None:
+                om_usd_parts.append(ov_usd)
+
+        snapshots["USD_EQUIV"] = _build_snapshot_from_pairs(
+            subject_id=proposal.subject_id,
+            cur_label="USD_EQUIV",
+            subject_accts=subject_accts,
+            subject_acct_set=subject_acct_set,
+            ubo_accts=ubo_accts,
+            stxs=subj_usd_equiv,
+            utxs=ubo_usd_equiv,
+            subject_distinct_currencies=subject_distinct_currencies,
+            omitted_vol=exact_sum(om_usd_parts),
+            layering_hops=l_usd_hops,
+            layering_vol=l_usd_vol,
+            sg_branches=sg_usd_branches,
+            sg_vol=sg_usd_vol,
+            pack=pack,
+            base_attributes=base_attributes,
+        )
+
     return snapshots
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Pure-Python Exact Reference Evaluator (Cedar-DRT Oracle & Zero-Z3 Evaluator)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_NumT = TypeVar("_NumT", int, Decimal, Fraction)
+
+
+@dataclass(frozen=True)
+class ExactPolicyEvalSummary:
+    """Exact pure-Python 3-tier deontic evaluation of a `BankPolicyPack` over snapshots."""
+
+    escalation_required: bool
+    triggered_floor_ids: list[str]
+    triggered_mandatory_ids: list[str]
+    triggered_exempt_ids: list[str]
+    effective_triggered_ids: list[str]
+    by_currency: dict[str, list[str]]
+
+
+def _rules_for_currency_scope_exact(pack: BankPolicyPack, cur: str) -> list[PolicyRule]:
+    """Return enabled PolicyRules applicable to snapshot `cur` under FX-aware currency scoping."""
+    if cur == "USD_EQUIV" or cur == "USD":
+        return [r for r in pack.rules if r.enabled and (r.currency is None or r.currency == "USD")]
+    rate_str = pack.fx_rates_to_usd.get(cur)
+    high_unit = rate_str is not None and Decimal(rate_str) >= Decimal("1")
+    if high_unit:
+        return [r for r in pack.rules if r.enabled and (r.currency is None or r.currency in (cur, "USD"))]
+    return [r for r in pack.rules if r.enabled and r.currency == cur]
+
+
+def _apply_exact_cmp(lhs: _NumT, op: str, rhs: _NumT) -> bool:
+    if op == ">":
+        return lhs > rhs
+    if op == ">=":
+        return lhs >= rhs
+    if op == "<":
+        return lhs < rhs
+    if op == "<=":
+        return lhs <= rhs
+    if op == "==":
+        return lhs == rhs
+    if op == "!=":
+        return lhs != rhs
+    raise ValueError(f"Unsupported comparison operator: {op!r}")
+
+
+def evaluate_policy_expr_exact(expr: PolicyExpr, snap: SubjectMetricSnapshot) -> bool:
+    """Evaluate a `PolicyExpr` AST over a `SubjectMetricSnapshot` with exact Rational/Decimal arithmetic.
+
+    Mathematically isomorphic to Z3 QF_LIA `_compile_expr`: uses exact `Fraction` cross-multiplication
+    for `RatioComparison` with strict `den > 0` and `den >= min_denominator` guards (zero IEEE-754 floats).
+    """
+    if isinstance(expr, MetricComparison):
+        raw_val = snap.metrics[expr.metric]
+        if expr.metric in INTEGER_METRICS:
+            lhs_int = raw_val if isinstance(raw_val, int) else int(raw_val)
+            rhs_int = int(Decimal(expr.value))
+            return _apply_exact_cmp(lhs_int, expr.op, rhs_int)
+        lhs_dec = raw_val if isinstance(raw_val, Decimal) else Decimal(raw_val)
+        rhs_dec = Decimal(expr.value)
+        return _apply_exact_cmp(lhs_dec, expr.op, rhs_dec)
+
+    if isinstance(expr, RatioComparison):
+        num = Fraction(snap.metrics[expr.numerator])
+        den = Fraction(snap.metrics[expr.denominator])
+        min_den = Fraction(Decimal(expr.min_denominator))
+        thresh = Fraction(Decimal(expr.threshold))
+        if den <= 0 or den < min_den:
+            return False
+        return _apply_exact_cmp(num, expr.op, thresh * den)
+
+    if isinstance(expr, EntityAttributePredicate):
+        return bool(snap.attributes[expr.attribute]) == expr.expected
+
+    if isinstance(expr, AllOfExpr):
+        return all(evaluate_policy_expr_exact(child, snap) for child in expr.children)
+
+    if isinstance(expr, AnyOfExpr):
+        return any(evaluate_policy_expr_exact(child, snap) for child in expr.children)
+
+    if isinstance(expr, NotExpr):
+        return not evaluate_policy_expr_exact(expr.child, snap)
+
+    if isinstance(expr, ImpliesExpr):
+        return (not evaluate_policy_expr_exact(expr.antecedent, snap)) or evaluate_policy_expr_exact(
+            expr.consequent, snap
+        )
+
+    raise TypeError(f"Unsupported PolicyExpr node: {type(expr).__name__}")
+
+
+def evaluate_policy_pack_exact(
+    pack: BankPolicyPack,
+    snapshots: Mapping[str, SubjectMetricSnapshot],
+) -> ExactPolicyEvalSummary:
+    """Pure-Python reference oracle for 3-tier `STATUTORY_FLOOR > AUTO_EXEMPT > MANDATORY_ESCALATE`."""
+    all_floor: set[str] = set()
+    all_mand: set[str] = set()
+    all_exempt: set[str] = set()
+    all_effective: set[str] = set()
+    by_currency: dict[str, list[str]] = {}
+
+    for cur in sorted(snapshots):
+        snap = snapshots[cur]
+        applicable = _rules_for_currency_scope_exact(pack, cur)
+        cur_floor: list[str] = []
+        cur_mand: list[str] = []
+        cur_exempt: list[str] = []
+        for rule in applicable:
+            if evaluate_policy_expr_exact(rule.condition, snap):
+                if rule.effect == "STATUTORY_FLOOR":
+                    cur_floor.append(rule.rule_id)
+                elif rule.effect == "AUTO_EXEMPT":
+                    cur_exempt.append(rule.rule_id)
+                else:
+                    cur_mand.append(rule.rule_id)
+        cur_eff = sorted(set(cur_floor) | (set() if cur_exempt else set(cur_mand)))
+        by_currency[cur] = cur_eff
+        all_floor.update(cur_floor)
+        all_mand.update(cur_mand)
+        all_exempt.update(cur_exempt)
+        all_effective.update(cur_eff)
+
+    return ExactPolicyEvalSummary(
+        escalation_required=bool(all_effective),
+        triggered_floor_ids=sorted(all_floor),
+        triggered_mandatory_ids=sorted(all_mand),
+        triggered_exempt_ids=sorted(all_exempt),
+        effective_triggered_ids=sorted(all_effective),
+        by_currency=by_currency,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1031,7 +1425,7 @@ def us_bsa_institutional_policy_pack(
             PolicyRule(
                 rule_id="BSA-ESC-LAYERING-CHAIN",
                 effect="MANDATORY_ESCALATE",
-                citation="FinCEN Advisory FIN-2026-A001",
+                citation="31 CFR § 1020.320(a)(2)(ii)–(iii); FFIEC BSA/AML Manual — Funds Transfers",
                 description="Escalate multi-hop decaying layering chain (>=3 hops, >=5,000) unless verified payroll/merchant.",
                 condition=parse_policy_expr(
                     "layering_max_hops >= 3 AND layering_chain_volume >= 5000 "
@@ -1041,7 +1435,7 @@ def us_bsa_institutional_policy_pack(
             PolicyRule(
                 rule_id="BSA-ESC-SCATTER-GATHER",
                 effect="MANDATORY_ESCALATE",
-                citation="FinCEN Advisory FIN-2026-A001",
+                citation="31 CFR § 1020.320(a)(2)(ii)–(iii); FFIEC BSA/AML Manual — Funds Transfers",
                 description="Escalate converging scatter-gather (>=2 branches, >=10,000) unless verified merchant.",
                 condition=parse_policy_expr(
                     "scatter_gather_branches >= 2 AND scatter_gather_volume >= 10000 "
@@ -1143,7 +1537,7 @@ def amlworld_tuned_policy_pack(
             "against high-volume benign controls via exact-Decimal volume floors, pass-through ratios, "
             "and layering/scatter-gather rules."
         ),
-        default_currency=None,  # Evaluate across all 15 IBM AMLworld currencies
+        default_currency=None,  # Evaluate across all currencies via FX reference scaling
         structuring_min_amount="9000",
         structuring_max_amount="9999.99",
         structuring_window_seconds=172_800,

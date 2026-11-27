@@ -13,7 +13,7 @@ from benchmarks.amlworld_benchmark import (
 )
 
 
-def test_narrative_monetary_extraction_shorthand_and_currencies():
+def test_narrative_monetary_extraction_shorthand_and_currencies() -> None:
     found = extract_narrative_amounts("WHAT", "Sent $5k, then EUR 12,345.67, then ₹9,50,000, and 1.25M USD.")
     assert [(o.currency, o.amount) for o in found] == [
         ("USD", Decimal("5000")),
@@ -23,7 +23,7 @@ def test_narrative_monetary_extraction_shorthand_and_currencies():
     ]
 
 
-def test_all_18_proposal_adversarial_classes_caught_with_exact_diagnostic_codes():
+def test_all_18_proposal_adversarial_classes_caught_with_exact_diagnostic_codes() -> None:
     cases = generate_synthetic_amlworld_suite(seed=7, cases_per_typology=1)
     assert len(cases) == 5
 
@@ -42,7 +42,7 @@ def test_all_18_proposal_adversarial_classes_caught_with_exact_diagnostic_codes(
             )
 
 
-def test_flow_path_detects_reverse_timestamp_and_disconnected_hops():
+def test_flow_path_detects_reverse_timestamp_and_disconnected_hops() -> None:
     case = [c for c in generate_synthetic_amlworld_suite(seed=11, cases_per_typology=1) if c.typology == "STACK"][0]
     clean = build_clean_proposal(case)
     flow_ids = case.metadata["flow_tx_ids"]
@@ -68,7 +68,7 @@ def test_flow_path_detects_reverse_timestamp_and_disconnected_hops():
     assert "NON_MONOTONIC_FLOW_PATH" in codes
 
 
-def test_source_recorded_geography_is_allowed_while_unrecorded_is_rejected():
+def test_source_recorded_geography_is_allowed_while_unrecorded_is_rejected() -> None:
     case = generate_synthetic_amlworld_suite(seed=13, cases_per_typology=1)[0]
     # Grant US country to subject entity explicitly
     case.ledger.entities[case.subject_entity_id].country = "US"
@@ -88,7 +88,7 @@ def test_source_recorded_geography_is_allowed_while_unrecorded_is_rejected():
     assert any(v.code == "NARRATIVE_FABRICATED_GEOGRAPHY" for v in res.violations)
 
 
-def test_duplicate_cited_events_and_reconciliation_lie_rejected():
+def test_duplicate_cited_events_and_reconciliation_lie_rejected() -> None:
     case = generate_synthetic_amlworld_suite(seed=19, cases_per_typology=1)[0]
     clean = build_clean_proposal(case)
     bad = clean.model_copy(deep=True)
@@ -103,7 +103,7 @@ def test_duplicate_cited_events_and_reconciliation_lie_rejected():
     assert "RECONCILIATION_STATUS_MISMATCH" in codes
 
 
-def test_statutory_ctr_threshold_reference_allowed_in_prose():
+def test_statutory_ctr_threshold_reference_allowed_in_prose() -> None:
     case = generate_synthetic_amlworld_suite(seed=23, cases_per_typology=1)[0]
     clean = build_clean_proposal(case)
     with_threshold = clean.model_copy(deep=True)
@@ -117,7 +117,7 @@ def test_statutory_ctr_threshold_reference_allowed_in_prose():
     assert any(v.code == "NARRATIVE_UNVERIFIED_AMOUNT" for v in res.violations)
 
 
-def test_sum_claim_catches_single_cent_drift_and_count_mismatch():
+def test_sum_claim_catches_single_cent_drift_and_count_mismatch() -> None:
     case = generate_synthetic_amlworld_suite(seed=29, cases_per_typology=1)[0]
     clean = build_clean_proposal(case)
     bad = clean.model_copy(deep=True)

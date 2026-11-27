@@ -22,7 +22,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .canonical import canonical_digest, canonical_json, domain_sha256, sha256_hex
+from .adapters.csv_intake import MAX_ROWS_PER_FILE, REQUIRED_HEADERS
+from .canonical import canonical_digest, canonical_json, domain_sha256, sha256_hex, uuid7_from_digest
 from .crypto import (
     APPROVAL_SIG_DOMAIN,
     BUNDLE_SIG_DOMAIN,
@@ -41,9 +42,16 @@ from .ledger import (
     EntityRecord,
     RelationshipRecord,
     TransactionRecord,
+    _BaseRecord,
+    collapse_double_postings,
 )
 from .policy import BankPolicyPack
-from .proposer import ProposedInvestigation
+from .proposer import (
+    NoThresholdBreachClaim,
+    ProposedInvestigation,
+    ReversalClearanceClaim,
+    TemporalOwnershipClaim,
+)
 from .selective_disclosure import SaltedClaimTree
 from .smt_policy import SMTConfig
 from .transparency import InclusionProof, TransparencyLog, verify_inclusion_proof
@@ -170,7 +178,7 @@ def compute_bundle_payload_digest(
 
 
 def _render_canonical_narrative(proposal: ProposedInvestigation, ledger_digest: str) -> str:
-    """Render deterministic UTF-8 narrative segregating verified facts from analyst interpretations."""
+    """Render deterministic UTF-8 narrative segregating verified facts, MLRO TypedHoles, and interpretations."""
     interp_block = (
         "\n".join(
             f"- [{item.interpretation_id} | Author: {item.author_id}] {item.text}"
@@ -180,7 +188,7 @@ def _render_canonical_narrative(proposal: ProposedInvestigation, ledger_digest: 
         else "None recorded."
     )
     cited_events_str = ", ".join(sorted(set(proposal.cited_event_ids))) if proposal.cited_event_ids else "None"
-    return "\n\n".join([
+    parts = [
         "=== ARGUS PROOF-CARRYING INVESTIGATION PACKAGE — NOT FILED ===",
         f"Disposition: {proposal.disposition} | Classification: {proposal.classification} | Case ID: {proposal.case_id} | Revision: {proposal.revision_number}",
         f"Pinned Ledger Digest: {ledger_digest} | Proposer Model: {proposal.proposer_model}",
@@ -190,10 +198,31 @@ def _render_canonical_narrative(proposal: ProposedInvestigation, ledger_digest: 
         f"WHEN (Verified Event Timeframe):\n{proposal.sections.when.strip()}",
         f"WHY (Verified Indicators & Claims):\n{proposal.sections.why.strip()}",
         f"HOW (Scope, Reconciliation & Methodology):\n{proposal.sections.how.strip()}",
+    ]
+    if proposal.typed_holes:
+        hole_lines: list[str] = []
+        for hole in proposal.typed_holes:
+            status_tag = (
+                f"RESOLVED:{hole.resolved_by}"
+                if hole.is_resolved
+                else f"UNRESOLVED:{hole.required_approver_role}"
+            )
+            basis = f" | Statutory: {hole.statutory_basis}" if hole.statutory_basis else ""
+            res_note = f" | Resolution: {hole.resolution_rationale}" if hole.resolution_rationale else ""
+            hole_lines.append(
+                f"- [{hole.hole_id} | {hole.hole_kind} | Section: {hole.section} | {status_tag}{basis}] "
+                f"{hole.summary}{res_note}"
+            )
+        parts.append(
+            "TYPED VERIFICATION HOLES (MLRO Sign-Off Boundary — Not Machine-Verified Fact):\n"
+            + "\n".join(hole_lines)
+        )
+    parts.extend([
         f"ANALYST INTERPRETATION (Human Judgment — Not Machine-Verified Fact):\n{interp_block}",
         f"CITED EVENT IDS ({len(set(proposal.cited_event_ids))}):\n{cited_events_str}",
         "=== END REVIEW PACKAGE — NOT FILED ===",
-    ]) + "\n"
+    ])
+    return "\n\n".join(parts) + "\n"
 
 
 def compile_signed_bundle(
@@ -220,8 +249,13 @@ def compile_signed_bundle(
     narrative_bytes = narrative_text.encode("utf-8")
     narrative_hash = sha256_hex(narrative_bytes)
 
-    # Only emit FinCEN SAR XML when requested AND disposition is not a benign No-SAR closure
-    emit_xml = include_fincen_xml and proposal.disposition != "AUTO_DISPOSITION_NO_SAR"
+    # Emit FinCEN SAR XML strictly for SAR_ESCALATION_DRAFT with ZERO unresolved MLRO TypedHoles
+    unresolved_holes = [h for h in proposal.typed_holes if not h.is_resolved]
+    emit_xml = (
+        include_fincen_xml
+        and proposal.disposition == "SAR_ESCALATION_DRAFT"
+        and len(unresolved_holes) == 0
+    )
     fincen_xml_bytes: bytes | None = None
     fincen_xml_hash: str | None = None
     fincen_recon: dict[str, Any] | None = None
@@ -253,20 +287,21 @@ def compile_signed_bundle(
     if proposal.subject_id in ledger.accounts:
         cited_acct_ids.add(proposal.subject_id)
     for claim in proposal.factual_claims:
-        if getattr(claim, "account_id", None):
+        if isinstance(claim, TemporalOwnershipClaim):
             cited_acct_ids.add(claim.account_id)
-        if getattr(claim, "entity_id", None):
             cited_ent_ids.add(claim.entity_id)
-        for aid in getattr(claim, "account_ids", ()) or ():
-            cited_acct_ids.add(aid)
-        rev_ids = set(getattr(claim, "reversed_event_ids", ()) or ())
-        for rid in rev_ids:
-            if rid in ledger.transactions:
-                embedded_tx_ids.add(rid)
-        if rev_ids:
-            for tx_id, tx_obj in ledger.transactions.items():
-                if tx_obj.event_type == "REVERSAL" and tx_obj.related_event_id in rev_ids:
-                    embedded_tx_ids.add(tx_id)
+        elif isinstance(claim, NoThresholdBreachClaim):
+            for aid in claim.account_ids:
+                cited_acct_ids.add(aid)
+        elif isinstance(claim, ReversalClearanceClaim):
+            for rid in claim.reversed_event_ids:
+                if rid in ledger.transactions:
+                    embedded_tx_ids.add(rid)
+    # Embed any POSTED reversals targeting cited or reversal-cleared events to preserve exact net_amount offline
+    target_snapshot = set(embedded_tx_ids)
+    for tx_id, tx_obj in ledger.transactions.items():
+        if tx_obj.event_type == "REVERSAL" and tx_obj.related_event_id in target_snapshot:
+            embedded_tx_ids.add(tx_id)
     for eid in sorted(embedded_tx_ids):
         tx = ledger.transactions[eid]
         if tx.source_account_id:
@@ -343,6 +378,9 @@ def compile_signed_bundle(
             "declared_window_start_utc": proposal.declared_window_start_utc,
             "declared_window_end_utc": proposal.declared_window_end_utc,
             "excluded_event_explanations": dict(sorted(proposal.excluded_event_explanations.items())),
+            "structured_exclusions": [e.model_dump() for e in proposal.structured_exclusions],
+            "typed_holes": [h.model_dump() for h in proposal.typed_holes],
+            "unresolved_typed_hole_count": len(unresolved_holes),
         },
         "ledger": {
             "namespace": ledger.namespace,
@@ -380,7 +418,7 @@ def compile_signed_bundle(
     manifest_bytes = canonical_json(manifest)
     manifest_hash = sha256_hex(manifest_bytes)
     payload_digest = compute_bundle_payload_digest(narrative_hash, manifest_hash, fincen_xml_hash)
-    bundle_id = f"argus-{payload_digest[:16]}"
+    bundle_id = uuid7_from_digest(compiled_at, payload_digest)
 
     # Salted Field-Level Merkle Commitment Tree (enables selective disclosure without tipping off)
     sd_claims = {
@@ -781,12 +819,26 @@ def verify_bundle_files(
             compiler_sig_status = "FAILED"
             errors.append(f"Compiler Ed25519 signature invalid: {sig_err or 'signed_digest mismatch'}")
 
-    # 3. Independent Reviewer Ed25519 signature
+    # 3. Independent Reviewer Ed25519 signature (mandatory whenever unresolved MLRO TypedHoles exist)
+    case_meta_hdr = manifest.get("case") or {}
+    unresolved_hole_count = int(case_meta_hdr.get("unresolved_typed_hole_count") or 0)
+    if unresolved_hole_count == 0:
+        unresolved_hole_count = sum(
+            1 for h in (case_meta_hdr.get("typed_holes") or [])
+            if isinstance(h, dict) and not h.get("resolved_by")
+        )
+    effective_require_approval = require_approval or (unresolved_hole_count > 0)
     reviewer_sig_status = "NOT_SUPPLIED"
     if approval_bytes is None:
-        if require_approval:
+        if effective_require_approval:
             reviewer_sig_status = "MISSING"
-            errors.append("Independent reviewer approval envelope is required but missing")
+            if unresolved_hole_count > 0 and not require_approval:
+                errors.append(
+                    f"Independent MLRO/BSA reviewer approval envelope is mandatory: "
+                    f"bundle carries {unresolved_hole_count} unresolved TypedHole(s)"
+                )
+            else:
+                errors.append("Independent reviewer approval envelope is required but missing")
     else:
         try:
             approval_doc = json.loads(approval_bytes.decode("utf-8"))
@@ -900,6 +952,8 @@ def verify_bundle_files(
             "declared_window_start_utc": case_meta.get("declared_window_start_utc"),
             "declared_window_end_utc": case_meta.get("declared_window_end_utc"),
             "excluded_event_explanations": case_meta.get("excluded_event_explanations") or {},
+            "structured_exclusions": case_meta.get("structured_exclusions") or [],
+            "typed_holes": case_meta.get("typed_holes") or [],
             "cited_event_ids": manifest.get("cited_event_ids") or [],
             "cited_entity_ids": manifest.get("cited_entity_ids") or [],
             "cited_account_ids": manifest.get("cited_account_ids") or [],
@@ -949,7 +1003,7 @@ def verify_bundle_files(
         provenance_status = "NOT_CHECKED_ORIGINAL_FILES_NOT_SUPPLIED"
     else:
         provenance_status = "VERIFIED"
-        model_by_kind = {
+        model_by_kind: dict[str, type[_BaseRecord]] = {
             "entities": EntityRecord,
             "accounts": AccountRecord,
             "relationships": RelationshipRecord,
@@ -969,13 +1023,49 @@ def verify_bundle_files(
                 continue
             provenance_checked += 1
             kind = sf_meta["kind"]
+            if kind not in model_by_kind or b"\x00" in raw:
+                errors.append(f"Unsupported or binary source CSV for {sf_id} ({kind})")
+                provenance_status = "FAILED"
+                continue
             model = model_by_kind[kind]
-            reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
-            parsed_rows: dict[int, dict[str, Any]] = {}
-            for ordinal, row in enumerate(reader, 1):
-                validated = model.model_validate(row)
-                parsed_rows[ordinal] = validated.model_dump(exclude={"supersedes_hash"})
-            row_cache[sf_id] = parsed_rows
+            known_fields = set(model.model_fields)
+            try:
+                reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+                headers = reader.fieldnames or []
+                if (
+                    not headers
+                    or any(not h or not h.strip() for h in headers)
+                    or len(headers) != len(set(headers))
+                    or not set(REQUIRED_HEADERS[kind]).issubset(headers)
+                ):
+                    errors.append(f"Invalid CSV headers in source file {sf_id}")
+                    provenance_status = "FAILED"
+                    continue
+                parsed_rows: dict[int, dict[str, Any]] = {}
+                tx_objs: list[TransactionRecord] = []
+                tx_first_ord: dict[str, int] = {}
+                for ordinal, row in enumerate(reader, 1):
+                    if ordinal > MAX_ROWS_PER_FILE or None in row or any(v is None or len(v) > 4096 for v in row.values()):
+                        raise ValueError(f"Malformed or oversized CSV row {ordinal} in {sf_id}")
+                    filtered_row = {k: v for k, v in row.items() if k in known_fields}
+                    validated = model.model_validate(filtered_row)
+                    if kind == "transactions" and isinstance(validated, TransactionRecord):
+                        tx_objs.append(validated)
+                        cid = validated.posting_group_id if validated.posting_group_id else validated.id
+                        tx_first_ord.setdefault(cid, ordinal)
+                    else:
+                        parsed_rows[ordinal] = validated.model_dump(exclude={"supersedes_hash"})
+                if kind == "transactions":
+                    collapsed_txs, _ = collapse_double_postings(tx_objs)
+                    for ctx in collapsed_txs:
+                        first_ord = tx_first_ord.get(ctx.id)
+                        if first_ord is not None:
+                            parsed_rows[first_ord] = ctx.model_dump(exclude={"supersedes_hash"})
+                row_cache[sf_id] = parsed_rows
+            except Exception as exc:
+                errors.append(f"Failed parsing original source CSV {sf_id}: {exc}")
+                provenance_status = "FAILED"
+                continue
 
         for rec in (manifest.get("cited_records") or []):
             sf_id = rec["source_file_id"]
@@ -986,8 +1076,6 @@ def verify_bundle_files(
                 errors.append(f"Cited row {rec['row_number']} missing in source file {sf_id}")
                 provenance_status = "FAILED"
                 continue
-            if raw_row.get("posting_group_id"):
-                raw_row = {**raw_row, "id": raw_row["posting_group_id"], "posting_leg": "PAIRED"}
             if canonical_digest(raw_row) != rec["digest"]:
                 errors.append(f"Cited record {rec['kind']}/{rec['external_id']} digest mismatch against source row {rec['row_number']}")
                 provenance_status = "FAILED"

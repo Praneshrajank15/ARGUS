@@ -4,6 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from argus_verify.adapters.amlworld import generate_synthetic_amlworld_suite
+from argus_verify.proposer import ProposedInvestigation
 from argus_verify.prose_ast import (
     compile_grounded_prose,
     extract_prose_counts,
@@ -12,12 +13,16 @@ from argus_verify.prose_ast import (
     parse_english_number,
     scan_unicode_smuggling,
 )
-from argus_verify.repair import RepairFeedback, verify_and_repair
+from argus_verify.repair import (
+    RepairFeedback,
+    apply_deterministic_repair_directives,
+    verify_and_repair,
+)
 from argus_verify.verifier import verify_investigation
 from benchmarks.amlworld_benchmark import build_clean_proposal, mutate_proposal_adversarially
 
 
-def test_english_number_parser_and_spelled_amounts_and_unicode_smuggling():
+def test_english_number_parser_and_spelled_amounts_and_unicode_smuggling() -> None:
     assert parse_english_number("ninety-five thousand") == 95000
     assert parse_english_number("two hundred and forty-three thousand five hundred") == 243500
     assert parse_english_number("one million two hundred thousand") == 1200000
@@ -44,7 +49,7 @@ def test_english_number_parser_and_spelled_amounts_and_unicode_smuggling():
     assert len(homoglyph_diags) == 1 and homoglyph_diags[0].code == "UNICODE_SMUGGLING_DETECTED"
 
 
-def test_prose_evasion_attacks_caught_by_verifier():
+def test_prose_evasion_attacks_caught_by_verifier() -> None:
     case = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=1)[0]
     clean = build_clean_proposal(case)
 
@@ -63,7 +68,7 @@ def test_prose_evasion_attacks_caught_by_verifier():
         assert expected_code in codes, f"{attack_name}: expected {expected_code}, got {codes}"
 
 
-def test_bidirectional_account_amount_direction_swap_caught():
+def test_bidirectional_account_amount_direction_swap_caught() -> None:
     """On real bidirectional accounts (A->B EUR 9301.71 AND B->A EUR 10813.95), swapping amount direction MUST fail."""
     from argus_verify.ledger import CanonicalLedger
     from argus_verify.prose_ast import audit_prose_directions
@@ -103,7 +108,7 @@ def test_bidirectional_account_amount_direction_swap_caught():
     assert swapped[0].code == "NARRATIVE_DIRECTION_SWAP"
 
 
-def test_proof_carrying_prose_ast_compiler_produces_verified_sections_and_exact_span_proofs():
+def test_proof_carrying_prose_ast_compiler_produces_verified_sections_and_exact_span_proofs() -> None:
     case = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=1)[0]
     clean = build_clean_proposal(case)
     first_tx = case.ground_truth_event_ids[0]
@@ -132,21 +137,21 @@ def test_proof_carrying_prose_ast_compiler_produces_verified_sections_and_exact_
     assert res.passed, res.violations
 
 
-def test_verifier_guided_self_healing_repair_loop_recovers_and_fails_closed():
+def test_verifier_guided_self_healing_repair_loop_recovers_and_fails_closed() -> None:
     case = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=1)[0]
     clean = build_clean_proposal(case)
     broken, _ = mutate_proposal_adversarially(clean, case, "ARITHMETIC_DRIFT")
 
     seen_prompts: list[str] = []
 
-    def recovering_proposer(attempt: int, feedback: RepairFeedback | None):
+    def recovering_proposer(attempt: int, feedback: RepairFeedback | None) -> ProposedInvestigation:
         if attempt == 1:
             assert feedback is None
             return broken
         assert feedback is not None
         seen_prompts.append(feedback.to_prompt_text())
         assert any(d.code == "ARITHMETIC_TOTAL_MISMATCH" for d in feedback.directives)
-        return clean
+        return apply_deterministic_repair_directives(broken, case.ledger, feedback)
 
     run = verify_and_repair(recovering_proposer, case.ledger, max_retries=3)
     assert run.succeeded is True

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from argus_verify.adapters.amlworld import generate_synthetic_amlworld_suite, load_amlworld_dataset
 from argus_verify.cli import main as cli_main
+from argus_verify.proposer import SumByCurrencyClaim
 from argus_verify.server import create_sidecar_app
 from benchmarks.amlworld_benchmark import (
     build_clean_proposal,
@@ -21,7 +22,7 @@ from benchmarks.amlworld_benchmark import (
 from tests.test_iso20022_and_fbo_reconciliation import CAMT053_BALANCED, PACS008_SAMPLE
 
 
-def test_ibm_amlworld_raw_csv_and_patterns_adapter(tmp_path: Path):
+def test_ibm_amlworld_raw_csv_and_patterns_adapter(tmp_path: Path) -> None:
     trans_csv = tmp_path / "HI-Small_Trans.csv"
     trans_csv.write_text(
         "Timestamp,From Bank,Account,To Bank,Account.1,Amount Received,Receiving Currency,Amount Paid,Payment Currency,Payment Format,Is Laundering\n"
@@ -44,13 +45,15 @@ def test_ibm_amlworld_raw_csv_and_patterns_adapter(tmp_path: Path):
     ledger, patterns = load_amlworld_dataset(trans_csv, patterns_path=patterns_txt)
     assert len(ledger.transactions) == 4
     assert ledger.transactions["IBM-0000004"].event_type == "FX_CONVERSION"
-    assert ledger.eligibility("IBM-0000004") == (False, "FX_EVENT_UNSUPPORTED")
+    assert ledger.transactions["IBM-0000004"].fx_counter_amount == "500"
+    assert ledger.transactions["IBM-0000004"].fx_counter_currency == "EUR"
+    assert ledger.eligibility("IBM-0000004") == (True, None)
     assert len(patterns) == 1
     assert patterns[0].typology == "CYCLE"
     assert patterns[0].transaction_ids == ["IBM-0000001", "IBM-0000002", "IBM-0000003"]
 
 
-def test_offline_20_class_frontier_benchmark_zero_leakage_and_fbo_and_repair():
+def test_offline_20_class_frontier_benchmark_zero_leakage_and_fbo_and_repair() -> None:
     cases = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=2)
     report = run_offline_adversarial_benchmark(cases)
     assert report["clean_baseline"]["false_rejection_rate"] == 0.0
@@ -78,7 +81,7 @@ def test_offline_20_class_frontier_benchmark_zero_leakage_and_fbo_and_repair():
     assert residual["out_of_scope_case_count"] == 3
 
 
-def test_cli_full_end_to_end_roundtrip_including_scitt_disclosure_and_fbo(tmp_path: Path):
+def test_cli_full_end_to_end_roundtrip_including_scitt_disclosure_and_fbo(tmp_path: Path) -> None:
     case = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=1)[0]
     proposal = build_clean_proposal(case)
 
@@ -182,7 +185,7 @@ def test_cli_full_end_to_end_roundtrip_including_scitt_disclosure_and_fbo(tmp_pa
     ]) == 0
 
 
-def test_stateless_fastapi_sidecar_v1_endpoints():
+def test_stateless_fastapi_sidecar_v1_endpoints() -> None:
     app = create_sidecar_app()
     client = TestClient(app)
 
@@ -282,6 +285,7 @@ def test_stateless_fastapi_sidecar_v1_endpoints():
 
     # Fail-closed 422 on hallucinated proposal
     bad = clean.model_copy(deep=True)
+    assert isinstance(bad.factual_claims[0], SumByCurrencyClaim)
     bad.factual_claims[0].claimed_total = "999999.99"
     bad_resp = client.post("/v1/compile", json={"ledger": case.ledger.to_dict(), "proposal": bad.model_dump()})
     assert bad_resp.status_code == 422

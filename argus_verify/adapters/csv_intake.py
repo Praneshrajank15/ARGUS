@@ -18,6 +18,8 @@ from ..ledger import (
     RelationshipRecord,
     SourceFileMeta,
     TransactionRecord,
+    _BaseRecord,
+    collapse_double_postings,
 )
 
 REQUIRED_HEADERS: dict[str, tuple[str, ...]] = {
@@ -37,7 +39,7 @@ REQUIRED_HEADERS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_MODEL_BY_KIND = {
+_MODEL_BY_KIND: dict[str, type[_BaseRecord]] = {
     "entities": EntityRecord,
     "accounts": AccountRecord,
     "relationships": RelationshipRecord,
@@ -90,31 +92,50 @@ def load_canonical_csv_bytes(
             reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
             headers = reader.fieldnames or []
             if (
-                len(headers) != len(set(headers))
+                not headers
+                or any(not h or not h.strip() for h in headers)
+                or len(headers) != len(set(headers))
                 or not set(REQUIRED_HEADERS[kind]).issubset(headers)
-                or set(headers) - set(model.model_fields)
             ):
                 raise LedgerError(f"Invalid headers in {kind}.csv: {headers}")
+            known_fields = set(model.model_fields)
+            tx_first_row: dict[str, int] = {}
             for ordinal, row in enumerate(reader, 1):
                 if ordinal > MAX_ROWS_PER_FILE:
                     raise LedgerError(f"{kind}.csv exceeds row budget ({MAX_ROWS_PER_FILE})")
                 if None in row or any(v is None or len(v) > 4096 for v in row.values()):
                     raise LedgerError(f"Malformed row {ordinal} in {kind}.csv")
-                obj = model.model_validate(row)
+                filtered_row = {k: v for k, v in row.items() if k in known_fields}
+                obj = model.model_validate(filtered_row)
                 parsed_by_kind[kind].append(obj)
                 payload = obj.model_dump(exclude={"supersedes_hash"})
-                canonical_id = payload.get("posting_group_id") if kind == "transactions" and payload.get("posting_group_id") else obj.id
-                if kind == "transactions" and payload.get("posting_group_id"):
-                    prov_payload = {**payload, "id": canonical_id, "posting_leg": "PAIRED"}
-                else:
-                    prov_payload = payload
-                key = (kind, canonical_id)
-                if key not in provenance:
-                    provenance[key] = RecordProvenance(
-                        source_file_id=sf_id,
-                        row_number=ordinal,
-                        record_digest=canonical_digest(prov_payload),
+                if kind == "transactions":
+                    raw_group_id = payload.get("posting_group_id")
+                    canonical_id = (
+                        raw_group_id
+                        if isinstance(raw_group_id, str) and raw_group_id
+                        else str(payload["id"])
                     )
+                    tx_first_row.setdefault(canonical_id, ordinal)
+                else:
+                    key = (kind, str(payload["id"]))
+                    if key not in provenance:
+                        provenance[key] = RecordProvenance(
+                            source_file_id=sf_id,
+                            row_number=ordinal,
+                            record_digest=canonical_digest(payload),
+                        )
+            if kind == "transactions":
+                tx_objs = [t for t in parsed_by_kind["transactions"] if isinstance(t, TransactionRecord)]
+                collapsed_txs, _ = collapse_double_postings(tx_objs)
+                for ctx in collapsed_txs:
+                    tkey = ("transactions", ctx.id)
+                    if tkey not in provenance:
+                        provenance[tkey] = RecordProvenance(
+                            source_file_id=sf_id,
+                            row_number=tx_first_row.get(ctx.id, 1),
+                            record_digest=canonical_digest(ctx.model_dump(exclude={"supersedes_hash"})),
+                        )
         except (csv.Error, UnicodeError, ValidationError) as exc:
             raise LedgerError(f"Failed parsing {kind}.csv: {exc}") from exc
 

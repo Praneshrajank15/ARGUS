@@ -83,7 +83,7 @@ def _benign_ledger_with_reversal() -> CanonicalLedger:
     )
 
 
-def test_material_omission_cherry_pick_caught_and_explicit_exclusion_clears():
+def test_material_omission_cherry_pick_caught_and_explicit_exclusion_clears() -> None:
     case = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=1)[0]  # FAN-IN
     clean = build_clean_proposal(case)
 
@@ -113,7 +113,7 @@ def test_material_omission_cherry_pick_caught_and_explicit_exclusion_clears():
     assert res_ok.completeness.explained_excluded_count == 2
 
 
-def test_counterfactual_refutes_false_no_sar_dismissal_across_all_5_amlworld_typologies():
+def test_counterfactual_refutes_false_no_sar_dismissal_across_all_5_amlworld_typologies() -> None:
     cases = generate_synthetic_amlworld_suite(seed=42, cases_per_typology=1)
     assert {c.typology for c in cases} == {"FAN-IN", "FAN-OUT", "CYCLE", "SCATTER-GATHER", "STACK"}
 
@@ -127,7 +127,7 @@ def test_counterfactual_refutes_false_no_sar_dismissal_across_all_5_amlworld_typ
         assert "COUNTERFACTUAL_FALSE_DISMISSAL" in codes, f"Missing refutation on {case.typology}: {codes}"
 
 
-def test_legitimate_benign_auto_disposition_passes_and_compiles_without_fincen_xml(tmp_path: Path):
+def test_legitimate_benign_auto_disposition_passes_and_compiles_without_fincen_xml(tmp_path: Path) -> None:
     ledger = _benign_ledger_with_reversal()
     proposal = ProposedInvestigation(
         case_id="ALERT-BENIGN-001",
@@ -207,7 +207,7 @@ def test_legitimate_benign_auto_disposition_passes_and_compiles_without_fincen_x
     assert audit.fincen_xml_status == "NOT_INCLUDED"
 
 
-def test_no_threshold_breach_and_reversal_clearance_claims_refuted_when_false():
+def test_no_threshold_breach_and_reversal_clearance_claims_refuted_when_false() -> None:
     ledger = _benign_ledger_with_reversal()
     bad_proposal = ProposedInvestigation(
         case_id="ALERT-LIE-001",

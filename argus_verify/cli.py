@@ -38,6 +38,7 @@ from .crypto import Ed25519Signer
 from .fincen_xml import validate_fincen_sar_xml
 from .ledger import CanonicalLedger
 from .policy import BankPolicyPack
+from .policy_compiler import compile_sop_policy
 from .proposer import ProposedInvestigation
 from .reconciliation import reconcile_custodial_fbo
 from .selective_disclosure import (
@@ -73,7 +74,10 @@ def _load_ledger(ledger_path: Path, namespace: str = "cli_ledger") -> CanonicalL
 def _load_policy_pack(pack_path: str | None) -> BankPolicyPack | None:
     if not pack_path:
         return None
-    return BankPolicyPack.model_validate_json(Path(pack_path).read_text(encoding="utf-8"))
+    p = Path(pack_path)
+    if p.suffix.lower() in (".yaml", ".yml", ".csv"):
+        return compile_sop_policy(p, require_smt_audit=False).pack
+    return BankPolicyPack.model_validate_json(p.read_text(encoding="utf-8"))
 
 
 def _cmd_keygen(args: argparse.Namespace) -> int:

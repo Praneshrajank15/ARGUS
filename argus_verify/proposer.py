@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .claim_ir import StructuredExclusion, TypedHole
 
 
 class SumByCurrencyClaim(BaseModel):
@@ -168,9 +170,25 @@ class ProposedInvestigation(BaseModel):
     cited_entity_ids: list[str] = Field(default_factory=list)
     cited_account_ids: list[str] = Field(default_factory=list)
     excluded_event_explanations: dict[str, str] = Field(default_factory=dict)
+    structured_exclusions: list[StructuredExclusion] = Field(default_factory=list)
+    typed_holes: list[TypedHole] = Field(default_factory=list)
     factual_claims: list[FactualClaim] = Field(default_factory=list)
     sections: NarrativeSections
     interpretations: list[AnalystInterpretation] = Field(default_factory=list)
     contributors: list[str] = Field(default_factory=list)
     revision_number: int = Field(default=1, ge=1)
     parent_bundle_digest: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_unique_holes_and_exclusions(self) -> ProposedInvestigation:
+        seen_holes: set[str] = set()
+        for hole in self.typed_holes:
+            if hole.hole_id in seen_holes:
+                raise ValueError(f"Duplicate typed_hole hole_id '{hole.hole_id}' in ProposedInvestigation")
+            seen_holes.add(hole.hole_id)
+        seen_excl: set[str] = set()
+        for ex in self.structured_exclusions:
+            if ex.event_id in seen_excl:
+                raise ValueError(f"Duplicate structured_exclusions event_id '{ex.event_id}' in ProposedInvestigation")
+            seen_excl.add(ex.event_id)
+        return self

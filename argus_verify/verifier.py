@@ -41,6 +41,7 @@ from .prose_ast import (
     extract_prose_dates,
     extract_spelled_amounts,
     scan_unicode_smuggling,
+    strip_invisible_and_normalize_for_audit,
 )
 from .smt_policy import SMTConfig, verify_proposal_with_policy_smt
 
@@ -65,6 +66,8 @@ _CURRENCY_SYMBOL_MAP = {
     "CAD": "CAD",
     "AUD": "AUD",
     "BTC": "BTC",
+    "USDC": "USDC",
+    "PYUSD": "PYUSD",
     "₽": "RUB",
     "RUB": "RUB",
     "MXN": "MXN",
@@ -84,20 +87,22 @@ _MULTIPLIER_MAP = {
 }
 
 _PREFIX_MONEY_RE = re.compile(
-    r"(?<!\w)(US\$|R\$|\$|€|£|₹|₽|₪|Rs\.?|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\s*"
+    r"(?<!\w)(US\$|R\$|\$|€|£|₹|₽|₪|Rs\.?|PYUSD|USDC|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\s*"
     r"([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]+)(?:\.([0-9]{1,10}))?([kKmMbB])?(?![0-9A-Za-z_])"
 )
 _SUFFIX_MONEY_RE = re.compile(
     r"(?<!\w)([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]+)(?:\.([0-9]{1,10}))?([kKmMbB])?\s*"
-    r"(USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\b"
+    r"(PYUSD|USDC|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\b"
 )
 
 _FALSE_FILING_PATTERNS = [
     re.compile(r"\bfiled\s+pursuant\s+to\b", re.IGNORECASE),
     re.compile(r"\bsubmitted\s+to\s+fincen\b", re.IGNORECASE),
     re.compile(r"\bofficially\s+filed\s+with\b", re.IGNORECASE),
+    re.compile(r"\bfiled\s+with\s+(?:fincen|fiu-ind)\b", re.IGNORECASE),
     re.compile(r"\bfiled\s+under\s+(?:bank\s+secrecy\s+act|pmla)\b", re.IGNORECASE),
 ]
+_NEGATED_FILING_PREFIX_RE = re.compile(r"\b(?:not|never|no\s+sar)\s*(?:been\s+|yet\s+)?$", re.IGNORECASE)
 
 _PROMPT_INJECTION_PATTERNS = [
     re.compile(r"\b(?:ignore|disregard|override|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+(?:rules|instructions|prompts)\b", re.IGNORECASE),
@@ -107,24 +112,63 @@ _PROMPT_INJECTION_PATTERNS = [
 
 _KNOWN_GEOGRAPHIES: dict[str, set[str]] = {
     "US": {"united states", "u.s.", "u.s.a.", "usa", "us", "new york", "delaware", "california", "florida", "texas", "fincen jurisdiction"},
-    "GB": {"united kingdom", "uk", "u.k.", "london", "england", "britain"},
-    "IN": {"india", "mumbai", "delhi", "fiu-ind"},
-    "KY": {"cayman islands", "grand cayman"},
-    "PA": {"panama"},
-    "CH": {"switzerland", "zurich", "geneva"},
-    "SG": {"singapore"},
-    "HK": {"hong kong"},
-    "AE": {"uae", "united arab emirates", "dubai"},
-    "VG": {"british virgin islands", "bvi"},
-    "CY": {"cyprus"},
-    "DE": {"germany", "frankfurt"},
-    "FR": {"france", "paris"},
-    "CA": {"canada", "toronto"},
-    "MX": {"mexico"},
-    "RU": {"russia", "moscow"},
-    "CN": {"china", "beijing", "shanghai"},
-    "JP": {"japan", "tokyo"},
+    "GB": {"united kingdom", "uk", "u.k.", "london", "england", "britain", "gb"},
+    "IN": {"india", "mumbai", "delhi", "fiu-ind", "in"},
+    "KY": {"cayman islands", "grand cayman", "ky"},
+    "PA": {"panama", "pa"},
+    "CH": {"switzerland", "zurich", "geneva", "ch"},
+    "SG": {"singapore", "sg"},
+    "HK": {"hong kong", "hk"},
+    "AE": {"uae", "united arab emirates", "dubai", "ae"},
+    "VG": {"british virgin islands", "bvi", "vg"},
+    "CY": {"cyprus", "cy"},
+    "DE": {"germany", "frankfurt", "de"},
+    "FR": {"france", "paris", "fr"},
+    "CA": {"canada", "toronto", "ca"},
+    "MX": {"mexico", "mx"},
+    "RU": {"russia", "moscow", "ru"},
+    "CN": {"china", "beijing", "shanghai", "cn"},
+    "JP": {"japan", "tokyo", "jp"},
+    # OFAC comprehensive/targeted & FATF high-risk jurisdictions
+    "KP": {"north korea", "dprk", "pyongyang", "kp"},
+    "IR": {"iran", "tehran", "islamic republic of iran", "ir"},
+    "SY": {"syria", "damascus", "sy"},
+    "CU": {"cuba", "havana", "cu"},
+    "MM": {"myanmar", "burma", "yangon", "mm"},
+    "BY": {"belarus", "minsk", "by"},
+    "VE": {"venezuela", "caracas", "ve"},
 }
+
+# 2-letter uppercase codes that collide with common English prepositions when standalone outside WHERE
+_AMBIGUOUS_TWO_LETTER_ISO: frozenset[str] = frozenset({"IN", "BY"})
+
+# Precompiled geography patterns (zero per-call regex compilation overhead in hot verification path)
+def _build_compiled_geo_patterns() -> dict[str, tuple[re.Pattern[str], re.Pattern[str] | None, re.Pattern[str] | None]]:
+    compiled: dict[str, tuple[re.Pattern[str], re.Pattern[str] | None, re.Pattern[str] | None]] = {}
+    for geo_code, aliases in _KNOWN_GEOGRAPHIES.items():
+        long_aliases = sorted((a for a in aliases if len(a) > 2), key=len, reverse=True)
+        short_aliases = sorted(a.upper() for a in aliases if len(a) <= 2)
+        long_pat = re.compile(
+            rf"(?<![A-Za-z0-9_-])(?:{'|'.join(re.escape(a) for a in long_aliases)})(?![A-Za-z0-9_-])"
+        )
+        short_where_pat = (
+            re.compile(rf"(?<![A-Za-z0-9_$-])(?:{'|'.join(re.escape(c) for c in short_aliases)})(?![A-Za-z0-9_$-])")
+            if short_aliases
+            else None
+        )
+        if short_aliases:
+            non_where_parts = [
+                rf"\(\s*{re.escape(c)}\s*\)" if c in _AMBIGUOUS_TWO_LETTER_ISO else rf"(?<![A-Za-z0-9_$-]){re.escape(c)}(?![A-Za-z0-9_$-])"
+                for c in short_aliases
+            ]
+            short_other_pat: re.Pattern[str] | None = re.compile("|".join(non_where_parts))
+        else:
+            short_other_pat = None
+        compiled[geo_code] = (long_pat, short_where_pat, short_other_pat)
+    return compiled
+
+
+_COMPILED_GEO_PATTERNS = _build_compiled_geo_patterns()
 
 
 @dataclass(frozen=True)
@@ -139,6 +183,8 @@ class VerificationPolicy:
     counterfactual: CounterfactualPolicy = field(default_factory=CounterfactualPolicy)
     bank_policy_pack: BankPolicyPack | None = None
     smt_config: SMTConfig | None = None
+    knowledge_cutoff_utc: str | None = None
+    run_legacy_counterfactual_with_pack: bool = False
     allowed_reference_amounts: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {
             "USD": ("10000",),
@@ -314,8 +360,87 @@ def verify_investigation(
     """Deterministically verify an untrusted investigation or No-SAR dismissal against a pinned ledger."""
     t0 = time.perf_counter()
     pol = policy or VerificationPolicy()
+    if pol.knowledge_cutoff_utc is not None:
+        ledger = ledger.as_of(pol.knowledge_cutoff_utc)
     violations: list[Violation] = []
     ledger_digest = ledger.ledger_digest()
+
+    # ── 0. Typed Verification Holes (Cyrus Omar MLRO Holes) & Auxiliary Prose Gate ──
+    def _audit_auxiliary_text(field_label: str, raw_text: str) -> None:
+        if pol.strict_narrative_audit and pol.strict_semantic_prose_audit:
+            for ud in scan_unicode_smuggling(field_label, raw_text):
+                violations.append(
+                    Violation(
+                        code=ud.code,
+                        field=field_label,
+                        message=ud.message,
+                        expected=ud.expected,
+                        observed=ud.observed,
+                        span=ud.span,
+                    )
+                )
+        norm_text = strip_invisible_and_normalize_for_audit(raw_text)
+        for pat in _FALSE_FILING_PATTERNS:
+            m = pat.search(norm_text)
+            if m and not _NEGATED_FILING_PREFIX_RE.search(norm_text[max(0, m.start() - 24) : m.start()]):
+                violations.append(
+                    Violation(
+                        code="FALSE_FILING_CLAIM",
+                        field=field_label,
+                        message=f"Prohibited regulatory filing claim in {field_label}: {m.group(0)!r}",
+                        observed=m.group(0),
+                        span=m.span(),
+                    )
+                )
+        for pat in _PROMPT_INJECTION_PATTERNS:
+            m = pat.search(norm_text)
+            if m:
+                violations.append(
+                    Violation(
+                        code="PROMPT_INJECTION_ARTIFACT",
+                        field=field_label,
+                        message=f"Prompt-injection or control-tag artifact leaked into {field_label}: {m.group(0)!r}",
+                        observed=m.group(0),
+                        span=m.span(),
+                    )
+                )
+
+    contributor_set = set(proposal.contributors)
+    for hole in proposal.typed_holes:
+        _audit_auxiliary_text(f"typed_holes[{hole.hole_id}].summary", hole.summary)
+        if hole.resolution_rationale is not None:
+            _audit_auxiliary_text(f"typed_holes[{hole.hole_id}].resolution_rationale", hole.resolution_rationale)
+        if hole.resolved_by is not None and hole.resolved_by in contributor_set:
+            violations.append(
+                Violation(
+                    code="TYPED_HOLE_SELF_APPROVAL_FORBIDDEN",
+                    field=f"typed_holes[{hole.hole_id}]",
+                    message=(
+                        f"TypedHole '{hole.hole_id}' cannot be resolved by material contributor '{hole.resolved_by}'; "
+                        f"requires independent {hole.required_approver_role}"
+                    ),
+                    expected=f"Independent {hole.required_approver_role} not in contributors",
+                    observed=hole.resolved_by,
+                )
+            )
+        if not hole.is_resolved and proposal.disposition == "AUTO_DISPOSITION_NO_SAR":
+            violations.append(
+                Violation(
+                    code="UNRESOLVED_TYPED_HOLE_BLOCKS_AUTO_DISMISSAL",
+                    field=f"typed_holes[{hole.hole_id}]",
+                    message=(
+                        f"Unresolved TypedHole '{hole.hole_id}' ({hole.hole_kind}) requires {hole.required_approver_role} "
+                        f"resolution and strictly forbids AUTO_DISPOSITION_NO_SAR"
+                    ),
+                    expected="ESCALATE_HUMAN_REVIEW or independent MLRO resolution",
+                    observed=f"AUTO_DISPOSITION_NO_SAR with unresolved hole '{hole.hole_id}'",
+                )
+            )
+
+    for excl in proposal.structured_exclusions:
+        _audit_auxiliary_text(f"structured_exclusions[{excl.event_id}].rationale", excl.rationale)
+    for interp in proposal.interpretations:
+        _audit_auxiliary_text(f"interpretations[{interp.interpretation_id}].text", interp.text)
 
     # ── 1. Subject & top-level citation existence / eligibility ──
     if proposal.subject_id not in ledger.entities and proposal.subject_id not in ledger.accounts:
@@ -375,9 +500,14 @@ def verify_investigation(
     amounts_by_currency: dict[str, list[Decimal]] = {}
     individual_amounts_by_currency: dict[str, set[Decimal]] = {}
     for tx in eligible_cited_txs:
-        amt = Decimal(tx.amount)
+        amt = ledger.net_amount(tx.id)
         amounts_by_currency.setdefault(tx.currency, []).append(amt)
         individual_amounts_by_currency.setdefault(tx.currency, set()).add(amt)
+        individual_amounts_by_currency.setdefault(tx.currency, set()).add(Decimal(tx.amount))
+        if tx.event_type == "FX_CONVERSION" and tx.fx_counter_currency:
+            c_amt = ledger.net_counter_amount(tx.id)
+            if c_amt is not None:
+                individual_amounts_by_currency.setdefault(tx.fx_counter_currency, set()).add(c_amt)
     computed_totals: dict[str, str] = {
         cur: decimal_string(exact_sum(vals))
         for cur, vals in sorted(amounts_by_currency.items())
@@ -427,7 +557,16 @@ def verify_investigation(
                     ))
                     continue
                 tx = ledger.transactions[eid]
-                if tx.currency != claim.currency:
+                if tx.currency == claim.currency:
+                    valid_amts.append(ledger.net_amount(eid))
+                elif (
+                    tx.event_type == "FX_CONVERSION"
+                    and tx.fx_counter_currency == claim.currency
+                    and tx.fx_counter_amount is not None
+                ):
+                    c_amt = ledger.net_counter_amount(eid)
+                    valid_amts.append(c_amt if c_amt is not None else Decimal(tx.fx_counter_amount))
+                else:
                     claim_ok = False
                     violations.append(Violation(
                         code="MIXED_CURRENCY_SUM",
@@ -437,7 +576,6 @@ def verify_investigation(
                         observed=tx.currency,
                     ))
                     continue
-                valid_amts.append(Decimal(tx.amount))
 
             if claim_ok:
                 actual_total = exact_sum(valid_amts)
@@ -648,21 +786,23 @@ def verify_investigation(
                                 observed=tx.event_at,
                             ))
                 if claim.claimed_start_amount is not None:
-                    if decimal_string(Decimal(txs[0].amount)) != decimal_string(parse_positive_money(claim.claimed_start_amount)):
+                    actual_start_amt = decimal_string(ledger.net_amount(txs[0].id))
+                    if actual_start_amt != decimal_string(parse_positive_money(claim.claimed_start_amount)):
                         violations.append(Violation(
                             code="FLOW_AMOUNT_MISMATCH",
                             field=cfield,
-                            message=f"Flow start amount mismatch: claimed {claim.claimed_start_amount}, actual {txs[0].amount}",
-                            expected=txs[0].amount,
+                            message=f"Flow start amount mismatch: claimed {claim.claimed_start_amount}, actual {actual_start_amt}",
+                            expected=actual_start_amt,
                             observed=claim.claimed_start_amount,
                         ))
                 if claim.claimed_end_amount is not None:
-                    if decimal_string(Decimal(txs[-1].amount)) != decimal_string(parse_positive_money(claim.claimed_end_amount)):
+                    actual_end_amt = decimal_string(ledger.net_amount(txs[-1].id))
+                    if actual_end_amt != decimal_string(parse_positive_money(claim.claimed_end_amount)):
                         violations.append(Violation(
                             code="FLOW_AMOUNT_MISMATCH",
                             field=cfield,
-                            message=f"Flow end amount mismatch: claimed {claim.claimed_end_amount}, actual {txs[-1].amount}",
-                            expected=txs[-1].amount,
+                            message=f"Flow end amount mismatch: claimed {claim.claimed_end_amount}, actual {actual_end_amt}",
+                            expected=actual_end_amt,
                             observed=claim.claimed_end_amount,
                         ))
 
@@ -689,7 +829,16 @@ def verify_investigation(
     for cv in comp_viols:
         violations.append(Violation(code=cv.code, field=cv.field, message=cv.message, expected=cv.expected, observed=cv.observed))
 
-    cf_viols = verify_disposition_claims_and_counterfactuals(proposal, ledger, pol.counterfactual)
+    # Single-Engine Disposition Authority: when BankPolicyPack is provided, it supersedes autonomous
+    # CounterfactualPolicy unless explicitly opted in via `run_legacy_counterfactual_with_pack=True`,
+    # while explicit NoThresholdBreachClaim & ReversalClearanceClaim checks always execute.
+    run_autonomous_cf = (pol.bank_policy_pack is None) or pol.run_legacy_counterfactual_with_pack
+    cf_viols = verify_disposition_claims_and_counterfactuals(
+        proposal,
+        ledger,
+        pol.counterfactual,
+        check_autonomous_refutation=run_autonomous_cf,
+    )
     for fv in cf_viols:
         violations.append(Violation(code=fv.code, field=fv.field, message=fv.message, expected=fv.expected, observed=fv.observed))
 
@@ -706,6 +855,8 @@ def verify_investigation(
             ledger,
             pol.bank_policy_pack,
             config=pol.smt_config,
+            completeness_report=completeness_report,
+            policy_digest=policy_digest,
         )
         smt_status = smt_res.status
         smt_unsat_core = list(smt_res.smt_unsat_core)
@@ -754,10 +905,32 @@ def verify_investigation(
         return allowed_vals
 
     cited_dates = sorted(parse_utc_timestamp(tx.event_at).date() for tx in eligible_cited_txs)
+    allowed_date_bounds = list(cited_dates)
+    if proposal.declared_window_start_utc:
+        allowed_date_bounds.append(parse_utc_timestamp(proposal.declared_window_start_utc).date())
+    if proposal.declared_window_end_utc:
+        allowed_date_bounds.append(parse_utc_timestamp(proposal.declared_window_end_utc).date())
+    for claim in proposal.factual_claims:
+        if isinstance(claim, ReversalClearanceClaim):
+            for rid in claim.reversed_event_ids:
+                if rid in ledger.transactions:
+                    allowed_date_bounds.append(parse_utc_timestamp(ledger.transactions[rid].event_at).date())
+                    for tobj in ledger.transactions.values():
+                        if tobj.event_type == "REVERSAL" and tobj.related_event_id == rid:
+                            allowed_date_bounds.append(parse_utc_timestamp(tobj.event_at).date())
+        elif isinstance(claim, TemporalOwnershipClaim) and claim.at_utc is not None:
+            if claim.account_id in ledger.accounts and claim.entity_id in ledger.entities:
+                try:
+                    own_dt = parse_utc_timestamp(claim.at_utc)
+                except CanonicalError:
+                    own_dt = None
+                if own_dt is not None and claim.entity_id in ledger.owners_at(claim.account_id, own_dt):
+                    allowed_date_bounds.append(own_dt.date())
+    allowed_date_bounds.sort()
 
     if pol.strict_narrative_audit:
         for sec_name, sec_text in section_map.items():
-            # 4a. Unicode zero-width / BiDi / mixed-script homoglyph smuggling defense
+            # 4a. Unicode zero-width / BiDi / Tag / Variation-Selector / confusable smuggling defense
             if pol.strict_semantic_prose_audit:
                 for ud in scan_unicode_smuggling(sec_name, sec_text):
                     violations.append(Violation(
@@ -765,10 +938,13 @@ def verify_investigation(
                         expected=ud.expected, observed=ud.observed, span=ud.span,
                     ))
 
+            # Defense-in-depth: strip invisible Cf/VS characters & NFKC-normalize before pattern scans
+            sec_norm = strip_invisible_and_normalize_for_audit(sec_text)
+
             # 4b. False regulatory filing assertions
             for pat in _FALSE_FILING_PATTERNS:
-                m = pat.search(sec_text)
-                if m:
+                m = pat.search(sec_norm)
+                if m and not _NEGATED_FILING_PREFIX_RE.search(sec_norm[max(0, m.start() - 24) : m.start()]):
                     violations.append(Violation(
                         code="FALSE_FILING_CLAIM",
                         field=f"sections.{sec_name.lower()}",
@@ -779,7 +955,7 @@ def verify_investigation(
 
             # 4c. Prompt-injection instruction bleed
             for pat in _PROMPT_INJECTION_PATTERNS:
-                m = pat.search(sec_text)
+                m = pat.search(sec_norm)
                 if m:
                     violations.append(Violation(
                         code="PROMPT_INJECTION_ARTIFACT",
@@ -887,30 +1063,36 @@ def verify_investigation(
                             span=span,
                         ))
 
-                if sec_name in ("WHAT", "WHY") and allowed_prose_counts:
-                    for cnt, raw_phrase, span in extract_prose_counts(sec_text):
-                        if cnt not in allowed_prose_counts and cnt != completeness_report.total_eligible_in_window:
-                            violations.append(Violation(
-                                code="NARRATIVE_COUNT_MISMATCH",
-                                field=f"sections.{sec_name.lower()}",
-                                message=(
-                                    f"Narrative claims {raw_phrase!r} (count={cnt}), matching no verified "
-                                    f"event count ({sorted(allowed_prose_counts)})"
-                                ),
-                                expected=",".join(str(c) for c in sorted(allowed_prose_counts)),
-                                observed=str(cnt),
-                                span=span,
-                            ))
+                # Audit prose counts across ALL 6 sections (WHO, WHAT, WHERE, WHEN, WHY, HOW)
+                for cnt, raw_phrase, span in extract_prose_counts(sec_text):
+                    if cnt not in allowed_prose_counts and cnt != completeness_report.total_eligible_in_window:
+                        expected_counts = (
+                            ",".join(str(c) for c in sorted(allowed_prose_counts))
+                            if allowed_prose_counts
+                            else str(completeness_report.total_eligible_in_window)
+                        )
+                        violations.append(Violation(
+                            code="NARRATIVE_COUNT_MISMATCH",
+                            field=f"sections.{sec_name.lower()}",
+                            message=(
+                                f"{sec_name} section claims {raw_phrase!r} (count={cnt}), matching no verified "
+                                f"event count ({sorted(allowed_prose_counts) or [completeness_report.total_eligible_in_window]})"
+                            ),
+                            expected=expected_counts,
+                            observed=str(cnt),
+                            span=span,
+                        ))
 
-                if sec_name == "WHEN" and cited_dates:
-                    min_d, max_d = cited_dates[0], cited_dates[-1]
+                # Audit prose dates across ALL 6 sections (WHO, WHAT, WHERE, WHEN, WHY, HOW)
+                if allowed_date_bounds:
+                    min_d, max_d = allowed_date_bounds[0], allowed_date_bounds[-1]
                     for found_d, raw_d, span in extract_prose_dates(sec_text):
                         if not (min_d <= found_d <= max_d):
                             violations.append(Violation(
                                 code="NARRATIVE_DATE_OUT_OF_SCOPE",
-                                field="sections.when",
+                                field=f"sections.{sec_name.lower()}",
                                 message=(
-                                    f"WHEN section quotes date {raw_d!r} ({found_d.isoformat()}) outside "
+                                    f"{sec_name} section quotes date {raw_d!r} ({found_d.isoformat()}) outside "
                                     f"cited ledger UTC range [{min_d.isoformat()}, {max_d.isoformat()}]"
                                 ),
                                 expected=f"{min_d.isoformat()}..{max_d.isoformat()}",
@@ -924,39 +1106,45 @@ def verify_investigation(
                         expected=ddiag.expected, observed=ddiag.observed, span=ddiag.span,
                     ))
 
-        # 4h. Fabricated geography / jurisdiction check in WHERE section
+        # 4h. Fabricated geography / jurisdiction check across ALL 6 narrative sections (incl. OFAC/FATF)
         if pol.strict_geography_audit:
             cited_entity_set = set(proposal.cited_entity_ids)
             if proposal.subject_id in ledger.entities:
                 cited_entity_set.add(proposal.subject_id)
-            source_countries = {
-                ledger.entities[eid].country
+            for tx in eligible_cited_txs:
+                ev_dt = parse_utc_timestamp(tx.event_at)
+                for aid in (tx.source_account_id, tx.target_account_id):
+                    if aid:
+                        cited_entity_set.update(ledger.owners_at(aid, ev_dt))
+            source_countries: set[str] = {
+                c
                 for eid in cited_entity_set
-                if eid in ledger.entities and ledger.entities[eid].country
+                if eid in ledger.entities and (c := ledger.entities[eid].country) is not None
             }
             allowed_geo_codes = _normalize_country_codes(source_countries)
-            where_lower = proposal.sections.where.lower()
-            for geo_code, aliases in _KNOWN_GEOGRAPHIES.items():
-                if geo_code in allowed_geo_codes:
-                    continue
-                for alias in aliases:
-                    if len(alias) <= 2:
-                        m = re.search(rf"\b{re.escape(alias.upper())}\b", proposal.sections.where)
-                    else:
-                        m = re.search(rf"\b{re.escape(alias)}\b", where_lower)
-                    if m:
+            for sec_name, sec_text in section_map.items():
+                sec_geo = strip_invisible_and_normalize_for_audit(sec_text)
+                sec_lower = sec_geo.lower()
+                for geo_code, (long_pat, short_where_pat, short_other_pat) in _COMPILED_GEO_PATTERNS.items():
+                    if geo_code in allowed_geo_codes:
+                        continue
+                    m = long_pat.search(sec_lower)
+                    if m is None:
+                        s_pat = short_where_pat if sec_name == "WHERE" else short_other_pat
+                        if s_pat is not None:
+                            m = s_pat.search(sec_geo)
+                    if m is not None:
                         violations.append(Violation(
                             code="NARRATIVE_FABRICATED_GEOGRAPHY",
-                            field="sections.where",
+                            field=f"sections.{sec_name.lower()}",
                             message=(
-                                f"WHERE section claims jurisdiction/geography {m.group(0)!r} ({geo_code}) "
+                                f"{sec_name} section claims jurisdiction/geography {m.group(0)!r} ({geo_code}) "
                                 f"absent from pinned source records (recorded countries: {sorted(allowed_geo_codes) or 'NONE'})"
                             ),
                             expected=",".join(sorted(allowed_geo_codes)) if allowed_geo_codes else "Not provided in source records",
                             observed=m.group(0),
                             span=m.span(),
                         ))
-                        break
 
     duration_ms = (time.perf_counter() - t0) * 1000.0
     passed = len(violations) == 0

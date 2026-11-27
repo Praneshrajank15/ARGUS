@@ -1,25 +1,26 @@
-"""FDIC 12 CFR Part 375 Custodial Deposit Account (FBO) 3-Way Reconciliation Engine.
+"""Custodial Deposit Account (FBO) & GENIUS Act 1:1 Stablecoin Reserve Reconciliation Engine.
 
-Prevents Synapse-style custodial ledger shortfalls by performing exact `Decimal`
+Supports both:
+  - Proposed FDIC 12 CFR Part 375 (89 FR 80135, RIN 3064-AG07) Daily Custodial FBO Controls
+  - Enacted U.S. GENIUS Act (Pub. L. 119-27) Permitted Payment Stablecoin 1:1 Reserve Attestation
+
+Prevents Synapse-style custodial ledger shortfalls and unbacked stablecoin drift via exact `Decimal`
 daily 3-way reconciliation across:
-  1. Bank `camt.053` statement internal balance conservation (`OPBD + CRDT - DBIT == CLBD`),
-  2. Bank `camt.053` closing cash (`CLBD`) vs. fintech/program-manager beneficial owner sub-ledger sum,
+  1. Bank `camt.053` statement internal balance conservation (`OPBD + CRDT - DBIT == CLBD`) and unique booked reference hygiene,
+  2. Bank `camt.053` closing cash (`CLBD`) vs. beneficial owner / token-holder sub-ledger sum,
   3. Optional ISO 20022 `pacs.008` settled wire ledger vs. booked `camt.053` statement entries.
-
-Produces an RFC-8785 canonical, Ed25519-signable, SCITT-loggable `FboReconciliationAttestation`
-with zero-PII digest logging so sponsor banks and examiners can verify daily reconciliation
-completeness without exposing beneficial owner identities in the transparency log.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
-from typing import Any
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .adapters.iso20022 import Camt053Statement
+from .adapters.iso20022 import Camt053Entry, Camt053Statement
 from .canonical import (
     canonical_digest,
     canonical_json,
@@ -33,6 +34,36 @@ from .transparency import InclusionProof, TransparencyLog, verify_inclusion_proo
 
 FBO_ATTESTATION_DIGEST_DOMAIN = b"argus.fbo.reconciliation.v1"
 FBO_ATTESTATION_SIG_DOMAIN = b"argus.fbo.reconciliation.sig.v1"
+
+ReconciliationProfile = Literal[
+    "PROPOSED_FDIC_12_CFR_PART_375_FBO",
+    "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+]
+
+REGULATORY_PROFILE_METADATA: dict[str, dict[str, str]] = {
+    "PROPOSED_FDIC_12_CFR_PART_375_FBO": {
+        "citation": "Proposed FDIC 12 CFR Part 375 (89 FR 80135, RIN 3064-AG07) — Daily Custodial FBO Controls",
+        "framework_status": "PROPOSED_NPRM_SPONSOR_BANK_CONTROL",
+        "short_label": "Proposed FDIC 12 CFR Part 375",
+    },
+    "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE": {
+        "citation": (
+            "GENIUS Act (Pub. L. 119-27 § 4(a)(1)(A)) & OCC Final Rule 12 CFR Part 15 "
+            "(Eff. Jan 18, 2027) — Permitted Payment Stablecoin >= 1:1 Reserve Attestation"
+        ),
+        "framework_status": "ENACTED_STATUTE_AND_FINAL_OCC_RULE",
+        "short_label": "GENIUS Act (Pub. L. 119-27) / OCC 12 CFR Part 15",
+    },
+}
+
+_PROFILE_ALIASES: dict[str, ReconciliationProfile] = {
+    "PROPOSED_FDIC_12_CFR_PART_375_FBO": "PROPOSED_FDIC_12_CFR_PART_375_FBO",
+    "FDIC_12_CFR_PART_375": "PROPOSED_FDIC_12_CFR_PART_375_FBO",
+    "FDIC_PART_375_NPRM": "PROPOSED_FDIC_12_CFR_PART_375_FBO",
+    "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE": "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+    "GENIUS_ACT_1_TO_1_RESERVE": "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+    "GENIUS_ACT": "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+}
 
 
 class BeneficialOwnerBalance(BaseModel):
@@ -77,7 +108,7 @@ class FboReconciliationBreak:
 
 @dataclass(frozen=True)
 class FboReconciliationAttestation:
-    """Cryptographically verifiable FDIC 12 CFR Part 375 daily custodial reconciliation attestation."""
+    """Cryptographically verifiable custodial FBO or GENIUS Act 1:1 reserve reconciliation attestation."""
 
     status: str  # RECONCILED | BREAK_DETECTED
     as_of_utc: str
@@ -98,11 +129,18 @@ class FboReconciliationAttestation:
     signature: dict[str, str] | None = None
     scitt_leaf_payload: dict[str, Any] | None = None
     scitt_inclusion_proof: InclusionProof | None = None
+    regulatory_profile: str = "PROPOSED_FDIC_12_CFR_PART_375_FBO"
+    regulatory_citation: str = REGULATORY_PROFILE_METADATA["PROPOSED_FDIC_12_CFR_PART_375_FBO"]["citation"]
+    allow_overcollateralization: bool = False
+    reserve_coverage_ratio: str = "1"
 
     def body_dict(self) -> dict[str, Any]:
         return {
             "attestation_version": "argus-fbo-recon-v1",
-            "regulatory_profile": "FDIC_12_CFR_PART_375",
+            "regulatory_profile": self.regulatory_profile,
+            "regulatory_citation": self.regulatory_citation,
+            "allow_overcollateralization": self.allow_overcollateralization,
+            "reserve_coverage_ratio": self.reserve_coverage_ratio,
             "status": self.status,
             "as_of_utc": self.as_of_utc,
             "bank_account_id": self.bank_account_id,
@@ -132,16 +170,32 @@ class FboReconciliationAttestation:
 
 def reconcile_custodial_fbo(
     bank_statement: Camt053Statement,
-    owner_balances: list[BeneficialOwnerBalance | dict[str, Any]],
+    owner_balances: Sequence[BeneficialOwnerBalance | Mapping[str, Any]],
     *,
     wire_ledger: CanonicalLedger | None = None,
     signer: Signer | None = None,
     transparency_log: TransparencyLog | None = None,
     as_of_utc: str | None = None,
+    regulatory_profile: str = "PROPOSED_FDIC_12_CFR_PART_375_FBO",
+    allow_overcollateralization: bool | None = None,
 ) -> FboReconciliationAttestation:
-    """Execute exact 3-way FDIC Part 375 custodial FBO reconciliation and optionally sign + SCITT-log."""
+    """Execute exact 3-way Proposed FDIC Part 375 FBO or GENIUS Act / OCC 12 CFR Part 15 reserve reconciliation."""
+    norm_profile = _PROFILE_ALIASES.get(regulatory_profile.strip().upper())
+    if norm_profile is None:
+        raise ValueError(
+            f"Unsupported regulatory_profile {regulatory_profile!r}; expected one of {sorted(REGULATORY_PROFILE_METADATA)}"
+        )
+    profile_meta = REGULATORY_PROFILE_METADATA[norm_profile]
+    profile_citation = profile_meta["citation"]
+    profile_short = profile_meta["short_label"]
+    overcollat_allowed = (
+        (norm_profile == "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE")
+        if allow_overcollateralization is None
+        else allow_overcollateralization
+    )
+
     owners = [
-        ob if isinstance(ob, BeneficialOwnerBalance) else BeneficialOwnerBalance.model_validate(ob)
+        ob if isinstance(ob, BeneficialOwnerBalance) else BeneficialOwnerBalance.model_validate(dict(ob))
         for ob in owner_balances
     ]
     breaks: list[FboReconciliationBreak] = []
@@ -217,6 +271,13 @@ def reconcile_custodial_fbo(
     owner_total = exact_sum(same_ccy_balances)
     bank_clbd = Decimal(bank_statement.closing_balance)
     custodial_variance = bank_clbd - owner_total
+    if owner_total > 0:
+        with localcontext() as ctx:
+            ctx.prec = 64
+            cov_dec = (bank_clbd / owner_total).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
+        coverage_ratio_str = decimal_string(cov_dec)
+    else:
+        coverage_ratio_str = "1" if bank_clbd >= 0 else "0"
 
     if custodial_variance < 0:
         breaks.append(
@@ -228,13 +289,13 @@ def reconcile_custodial_fbo(
                 observed=decimal_string(bank_clbd),
                 delta=decimal_string(custodial_variance),
                 message=(
-                    f"FDIC Part 375 CUSTODIAL SHORTFALL on FBO account {bank_statement.account_id}: "
-                    f"bank CLBD {ccy} {decimal_string(bank_clbd)} is short of beneficial owner total "
+                    f"{profile_short} CUSTODIAL SHORTFALL on account {bank_statement.account_id}: "
+                    f"bank CLBD {ccy} {decimal_string(bank_clbd)} is short of liability total "
                     f"{ccy} {decimal_string(owner_total)} by {decimal_string(-custodial_variance)}"
                 ),
             )
         )
-    elif custodial_variance > 0:
+    elif custodial_variance > 0 and not overcollat_allowed:
         breaks.append(
             FboReconciliationBreak(
                 kind="CUSTODIAL_SURPLUS",
@@ -244,12 +305,40 @@ def reconcile_custodial_fbo(
                 observed=decimal_string(bank_clbd),
                 delta=decimal_string(custodial_variance),
                 message=(
-                    f"FDIC Part 375 CUSTODIAL SURPLUS on FBO account {bank_statement.account_id}: "
+                    f"{profile_short} CUSTODIAL SURPLUS on account {bank_statement.account_id}: "
                     f"bank CLBD {ccy} {decimal_string(bank_clbd)} exceeds beneficial owner total "
                     f"{ccy} {decimal_string(owner_total)} by {decimal_string(custodial_variance)} (unallocated funds)"
                 ),
             )
         )
+
+    # 1b. Booked camt.053 statement reference uniqueness & unreferenced-entry tracking
+    stmt_by_ref: dict[str, tuple[Decimal, str, str]] = {}
+    unreferenced_booked_entries: list[Camt053Entry] = []
+    for entry in bank_statement.entries:
+        if entry.status != "BOOK":
+            continue
+        if not entry.reference_id:
+            unreferenced_booked_entries.append(entry)
+            continue
+        if entry.reference_id in stmt_by_ref:
+            first_amt, first_ccy, first_dir = stmt_by_ref[entry.reference_id]
+            breaks.append(
+                FboReconciliationBreak(
+                    kind="DUPLICATE_STATEMENT_REFERENCE",
+                    reference_id=entry.reference_id,
+                    currency=entry.currency,
+                    expected=f"unique booked reference_id (first={first_dir} {first_ccy} {decimal_string(first_amt)})",
+                    observed=f"duplicate entry #{entry.entry_index} ({entry.credit_debit} {entry.currency} {entry.amount})",
+                    delta=entry.amount,
+                    message=(
+                        f"Booked camt.053 statement {bank_statement.statement_id} contains duplicate reference_id "
+                        f"'{entry.reference_id}' at entry #{entry.entry_index} ({entry.credit_debit} {entry.currency} {entry.amount})"
+                    ),
+                )
+            )
+            continue
+        stmt_by_ref[entry.reference_id] = (Decimal(entry.amount), entry.currency, entry.credit_debit)
 
     # 3. Optional 3rd leg: pacs.008 settled wire ledger vs. booked camt.053 entries
     wires_matched = 0
@@ -257,12 +346,6 @@ def reconcile_custodial_fbo(
     if wire_ledger is not None:
         wire_digest = wire_ledger.ledger_digest()
         fbo_acct = bank_statement.account_id
-        # Map booked camt.053 entries by reference_id
-        stmt_by_ref: dict[str, tuple[Decimal, str, str]] = {}
-        for entry in bank_statement.entries:
-            if entry.status != "BOOK" or not entry.reference_id:
-                continue
-            stmt_by_ref[entry.reference_id] = (Decimal(entry.amount), entry.currency, entry.credit_debit)
 
         matched_refs: set[str] = set()
         for tx_id in sorted(wire_ledger.transactions):
@@ -273,6 +356,8 @@ def reconcile_custodial_fbo(
             if tx.source_account_id != fbo_acct and tx.target_account_id != fbo_acct:
                 continue
             expected_dir = "CRDT" if tx.target_account_id == fbo_acct else "DBIT"
+            w_amt = wire_ledger.net_amount(tx_id)
+            w_amt_str = decimal_string(w_amt)
             stmt_entry = stmt_by_ref.get(tx.id)
             if stmt_entry is None:
                 breaks.append(
@@ -280,26 +365,25 @@ def reconcile_custodial_fbo(
                         kind="UNMATCHED_WIRE_IN_LEDGER",
                         reference_id=tx.id,
                         currency=tx.currency,
-                        expected=f"{expected_dir} {tx.currency} {tx.amount}",
+                        expected=f"{expected_dir} {tx.currency} {w_amt_str}",
                         observed="MISSING_IN_CAMT053",
-                        delta=tx.amount,
-                        message=f"Settled pacs.008 wire '{tx.id}' ({expected_dir} {tx.currency} {tx.amount}) not found in booked camt.053 entries",
+                        delta=w_amt_str,
+                        message=f"Settled pacs.008 wire '{tx.id}' ({expected_dir} {tx.currency} {w_amt_str}) not found in booked camt.053 entries",
                     )
                 )
                 continue
             matched_refs.add(tx.id)
             s_amt, s_ccy, s_dir = stmt_entry
-            w_amt = Decimal(tx.amount)
             if s_amt != w_amt or s_ccy != tx.currency or s_dir != expected_dir:
                 breaks.append(
                     FboReconciliationBreak(
                         kind="WIRE_AMOUNT_MISMATCH",
                         reference_id=tx.id,
                         currency=tx.currency,
-                        expected=f"{expected_dir} {tx.currency} {decimal_string(w_amt)}",
+                        expected=f"{expected_dir} {tx.currency} {w_amt_str}",
                         observed=f"{s_dir} {s_ccy} {decimal_string(s_amt)}",
                         delta=decimal_string(s_amt - w_amt),
-                        message=f"Wire '{tx.id}' mismatch between pacs.008 ({expected_dir} {tx.currency} {tx.amount}) and camt.053 ({s_dir} {s_ccy} {decimal_string(s_amt)})",
+                        message=f"Wire '{tx.id}' mismatch between pacs.008 ({expected_dir} {tx.currency} {w_amt_str}) and camt.053 ({s_dir} {s_ccy} {decimal_string(s_amt)})",
                     )
                 )
             else:
@@ -318,6 +402,23 @@ def reconcile_custodial_fbo(
                         message=f"Booked camt.053 entry '{ref_id}' ({s_dir} {s_ccy} {decimal_string(s_amt)}) has no matching wire in pacs.008 ledger",
                     )
                 )
+
+        for u_entry in unreferenced_booked_entries:
+            u_ref = f"UNREFERENCED_ENTRY_{u_entry.entry_index}"
+            breaks.append(
+                FboReconciliationBreak(
+                    kind="UNMATCHED_STATEMENT_ENTRY",
+                    reference_id=u_ref,
+                    currency=u_entry.currency,
+                    expected="PRESENT_IN_PACS008_WITH_UETR",
+                    observed=f"{u_entry.credit_debit} {u_entry.currency} {u_entry.amount} (missing reference_id)",
+                    delta=u_entry.amount,
+                    message=(
+                        f"Booked camt.053 entry #{u_entry.entry_index} ({u_entry.credit_debit} {u_entry.currency} {u_entry.amount}) "
+                        f"has no reference_id/UETR and cannot match settled pacs.008 wires"
+                    ),
+                )
+            )
 
     ts = as_of_utc or datetime.now(UTC).isoformat()
     status = "RECONCILED" if not breaks else "BREAK_DETECTED"
@@ -340,6 +441,10 @@ def reconcile_custodial_fbo(
         wires_matched=wires_matched,
         breaks=breaks,
         attestation_digest="",
+        regulatory_profile=norm_profile,
+        regulatory_citation=profile_citation,
+        allow_overcollateralization=overcollat_allowed,
+        reserve_coverage_ratio=coverage_ratio_str,
     )
     digest = canonical_digest(provisional.body_dict(), domain=FBO_ATTESTATION_DIGEST_DOMAIN)
 
@@ -359,7 +464,7 @@ def reconcile_custodial_fbo(
         # Zero-PII digest leaf committed to append-only SCITT log
         scitt_leaf = {
             "leaf_type": "argus-fbo-recon-v1",
-            "regulatory_profile": "FDIC_12_CFR_PART_375",
+            "regulatory_profile": norm_profile,
             "status": status,
             "as_of_utc": ts,
             "attestation_digest": digest,
@@ -389,6 +494,10 @@ def reconcile_custodial_fbo(
         signature=sig_dict,
         scitt_leaf_payload=scitt_leaf,
         scitt_inclusion_proof=scitt_proof,
+        regulatory_profile=norm_profile,
+        regulatory_citation=profile_citation,
+        allow_overcollateralization=overcollat_allowed,
+        reserve_coverage_ratio=coverage_ratio_str,
     )
 
 
@@ -398,9 +507,9 @@ def verify_fbo_attestation(
     public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
 ) -> tuple[bool, list[str]]:
-    """Independently verify an FDIC Part 375 FBO reconciliation attestation digest, signature, and SCITT receipt."""
+    """Independently verify a custodial FBO or GENIUS Act 1:1 reserve attestation digest, signature, and SCITT receipt."""
     errors: list[str] = []
-    body_keys = (
+    required_keys = (
         "attestation_version",
         "regulatory_profile",
         "status",
@@ -419,11 +528,14 @@ def verify_fbo_attestation(
         "wires_matched",
         "breaks",
     )
-    missing = [k for k in body_keys if k not in attestation_dict]
+    missing = [k for k in required_keys if k not in attestation_dict]
     if missing:
         return False, [f"Missing required attestation field(s): {missing}"]
 
-    body = {k: attestation_dict[k] for k in body_keys}
+    body: dict[str, Any] = {k: attestation_dict[k] for k in required_keys}
+    for opt_key in ("regulatory_citation", "allow_overcollateralization", "reserve_coverage_ratio"):
+        if opt_key in attestation_dict:
+            body[opt_key] = attestation_dict[opt_key]
     recomputed = canonical_digest(body, domain=FBO_ATTESTATION_DIGEST_DOMAIN)
     if attestation_dict.get("attestation_digest") != recomputed:
         errors.append("FBO attestation_digest does not match canonical body")

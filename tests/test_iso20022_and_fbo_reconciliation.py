@@ -8,7 +8,9 @@ from argus_verify.adapters.iso20022 import (
     parse_iso20022_camt053,
     parse_iso20022_pacs008,
 )
+from argus_verify.canonical import parse_utc_timestamp
 from argus_verify.crypto import Ed25519Signer
+from argus_verify.ledger import CanonicalLedger
 from argus_verify.proposer import NarrativeSections, ProposedInvestigation, SumByCurrencyClaim
 from argus_verify.reconciliation import (
     BeneficialOwnerBalance,
@@ -102,7 +104,7 @@ CAMT053_BALANCED = b"""<?xml version="1.0" encoding="UTF-8"?>
 </Document>"""
 
 
-def test_pacs008_parser_extracts_uetr_exact_amounts_bic_and_country_provenance():
+def test_pacs008_parser_extracts_uetr_exact_amounts_bic_and_country_provenance() -> None:
     ledger = parse_iso20022_pacs008(PACS008_SAMPLE, namespace="fedwire_test")
     assert len(ledger.transactions) == 2
     tx1 = ledger.transactions["11111111-2222-4333-8444-555555555555"]
@@ -147,7 +149,7 @@ def test_pacs008_parser_extracts_uetr_exact_amounts_bic_and_country_provenance()
     assert any(v.code == "NARRATIVE_FABRICATED_GEOGRAPHY" for v in res_bad.violations)
 
 
-def test_iso20022_parsers_reject_xxe_payloads():
+def test_iso20022_parsers_reject_xxe_payloads() -> None:
     xxe_payload = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Document/>'
     with pytest.raises(ISO20022Error, match="XXE"):
         parse_iso20022_pacs008(xxe_payload)
@@ -155,7 +157,7 @@ def test_iso20022_parsers_reject_xxe_payloads():
         parse_iso20022_camt053(xxe_payload)
 
 
-def test_fdic_part_375_3way_fbo_reconciliation_clean_signed_and_scitt_verified():
+def test_fdic_part_375_3way_fbo_reconciliation_clean_signed_and_scitt_verified() -> None:
     wire_ledger = parse_iso20022_pacs008(PACS008_SAMPLE, namespace="fbo_wires")
     stmt = parse_iso20022_camt053(CAMT053_BALANCED)
     assert stmt.internally_balanced is True
@@ -196,7 +198,7 @@ def test_fdic_part_375_3way_fbo_reconciliation_clean_signed_and_scitt_verified()
     assert len(errs_bad) >= 2
 
 
-def test_fdic_part_375_catches_shortfall_surplus_imbalance_and_unmatched_wires():
+def test_fdic_part_375_catches_shortfall_surplus_imbalance_and_unmatched_wires() -> None:
     wire_ledger = parse_iso20022_pacs008(PACS008_SAMPLE, namespace="fbo_wires")
     stmt = parse_iso20022_camt053(CAMT053_BALANCED)
 
@@ -233,3 +235,216 @@ def test_fdic_part_375_catches_shortfall_surplus_imbalance_and_unmatched_wires()
     imb_kinds = {b.kind for b in att_imb.breaks}
     assert "STATEMENT_IMBALANCE" in imb_kinds
     assert "WIRE_AMOUNT_MISMATCH" in imb_kinds
+
+
+def test_bug6_duplicate_camt053_uetr_emits_duplicate_statement_reference_break() -> None:
+    wire_ledger = parse_iso20022_pacs008(PACS008_SAMPLE, namespace="fbo_dup_uetr")
+    dup_uetr_camt = CAMT053_BALANCED.replace(
+        b"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        b"11111111-2222-4333-8444-555555555555",
+    )
+    stmt = parse_iso20022_camt053(dup_uetr_camt)
+    owners = [
+        BeneficialOwnerBalance(owner_id="CUST-1", account_id="SUB-1", currency="USD", balance="120000.00"),
+    ]
+    att = reconcile_custodial_fbo(stmt, owners, wire_ledger=wire_ledger)
+    assert att.status == "BREAK_DETECTED"
+    dup_breaks = [b for b in att.breaks if b.kind == "DUPLICATE_STATEMENT_REFERENCE"]
+    assert len(dup_breaks) == 1
+    assert dup_breaks[0].reference_id == "11111111-2222-4333-8444-555555555555"
+    # First entry (CRDT USD 25000.5) was NOT overwritten by second entry (DBIT USD 5000.5)
+    assert not any(
+        b.kind == "WIRE_AMOUNT_MISMATCH" and b.reference_id == "11111111-2222-4333-8444-555555555555"
+        for b in att.breaks
+    )
+
+
+def test_genius_act_6_decimal_usdc_1_to_1_reserve_attestation_and_micro_shortfall() -> None:
+    usdc_camt = b"""<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.10">
+  <BkToCstmrStmt>
+    <GrpHdr><MsgId>GENIUS-STMT-01</MsgId><CreDtTm>2026-11-25T23:59:00Z</CreDtTm></GrpHdr>
+    <Stmt>
+      <Id>STMT-USDC-RESERVE-01</Id>
+      <CreDtTm>2026-11-25T23:59:00Z</CreDtTm>
+      <Acct><Id><Othr><Id>RESERVE-USDC-001</Id></Othr></Id><Ccy>USDC</Ccy></Acct>
+      <Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USDC">100000.000000</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>
+      <Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USDC">125000.123456</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>
+      <Ntry>
+        <Amt Ccy="USDC">25000.123456</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <NtryDtls><TxDtls><Refs><UETR>22222222-3333-4444-8555-666666666666</UETR></Refs></TxDtls></NtryDtls>
+      </Ntry>
+    </Stmt>
+  </BkToCstmrStmt>
+</Document>"""
+    stmt = parse_iso20022_camt053(usdc_camt)
+    assert stmt.internally_balanced is True
+
+    holders = [
+        BeneficialOwnerBalance(owner_id="HOLDER-1", account_id="WALLET-1", currency="USDC", balance="75000.123450"),
+        BeneficialOwnerBalance(owner_id="HOLDER-2", account_id="WALLET-2", currency="USDC", balance="50000.000006"),
+    ]
+    signer = Ed25519Signer.generate()
+    log_signer = Ed25519Signer.generate()
+    tlog = TransparencyLog("genius-reserve-log", log_signer)
+
+    att = reconcile_custodial_fbo(
+        stmt,
+        holders,
+        signer=signer,
+        transparency_log=tlog,
+        regulatory_profile="GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+    )
+    assert att.status == "RECONCILED"
+    assert att.regulatory_profile == "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"
+    assert "Pub. L. 119-27" in att.regulatory_citation
+    ok, errs = verify_fbo_attestation(
+        att.to_dict(),
+        public_key_pem=signer.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert ok is True, errs
+
+    # 10^-6 micro-USDC shortfall caught deterministically
+    short_holders = [
+        BeneficialOwnerBalance(owner_id="HOLDER-1", account_id="WALLET-1", currency="USDC", balance="75000.123451"),
+        BeneficialOwnerBalance(owner_id="HOLDER-2", account_id="WALLET-2", currency="USDC", balance="50000.000006"),
+    ]
+    short_att = reconcile_custodial_fbo(
+        stmt,
+        short_holders,
+        regulatory_profile="GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+    )
+    assert short_att.status == "BREAK_DETECTED"
+    assert any(b.kind == "CUSTODIAL_SHORTFALL" and b.delta == "-0.000001" for b in short_att.breaks)
+
+
+def test_historical_pre_2020_pacs008_derives_dynamic_valid_from_for_temporal_ownership() -> None:
+    historical_xml = PACS008_SAMPLE.replace(b"2026-07-10T15:30:00Z", b"2018-05-15T10:30:00Z").replace(
+        b"2026-07-10", b"2018-05-15"
+    )
+    ledger = parse_iso20022_pacs008(historical_xml, namespace="hist_2018_pacs008")
+    for rel in ledger.relationships:
+        assert rel.valid_from.startswith("2018-05-15")
+    owners = ledger.owners_at("DE89370400440532013000", parse_utc_timestamp("2018-05-15T10:30:00Z"))
+    assert owners == ["ENT-DE89370400440532013000"]
+
+
+def test_genius_act_occ_part_15_overcollateralized_reserve_vs_fdic_part_375_surplus() -> None:
+    overcollat_camt = b"""<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.10">
+  <BkToCstmrStmt>
+    <GrpHdr><MsgId>GENIUS-OVERCOLLAT-01</MsgId><CreDtTm>2026-11-26T00:00:00Z</CreDtTm></GrpHdr>
+    <Stmt>
+      <Id>STMT-USDC-BUFFER-01</Id>
+      <CreDtTm>2026-11-26T00:00:00Z</CreDtTm>
+      <Acct><Id><Othr><Id>RESERVE-USDC-BUF</Id></Othr></Id><Ccy>USDC</Ccy></Acct>
+      <Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USDC">100500.000000</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>
+      <Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USDC">100500.000000</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>
+    </Stmt>
+  </BkToCstmrStmt>
+</Document>"""
+    stmt = parse_iso20022_camt053(overcollat_camt)
+    holders = [
+        BeneficialOwnerBalance(owner_id="HOLDER-1", account_id="W-1", currency="USDC", balance="60000.000000"),
+        BeneficialOwnerBalance(owner_id="HOLDER-2", account_id="W-2", currency="USDC", balance="40000.000000"),
+    ]
+    signer = Ed25519Signer.generate()
+
+    # 1. GENIUS Act / OCC 12 CFR Part 15 (>= 1:1 backing): 100.5% reserve cushion is RECONCILED!
+    att_genius = reconcile_custodial_fbo(
+        stmt,
+        holders,
+        signer=signer,
+        regulatory_profile="GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+    )
+    assert att_genius.status == "RECONCILED"
+    assert att_genius.breaks == []
+    assert att_genius.allow_overcollateralization is True
+    assert att_genius.reserve_coverage_ratio == "1.005"
+    assert "12 CFR Part 15" in att_genius.regulatory_citation
+    ok_g, errs_g = verify_fbo_attestation(att_genius.to_dict(), public_key_pem=signer.public_key_pem())
+    assert ok_g is True, errs_g
+
+    # 2. Explicit strict parity mode on GENIUS profile flags surplus with GENIUS/OCC label (never FDIC Part 375)
+    att_strict_genius = reconcile_custodial_fbo(
+        stmt,
+        holders,
+        regulatory_profile="GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+        allow_overcollateralization=False,
+    )
+    assert att_strict_genius.status == "BREAK_DETECTED"
+    assert len(att_strict_genius.breaks) == 1
+    assert att_strict_genius.breaks[0].kind == "CUSTODIAL_SURPLUS"
+    assert "OCC 12 CFR Part 15" in att_strict_genius.breaks[0].message
+    assert "FDIC Part 375" not in att_strict_genius.breaks[0].message
+
+    # 3. Proposed FDIC 12 CFR Part 375 FBO profile defaults to strict pass-through equality (surplus = break)
+    att_fdic = reconcile_custodial_fbo(
+        stmt,
+        holders,
+        regulatory_profile="PROPOSED_FDIC_12_CFR_PART_375_FBO",
+    )
+    assert att_fdic.status == "BREAK_DETECTED"
+    assert att_fdic.allow_overcollateralization is False
+    assert any(
+        b.kind == "CUSTODIAL_SURPLUS" and "Proposed FDIC 12 CFR Part 375" in b.message
+        for b in att_fdic.breaks
+    )
+
+
+def test_unreferenced_booked_camt053_entry_and_partial_reversal_wire_matching() -> None:
+    # 1. Booked camt.053 entry lacking any UETR/reference_id MUST be caught in 3-way wire reconciliation
+    unref_camt = CAMT053_BALANCED.replace(
+        b"<NtryDtls><TxDtls><Refs><UETR>aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee</UETR></Refs></TxDtls></NtryDtls>",
+        b"",
+    )
+    stmt_unref = parse_iso20022_camt053(unref_camt)
+    wire_ledger = parse_iso20022_pacs008(PACS008_SAMPLE, namespace="fbo_unref")
+    owners = [BeneficialOwnerBalance(owner_id="CUST-1", account_id="SUB-1", currency="USD", balance="120000.00")]
+
+    att_unref = reconcile_custodial_fbo(stmt_unref, owners, wire_ledger=wire_ledger)
+    assert att_unref.status == "BREAK_DETECTED"
+    assert any(
+        b.kind == "UNMATCHED_STATEMENT_ENTRY" and b.reference_id == "UNREFERENCED_ENTRY_2"
+        for b in att_unref.breaks
+    )
+
+    # 2. Settled wire with a partial reversal reconciles cleanly against net booked camt.053 entry
+    net_wire_ledger = CanonicalLedger.build(
+        namespace="fbo_partial_rev_wires",
+        entities=[],
+        accounts=[
+            {"id": "DE89370400440532013000", "account_type": "WIRE", "currency": "USD"},
+            {"id": "FBO-ACCT-900", "account_type": "FBO", "currency": "USD"},
+            {"id": "ACCT-MERCH-1", "account_type": "WIRE", "currency": "USD"},
+        ],
+        relationships=[],
+        transactions=[
+            {
+                "id": "11111111-2222-4333-8444-555555555555", "event_type": "TRANSFER",
+                "source_account_id": "DE89370400440532013000", "target_account_id": "FBO-ACCT-900",
+                "amount": "30000.50", "currency": "USD",
+                "event_at": "2026-07-10T10:00:00Z", "posted_at": "2026-07-10T10:00:00Z",
+            },
+            {
+                "id": "REV-PARTIAL-5K", "event_type": "REVERSAL",
+                "source_account_id": "FBO-ACCT-900", "target_account_id": "DE89370400440532013000",
+                "amount": "5000.00", "currency": "USD",
+                "event_at": "2026-07-10T11:00:00Z", "posted_at": "2026-07-10T11:00:00Z",
+                "related_event_id": "11111111-2222-4333-8444-555555555555",
+            },
+            {
+                "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "event_type": "TRANSFER",
+                "source_account_id": "FBO-ACCT-900", "target_account_id": "ACCT-MERCH-1",
+                "amount": "5000.50", "currency": "USD",
+                "event_at": "2026-07-10T12:00:00Z", "posted_at": "2026-07-10T12:00:00Z",
+            },
+        ],
+    )
+    stmt_clean = parse_iso20022_camt053(CAMT053_BALANCED)
+    att_net = reconcile_custodial_fbo(stmt_clean, owners, wire_ledger=net_wire_ledger)
+    assert att_net.status == "RECONCILED", [b.to_dict() for b in att_net.breaks]
+    assert att_net.wires_matched == 2

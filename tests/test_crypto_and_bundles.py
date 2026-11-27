@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import uuid
 from pathlib import Path
 
 import pytest
@@ -20,8 +21,9 @@ from argus_verify.bundle import (
     verify_bundle_zip,
     write_bundle_zip,
 )
-from argus_verify.canonical import canonical_json, sha256_hex
+from argus_verify.canonical import canonical_digest, canonical_json, sha256_hex
 from argus_verify.crypto import BUNDLE_SIG_DOMAIN, RECEIPT_SIG_DOMAIN, Ed25519Signer, verify_ed25519_signature
+from argus_verify.ledger import CanonicalLedger
 from argus_verify.proposer import (
     NarrativeSections,
     ProposedInvestigation,
@@ -29,8 +31,8 @@ from argus_verify.proposer import (
 )
 
 
-def _csv_bytes(kind: str, rows: list[dict[str, str]]) -> bytes:
-    cols = list(REQUIRED_HEADERS[kind])
+def _csv_bytes(kind: str, rows: list[dict[str, str]], extra_cols: tuple[str, ...] = ()) -> bytes:
+    cols = list(REQUIRED_HEADERS[kind]) + list(extra_cols)
     buf = io.StringIO(newline="")
     writer = csv.DictWriter(buf, fieldnames=cols)
     writer.writeheader()
@@ -39,7 +41,7 @@ def _csv_bytes(kind: str, rows: list[dict[str, str]]) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def _sample_csvs_and_proposal():
+def _sample_csvs_and_proposal() -> tuple[dict[str, bytes], CanonicalLedger, ProposedInvestigation]:
     raw_files = {
         "entities": _csv_bytes("entities", [
             {"id": "ENT-1", "entity_type": "BUSINESS", "name": "Meridian Holdings LLC"},
@@ -98,7 +100,7 @@ def _sample_csvs_and_proposal():
     return raw_files, ledger, proposal
 
 
-def test_ed25519_signer_roundtrip_and_domain_separation():
+def test_ed25519_signer_roundtrip_and_domain_separation() -> None:
     signer = Ed25519Signer.generate()
     reloaded = Ed25519Signer.from_private_pem(signer.private_key_pem())
     assert reloaded.key_id == signer.key_id
@@ -111,9 +113,10 @@ def test_ed25519_signer_roundtrip_and_domain_separation():
     assert ok_cross is False
 
 
-def test_compile_fails_closed_on_hallucinated_proposal():
+def test_compile_fails_closed_on_hallucinated_proposal() -> None:
     _, ledger, proposal = _sample_csvs_and_proposal()
     bad = proposal.model_copy(deep=True)
+    assert isinstance(bad.factual_claims[0], SumByCurrencyClaim)
     bad.factual_claims[0].claimed_total = "19000.99"
     signer = Ed25519Signer.generate()
     with pytest.raises(VerificationFailedError) as exc_info:
@@ -121,7 +124,7 @@ def test_compile_fails_closed_on_hallucinated_proposal():
     assert any(v.code == "ARITHMETIC_TOTAL_MISMATCH" for v in exc_info.value.result.violations)
 
 
-def test_signed_bundle_forged_digest_rejected_and_tipping_off_receipt_redacted(tmp_path: Path):
+def test_signed_bundle_forged_digest_rejected_and_tipping_off_receipt_redacted(tmp_path: Path) -> None:
     raw_files, ledger, proposal = _sample_csvs_and_proposal()
     compiler = Ed25519Signer.generate()
     reviewer = Ed25519Signer.generate()
@@ -179,6 +182,7 @@ def test_signed_bundle_forged_digest_rejected_and_tipping_off_receipt_redacted(t
     assert report.provenance_files_checked == 4
 
     # Attack: tamper narrative AND recompute all SHA-256 digests without Ed25519 private key -> MUST FAIL
+    assert bundle.fincen_xml_bytes is not None
     forged_narr = bundle.narrative_bytes + b"\nInjected forged note\n"
     forged_manifest = json.loads(bundle.manifest_bytes.decode("utf-8"))
     forged_manifest["narrative_sha256"] = sha256_hex(forged_narr)
@@ -201,3 +205,151 @@ def test_signed_bundle_forged_digest_rejected_and_tipping_off_receipt_redacted(t
     )
     assert tamper_report.verified is False
     assert tamper_report.compiler_signature_status == "FAILED"
+
+
+def test_bundle_id_is_deterministic_rfc9562_uuid7_and_additive_csv_source_audit_passes(tmp_path: Path) -> None:
+    raw_files = {
+        "entities": _csv_bytes(
+            "entities",
+            [
+                {"id": "ENT-1", "entity_type": "BUSINESS", "name": "Meridian Holdings LLC", "kyc_tier": "T1"},
+                {"id": "ENT-2", "entity_type": "PERSON", "name": "Jane Doe", "kyc_tier": "T2"},
+            ],
+            extra_cols=("kyc_tier",),
+        ),
+        "accounts": _csv_bytes(
+            "accounts",
+            [
+                {"id": "ACCT-1", "account_type": "CHECKING", "currency": "USD", "gl_sub": "101"},
+                {"id": "ACCT-2", "account_type": "CHECKING", "currency": "USD", "gl_sub": "102"},
+            ],
+            extra_cols=("gl_sub",),
+        ),
+        "relationships": _csv_bytes(
+            "relationships",
+            [
+                {"id": "REL-1", "entity_id": "ENT-1", "account_id": "ACCT-1", "role": "OWNER",
+                 "valid_from": "2024-01-01T00:00:00Z", "valid_to": ""},
+                {"id": "REL-2", "entity_id": "ENT-2", "account_id": "ACCT-2", "role": "OWNER",
+                 "valid_from": "2024-01-01T00:00:00Z", "valid_to": ""},
+            ],
+        ),
+        "transactions": _csv_bytes(
+            "transactions",
+            [
+                {"id": "TX-001", "event_type": "TRANSFER", "source_account_id": "ACCT-1", "target_account_id": "ACCT-2",
+                 "amount": "9500.25", "currency": "USD", "event_at": "2025-01-02T10:00:00Z",
+                 "posted_at": "2025-01-02T10:00:00Z", "related_event_id": "", "uetr_v2": "u-1"},
+                {"id": "TX-002", "event_type": "TRANSFER", "source_account_id": "ACCT-1", "target_account_id": "ACCT-2",
+                 "amount": "9500.00", "currency": "USD", "event_at": "2025-01-02T11:00:00Z",
+                 "posted_at": "2025-01-02T11:00:00Z", "related_event_id": "", "uetr_v2": "u-2"},
+            ],
+            extra_cols=("uetr_v2",),
+        ),
+    }
+    ledger = load_canonical_csv_bytes(raw_files, "bank_prod")
+    _, _, proposal = _sample_csvs_and_proposal()
+    compiler = Ed25519Signer.generate()
+
+    b1 = compile_signed_bundle(proposal, ledger, compiler, compiled_at_utc="2026-11-25T15:00:00Z")
+    b2 = compile_signed_bundle(proposal, ledger, compiler, compiled_at_utc="2026-11-25T15:00:00Z")
+    assert b1.bundle_id == b2.bundle_id
+    parsed_uuid = uuid.UUID(b1.bundle_id)
+    assert parsed_uuid.version == 7
+    assert parsed_uuid.variant == uuid.RFC_4122
+
+    src_dir = tmp_path / "additive_csv_sources"
+    src_dir.mkdir()
+    for sf in ledger.source_files:
+        (src_dir / sf.filename).write_bytes(raw_files[sf.kind])
+
+    zpath = write_bundle_zip(b1, tmp_path / "uuid7_bundle.zip")
+    audit = verify_bundle_zip(
+        zpath,
+        compiler_public_key_pem=compiler.public_key_pem(),
+        source_dir=src_dir,
+    )
+    assert audit.verified is True, audit.errors
+    assert audit.provenance_status == "VERIFIED"
+    assert audit.provenance_files_checked == 4
+
+
+def test_dual_leg_cross_currency_fx_csv_bundle_and_source_dir_provenance(tmp_path: Path) -> None:
+    raw_files = {
+        "entities": _csv_bytes("entities", [
+            {"id": "E-US", "entity_type": "BUSINESS", "name": "US Treasury Desk"},
+            {"id": "E-EU", "entity_type": "BUSINESS", "name": "EU Settlement Desk"},
+        ]),
+        "accounts": _csv_bytes("accounts", [
+            {"id": "A-USD", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "A-EUR", "account_type": "CHECKING", "currency": "EUR"},
+        ]),
+        "relationships": _csv_bytes("relationships", [
+            {"id": "R-US", "entity_id": "E-US", "account_id": "A-USD", "role": "OWNER",
+             "valid_from": "2025-01-01T00:00:00Z", "valid_to": ""},
+            {"id": "R-EU", "entity_id": "E-EU", "account_id": "A-EUR", "role": "OWNER",
+             "valid_from": "2025-01-01T00:00:00Z", "valid_to": ""},
+        ]),
+        "transactions": _csv_bytes(
+            "transactions",
+            [
+                {
+                    "id": "FX-LEG-DR", "event_type": "FX_CONVERSION",
+                    "source_account_id": "A-USD", "target_account_id": "",
+                    "amount": "10800.00", "currency": "USD",
+                    "event_at": "2026-08-01T10:00:00Z", "posted_at": "2026-08-01T10:00:00Z",
+                    "related_event_id": "", "posting_group_id": "PG-FX-CSV", "posting_leg": "DEBIT",
+                },
+                {
+                    "id": "FX-LEG-CR", "event_type": "FX_CONVERSION",
+                    "source_account_id": "", "target_account_id": "A-EUR",
+                    "amount": "10000.00", "currency": "EUR",
+                    "event_at": "2026-08-01T10:00:00Z", "posted_at": "2026-08-01T10:00:00Z",
+                    "related_event_id": "", "posting_group_id": "PG-FX-CSV", "posting_leg": "CREDIT",
+                },
+            ],
+            extra_cols=("posting_group_id", "posting_leg"),
+        ),
+    }
+    ledger = load_canonical_csv_bytes(raw_files, "dual_fx_csv_ns")
+    prov = ledger.provenance[("transactions", "PG-FX-CSV")]
+    assert prov.record_digest == canonical_digest(ledger.record_payload("transactions", "PG-FX-CSV"))
+
+    proposal = ProposedInvestigation(
+        case_id="CASE-FX-DUAL-CSV",
+        subject_id="E-US",
+        typologies=["LAYERING"],
+        cited_event_ids=["PG-FX-CSV"],
+        cited_entity_ids=["E-US", "E-EU"],
+        cited_account_ids=["A-USD", "A-EUR"],
+        factual_claims=[
+            SumByCurrencyClaim(
+                claim_id="CLM-FX-EUR",
+                section="WHAT",
+                statement="Paired cross-currency FX credited 10000 EUR.",
+                cited_event_ids=["PG-FX-CSV"],
+                currency="EUR",
+                claimed_total="10000",
+                claimed_count=1,
+            )
+        ],
+        sections=NarrativeSections(
+            who="E-US (A-USD) and E-EU (A-EUR).",
+            what="Paired FX conversion PG-FX-CSV converting USD 10800 into EUR 10000.",
+            where="Not provided in source records.",
+            when="2026-08-01T10:00:00+00:00 UTC.",
+            why="Cross-currency settlement review.",
+            how="Dual-leg CSV intake collapse.",
+        ),
+    )
+    compiler = Ed25519Signer.generate()
+    bundle = compile_signed_bundle(proposal, ledger, compiler, include_fincen_xml=True)
+    src_dir = tmp_path / "fx_csv_sources"
+    src_dir.mkdir()
+    for sf in ledger.source_files:
+        (src_dir / sf.filename).write_bytes(raw_files[sf.kind])
+
+    zip_path = write_bundle_zip(bundle, tmp_path / "fx_dual_bundle.zip")
+    audit = verify_bundle_zip(zip_path, compiler_public_key_pem=compiler.public_key_pem(), source_dir=src_dir)
+    assert audit.verified is True, audit.errors
+    assert audit.provenance_status == "VERIFIED"

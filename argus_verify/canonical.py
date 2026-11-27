@@ -5,9 +5,13 @@ Never uses binary floating-point arithmetic for monetary quantities.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import threading
+import time
+import uuid
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any
 
@@ -123,10 +127,15 @@ def exact_sum(values: Iterable[Decimal]) -> Decimal:
     items = list(values)
     if not items:
         return Decimal("0")
+    exponents: list[int] = []
     for item in items:
         if not isinstance(item, Decimal) or not item.is_finite():
             raise CanonicalError("All summed values must be finite Decimals")
-    lowest_exp = min(v.as_tuple().exponent for v in items)
+        exp = item.as_tuple().exponent
+        if not isinstance(exp, int):
+            raise CanonicalError("All summed values must have integer Decimal exponents")
+        exponents.append(exp)
+    lowest_exp = min(exponents)
     highest_digit = max(v.adjusted() for v in items)
     with localcontext() as ctx:
         ctx.prec = max(48, highest_digit - lowest_exp + len(str(len(items))) + 8)
@@ -149,3 +158,74 @@ def parse_utc_timestamp(text: str) -> datetime:
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise CanonicalError(f"Timestamp {text!r} is missing explicit timezone offset")
     return dt.astimezone(UTC)
+
+
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MAX_UUID7_TS_MS = (1 << 48) - 1
+
+
+def _pack_uuid7(ts_ms: int, rand_10_bytes: bytes) -> str:
+    if not isinstance(ts_ms, int) or isinstance(ts_ms, bool) or not (0 <= ts_ms <= _MAX_UUID7_TS_MS):
+        raise CanonicalError(f"UUIDv7 timestamp_ms {ts_ms!r} must be an integer in [0, {_MAX_UUID7_TS_MS}]")
+    if len(rand_10_bytes) != 10:
+        raise CanonicalError("UUIDv7 requires exactly 10 bytes of randomness/seed material")
+    rand_a = int.from_bytes(rand_10_bytes[:2], "big") & 0x0FFF
+    rand_b = int.from_bytes(rand_10_bytes[2:], "big") & ((1 << 62) - 1)
+    uuid_int = (
+        (ts_ms << 80)
+        | (0x7 << 76)
+        | (rand_a << 64)
+        | (0b10 << 62)
+        | rand_b
+    )
+    return str(uuid.UUID(int=uuid_int))
+
+
+def _datetime_to_epoch_ms(dt: datetime) -> int:
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise CanonicalError(f"Datetime {dt!r} is missing explicit timezone offset")
+    delta: timedelta = dt.astimezone(UTC) - _UNIX_EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000 + (delta.microseconds // 1_000)
+
+
+_UUID7_LOCK = threading.Lock()
+_uuid7_last_ts_ms: int = -1
+_uuid7_last_rand_a: int = -1
+
+
+def uuid7(*, timestamp_ms: int | None = None) -> str:
+    """Generate a monotonic RFC 9562 Section 5.7 / Section 6.2 Method 3 UUIDv7 string using pure stdlib."""
+    global _uuid7_last_ts_ms, _uuid7_last_rand_a
+    if timestamp_ms is not None:
+        return _pack_uuid7(timestamp_ms, os.urandom(10))
+    rand_b_bytes = os.urandom(8)
+    with _UUID7_LOCK:
+        ns = time.time_ns()
+        ts_ms = ns // 1_000_000
+        rand_a = ((ns % 1_000_000) * 4096) // 1_000_000
+        if (ts_ms, rand_a) <= (_uuid7_last_ts_ms, _uuid7_last_rand_a):
+            ts_ms = _uuid7_last_ts_ms
+            rand_a = _uuid7_last_rand_a + 1
+            if rand_a > 0x0FFF:
+                ts_ms += 1
+                rand_a = 0
+        _uuid7_last_ts_ms = ts_ms
+        _uuid7_last_rand_a = rand_a
+    seed_10 = rand_a.to_bytes(2, "big") + rand_b_bytes
+    return _pack_uuid7(ts_ms, seed_10)
+
+
+def uuid7_from_digest(timestamp: str | datetime | int, digest_hex: str) -> str:
+    """Derive a deterministic RFC 9562 UUIDv7 from a UTC timestamp and SHA-256 hex digest."""
+    if isinstance(timestamp, int) and not isinstance(timestamp, bool):
+        ts_ms = timestamp
+    elif isinstance(timestamp, datetime):
+        ts_ms = _datetime_to_epoch_ms(timestamp)
+    elif isinstance(timestamp, str):
+        ts_ms = _datetime_to_epoch_ms(parse_utc_timestamp(timestamp))
+    else:
+        raise CanonicalError(f"Unsupported timestamp for uuid7_from_digest: {timestamp!r}")
+    if not isinstance(digest_hex, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest_hex):
+        raise CanonicalError("digest_hex must be a 64-character hexadecimal SHA-256 digest")
+    seed_bytes = bytes.fromhex(digest_hex)[:10]
+    return _pack_uuid7(ts_ms, seed_bytes)

@@ -30,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from random import Random
-from typing import Any
+from typing import Any, Literal
 
 from ..canonical import decimal_string, parse_utc_timestamp
 from ..ledger import (
@@ -89,6 +89,7 @@ ALL_AMLWORLD_TOPOLOGIES: tuple[str, ...] = (
 
 _PATTERN_HEADER_RE = re.compile(r"^BEGIN\s+LAUNDERING\s+ATTEMPT\s*-\s*(.+?)\s*$", re.IGNORECASE)
 _QUANT_10 = Decimal("0.0000000001")
+_SlicedRowTuple = tuple[int, str, str, str, str, str, str, str | None, str, str, str]
 
 
 @dataclass(frozen=True)
@@ -212,17 +213,19 @@ def _get_peak_rss_mb() -> float:
             pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
             handle = k32.GetCurrentProcess()
             if k32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-                return pmc.PeakWorkingSetSize / (1024.0 * 1024.0)
+                return float(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0)
         except Exception:
             return 0.0
-    try:
-        import resource
-
-        raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        # macOS returns bytes; Linux returns KiB
-        return (raw / (1024.0 * 1024.0)) if sys.platform == "darwin" else (raw / 1024.0)
-    except Exception:
         return 0.0
+    else:
+        try:
+            import resource
+
+            raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            # macOS returns bytes; Linux returns KiB
+            return (raw / (1024.0 * 1024.0)) if sys.platform == "darwin" else (raw / 1024.0)
+        except Exception:
+            return 0.0
 
 
 def _stream_file_sha256(path: Path) -> tuple[str, int]:
@@ -345,7 +348,8 @@ def load_amlworld_dataset(
 
     entities: dict[str, EntityRecord] = {}
     accounts: dict[str, AccountRecord] = {}
-    relationships: list[RelationshipRecord] = []
+    pending_rel_accts: list[tuple[str, str]] = []
+    earliest_dt: datetime | None = None
     transactions: list[TransactionRecord] = []
     tx_lookup_by_signature: dict[tuple[str, str, str, str, str], deque[str]] = {}
 
@@ -360,21 +364,28 @@ def load_amlworld_dataset(
                 break
             if len(row) < 10:
                 continue
-            ts_raw, from_bank, from_acct, to_bank, to_acct, _amt_recv, cur_recv, amt_paid, cur_paid, pay_fmt = row[:10]
+            ts_raw, from_bank, from_acct, to_bank, to_acct, amt_recv_raw, cur_recv, amt_paid, cur_paid, pay_fmt = row[:10]
             amt_str = _normalize_amlworld_amount(amt_paid)
             if amt_str is None:
                 continue
-            event_at = _parse_amlworld_timestamp(ts_raw)
-            src_id = _make_acct_id(from_bank, from_acct)
-            dst_id = _make_acct_id(to_bank, to_acct)
             recv_iso = _normalize_amlworld_currency(cur_recv)
             paid_iso = _normalize_amlworld_currency(cur_paid)
+            is_fx = paid_iso != recv_iso
+            recv_amt_str = _normalize_amlworld_amount(amt_recv_raw) if is_fx else None
+            if is_fx and recv_amt_str is None:
+                continue
+            event_at = _parse_amlworld_timestamp(ts_raw)
+            ev_dt = parse_utc_timestamp(event_at)
+            if earliest_dt is None or ev_dt < earliest_dt:
+                earliest_dt = ev_dt
+            src_id = _make_acct_id(from_bank, from_acct)
+            dst_id = _make_acct_id(to_bank, to_acct)
 
             for bank_code, acct_id, cur in ((from_bank, src_id, paid_iso), (to_bank, dst_id, recv_iso)):
                 if acct_id not in accounts:
                     accounts[acct_id] = AccountRecord(
                         id=acct_id,
-                        account_type="CRYPTO" if cur == "BTC" else "CHECKING",
+                        account_type="CRYPTO" if cur == "BTC" else ("STABLECOIN" if cur in ("USDC", "PYUSD") else "CHECKING"),
                         currency=cur,
                         bank_id=bank_code.strip(),
                     )
@@ -385,19 +396,10 @@ def load_amlworld_dataset(
                         name=f"Account Holder {acct_id}",
                         country=None,  # IBM AMLworld does not carry country — never fabricate
                     )
-                    relationships.append(
-                        RelationshipRecord(
-                            id=f"REL-{acct_id}",
-                            entity_id=ent_id,
-                            account_id=acct_id,
-                            role="OWNER",
-                            valid_from="2020-01-01T00:00:00Z",
-                            valid_to=None,
-                        )
-                    )
+                    pending_rel_accts.append((acct_id, ent_id))
 
             tx_id = f"IBM-{idx:07d}"
-            event_type = "FX_CONVERSION" if paid_iso != recv_iso else "TRANSFER"
+            event_type: Literal["FX_CONVERSION", "TRANSFER"] = "FX_CONVERSION" if is_fx else "TRANSFER"
             tx = TransactionRecord(
                 id=tx_id,
                 event_type=event_type,
@@ -409,11 +411,27 @@ def load_amlworld_dataset(
                 posted_at=event_at,
                 status="POSTED",
                 payment_format=pay_fmt.strip()[:64] or None,
-                fx_counter_currency=recv_iso if paid_iso != recv_iso else None,
+                fx_counter_amount=recv_amt_str,
+                fx_counter_currency=recv_iso if is_fx else None,
             )
             transactions.append(tx)
             sig = (event_at, src_id, dst_id, amt_str, paid_iso)
             tx_lookup_by_signature.setdefault(sig, deque()).append(tx_id)
+
+    earliest_iso = (
+        earliest_dt.isoformat() if earliest_dt is not None else datetime(1970, 1, 1, tzinfo=UTC).isoformat()
+    )
+    relationships = [
+        RelationshipRecord(
+            id=f"REL-{acct_id}",
+            entity_id=ent_id,
+            account_id=acct_id,
+            role="OWNER",
+            valid_from=earliest_iso,
+            valid_to=None,
+        )
+        for acct_id, ent_id in pending_rel_accts
+    ]
 
     ledger = CanonicalLedger.build(
         namespace=namespace,
@@ -512,7 +530,7 @@ def _build_slice_case(
     case_id: str,
     typology: str,
     subject_acct: str,
-    rows: list[tuple[int, str, str, str, str, str, str, str, str, str]],
+    rows: list[_SlicedRowTuple],
     gt_row_nums: set[int],
     sf_meta: SourceFileMeta,
     is_benign_control: bool,
@@ -524,6 +542,10 @@ def _build_slice_case(
     accounts: dict[str, AccountRecord] = {}
     relationships: list[RelationshipRecord] = []
     transactions: list[TransactionRecord] = []
+    earliest_iso = min(
+        (parse_utc_timestamp(r[1]) for r in rows),
+        default=datetime(1970, 1, 1, tzinfo=UTC),
+    ).isoformat()
 
     seen_row_nums: set[int] = set()
     gt_tx_ids: list[str] = []
@@ -531,7 +553,7 @@ def _build_slice_case(
     fx_count = 0
 
     for row in sorted(rows, key=lambda r: r[0]):
-        row_num, event_at, from_bank, src_id, to_bank, dst_id, amt_str, paid_iso, recv_iso, pay_fmt = row
+        row_num, event_at, from_bank, src_id, to_bank, dst_id, amt_str, recv_amt_str, paid_iso, recv_iso, pay_fmt = row
         if row_num in seen_row_nums:
             continue
         seen_row_nums.add(row_num)
@@ -540,7 +562,7 @@ def _build_slice_case(
             if acct_id not in accounts:
                 accounts[acct_id] = AccountRecord(
                     id=acct_id,
-                    account_type="CRYPTO" if cur == "BTC" else "CHECKING",
+                    account_type="CRYPTO" if cur == "BTC" else ("STABLECOIN" if cur in ("USDC", "PYUSD") else "CHECKING"),
                     currency=cur,
                     bank_id=bank_code,
                 )
@@ -557,7 +579,7 @@ def _build_slice_case(
                         entity_id=ent_id,
                         account_id=acct_id,
                         role="OWNER",
-                        valid_from="2020-01-01T00:00:00Z",
+                        valid_from=earliest_iso,
                         valid_to=None,
                     )
                 )
@@ -577,6 +599,7 @@ def _build_slice_case(
             posted_at=event_at,
             status="POSTED",
             payment_format=pay_fmt[:64] or None,
+            fx_counter_amount=recv_amt_str if is_fx else None,
             fx_counter_currency=recv_iso if is_fx else None,
         )
         transactions.append(tx)
@@ -598,7 +621,7 @@ def _build_slice_case(
                 entity_id=subj_ent,
                 account_id=subject_acct,
                 role="OWNER",
-                valid_from="2020-01-01T00:00:00Z",
+                valid_from=earliest_iso,
                 valid_to=None,
             )
         )
@@ -788,6 +811,7 @@ def stream_extract_amlworld_cases(
     duplicate_pattern_edges_matched = 0
 
     dirty_accounts: set[str] = set()
+    laundering_row_nums: set[int] = set()
     # Lightweight per-account degree counters for activity-matched benign control selection
     acct_in_cnt: dict[str, int] = {}
     acct_out_cnt: dict[str, int] = {}
@@ -822,6 +846,7 @@ def stream_extract_amlworld_cases(
             from_acct = parts[2].strip()
             to_bank = parts[3].strip()
             to_acct = parts[4].strip()
+            amt_recv_raw = parts[5].strip()
             cur_recv_raw = parts[6].strip()
             amt_paid_raw = parts[7].strip()
             cur_paid_raw = parts[8].strip()
@@ -840,6 +865,7 @@ def stream_extract_amlworld_cases(
 
             if is_laund_flag:
                 laundering_rows_in_csv += 1
+                laundering_row_nums.add(row_num)
                 dirty_accounts.add(src_id)
                 dirty_accounts.add(dst_id)
 
@@ -867,8 +893,24 @@ def stream_extract_amlworld_cases(
                 sig = (ts_raw, src_id, dst_id, amt_norm, paid_iso, recv_iso)
                 waiters = needed_sigs.get(sig)
                 if waiters:
+                    recv_amt_norm = _normalize_amlworld_amount(amt_recv_raw) if paid_iso != recv_iso else None
+                    if paid_iso != recv_iso and recv_amt_norm is None:
+                        skipped_zero_or_invalid_rows += 1
+                        continue
                     ev_iso = _parse_amlworld_timestamp(ts_raw)
-                    row_tuple = (row_num, ev_iso, from_bank, src_id, to_bank, dst_id, amt_norm, paid_iso, recv_iso, pay_fmt)
+                    row_tuple: _SlicedRowTuple = (
+                        row_num,
+                        ev_iso,
+                        from_bank,
+                        src_id,
+                        to_bank,
+                        dst_id,
+                        amt_norm,
+                        recv_amt_norm,
+                        paid_iso,
+                        recv_iso,
+                        pay_fmt,
+                    )
                     still_waiting: list[list[int]] = []
                     matched_here = False
                     for entry in waiters:
@@ -955,17 +997,16 @@ def stream_extract_amlworld_cases(
     # ── Unified Symmetric k-Hop Temporal Ego-Graph Extraction (Pass 2 .. Pass k+1) ──
     all_specs = laund_meta + benign_meta
     num_total = len(all_specs)
-    case_bg_rows: list[list[tuple[int, str, str, str, str, str, str, str, str, str]]] = [[] for _ in range(num_total)]
+    case_bg_rows: list[list[_SlicedRowTuple]] = [[] for _ in range(num_total)]
     case_seen_rows: list[set[int]] = [set(s["matched_row_nums"]) for s in all_specs]
     case_visited_accts: list[set[str]] = [set(s["seed_accts"]) for s in all_specs]
     case_frontier: list[set[str]] = [set(s["seed_accts"]) for s in all_specs]
-    benign_ego_laund_overlap = 0
 
     def _ts_in_window(ts_raw: str, spec: dict[str, Any]) -> bool:
         if len(ts_raw) == 16 and ts_raw[4] == "/":
-            return spec["win_start_key"] <= ts_raw <= spec["win_end_key"]
+            return bool(spec["win_start_key"] <= ts_raw <= spec["win_end_key"])
         dt = parse_utc_timestamp(_parse_amlworld_timestamp(ts_raw))
-        return spec["win_start_dt"] <= dt <= spec["win_end_dt"]
+        return bool(spec["win_start_dt"] <= dt <= spec["win_end_dt"])
 
     for hop in range(1, ego_hops + 1):
         acct_to_cases: dict[str, list[int]] = {}
@@ -981,11 +1022,11 @@ def stream_extract_amlworld_cases(
         with trans_csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
             next(fh, None)  # skip header
             row_num = 0
-            for raw_line in fh:
-                if not raw_line.strip():
+            for text_line in fh:
+                if not text_line.strip():
                     continue
                 row_num += 1
-                parts = raw_line.rstrip("\r\n").split(",")
+                parts = text_line.rstrip("\r\n").split(",")
                 if len(parts) < 10:
                     continue
                 from_bank = parts[1].strip()
@@ -1012,9 +1053,11 @@ def stream_extract_amlworld_cases(
 
                 ts_raw = parts[0].strip()
                 is_laund_flag = len(parts) >= 11 and parts[10].strip() == "1"
-                row_tuple: tuple[int, str, str, str, str, str, str, str, str, str] | None = None
+                bg_row_tuple: _SlicedRowTuple | None = None
 
                 for cidx in matched_cidxs:
+                    if cidx >= num_laund and is_laund_flag:
+                        continue
                     if row_num in case_seen_rows[cidx]:
                         continue
                     if len(case_bg_rows[cidx]) >= max_bg_txs_per_case:
@@ -1023,14 +1066,17 @@ def stream_extract_amlworld_cases(
                     if not _ts_in_window(ts_raw, spec):
                         continue
 
-                    if row_tuple is None:
+                    if bg_row_tuple is None:
                         amt_norm = _normalize_amlworld_amount(parts[7])
                         if amt_norm is None:
                             break
                         paid_iso = AMLWORLD_CURRENCY_MAP.get(parts[8].strip()) or _normalize_amlworld_currency(parts[8])
                         recv_iso = AMLWORLD_CURRENCY_MAP.get(parts[6].strip()) or _normalize_amlworld_currency(parts[6])
+                        recv_amt_norm = _normalize_amlworld_amount(parts[5]) if paid_iso != recv_iso else None
+                        if paid_iso != recv_iso and recv_amt_norm is None:
+                            break
                         ev_iso = _parse_amlworld_timestamp(ts_raw)
-                        row_tuple = (
+                        bg_row_tuple = (
                             row_num,
                             ev_iso,
                             from_bank,
@@ -1038,18 +1084,17 @@ def stream_extract_amlworld_cases(
                             to_bank,
                             dst_id,
                             amt_norm,
+                            recv_amt_norm,
                             paid_iso,
                             recv_iso,
                             parts[9].strip(),
                         )
 
                     case_seen_rows[cidx].add(row_num)
-                    case_bg_rows[cidx].append(row_tuple)
-                    if cidx >= num_laund and is_laund_flag:
-                        benign_ego_laund_overlap += 1
+                    case_bg_rows[cidx].append(bg_row_tuple)
 
-                    # Expand symmetric frontier for next hop (non-self, same-currency transfers)
-                    if hop < ego_hops and src_id != dst_id and row_tuple[7] == row_tuple[8]:
+                    # Expand symmetric frontier for next hop (including conserved cross-currency FX hops)
+                    if hop < ego_hops and src_id != dst_id:
                         if len(next_frontier[cidx]) < max_frontier_per_case:
                             if dst_id not in case_visited_accts[cidx]:
                                 next_frontier[cidx].add(dst_id)
@@ -1059,6 +1104,15 @@ def stream_extract_amlworld_cases(
                                 case_visited_accts[cidx].add(src_id)
 
         case_frontier = next_frontier
+
+    # Empirically measure benign ego-graph laundering overlap (never hardcode 0)
+    benign_ego_laund_overlap = sum(
+        1
+        for cidx in range(num_laund, num_total)
+        for r in case_bg_rows[cidx]
+        if r[0] in laundering_row_nums
+    )
+    del laundering_row_nums
 
     # ── Materialize compact CanonicalLedger slices ──
     laundering_cases: list[AMLWorldCase] = []
@@ -1173,7 +1227,7 @@ def generate_synthetic_amlworld_suite(
                 tag: str,
                 name: str,
                 *,
-                ent_type: str = "BUSINESS",
+                ent_type: Literal["PERSON", "BUSINESS", "OTHER", "UNKNOWN"] = "BUSINESS",
                 valid_from: str = "2024-01-01T00:00:00Z",
                 valid_to: str | None = None,
                 currency: str = "USD",
