@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -54,6 +55,7 @@ from .proposer import (
 )
 from .selective_disclosure import SaltedClaimTree
 from .smt_policy import SMTConfig
+from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
 from .transparency import InclusionProof, TransparencyLog, verify_inclusion_proof
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
@@ -141,6 +143,8 @@ class OfflineAuditReport:
     verification_limits: str
     policy_digest: str | None = None
     policy_status: str = "NOT_PINNED"
+    sql_proof_digest: str | None = None
+    sql_proof_status: str = "NOT_PINNED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +153,8 @@ class OfflineAuditReport:
             "ledger_digest": self.ledger_digest,
             "policy_digest": self.policy_digest,
             "policy_status": self.policy_status,
+            "sql_proof_digest": self.sql_proof_digest,
+            "sql_proof_status": self.sql_proof_status,
             "field_merkle_root": self.field_merkle_root,
             "compiler_signature_status": self.compiler_signature_status,
             "reviewer_signature_status": self.reviewer_signature_status,
@@ -447,7 +453,19 @@ def compile_signed_bundle(
         "signed_digest": payload_digest,
         "signature_b64": compiler_signer.sign_digest(BUNDLE_SIG_DOMAIN, payload_digest),
     }
-    signatures = {
+    sql_proof_meta = ledger.reconciliation.get("sql_proof")
+    sql_proof_digest_val = (
+        str(sql_proof_meta["certificate_digest"])
+        if isinstance(sql_proof_meta, Mapping) and sql_proof_meta.get("certificate_digest")
+        else None
+    )
+    sql_proof_status_val = (
+        str(sql_proof_meta["status"])
+        if isinstance(sql_proof_meta, Mapping) and sql_proof_meta.get("status")
+        else None
+    )
+
+    signatures: dict[str, Any] = {
         "spec_version": BUNDLE_SPEC_VERSION,
         "bundle_id": bundle_id,
         "payload_digest": payload_digest,
@@ -458,11 +476,13 @@ def compile_signed_bundle(
         "field_merkle_root": claim_tree.field_merkle_root,
         "compiler_signature": compiler_sig,
     }
+    if sql_proof_digest_val is not None:
+        signatures["sql_proof_digest"] = sql_proof_digest_val
     signatures_bytes = canonical_json(signatures)
 
     # Tipping-Off Safe Audit Receipt (31 U.S.C. § 5318(g)(2)):
     # Zero PII, zero subject IDs, zero dollar amounts, zero SAR existence confirmation.
-    receipt_body = {
+    receipt_body: dict[str, Any] = {
         "receipt_version": "argus-audit-receipt-v1.1",
         "bundle_id": bundle_id,
         "compiled_at_utc": compiled_at,
@@ -480,6 +500,9 @@ def compile_signed_bundle(
             "of a Suspicious Activity Report (31 U.S.C. 5318(g)(2))."
         ),
     }
+    if sql_proof_digest_val is not None:
+        receipt_body["sql_proof_digest"] = sql_proof_digest_val
+        receipt_body["sql_proof_status"] = sql_proof_status_val
     receipt_digest = canonical_digest(receipt_body, domain=RECEIPT_DIGEST_DOMAIN)
     audit_receipt = {
         **receipt_body,
@@ -709,6 +732,9 @@ def verify_bundle_files(
     policy_pack: BankPolicyPack | None = None,
     expected_policy_digest: str | None = None,
     smt_config: SMTConfig | None = None,
+    sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,
+    sql_public_key_pem: bytes | None = None,
+    expected_sql_proof_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
 ) -> OfflineAuditReport:
@@ -799,6 +825,118 @@ def verify_bundle_files(
             errors.append(
                 f"Bundle policy_digest ({manifest_policy_digest}) does not match supplied BankPolicyPack digest ({supplied_policy_digest})"
             )
+
+    # 1b. Layer-2 SQL completeness proof digest & optional offline certificate verification
+    manifest_recon = (manifest.get("ledger") or {}).get("reconciliation")
+    manifest_sql_proof = (
+        manifest_recon.get("sql_proof")
+        if isinstance(manifest_recon, dict) and isinstance(manifest_recon.get("sql_proof"), dict)
+        else None
+    )
+    manifest_sql_digest: str | None = (
+        str(manifest_sql_proof["certificate_digest"])
+        if manifest_sql_proof is not None and manifest_sql_proof.get("certificate_digest")
+        else None
+    )
+    manifest_sql_status: str | None = (
+        str(manifest_sql_proof["status"])
+        if manifest_sql_proof is not None and manifest_sql_proof.get("status")
+        else None
+    )
+    sql_proof_status = "PINNED_NOT_RECHECKED" if manifest_sql_digest else "NOT_PINNED"
+    if "sql_proof_digest" in signatures and signatures.get("sql_proof_digest") != manifest_sql_digest:
+        sql_proof_status = "FAILED"
+        errors.append("signatures.json sql_proof_digest does not match manifest ledger.reconciliation.sql_proof")
+    if audit_receipt_bytes is not None:
+        try:
+            _rcpt_sql = json.loads(audit_receipt_bytes.decode("utf-8"))
+            if "sql_proof_digest" in _rcpt_sql or manifest_sql_digest is not None:
+                if _rcpt_sql.get("sql_proof_digest") != manifest_sql_digest:
+                    sql_proof_status = "FAILED"
+                    errors.append("audit_receipt.json sql_proof_digest does not match manifest sql_proof")
+                if (
+                    manifest_sql_status is not None
+                    and _rcpt_sql.get("sql_proof_status") is not None
+                    and _rcpt_sql.get("sql_proof_status") != manifest_sql_status
+                ):
+                    sql_proof_status = "FAILED"
+                    errors.append("audit_receipt.json sql_proof_status does not match manifest sql_proof")
+        except Exception:
+            pass
+    if expected_sql_proof_digest is not None:
+        if manifest_sql_digest != expected_sql_proof_digest:
+            sql_proof_status = "FAILED"
+            errors.append(
+                f"Bundle sql_proof_digest ({manifest_sql_digest}) does not match expected ({expected_sql_proof_digest})"
+            )
+        elif sql_proof_status != "FAILED":
+            sql_proof_status = "VERIFIED"
+    embedded_sql_cert_raw = (
+        manifest_sql_proof.get("certificate")
+        if manifest_sql_proof is not None and isinstance(manifest_sql_proof.get("certificate"), dict)
+        else None
+    )
+    if embedded_sql_cert_raw is not None:
+        try:
+            emb_cert_obj = SQLCompletenessCertificate.from_dict(embedded_sql_cert_raw)
+            emb_digest = emb_cert_obj.certificate_digest()
+            if emb_digest != manifest_sql_digest or emb_cert_obj.certificate_digest_hex != manifest_sql_digest:
+                sql_proof_status = "FAILED"
+                errors.append(
+                    f"Embedded manifest SQLCompletenessCertificate digest ({emb_digest}) does not match pinned ({manifest_sql_digest})"
+                )
+            elif manifest_sql_status is not None and emb_cert_obj.status != manifest_sql_status:
+                sql_proof_status = "FAILED"
+                errors.append("Embedded manifest SQLCompletenessCertificate status does not match pinned status")
+            elif sql_certificate is None and sql_public_key_pem is not None:
+                ok_emb, emb_errs = verify_sql_certificate_signature(
+                    emb_cert_obj,
+                    public_key_pem=sql_public_key_pem,
+                )
+                if not ok_emb:
+                    sql_proof_status = "FAILED"
+                    for ee in emb_errs:
+                        errors.append(f"Embedded SQLCompletenessCertificate verification failed: {ee}")
+                elif emb_cert_obj.status != "VERIFIED":
+                    sql_proof_status = "FAILED"
+                    errors.append(f"Embedded SQLCompletenessCertificate status is {emb_cert_obj.status}, not VERIFIED")
+                elif sql_proof_status != "FAILED":
+                    sql_proof_status = "VERIFIED"
+        except Exception as exc:
+            sql_proof_status = "FAILED"
+            errors.append(f"Malformed embedded SQLCompletenessCertificate in manifest: {exc}")
+    elif sql_certificate is None and sql_public_key_pem is not None:
+        sql_proof_status = "FAILED"
+        errors.append("Bundle has no embedded SQLCompletenessCertificate, but offline verification supplied sql_public_key_pem")
+    if sql_certificate is not None:
+        ok_sql_cert, sql_cert_errs = verify_sql_certificate_signature(
+            sql_certificate,
+            public_key_pem=sql_public_key_pem,
+        )
+        if not ok_sql_cert:
+            sql_proof_status = "FAILED"
+            for se in sql_cert_errs:
+                errors.append(f"SQLCompletenessCertificate verification failed: {se}")
+        else:
+            cert_obj = (
+                sql_certificate
+                if isinstance(sql_certificate, SQLCompletenessCertificate)
+                else SQLCompletenessCertificate.from_dict(sql_certificate)
+            )
+            cert_digest = cert_obj.certificate_digest()
+            if manifest_sql_digest is None:
+                sql_proof_status = "FAILED"
+                errors.append("Bundle has no pinned sql_proof_digest, but offline verification supplied a SQLCompletenessCertificate")
+            elif manifest_sql_digest != cert_digest:
+                sql_proof_status = "FAILED"
+                errors.append(
+                    f"Bundle sql_proof_digest ({manifest_sql_digest}) does not match supplied SQLCompletenessCertificate ({cert_digest})"
+                )
+            elif cert_obj.status != "VERIFIED":
+                sql_proof_status = "FAILED"
+                errors.append(f"Supplied SQLCompletenessCertificate status is {cert_obj.status}, not VERIFIED")
+            elif sql_proof_status != "FAILED":
+                sql_proof_status = "VERIFIED"
 
     # 2. Compiler Ed25519 signature
     compiler_sig = signatures.get("compiler_signature") or {}
@@ -1104,6 +1242,8 @@ def verify_bundle_files(
         ),
         policy_digest=manifest_policy_digest,
         policy_status=policy_status,
+        sql_proof_digest=manifest_sql_digest,
+        sql_proof_status=sql_proof_status,
     )
 
 
@@ -1117,6 +1257,9 @@ def verify_bundle_zip(
     policy_pack: BankPolicyPack | None = None,
     expected_policy_digest: str | None = None,
     smt_config: SMTConfig | None = None,
+    sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,
+    sql_public_key_pem: bytes | None = None,
+    expected_sql_proof_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
 ) -> OfflineAuditReport:
@@ -1157,6 +1300,9 @@ def verify_bundle_zip(
         policy_pack=policy_pack,
         expected_policy_digest=expected_policy_digest,
         smt_config=smt_config,
+        sql_certificate=sql_certificate,
+        sql_public_key_pem=sql_public_key_pem,
+        expected_sql_proof_digest=expected_sql_proof_digest,
         require_approval=require_approval,
         require_scitt=require_scitt,
     )

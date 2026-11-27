@@ -1,14 +1,14 @@
-"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layer 1).
+"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–2).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 40 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 50 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`40 / 40` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`50 / 50` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
-    python scripts/mutation_gate.py --workers 6 --only M01,M14,M28,M34
+    python scripts/mutation_gate.py --workers 6 --only M01,M14,M41,M50
 """
 from __future__ import annotations
 
@@ -133,12 +133,12 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         target=(
             "        provenance: Mapping[tuple[str, str], RecordProvenance] | None = None,\n"
             "        validate_references: bool = True,\n"
-            "    ) -> CanonicalLedger:"
+            "        sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,"
         ),
         replacement=(
             "        provenance: Mapping[tuple[str, str], RecordProvenance] | None = None,\n"
             "        validate_references: bool = False,\n"
-            "    ) -> CanonicalLedger:"
+            "        sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,"
         ),
         fast_tests=("tests/test_canonical_and_ledger.py",),
     ),
@@ -473,6 +473,196 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement="        if False and hole.resolved_by is not None:",
         fast_tests=("tests/test_cedar_drt_and_claim_ir_theorems.py::test_probe_6_typed_hole_security_audit_and_canonical_narrative_visibility",),
     ),
+    # ── Layer-2 Compositional argus-sql-proof Mutants (M41–M50) ──────────────
+    ComplianceMutant(
+        mutant_id="M41",
+        module="argus_verify.sql_proof",
+        description="Bypass stacked multi-statement semicolon guard in _check_readonly_tokens",
+        target=(
+            "        if len(semi_indices) > 1 or semi_indices[0] != len(tokens) - 1:\n"
+            '            return tokens, "Stacked multi-statement SQL (semicolon followed by additional tokens) is forbidden"'
+        ),
+        replacement=(
+            "        if False and (len(semi_indices) > 1 or semi_indices[0] != len(tokens) - 1):\n"
+            '            return tokens, "Stacked multi-statement SQL (semicolon followed by additional tokens) is forbidden"'
+        ),
+        fast_tests=("tests/test_sql_proof.py::test_security_dml_ddl_stacked_and_pragma_attacks_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M42",
+        module="argus_verify.sql_proof",
+        description="Disable SQLite C-level set_authorizer read-only kernel sandbox",
+        target="        self._sqlite_conn.set_authorizer(_authorizer)",
+        replacement="        pass",
+        fast_tests=("tests/test_sql_proof.py::test_security_sqlite_authorizer_blocks_zeroblob_dos_and_restores_connection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M43",
+        module="argus_verify.sql_proof",
+        description="Skip LIMIT / TOP / FETCH / Window-Rank untruncated shadow counter-query",
+        target=(
+            "            if truncs or window_rank_filters:\n"
+            "                # Build untruncated SQL stripping both LIMIT/TOP/FETCH spans AND window-rank WHERE bounds"
+        ),
+        replacement=(
+            "            if False and (truncs or window_rank_filters):\n"
+            "                # Build untruncated SQL stripping both LIMIT/TOP/FETCH spans AND window-rank WHERE bounds"
+        ),
+        fast_tests=("tests/test_sql_proof.py::test_trap_outer_limit_50_hides_five_structuring_wires",),
+    ),
+    ComplianceMutant(
+        mutant_id="M44",
+        module="argus_verify.sql_proof",
+        description="Disable INNER JOIN / implicit-comma / degraded-LEFT chasm drop detection",
+        target="                if not cfg.allow_join_row_filtering and len(dropped_pks) > cfg.max_omitted_rows:",
+        replacement="                if False and not cfg.allow_join_row_filtering and len(dropped_pks) > cfg.max_omitted_rows:",
+        fast_tests=("tests/test_sql_proof.py::test_trap_inner_join_chasm_drops_unmapped_offshore_wire",),
+    ),
+    ComplianceMutant(
+        mutant_id="M45",
+        module="argus_verify.sql_proof",
+        description="Disable 1:N / CROSS JOIN fan-out row duplication and sum inflation check",
+        target="                if extra > 0 and not neutralized_by_distinct:",
+        replacement="                if False and extra > 0 and not neutralized_by_distinct:",
+        fast_tests=("tests/test_sql_proof.py::test_trap_1_to_n_ubo_fanout_triples_sum_and_multi_role_detail_rows",),
+    ),
+    ComplianceMutant(
+        mutant_id="M46",
+        module="argus_verify.sql_proof",
+        description="Disable IEEE-754 REAL/FLOAT column, CAST, and binary64 SUM drift check",
+        target=(
+            "            if (\n"
+            "                float_cast_detected\n"
+            "                or bool(float_drift)\n"
+            "                or (cfg.strict_no_float_columns and float_storage_detected)\n"
+            "            ):"
+        ),
+        replacement="            if False:",
+        fast_tests=("tests/test_sql_proof.py::test_trap_ieee754_real_column_0_1_plus_0_2_and_large_precision_absorption",),
+    ),
+    ComplianceMutant(
+        mutant_id="M47",
+        module="argus_verify.sql_proof",
+        description="Disable WHERE three-valued logic NULL-predicate shadow counter-query",
+        target="            if all_null_traps:",
+        replacement="            if False and all_null_traps:",
+        fast_tests=("tests/test_sql_proof.py::test_trap_where_neq_not_like_and_not_in_list_drop_null_rows",),
+    ),
+    ComplianceMutant(
+        mutant_id="M48",
+        module="argus_verify.sql_proof",
+        description="Disable Jane Street 'Clean Too Good' 0-row anomaly alert on non-empty base table",
+        target="            if cfg.check_clean_too_good_zero_rows and returned_row_count == 0 and base_table_row_count > 0:",
+        replacement="            if False and cfg.check_clean_too_good_zero_rows and returned_row_count == 0:",
+        fast_tests=("tests/test_sql_proof.py::test_trap_clean_too_good_zero_rows_date_slash_and_lowercase_currency",),
+    ),
+    ComplianceMutant(
+        mutant_id="M49",
+        module="argus_verify.sql_proof",
+        description="Bypass Ed25519 signature check inside verify_sql_certificate_signature",
+        target='            if not ok or cert.signature.get("signed_digest") != recomputed:',
+        replacement='            if False and (not ok or cert.signature.get("signed_digest") != recomputed):',
+        fast_tests=("tests/test_sql_proof.py::test_ed25519_certificate_tamper_detection_and_ledger_fail_closed",),
+    ),
+    ComplianceMutant(
+        mutant_id="M50",
+        module="argus_verify.ledger",
+        description="Allow FAILED SQLCompletenessCertificate into CanonicalLedger.build when require_passed_sql_proof=True",
+        target='            if require_passed_sql_proof and cert_obj.status != "VERIFIED":',
+        replacement='            if False and require_passed_sql_proof and cert_obj.status != "VERIFIED":',
+        fast_tests=("tests/test_sql_proof.py::test_ed25519_certificate_tamper_detection_and_ledger_fail_closed",),
+    ),
+    # ── Layer-2 Frontier Zenith Red-Team Mutants (M51–M60) ───────────────────
+    ComplianceMutant(
+        mutant_id="M51",
+        module="argus_verify.ledger",
+        description="EXPLOIT_1 regression: bypass CanonicalLedger.build SQL-to-Ledger bait-and-switch parity check",
+        target="            if verify_sql_ledger_parity:",
+        replacement="            if False and verify_sql_ledger_parity:",
+        fast_tests=("tests/test_sql_proof.py::test_exploit_1_bait_and_switch_ledger_parity_and_cross_case_replay_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M52",
+        module="argus_verify.sql_proof",
+        description="EXPLOIT_2A regression: drop reversed-operand window-rank bound detection (`2 >= rn`)",
+        target='        if prev is not None and prev.kind == "OP" and prev.text in reversed_ops:',
+        replacement='        if False and prev is not None and prev.kind == "OP" and prev.text in reversed_ops:',
+        fast_tests=("tests/test_sql_proof.py::test_exploit_2a_flipped_rank_multi_hop_cte_and_demorgan_rank_truncation",),
+    ),
+    ComplianceMutant(
+        mutant_id="M53",
+        module="argus_verify.sql_proof",
+        description="EXPLOIT_2B regression: skip EXISTS subquery LIMIT truncation recursion",
+        target='            if sq_kind in ("IN", "EXISTS"):',
+        replacement='            if sq_kind == "IN":',
+        fast_tests=("tests/test_sql_proof.py::test_exploit_2b_exists_and_nested_subquery_limit_truncation",),
+    ),
+    ComplianceMutant(
+        mutant_id="M54",
+        module="argus_verify.sql_proof",
+        description="EXPLOIT_3A/3B regression: disable transitive CTE base-table lineage for join chasm & fan-out proofs",
+        target="        if lname in lineage_ctes:\n            return 1",
+        replacement="        if False and lname in lineage_ctes:\n            return 1",
+        fast_tests=("tests/test_sql_proof.py::test_exploit_3_cte_and_subquery_indirected_chasm_and_fanout_caught",),
+    ),
+    ComplianceMutant(
+        mutant_id="M55",
+        module="argus_verify.sql_proof",
+        description="EXPLOIT_4 regression: disable SELECT DISTINCT structuring-wire collapse shadow proof",
+        target=(
+            "                    distinct_spans\n"
+            "                    and not any_join_neutralized_by_distinct\n"
+            "                    and fanout_extra_rows == 0"
+        ),
+        replacement="                    False and distinct_spans",
+        fast_tests=("tests/test_sql_proof.py::test_exploit_4_select_distinct_structuring_collapse_vs_clean_pk_distinct",),
+    ),
+    ComplianceMutant(
+        mutant_id="M56",
+        module="argus_verify.sql_proof",
+        description="EXPLOIT_5 regression: disable deduplicating UNION vs UNION ALL collapse shadow proof",
+        target="                if dedup_union_spans:",
+        replacement="                if False and dedup_union_spans:",
+        fast_tests=("tests/test_sql_proof.py::test_exploit_5_deduplicating_union_collapse_vs_union_all",),
+    ),
+    ComplianceMutant(
+        mutant_id="M57",
+        module="argus_verify.sql_proof",
+        description="EXPLOIT_6 regression: disable De Morgan prefix NOT (...) Kleene 3VL NULL trap detection",
+        target=(
+            "                elif col_ref is None:\n"
+            "                    # De Morgan prefix `NOT (...)` or `NOT col = 'X'` / `NOT col IN (...)`"
+        ),
+        replacement=(
+            "                elif False and col_ref is None:\n"
+            "                    # De Morgan prefix `NOT (...)` or `NOT col = 'X'` / `NOT col IN (...)`"
+        ),
+        fast_tests=("tests/test_sql_proof.py::test_exploit_6_demorgan_not_and_reversed_neq_3vl_null_traps",),
+    ),
+    ComplianceMutant(
+        mutant_id="M58",
+        module="argus_verify.sql_proof",
+        description="EXPLOIT_7 regression: disable GROUP BY ... HAVING bucket-omission shadow proof",
+        target="                if having_spans:",
+        replacement="                if False and having_spans:",
+        fast_tests=("tests/test_sql_proof.py::test_exploit_7_having_bucket_suppression_caught_zero_fp_on_clean_having",),
+    ),
+    ComplianceMutant(
+        mutant_id="M59",
+        module="argus_verify.sql_proof",
+        description="EXPLOIT_1 replay regression: drop row-level (pk, currency, amount) tuples from result_set_digest",
+        target='            "rows": [{"pk": r[0], "currency": r[1], "amount": r[2]} for r in sorted_rows],',
+        replacement='            "rows": [],',
+        fast_tests=("tests/test_sql_proof.py::test_exploit_1_bait_and_switch_ledger_parity_and_cross_case_replay_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M60",
+        module="argus_verify.bundle",
+        description="Bypass self-contained embedded SQLCompletenessCertificate Ed25519 signature check in verify_bundle_files",
+        target="            elif sql_certificate is None and sql_public_key_pem is not None:",
+        replacement="            elif False and sql_certificate is None and sql_public_key_pem is not None:",
+        fast_tests=("tests/test_sql_proof.py::test_self_contained_offline_zip_sql_certificate_verification_and_schema_exfil_block",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""
@@ -628,7 +818,7 @@ def run_single_mutant(mutant: ComplianceMutant) -> MutantOutcome:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the 40-mutant in-memory source-level compliance mutation gate."
+        description="Run the 50-mutant in-memory source-level compliance mutation gate."
     )
     parser.add_argument(
         "--workers",
