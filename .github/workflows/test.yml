@@ -11,19 +11,22 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
       - name: Install core package with dev & sidecar extras (NO Z3)
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,sidecar]"
           python -c "import importlib.util; assert importlib.util.find_spec('z3') is None, 'z3 must not be installed in core 4-dep job'"
       - name: Lint with ruff
-        run: ruff check argus_verify benchmarks tests
+        run: ruff check argus_verify benchmarks tests scripts
+      - name: Type-check with mypy --strict
+        run: mypy --strict argus_verify benchmarks tests scripts
       - name: Run core test suite without Z3
         env:
           PYTHONHASHSEED: "0"
@@ -37,23 +40,31 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
       - name: Install package with dev, sidecar & smt (Z3) extras
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,sidecar,smt]"
           python -c "import z3; print('Z3 version:', z3.get_version_string())"
       - name: Lint with ruff
-        run: ruff check argus_verify benchmarks tests
+        run: ruff check argus_verify benchmarks tests scripts
+      - name: Type-check with mypy --strict
+        run: mypy --strict argus_verify benchmarks tests scripts
       - name: Run full test suite with Z3 SMT and coverage (>=89%)
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=89 -v
+      - name: Run 40-mutant source-level compliance mutation gate (100% kill required)
+        env:
+          PYTHONHASHSEED: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -B scripts/mutation_gate.py
       - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark
         env:
           PYTHONHASHSEED: "0"
