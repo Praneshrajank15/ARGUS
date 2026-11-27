@@ -38,5 +38,5 @@ results/
 *.pem
 *.zip
 
-# Local session handoff prompts (kept out of git on purpose)
-knowledge_base/handoffs/
+# Local research corpus, crucible audits & session handoff prompts (kept out of git on purpose)
+knowledge_base/
