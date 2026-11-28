@@ -58,6 +58,7 @@ results/
 docker-compose*.yml
 render.yaml
 
-# Documentation (keep README.md because pyproject.toml declares readme = "README.md")
+# Documentation & License (keep README.md and LICENSE for packaging and compliance)
 *.md
 !README.md
+!LICENSE
