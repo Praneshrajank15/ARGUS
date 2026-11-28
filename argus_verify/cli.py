@@ -1,86 +1,632 @@
-"""Production CLI for `argus-verify` v1.1.
+"""Production CLI for `argus` / `argus-verify` (Layer-4 Granola 5-Verb Prune).
 
-Commands:
-  argus-verify keygen                  Generate Ed25519 signing keypair (PKCS#8 + SPKI PEM)
-  argus-verify policy-check            Formally audit a BankPolicyPack via Z3 SMT (+ optional regression diff)
-  argus-verify verify-proposal         Verify an untrusted AI/analyst proposal JSON against a ledger
-  argus-verify compile                 Verify & compile an Ed25519-signed RFC-8785 Evidence Bundle (.zip)
-  argus-verify approve                 Sign an independent reviewer approval envelope over a bundle (.zip)
-  argus-verify verify-bundle           Offline cryptographic + mathematical auditor verification of a bundle
-  argus-verify validate-fincen         Validate a FinCEN SAR XML Schema 2.0 (EFilingBatchXML) document
-  argus-verify log-append              Append a bundle's zero-PII audit receipt to a SCITT Merkle log
-  argus-verify log-verify-consistency  Verify RFC 9162 append-only consistency between two SignedTreeHeads
-  argus-verify disclose                Create a salted Merkle SelectiveDisclosureProof from a bundle (.zip)
-  argus-verify verify-disclosure       Independently verify a SelectiveDisclosureProof (+ optional SCITT)
-  argus-verify ingest-iso20022         Parse ISO 20022 pacs.008 XML into a pinned CanonicalLedger JSON
-  argus-verify reconcile-fbo           Run FDIC 12 CFR Part 375 3-way custodial FBO reconciliation
-  argus-verify benchmark               Run IBM AMLworld (synthetic or real Kaggle) + Adversarial, SMT, SCITT & FBO Benchmark
-  argus-verify serve                   Start the optional stateless FastAPI verification sidecar
+Five MECE top-level verbs (zero eager heavy imports -> `--help` < 150 ms):
+  argus demo       <=2.0s zero-key live 4-Morphism proof showcase (pi_SQL, pi_Z3/IR, pi_COSE)
+  argus verify     Unified deterministic verifier (proposal/seal, bundle, policy, FinCEN, disclosure, FBO)
+  argus audit-sql  Layer-2 anti-LIMIT/join-fanout/float-drift/"Clean Too Good" SQL completeness prover
+  argus replay     Layer-3 <2-hr read-only historical cohort shadow auditor & MLRO override regression gate
+  argus serve      Hardened FastAPI verification sidecar
+
+400-day backward-compatible legacy aliases remain invokable without cluttering `--help`:
+  keygen, policy-check, verify-proposal, compile, approve, verify-bundle, validate-fincen,
+  log-append, log-verify-consistency, disclose, verify-disclosure, ingest-iso20022,
+  reconcile-fbo, benchmark.
 """
 from __future__ import annotations
 
-import argparse
-import json
 import sys
-import zipfile
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from .adapters.csv_intake import load_canonical_csv_dir
-from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
-from .bundle import (
-    VerificationFailedError,
-    add_approval_to_bundle_zip,
-    compile_signed_bundle,
-    verify_bundle_zip,
-    write_bundle_zip,
+if TYPE_CHECKING:
+    import argparse
+
+VISIBLE_VERBS: tuple[str, ...] = ("demo", "verify", "audit-sql", "replay", "serve")
+_VERB_HELP: dict[str, str] = {
+    "demo": "Run <=2.0s zero-key live 4-Morphism showcase (pi_SQL + pi_Z3/IR + pi_COSE)",
+    "verify": "Verify proposals (+ optional --seal .zip), bundles, policies, FinCEN XML, disclosures, or FBO reserves",
+    "audit-sql": "Prove SQL-to-ledger completeness (anti-LIMIT, join chasm/fan-out, float drift, Clean Too Good)",
+    "replay": "Shadow-audit historical bank disposition cohorts or run signed MLRO override regression fixtures",
+    "serve": "Start the hardened FastAPI verification sidecar",
+}
+LEGACY_ALIASES: tuple[str, ...] = (
+    "keygen",
+    "policy-check",
+    "verify-proposal",
+    "compile",
+    "approve",
+    "verify-bundle",
+    "validate-fincen",
+    "log-append",
+    "log-verify-consistency",
+    "disclose",
+    "verify-disclosure",
+    "ingest-iso20022",
+    "reconcile-fbo",
+    "benchmark",
 )
-from .crypto import Ed25519Signer
-from .fincen_xml import validate_fincen_sar_xml
-from .ledger import CanonicalLedger
-from .policy import BankPolicyPack
-from .policy_compiler import compile_sop_policy
-from .proposer import ProposedInvestigation
-from .reconciliation import reconcile_custodial_fbo
-from .selective_disclosure import (
-    SaltedClaimTree,
-    SelectiveDisclosureProof,
-    create_selective_disclosure,
-    verify_selective_disclosure,
-)
-from .smt_policy import (
-    SMTConfig,
-    SMTUnavailableError,
-    check_policy_regression_smt,
-    verify_policy_pack_smt,
-)
-from .transparency import (
-    ConsistencyProof,
-    InclusionProof,
-    JsonlFileLogStore,
-    SignedTreeHead,
-    TransparencyLog,
-    verify_consistency_proof,
-)
-from .verifier import VerificationPolicy, verify_investigation
 
 
-def _load_ledger(ledger_path: Path, namespace: str = "cli_ledger") -> CanonicalLedger:
+def _emit(payload: dict[str, Any], *, fmt: str = "json", text_summary: str | None = None, err: bool = False) -> None:
+    import json
+
+    stream = sys.stderr if err else sys.stdout
+    if fmt == "text" and text_summary is not None:
+        print(text_summary, file=stream)
+    else:
+        print(json.dumps(payload, indent=2, sort_keys=True), file=stream)
+
+
+def _load_ledger(ledger_path_str: str, namespace: str = "cli_ledger") -> Any:
+    import json
+    from pathlib import Path
+
+    from .adapters.csv_intake import load_canonical_csv_dir
+    from .ledger import CanonicalLedger
+
+    ledger_path = Path(ledger_path_str)
     if ledger_path.is_dir():
         return load_canonical_csv_dir(ledger_path, namespace)
     data = json.loads(ledger_path.read_text(encoding="utf-8"))
     return CanonicalLedger.from_dict(data)
 
 
-def _load_policy_pack(pack_path: str | None) -> BankPolicyPack | None:
+_MAX_STDIN_BYTES: int = 10 * 1024 * 1024  # 10 MiB bounded stdin pipe cap
+
+
+def _read_text_arg_or_stdin(path_or_dash: str, *, max_bytes: int = _MAX_STDIN_BYTES) -> str:
+    """Read UTF-8 text from a file path or bounded stdin (`-`)."""
+    from pathlib import Path
+
+    if path_or_dash == "-":
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw: bytes = buf.read(max_bytes + 1)
+        else:
+            raw = sys.stdin.read(max_bytes + 1).encode("utf-8")
+        if len(raw) > max_bytes:
+            raise ValueError(f"stdin input exceeded maximum allowed size cap ({max_bytes} bytes)")
+        return raw.decode("utf-8")
+    return Path(path_or_dash).read_text(encoding="utf-8")
+
+
+def _load_policy_pack(pack_path: str | None) -> Any:
     if not pack_path:
         return None
+    from pathlib import Path
+
+    from .policy import BankPolicyPack
+    from .policy_compiler import compile_policy_from_json, compile_sop_policy
+
     p = Path(pack_path)
     if p.suffix.lower() in (".yaml", ".yml", ".csv"):
         return compile_sop_policy(p, require_smt_audit=False).pack
-    return BankPolicyPack.model_validate_json(p.read_text(encoding="utf-8"))
+    raw = p.read_text(encoding="utf-8")
+    try:
+        return BankPolicyPack.model_validate_json(raw)
+    except Exception:
+        return compile_policy_from_json(raw.encode("utf-8"), require_smt_audit=False).pack
+
+
+# ── 5 Visible MECE Verbs ─────────────────────────────────────────────────────
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from .demo import DemoIntegrityError, run_demo
+
+    out_bundle = Path(args.out_bundle) if args.out_bundle else None
+    try:
+        report = run_demo(out_bundle_path=out_bundle)
+    except DemoIntegrityError as exc:
+        _emit({"all_morphisms_passed": False, "error": str(exc)}, fmt=args.format, text_summary=f"DEMO FAILED: {exc}", err=True)
+        return 1
+    _emit(report.to_dict(), fmt=args.format, text_summary=report.render_text())
+    return 0 if report.all_morphisms_passed else 1
+
+
+def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
+    """Auto-route positional `argus verify <target>` to bundle, FinCEN XML, disclosure, or policy."""
+    import json
+    from pathlib import Path
+
+    target = getattr(args, "target", None)
+    if not target:
+        return
+
+    explicit_conflict = any(
+        bool(getattr(args, attr, None))
+        for attr in ("ledger", "proposal", "bundle", "fincen_xml", "disclosure_proof", "camt053", "owners")
+    )
+    if explicit_conflict:
+        raise ValueError("Do not combine a positional target with explicit --ledger/--bundle/--fincen-xml/--disclosure-proof/--camt053 flags")
+
+    tp = Path(target)
+    if not tp.exists():
+        raise FileNotFoundError(f"Verification target does not exist: {tp}")
+    if not tp.is_file():
+        raise ValueError(f"Positional verification target must be a file: {tp}")
+
+    sfx = tp.suffix.lower()
+    if sfx in (".zip", ".argus"):
+        args.bundle = target
+        return
+    if sfx == ".xml":
+        head = tp.read_bytes()[:4096]
+        if b"BkToCstmrStmt" in head or b"camt.053" in head:
+            raise ValueError(
+                "ISO 20022 camt.053 statement detected; run `argus verify --camt053 <xml> --owners <owners.json>`"
+            )
+        args.fincen_xml = target
+        return
+    if sfx in (".yaml", ".yml", ".csv"):
+        if args.policy_pack:
+            raise ValueError("Specify either positional policy file or --policy-pack, not both")
+        args.policy_pack = target
+        return
+    if sfx == ".json":
+        raw_obj = json.loads(tp.read_text(encoding="utf-8"))
+        if not isinstance(raw_obj, dict):
+            raise ValueError(f"JSON target {tp.name} must be an object")
+        if "disclosed_fields" in raw_obj and "field_merkle_root" in raw_obj:
+            args.disclosure_proof = target
+            return
+        if "policy_id" in raw_obj and any(k in raw_obj for k in ("rules", "thresholds", "sop_rules")):
+            if args.policy_pack:
+                raise ValueError("Specify either positional policy file or --policy-pack, not both")
+            args.policy_pack = target
+            return
+        raise ValueError(
+            f"Could not auto-detect JSON target {tp.name}; use explicit --ledger/--proposal, --policy-pack, or --disclosure-proof"
+        )
+    raise ValueError(f"Unsupported positional target extension {sfx!r}; specify an explicit verification flag")
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    fmt: str = args.format
+    _resolve_positional_verify_target(args)
+    proposal_mode = bool(args.ledger or args.proposal)
+    bundle_mode = bool(args.bundle)
+    fincen_mode = bool(args.fincen_xml)
+    disclosure_mode = bool(args.disclosure_proof)
+    fbo_mode = bool(args.camt053 or args.owners)
+    policy_mode = bool(args.policy_pack) and not proposal_mode and not bundle_mode
+
+    active_count = sum(
+        int(x) for x in (proposal_mode, bundle_mode, fincen_mode, disclosure_mode, fbo_mode, policy_mode)
+    )
+    if active_count != 1:
+        msg = (
+            "Specify exactly one verification target: <target-file>, (--ledger & --proposal), --bundle, "
+            "--policy-pack, --fincen-xml, --disclosure-proof, or (--camt053 & --owners)"
+        )
+        _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+
+    if proposal_mode:
+        if not (args.ledger and args.proposal):
+            msg = "Proposal verification requires both --ledger and --proposal"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        from .proposer import ProposedInvestigation
+        from .smt_policy import SMTUnavailableError
+        from .verifier import VerificationPolicy, verify_investigation
+
+        ledger = _load_ledger(args.ledger, namespace=args.namespace)
+        proposal = ProposedInvestigation.model_validate_json(_read_text_arg_or_stdin(args.proposal))
+        pack = _load_policy_pack(args.policy_pack)
+        pol = VerificationPolicy(bank_policy_pack=pack) if pack is not None else None
+
+        if args.seal:
+            from .bundle import VerificationFailedError, compile_signed_bundle, write_bundle_zip
+            from .crypto import Ed25519Signer
+            from .transparency import JsonlFileLogStore, TransparencyLog
+
+            if args.key:
+                signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
+            elif args.ephemeral_key:
+                signer = Ed25519Signer.generate()
+            else:
+                msg = "--seal requires --key PEM (or explicit --ephemeral-key for non-production runs)"
+                _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+                return 2
+
+            tlog = None
+            if args.log_file:
+                if not args.log_key:
+                    msg = "--log-key is required when --log-file is supplied"
+                    _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+                    return 2
+                log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
+                tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
+
+            try:
+                bundle = compile_signed_bundle(
+                    proposal,
+                    ledger,
+                    signer,
+                    policy=pol,
+                    include_fincen_xml=not args.no_fincen_xml,
+                    transparency_log=tlog,
+                )
+            except SMTUnavailableError as exc:
+                _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=str(exc), err=True)
+                return 2
+            except VerificationFailedError as exc:
+                d_fail = exc.result.to_dict()
+                _emit(
+                    d_fail,
+                    fmt=fmt,
+                    text_summary=f"FAIL-CLOSED: {len(exc.result.violations)} violation(s) blocked sealing",
+                    err=(fmt == "text"),
+                )
+                return 1
+
+            out_path = write_bundle_zip(bundle, Path(args.seal))
+            payload = {
+                "status": "COMPILED_AND_SIGNED",
+                "bundle_path": str(out_path),
+                "bundle_id": bundle.bundle_id,
+                "disposition": bundle.disposition,
+                "classification": bundle.classification,
+                "payload_digest": bundle.payload_digest,
+                "ledger_digest": bundle.ledger_digest,
+                "policy_digest": bundle.policy_digest,
+                "field_merkle_root": bundle.field_merkle_root,
+                "compiler_key_id": signer.key_id,
+                "scitt_leaf_index": bundle.scitt_inclusion_proof.leaf_index if bundle.scitt_inclusion_proof else None,
+            }
+            _emit(payload, fmt=fmt, text_summary=f"SEALED {out_path} (bundle_id={bundle.bundle_id})")
+            return 0
+
+        try:
+            res = verify_investigation(proposal, ledger, policy=pol)
+        except SMTUnavailableError as exc:
+            _emit({"error": str(exc), "passed": False}, fmt=fmt, text_summary=str(exc), err=True)
+            return 2
+        _emit(
+            res.to_dict(),
+            fmt=fmt,
+            text_summary=(
+                f"VERIFIED (disposition={proposal.disposition}, claims={res.claims_checked})"
+                if res.passed
+                else f"FAILED ({len(res.violations)} violation(s): {[v.code for v in res.violations]})"
+            ),
+        )
+        return 0 if res.passed else 1
+
+    if bundle_mode:
+        from .bundle import verify_bundle_zip
+        from .smt_policy import SMTUnavailableError
+
+        comp_pub = Path(args.compiler_pub).read_bytes() if args.compiler_pub else None
+        rev_pub = Path(args.reviewer_pub).read_bytes() if args.reviewer_pub else None
+        log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
+        sql_pub = Path(args.sql_pub).read_bytes() if args.sql_pub else None
+        src_dir = Path(args.source_dir) if args.source_dir else None
+        pack = _load_policy_pack(args.policy_pack)
+        try:
+            report = verify_bundle_zip(
+                Path(args.bundle),
+                compiler_public_key_pem=comp_pub,
+                reviewer_public_key_pem=rev_pub,
+                log_public_key_pem=log_pub,
+                sql_public_key_pem=sql_pub,
+                source_dir=src_dir,
+                policy_pack=pack,
+                require_approval=args.require_approval,
+                require_scitt=args.require_scitt,
+            )
+        except SMTUnavailableError as exc:
+            _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=str(exc), err=True)
+            return 2
+        _emit(
+            report.to_dict(),
+            fmt=fmt,
+            text_summary=(
+                f"BUNDLE VERIFIED (policy={report.policy_status}, scitt={report.scitt_log_status})"
+                if report.verified
+                else f"BUNDLE FAILED ({len(report.errors)} error(s): {report.errors[:3]})"
+            ),
+        )
+        return 0 if report.verified else 1
+
+    if policy_mode:
+        from .smt_policy import (
+            SMTConfig,
+            SMTUnavailableError,
+            check_policy_regression_smt,
+            verify_policy_pack_smt,
+        )
+
+        pack = _load_policy_pack(args.policy_pack)
+        assert pack is not None
+        cfg = SMTConfig(rlimit=args.rlimit, timeout_ms=args.timeout_ms)
+        try:
+            audit = verify_policy_pack_smt(pack, config=cfg)
+            out: dict[str, Any] = {"static_audit": audit.to_dict()}
+            ok = audit.passed
+            if args.diff_against:
+                baseline = _load_policy_pack(args.diff_against)
+                assert baseline is not None
+                diff = check_policy_regression_smt(baseline, pack, config=cfg)
+                out["regression_diff"] = diff.to_dict()
+                ok = ok and not diff.regression_detected
+        except SMTUnavailableError as exc:
+            _emit({"error": str(exc), "passed": False}, fmt=fmt, text_summary=str(exc), err=True)
+            return 2
+        _emit(out, fmt=fmt, text_summary=f"POLICY {'VERIFIED' if ok else 'FAILED'} (digest={audit.policy_digest[:16]}...)")
+        return 0 if ok else 1
+
+    if fincen_mode:
+        from .fincen_xml import validate_fincen_sar_xml
+
+        res_fx = validate_fincen_sar_xml(Path(args.fincen_xml).read_bytes())
+        _emit(
+            res_fx.to_dict(),
+            fmt=fmt,
+            text_summary="FINCEN XML 2.0 VALID" if res_fx.valid else f"FINCEN XML INVALID: {res_fx.errors[:3]}",
+        )
+        return 0 if res_fx.valid else 1
+
+    if disclosure_mode:
+        from .selective_disclosure import SelectiveDisclosureProof, verify_selective_disclosure
+
+        proof = SelectiveDisclosureProof.from_dict(
+            json.loads(Path(args.disclosure_proof).read_text(encoding="utf-8"))
+        )
+        log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
+        ok_sd, errors_sd = verify_selective_disclosure(
+            proof,
+            expected_field_root=args.expected_root,
+            log_public_key_pem=log_pub,
+        )
+        sd_payload: dict[str, Any] = {
+            "verified": ok_sd,
+            "bundle_id": proof.bundle_id,
+            "field_merkle_root": proof.field_merkle_root,
+            "disclosed_fields": {d.field_name: d.value for d in proof.disclosed_fields},
+            "errors": errors_sd,
+        }
+        _emit(sd_payload, fmt=fmt, text_summary=f"DISCLOSURE {'VERIFIED' if ok_sd else 'FAILED'}")
+        return 0 if ok_sd else 1
+
+    # FBO / GENIUS Act 1:1 Reserve reconciliation mode
+    if not (args.camt053 and args.owners):
+        msg = "Custodial FBO / GENIUS reserve verification requires both --camt053 and --owners"
+        _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+    from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
+    from .crypto import Ed25519Signer
+    from .reconciliation import reconcile_custodial_fbo
+    from .transparency import JsonlFileLogStore, TransparencyLog
+
+    camt_path = Path(args.camt053)
+    stmt = parse_iso20022_camt053(camt_path.read_bytes(), filename=camt_path.name)
+    owners_raw = json.loads(Path(args.owners).read_text(encoding="utf-8"))
+    if isinstance(owners_raw, dict) and "owners" in owners_raw:
+        owners_raw = owners_raw["owners"]
+    wire_ledger = None
+    if args.pacs008:
+        p_path = Path(args.pacs008)
+        wire_ledger = parse_iso20022_pacs008(p_path.read_bytes(), filename=p_path.name)
+    signer_fbo = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
+    tlog_fbo = None
+    if args.log_file:
+        if not args.log_key:
+            msg = "--log-key is required when --log-file is supplied"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        tlog_fbo = TransparencyLog(
+            args.log_id,
+            Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes()),
+            store=JsonlFileLogStore(Path(args.log_file)),
+        )
+    att = reconcile_custodial_fbo(
+        stmt,
+        owners_raw,
+        wire_ledger=wire_ledger,
+        regulatory_profile=args.regulatory_profile,
+        signer=signer_fbo,
+        transparency_log=tlog_fbo,
+    )
+    att_dict = att.to_dict()
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(att_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _emit(att_dict, fmt=fmt, text_summary=f"RECONCILIATION {att.status} (breaks={len(att.breaks)})")
+    return 0 if att.status == "RECONCILED" else 1
+
+
+def _cmd_audit_sql(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .crypto import Ed25519Signer
+    from .sql_proof import (
+        EpistemicBaseline,
+        SQLAuditConfig,
+        audit_sql_query,
+        load_csv_tables_to_readonly_sqlite,
+    )
+
+    fmt: str = args.format
+    if bool(args.sql) == bool(args.sql_file):
+        msg = "Provide exactly one of --sql or --sql-file"
+        _emit({"error": msg, "status": "INVALID_ARGS"}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+
+    sql_text = (
+        _read_text_arg_or_stdin("-")
+        if args.sql == "-"
+        else (args.sql if args.sql else _read_text_arg_or_stdin(args.sql_file))
+    )
+    wh_path = Path(args.warehouse)
+    if not wh_path.exists():
+        msg = f"Warehouse path does not exist: {wh_path}"
+        _emit({"error": msg, "status": "INVALID_ARGS"}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+
+    baseline = None
+    if args.expected_min_rows is not None or args.max_feed_staleness_seconds is not None:
+        baseline = EpistemicBaseline(
+            expected_min_rows=args.expected_min_rows or 0,
+            max_feed_staleness_seconds=args.max_feed_staleness_seconds,
+            reference_now_utc=args.reference_now_utc,
+        )
+
+    cfg = SQLAuditConfig(
+        base_table=args.base_table,
+        pk_column=args.pk_column,
+        amount_column=args.amount_column,
+        currency_column=args.currency_column,
+        default_currency=args.default_currency,
+        expected_window_start_utc=args.expected_window_start,
+        expected_window_end_utc=args.expected_window_end,
+        epistemic_baseline=baseline,
+        forbid_any_limit_clause=args.forbid_any_limit,
+    )
+    signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
+
+    if wh_path.is_dir():
+        csv_tables = {p.stem: p for p in sorted(wh_path.glob("*.csv"))}
+        if not csv_tables:
+            msg = f"No .csv tables found in directory: {wh_path}"
+            _emit({"error": msg, "status": "INVALID_ARGS"}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        conn = load_csv_tables_to_readonly_sqlite(csv_tables)
+        try:
+            cert = audit_sql_query(sql_text, conn, config=cfg, signer=signer)
+        finally:
+            conn.close()
+    elif wh_path.suffix.lower() == ".csv":
+        table_name = args.base_table or wh_path.stem
+        conn = load_csv_tables_to_readonly_sqlite({table_name: wh_path})
+        try:
+            cert = audit_sql_query(sql_text, conn, config=cfg, signer=signer)
+        finally:
+            conn.close()
+    else:
+        cert = audit_sql_query(sql_text, wh_path, config=cfg, signer=signer)
+
+    cert_dict = cert.to_dict()
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(cert_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    summary = (
+        f"SQL PROOF {cert.status}: returned={cert.returned_row_count}, "
+        f"omitted={cert.omitted_row_count}, violations={[v.code for v in cert.violations]}"
+    )
+    _emit(cert_dict, fmt=fmt, text_summary=summary)
+    return 0 if cert.status == "VERIFIED" else 1
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .replay import (
+        load_historical_cohort_csv,
+        replay_historical_cohort,
+        replay_override_fixtures,
+    )
+    from .smt_policy import SMTUnavailableError
+
+    fmt: str = args.format
+    if bool(args.cohort) == bool(args.override_fixtures):
+        msg = "Provide exactly one of --cohort (historical shadow audit) or --override-fixtures (regression gate)"
+        _emit({"error": msg, "passed": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+
+    pack = _load_policy_pack(args.policy_pack)
+
+    if args.override_fixtures:
+        fx_path = Path(args.override_fixtures)
+        fixtures = sorted(fx_path.glob("*.json")) if fx_path.is_dir() else [fx_path]
+        mlro_pub = Path(args.mlro_pub).read_bytes() if args.mlro_pub else None
+        try:
+            reg = replay_override_fixtures(
+                fixtures,
+                policy_pack=pack,
+                mlro_public_key_pem=mlro_pub,
+                require_signed=args.require_signed,
+            )
+        except SMTUnavailableError as exc:
+            _emit({"error": str(exc), "passed": False}, fmt=fmt, text_summary=str(exc), err=True)
+            return 2
+        _emit(
+            reg.to_dict(),
+            fmt=fmt,
+            text_summary=f"OVERRIDE REGRESSION {'PASSED' if reg.passed else 'FAILED'} ({reg.passed_count}/{reg.total_fixtures})",
+        )
+        return 0 if reg.passed else 1
+
+    if not args.ledger:
+        msg = "--ledger is required with --cohort"
+        _emit({"error": msg, "passed": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+
+    default_ledger = _load_ledger(args.ledger, namespace=args.namespace)
+    cohort_cases = load_historical_cohort_csv(Path(args.cohort))
+    try:
+        report = replay_historical_cohort(
+            cohort_cases,
+            default_ledger=default_ledger,
+            policy_pack=pack,
+        )
+    except SMTUnavailableError as exc:
+        _emit({"error": str(exc), "passed": False}, fmt=fmt, text_summary=str(exc), err=True)
+        return 2
+
+    rep_dict = report.to_dict()
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(rep_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    summary = (
+        f"REPLAY {report.total_cases} case(s): confirmed={report.confirmed_match_count}, "
+        f"divergences={report.divergence_count}, buckets={report.counts_by_category}"
+    )
+    _emit(rep_dict, fmt=fmt, text_summary=summary)
+    return 0 if (report.divergence_count == 0 or args.allow_divergences) else 1
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    try:
+        import uvicorn
+    except ImportError:
+        msg = "FastAPI/uvicorn sidecar dependencies not installed. Run: pip install 'argus-verify[sidecar]'"
+        _emit({"error": msg}, fmt=args.format, text_summary=msg, err=True)
+        return 2
+    from .crypto import Ed25519Signer
+    from .server import create_sidecar_app
+    from .transparency import JsonlFileLogStore, TransparencyLog
+
+    signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
+    tlog = None
+    if args.log_file and args.log_key:
+        log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
+        tlog = TransparencyLog("argus-sidecar-log", log_signer, store=JsonlFileLogStore(Path(args.log_file)))
+    app = create_sidecar_app(compiler_signer=signer, transparency_log=tlog)
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
+
+
+# ── 14 Hidden 400-Day Backward-Compatible Legacy Aliases ─────────────────────
 
 
 def _cmd_keygen(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .crypto import Ed25519Signer
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     signer = Ed25519Signer.generate()
@@ -98,6 +644,15 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
 
 
 def _cmd_policy_check(args: argparse.Namespace) -> int:
+    import json
+
+    from .smt_policy import (
+        SMTConfig,
+        SMTUnavailableError,
+        check_policy_regression_smt,
+        verify_policy_pack_smt,
+    )
+
     pack = _load_policy_pack(args.policy_pack)
     assert pack is not None
     cfg = SMTConfig(rlimit=args.rlimit, timeout_ms=args.timeout_ms)
@@ -119,7 +674,14 @@ def _cmd_policy_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_proposal(args: argparse.Namespace) -> int:
-    ledger = _load_ledger(Path(args.ledger), namespace=args.namespace)
+    import json
+    from pathlib import Path
+
+    from .proposer import ProposedInvestigation
+    from .smt_policy import SMTUnavailableError
+    from .verifier import VerificationPolicy, verify_investigation
+
+    ledger = _load_ledger(args.ledger, namespace=args.namespace)
     proposal = ProposedInvestigation.model_validate_json(Path(args.proposal).read_text(encoding="utf-8"))
     pack = _load_policy_pack(args.policy_pack)
     pol = VerificationPolicy(bank_policy_pack=pack) if pack is not None else None
@@ -133,13 +695,23 @@ def _cmd_verify_proposal(args: argparse.Namespace) -> int:
 
 
 def _cmd_compile(args: argparse.Namespace) -> int:
-    ledger = _load_ledger(Path(args.ledger), namespace=args.namespace)
+    import json
+    from pathlib import Path
+
+    from .bundle import VerificationFailedError, compile_signed_bundle, write_bundle_zip
+    from .crypto import Ed25519Signer
+    from .proposer import ProposedInvestigation
+    from .smt_policy import SMTUnavailableError
+    from .transparency import JsonlFileLogStore, TransparencyLog
+    from .verifier import VerificationPolicy
+
+    ledger = _load_ledger(args.ledger, namespace=args.namespace)
     proposal = ProposedInvestigation.model_validate_json(Path(args.proposal).read_text(encoding="utf-8"))
     signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
     pack = _load_policy_pack(args.policy_pack)
     pol = VerificationPolicy(bank_policy_pack=pack) if pack is not None else None
 
-    tlog: TransparencyLog | None = None
+    tlog = None
     if args.log_file:
         if not args.log_key:
             print("--log-key is required when --log-file is supplied", file=sys.stderr)
@@ -181,6 +753,12 @@ def _cmd_compile(args: argparse.Namespace) -> int:
 
 
 def _cmd_approve(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .bundle import add_approval_to_bundle_zip
+    from .crypto import Ed25519Signer
+
     signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
     approval = add_approval_to_bundle_zip(
         Path(args.bundle),
@@ -202,6 +780,12 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_bundle(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .bundle import verify_bundle_zip
+    from .smt_policy import SMTUnavailableError
+
     comp_pub = Path(args.compiler_pub).read_bytes() if args.compiler_pub else None
     rev_pub = Path(args.reviewer_pub).read_bytes() if args.reviewer_pub else None
     log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
@@ -226,13 +810,24 @@ def _cmd_verify_bundle(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate_fincen(args: argparse.Namespace) -> int:
-    xml_bytes = Path(args.xml).read_bytes()
-    res = validate_fincen_sar_xml(xml_bytes)
+    import json
+    from pathlib import Path
+
+    from .fincen_xml import validate_fincen_sar_xml
+
+    res = validate_fincen_sar_xml(Path(args.xml).read_bytes())
     print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
     return 0 if res.valid else 1
 
 
 def _cmd_log_append(args: argparse.Namespace) -> int:
+    import json
+    import zipfile
+    from pathlib import Path
+
+    from .crypto import Ed25519Signer
+    from .transparency import JsonlFileLogStore, TransparencyLog
+
     log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
     tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
     with zipfile.ZipFile(Path(args.bundle), "r") as zf:
@@ -253,6 +848,18 @@ def _cmd_log_append(args: argparse.Namespace) -> int:
 
 
 def _cmd_log_verify_consistency(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .crypto import Ed25519Signer
+    from .transparency import (
+        ConsistencyProof,
+        JsonlFileLogStore,
+        SignedTreeHead,
+        TransparencyLog,
+        verify_consistency_proof,
+    )
+
     first_sth = SignedTreeHead.from_dict(json.loads(Path(args.first_sth).read_text(encoding="utf-8")))
     log_pub = Path(args.log_pub).read_bytes()
 
@@ -282,6 +889,13 @@ def _cmd_log_verify_consistency(args: argparse.Namespace) -> int:
 
 
 def _cmd_disclose(args: argparse.Namespace) -> int:
+    import json
+    import zipfile
+    from pathlib import Path
+
+    from .selective_disclosure import SaltedClaimTree, create_selective_disclosure
+    from .transparency import InclusionProof
+
     with zipfile.ZipFile(Path(args.bundle), "r") as zf:
         names = set(zf.namelist())
         salts = json.loads(zf.read("salts.json").decode("utf-8"))
@@ -307,6 +921,11 @@ def _cmd_disclose(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_disclosure(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .selective_disclosure import SelectiveDisclosureProof, verify_selective_disclosure
+
     proof = SelectiveDisclosureProof.from_dict(json.loads(Path(args.proof).read_text(encoding="utf-8")))
     log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
     ok, errors = verify_selective_disclosure(
@@ -325,6 +944,11 @@ def _cmd_verify_disclosure(args: argparse.Namespace) -> int:
 
 
 def _cmd_ingest_iso20022(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .adapters.iso20022 import parse_iso20022_pacs008
+
     xml_path = Path(args.xml)
     ledger = parse_iso20022_pacs008(
         xml_path.read_bytes(),
@@ -347,19 +971,27 @@ def _cmd_ingest_iso20022(args: argparse.Namespace) -> int:
 
 
 def _cmd_reconcile_fbo(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
+    from .crypto import Ed25519Signer
+    from .reconciliation import reconcile_custodial_fbo
+    from .transparency import JsonlFileLogStore, TransparencyLog
+
     camt_path = Path(args.camt053)
     stmt = parse_iso20022_camt053(camt_path.read_bytes(), filename=camt_path.name)
     owners = json.loads(Path(args.owners).read_text(encoding="utf-8"))
     if isinstance(owners, dict) and "owners" in owners:
         owners = owners["owners"]
 
-    wire_ledger: CanonicalLedger | None = None
+    wire_ledger = None
     if args.pacs008:
         p_path = Path(args.pacs008)
         wire_ledger = parse_iso20022_pacs008(p_path.read_bytes(), filename=p_path.name)
 
     signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
-    tlog: TransparencyLog | None = None
+    tlog = None
     if args.log_file:
         if not args.log_key:
             print("--log-key is required when --log-file is supplied", file=sys.stderr)
@@ -383,6 +1015,8 @@ def _cmd_reconcile_fbo(args: argparse.Namespace) -> int:
 
 
 def _cmd_benchmark(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
     from benchmarks.amlworld_benchmark import run_benchmark_cli
 
     return run_benchmark_cli(
@@ -401,150 +1035,206 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     )
 
 
-def _cmd_serve(args: argparse.Namespace) -> int:
-    try:
-        import uvicorn
-    except ImportError:
-        print("FastAPI/uvicorn sidecar dependencies not installed. Run: pip install 'argus-verify[sidecar]'", file=sys.stderr)
-        return 2
-    from .server import create_sidecar_app
+def _format_top_level_help() -> str:
+    verb_list = ",".join(VISIBLE_VERBS)
+    lines = [
+        f"usage: argus [-h] [-V] [--schema] {{{verb_list}}} ...",
+        "",
+        "argus-verify v2.0 - Proof-Carrying AML Verification, Anti-LIMIT SQL Proofs,",
+        "Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI",
+        "",
+        "positional arguments:",
+        f"  {{{verb_list}}}",
+    ]
+    for verb in VISIBLE_VERBS:
+        desc = _VERB_HELP.get(verb, "Legacy alias")
+        lines.append(f"    {verb:18s}  {desc}")
+    lines.extend([
+        "",
+        "options:",
+        "  -h, --help            show this help message and exit",
+        "  -V, --version         show argus-verify version and exit",
+        "  --schema              emit machine-readable JSON CLI & proposal schema for agents",
+    ])
+    return "\n".join(lines)
 
-    signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
-    tlog: TransparencyLog | None = None
-    if args.log_file and args.log_key:
-        log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
-        tlog = TransparencyLog("argus-sidecar-log", log_signer, store=JsonlFileLogStore(Path(args.log_file)))
-    app = create_sidecar_app(compiler_signer=signer, transparency_log=tlog)
-    uvicorn.run(app, host=args.host, port=args.port)
-    return 0
+
+def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
+    """Emit machine-readable JSON introspection contract for the 5 visible MECE verbs."""
+    import argparse
+
+    from . import __version__
+    from .proposer import ProposedInvestigation
+
+    parser = build_parser()
+    subparsers_map: dict[str, argparse.ArgumentParser] = {}
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subparsers_map = dict(action.choices)
+            break
+
+    selected_verbs = (verb,) if verb is not None else VISIBLE_VERBS
+    verbs_spec: dict[str, Any] = {}
+    for vname in selected_verbs:
+        sub_p = subparsers_map.get(vname)
+        if sub_p is None:
+            continue
+        options: list[dict[str, Any]] = []
+        for act in sub_p._actions:
+            if act.dest == "help":
+                continue
+            options.append({
+                "dest": act.dest,
+                "flags": list(act.option_strings),
+                "positional": not bool(act.option_strings),
+                "required": bool(getattr(act, "required", False)),
+                "choices": list(act.choices) if act.choices is not None else None,
+                "default": act.default if not callable(act.default) else None,
+                "help": act.help or "",
+            })
+        verbs_spec[vname] = {
+            "description": _VERB_HELP.get(vname, ""),
+            "options": options,
+        }
+
+    schema_doc: dict[str, Any] = {
+        "cli_schema_version": "argus-cli-schema-v2.0",
+        "package": "argus-verify",
+        "version": __version__,
+        "visible_verbs": list(VISIBLE_VERBS),
+        "semantic_exit_codes": {
+            "0": "VERIFIED_OR_SUCCESS",
+            "1": "DOMAIN_VERIFICATION_OR_AUDIT_FAILED",
+            "2": "USAGE_INPUT_OR_CONFIG_ERROR",
+        },
+        "stdin_support": {
+            "verify.--proposal": "Pass '-' to read ProposedInvestigation JSON from stdin (<= 10 MiB)",
+            "audit-sql.--sql": "Pass '-' to read SQL query from stdin (<= 10 MiB)",
+        },
+        "verbs": verbs_spec,
+    }
+    if verb in (None, "verify"):
+        schema_doc["proposed_investigation_json_schema"] = ProposedInvestigation.model_json_schema()
+    return schema_doc
 
 
 def build_parser() -> argparse.ArgumentParser:
+    import argparse
+
     parser = argparse.ArgumentParser(
-        prog="argus-verify",
-        description="Proof-Carrying AML Investigation, Auto-Disposition, SCITT & FDIC Part 375 Verification CLI",
+        prog="argus",
+        description=(
+            "argus-verify v2.0 - Proof-Carrying AML Verification, Anti-LIMIT SQL Proofs, "
+            "Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI"
+        ),
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(
+        dest="command",
+        required=True,
+        metavar="{" + ",".join(VISIBLE_VERBS) + "}",
+    )
 
-    p_key = sub.add_parser("keygen", help="Generate an Ed25519 signing keypair")
-    p_key.add_argument("--out-dir", required=True, help="Directory to write PEM key files")
-    p_key.add_argument("--name", default="compiler", help="Base filename prefix")
-    p_key.set_defaults(func=_cmd_keygen)
+    # ── 5 Visible MECE Verbs ─────────────────────────────────────────────────
+    p_demo = sub.add_parser("demo", help=_VERB_HELP["demo"])
+    p_demo.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
+    p_demo.add_argument("--out-bundle", default=None, help="Optional destination path to save demo .zip bundle")
+    p_demo.set_defaults(func=_cmd_demo)
 
-    p_pc = sub.add_parser("policy-check", help="Formally verify a declarative BankPolicyPack via Z3 SMT")
-    p_pc.add_argument("--policy-pack", required=True, help="Path to BankPolicyPack JSON file")
-    p_pc.add_argument("--diff-against", default=None, help="Optional baseline BankPolicyPack JSON for regression diff")
-    p_pc.add_argument("--rlimit", type=int, default=2_000_000, help="Deterministic Z3 resource limit")
-    p_pc.add_argument("--timeout-ms", type=int, default=2_000, help="Wall-clock Z3 solver timeout in ms")
-    p_pc.set_defaults(func=_cmd_policy_check)
+    p_ver = sub.add_parser(
+        "verify",
+        help="Verify proposals (+ optional --seal .zip), bundles, policies, FinCEN XML, disclosures, or FBO reserves",
+    )
+    p_ver.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional file to auto-detect (.zip bundle, .xml FinCEN SAR, .yaml/.yml/.csv policy SOP, or .json disclosure/policy)",
+    )
+    p_ver.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
+    p_ver.add_argument("--ledger", default=None, help="Canonical ledger JSON or CSV directory")
+    p_ver.add_argument("--proposal", default=None, help="Untrusted proposal JSON path (or '-' for stdin)")
+    p_ver.add_argument("--namespace", default="cli_ledger")
+    p_ver.add_argument("--seal", default=None, help="Compile & sign hardened .zip bundle if proposal verifies")
+    p_ver.add_argument("--ephemeral-key", action="store_true", help="Generate ephemeral Ed25519 key when using --seal")
+    p_ver.add_argument("--no-fincen-xml", action="store_true", help="Omit FinCEN SAR XML 2.0 when using --seal")
+    p_ver.add_argument("--bundle", default=None, help="Hardened .zip Evidence Bundle for offline verification")
+    p_ver.add_argument("--compiler-pub", default=None, help="Compiler Ed25519 public key PEM")
+    p_ver.add_argument("--reviewer-pub", default=None, help="Independent reviewer Ed25519 public key PEM")
+    p_ver.add_argument("--log-pub", default=None, help="SCITT transparency log Ed25519 public key PEM")
+    p_ver.add_argument("--sql-pub", default=None, help="SQL completeness certificate Ed25519 public key PEM")
+    p_ver.add_argument("--source-dir", default=None, help="Optional original CSV source directory")
+    p_ver.add_argument("--require-approval", action="store_true")
+    p_ver.add_argument("--require-scitt", action="store_true")
+    p_ver.add_argument("--policy-pack", default=None, help="BankPolicyPack JSON/YAML/CSV SOP file")
+    p_ver.add_argument("--diff-against", default=None, help="Baseline BankPolicyPack for Z3 regression diff")
+    p_ver.add_argument("--rlimit", type=int, default=2_000_000, help="Deterministic Z3 resource limit")
+    p_ver.add_argument("--timeout-ms", type=int, default=2_000, help="Wall-clock Z3 solver timeout in ms")
+    p_ver.add_argument("--fincen-xml", default=None, help="FinCEN SAR XML Schema 2.0 document to validate")
+    p_ver.add_argument("--disclosure-proof", default=None, help="Salted Merkle SelectiveDisclosureProof JSON")
+    p_ver.add_argument("--expected-root", default=None, help="Expected field_merkle_root hex")
+    p_ver.add_argument("--camt053", default=None, help="ISO 20022 camt.053 bank statement XML")
+    p_ver.add_argument("--owners", default=None, help="Beneficial owner / token holder balances JSON")
+    p_ver.add_argument("--pacs008", default=None, help="Optional ISO 20022 pacs.008 settled wire XML")
+    p_ver.add_argument(
+        "--regulatory-profile",
+        default="PROPOSED_FDIC_12_CFR_PART_375_FBO",
+        choices=("PROPOSED_FDIC_12_CFR_PART_375_FBO", "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"),
+    )
+    p_ver.add_argument("--key", default=None, help="Ed25519 private key PEM (for --seal or FBO signing)")
+    p_ver.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
+    p_ver.add_argument("--log-key", default=None, help="Ed25519 private key PEM for SCITT log")
+    p_ver.add_argument("--log-id", default="argus-local-log")
+    p_ver.add_argument("--out", default=None, help="Optional output path for reconciliation attestation JSON")
+    p_ver.set_defaults(func=_cmd_verify)
 
-    p_vp = sub.add_parser("verify-proposal", help="Deterministically verify an untrusted proposal JSON")
-    p_vp.add_argument("--ledger", required=True, help="Path to canonical ledger JSON or CSV directory")
-    p_vp.add_argument("--proposal", required=True, help="Path to proposal JSON")
-    p_vp.add_argument("--policy-pack", default=None, help="Optional BankPolicyPack JSON for Z3 SMT policy enforcement")
-    p_vp.add_argument("--namespace", default="cli_ledger")
-    p_vp.set_defaults(func=_cmd_verify_proposal)
+    p_sql = sub.add_parser(
+        "audit-sql",
+        help="Prove SQL-to-ledger completeness (anti-LIMIT, join chasm/fan-out, float drift, Clean Too Good)",
+    )
+    p_sql.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
+    p_sql.add_argument("--sql", default=None, help="SQL SELECT query string to audit (or '-' for stdin)")
+    p_sql.add_argument("--sql-file", default=None, help="Path to .sql file containing SELECT query (or '-' for stdin)")
+    p_sql.add_argument("--warehouse", required=True, help="SQLite DB path, single CSV file, or directory of CSV tables")
+    p_sql.add_argument("--base-table", default=None, help="Optional explicit base transaction table name")
+    p_sql.add_argument("--pk-column", default="id")
+    p_sql.add_argument("--amount-column", default="amount")
+    p_sql.add_argument("--currency-column", default="currency")
+    p_sql.add_argument("--default-currency", default="USD")
+    p_sql.add_argument("--expected-window-start", default=None)
+    p_sql.add_argument("--expected-window-end", default=None)
+    p_sql.add_argument("--expected-min-rows", type=int, default=None)
+    p_sql.add_argument("--max-feed-staleness-seconds", type=int, default=None)
+    p_sql.add_argument("--reference-now-utc", default=None)
+    p_sql.add_argument("--forbid-any-limit", action="store_true")
+    p_sql.add_argument("--key", default=None, help="Optional Ed25519 private key PEM to sign certificate")
+    p_sql.add_argument("--out", default=None, help="Optional output path for SQLCompletenessCertificate JSON")
+    p_sql.set_defaults(func=_cmd_audit_sql)
 
-    p_cmp = sub.add_parser("compile", help="Verify and compile an Ed25519-signed Evidence Bundle (.zip)")
-    p_cmp.add_argument("--ledger", required=True, help="Path to canonical ledger JSON or CSV directory")
-    p_cmp.add_argument("--proposal", required=True, help="Path to proposal JSON")
-    p_cmp.add_argument("--key", required=True, help="Path to Ed25519 compiler private key PEM")
-    p_cmp.add_argument("--out", required=True, help="Destination .zip path")
-    p_cmp.add_argument("--policy-pack", default=None, help="Optional BankPolicyPack JSON pinned into policy_digest")
-    p_cmp.add_argument("--namespace", default="cli_ledger")
-    p_cmp.add_argument("--no-fincen-xml", action="store_true", help="Omit FinCEN SAR XML 2.0 artifact")
-    p_cmp.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
-    p_cmp.add_argument("--log-key", default=None, help="Ed25519 private key PEM for the SCITT log")
-    p_cmp.add_argument("--log-id", default="argus-local-log", help="Transparency log identifier")
-    p_cmp.set_defaults(func=_cmd_compile)
+    p_rep = sub.add_parser(
+        "replay",
+        help="Shadow-audit historical bank disposition cohorts or run signed MLRO override regression fixtures",
+    )
+    p_rep.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
+    p_rep.add_argument("--cohort", default=None, help="Historical cohort disposition CSV file")
+    p_rep.add_argument("--ledger", default=None, help="Canonical ledger JSON or CSV directory for cohort cases")
+    p_rep.add_argument("--namespace", default="cli_replay")
+    p_rep.add_argument("--policy-pack", default=None, help="Optional BankPolicyPack JSON/YAML/CSV SOP")
+    p_rep.add_argument("--out", default=None, help="Optional output path for CohortReplayReport JSON")
+    p_rep.add_argument(
+        "--allow-divergences",
+        action="store_true",
+        help="Exit 0 even when historical shadow audit discovers divergences",
+    )
+    p_rep.add_argument("--override-fixtures", default=None, help="Saved MLROOverrideFixture JSON file or directory")
+    p_rep.add_argument("--mlro-pub", default=None, help="MLRO Ed25519 public key PEM for signed override fixtures")
+    p_rep.add_argument("--require-signed", action="store_true", help="Reject unsigned MLRO override fixtures")
+    p_rep.set_defaults(func=_cmd_replay)
 
-    p_app = sub.add_parser("approve", help="Attach an Ed25519-signed independent reviewer approval")
-    p_app.add_argument("--bundle", required=True, help="Input compiled bundle .zip")
-    p_app.add_argument("--reviewer-id", required=True, help="Independent reviewer principal ID")
-    p_app.add_argument("--key", required=True, help="Path to Ed25519 reviewer private key PEM")
-    p_app.add_argument("--out", required=True, help="Destination approved bundle .zip")
-    p_app.add_argument("--decision", default="APPROVED", choices=("APPROVED", "CHANGES_REQUESTED"))
-    p_app.add_argument("--note", default="")
-    p_app.set_defaults(func=_cmd_approve)
-
-    p_vb = sub.add_parser("verify-bundle", help="Offline cryptographic and mathematical audit of a bundle")
-    p_vb.add_argument("--bundle", required=True, help="Path to bundle .zip")
-    p_vb.add_argument("--compiler-pub", required=True, help="Path to compiler Ed25519 public key PEM")
-    p_vb.add_argument("--reviewer-pub", default=None, help="Path to reviewer Ed25519 public key PEM")
-    p_vb.add_argument("--log-pub", default=None, help="Path to SCITT transparency log Ed25519 public key PEM")
-    p_vb.add_argument("--source-dir", default=None, help="Optional directory containing original source CSVs")
-    p_vb.add_argument("--policy-pack", default=None, help="Optional BankPolicyPack JSON to verify pinned policy_digest & re-check")
-    p_vb.add_argument("--require-approval", action="store_true")
-    p_vb.add_argument("--require-scitt", action="store_true")
-    p_vb.set_defaults(func=_cmd_verify_bundle)
-
-    p_fx = sub.add_parser("validate-fincen", help="Validate a FinCEN SAR XML Schema 2.0 document")
-    p_fx.add_argument("--xml", required=True, help="Path to FinCEN SAR XML file")
-    p_fx.set_defaults(func=_cmd_validate_fincen)
-
-    p_la = sub.add_parser("log-append", help="Append a bundle's zero-PII audit receipt to a SCITT Transparency Log")
-    p_la.add_argument("--bundle", required=True, help="Path to bundle .zip")
-    p_la.add_argument("--log-file", required=True, help="Path to JSONL append-only transparency log")
-    p_la.add_argument("--log-key", required=True, help="Path to SCITT log Ed25519 private key PEM")
-    p_la.add_argument("--log-id", default="argus-local-log")
-    p_la.add_argument("--out-receipt", default=None, help="Optional destination path for InclusionProof JSON")
-    p_la.add_argument("--out-sth", default=None, help="Optional destination path for SignedTreeHead JSON")
-    p_la.set_defaults(func=_cmd_log_append)
-
-    p_lc = sub.add_parser("log-verify-consistency", help="Verify RFC 9162 consistency between two STH checkpoints")
-    p_lc.add_argument("--first-sth", required=True, help="Path to earlier SignedTreeHead JSON")
-    p_lc.add_argument("--log-pub", required=True, help="Path to SCITT log Ed25519 public key PEM")
-    p_lc.add_argument("--second-sth", default=None, help="Path to newer SignedTreeHead JSON")
-    p_lc.add_argument("--proof", default=None, help="Path to exported ConsistencyProof JSON")
-    p_lc.add_argument("--log-file", default=None, help="Path to local JSONL transparency log")
-    p_lc.add_argument("--log-key", default=None, help="Path to SCITT log Ed25519 private key PEM")
-    p_lc.set_defaults(func=_cmd_log_verify_consistency)
-
-    p_sd = sub.add_parser("disclose", help="Create a salted Merkle selective disclosure proof from a bundle .zip")
-    p_sd.add_argument("--bundle", required=True, help="Path to privileged bundle .zip")
-    p_sd.add_argument("--fields", required=True, help="Comma-separated field names to disclose")
-    p_sd.add_argument("--out", default=None, help="Optional output JSON path")
-    p_sd.set_defaults(func=_cmd_disclose)
-
-    p_vsd = sub.add_parser("verify-disclosure", help="Verify a salted Merkle selective disclosure proof")
-    p_vsd.add_argument("--proof", required=True, help="Path to SelectiveDisclosureProof JSON")
-    p_vsd.add_argument("--expected-root", default=None, help="Expected field_merkle_root hex")
-    p_vsd.add_argument("--log-pub", default=None, help="Optional SCITT log Ed25519 public key PEM")
-    p_vsd.set_defaults(func=_cmd_verify_disclosure)
-
-    p_iso = sub.add_parser("ingest-iso20022", help="Parse an ISO 20022 pacs.008 XML into CanonicalLedger JSON")
-    p_iso.add_argument("--xml", required=True, help="Path to ISO 20022 pacs.008 XML file")
-    p_iso.add_argument("--out", required=True, help="Destination CanonicalLedger JSON path")
-    p_iso.add_argument("--namespace", default="iso20022_pacs008")
-    p_iso.set_defaults(func=_cmd_ingest_iso20022)
-
-    p_fbo = sub.add_parser("reconcile-fbo", help="Run FDIC 12 CFR Part 375 3-way custodial FBO reconciliation")
-    p_fbo.add_argument("--camt053", required=True, help="Path to ISO 20022 camt.053 bank statement XML")
-    p_fbo.add_argument("--owners", required=True, help="Path to beneficial owner balances JSON")
-    p_fbo.add_argument("--pacs008", default=None, help="Optional ISO 20022 pacs.008 settled wire XML")
-    p_fbo.add_argument("--key", default=None, help="Optional Ed25519 private key PEM to sign attestation")
-    p_fbo.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
-    p_fbo.add_argument("--log-key", default=None, help="Optional SCITT log Ed25519 private key PEM")
-    p_fbo.add_argument("--log-id", default="argus-fbo-log")
-    p_fbo.add_argument("--out", default=None, help="Optional output attestation JSON path")
-    p_fbo.set_defaults(func=_cmd_reconcile_fbo)
-
-    p_bm = sub.add_parser("benchmark", help="Run IBM AMLworld + Adversarial, SMT, SCITT & FBO Benchmark")
-    p_bm.add_argument("--output", required=True, help="Output JSON report path")
-    p_bm.add_argument("--seed", type=int, default=42)
-    p_bm.add_argument("--cases-per-typology", type=int, default=4)
-    p_bm.add_argument("--amlworld-trans", default=None, help="Optional real IBM AMLworld *_Trans.csv path")
-    p_bm.add_argument("--amlworld-patterns", default=None, help="Optional real IBM AMLworld *_Patterns.txt path")
-    p_bm.add_argument("--benign-controls", type=int, default=50, help="Hard benign controls to slice symmetrically from real Kaggle CSV")
-    p_bm.add_argument("--max-bg-txs", type=int, default=250, help="Max background transactions per sliced ego-graph case")
-    p_bm.add_argument("--ego-hops", type=int, default=2, help="Symmetric k-hop temporal neighborhood depth for real Kaggle slicing")
-    p_bm.add_argument("--compare-smt-policy", action="store_true", help="Include Z3 SMT custom policy pack Pareto evaluation")
-    p_bm.add_argument("--live-provider", default=None, choices=("openai", "anthropic", "gemini"))
-    p_bm.add_argument("--live-model", default=None)
-    p_bm.add_argument("--live-limit", type=int, default=10)
-    p_bm.set_defaults(func=_cmd_benchmark)
-
-    p_srv = sub.add_parser("serve", help="Run optional stateless FastAPI verification sidecar")
+    p_srv = sub.add_parser(
+        "serve",
+        help="Start the hardened FastAPI verification sidecar",
+    )
+    p_srv.add_argument("--format", choices=("json", "text"), default="json")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8080)
     p_srv.add_argument("--key", default=None, help="Optional persistent Ed25519 private key PEM")
@@ -552,13 +1242,184 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--log-key", default=None, help="Optional persistent SCITT Ed25519 private key PEM")
     p_srv.set_defaults(func=_cmd_serve)
 
+    # ── 14 Hidden 400-Day Backward-Compatible Legacy Aliases (omitted from --help) ─
+    p_key = sub.add_parser("keygen")
+    p_key.add_argument("--out-dir", required=True)
+    p_key.add_argument("--name", default="compiler")
+    p_key.set_defaults(func=_cmd_keygen)
+
+    p_pc = sub.add_parser("policy-check")
+    p_pc.add_argument("--policy-pack", required=True)
+    p_pc.add_argument("--diff-against", default=None)
+    p_pc.add_argument("--rlimit", type=int, default=2_000_000)
+    p_pc.add_argument("--timeout-ms", type=int, default=2_000)
+    p_pc.set_defaults(func=_cmd_policy_check)
+
+    p_vp = sub.add_parser("verify-proposal")
+    p_vp.add_argument("--ledger", required=True)
+    p_vp.add_argument("--proposal", required=True)
+    p_vp.add_argument("--policy-pack", default=None)
+    p_vp.add_argument("--namespace", default="cli_ledger")
+    p_vp.set_defaults(func=_cmd_verify_proposal)
+
+    p_cmp = sub.add_parser("compile")
+    p_cmp.add_argument("--ledger", required=True)
+    p_cmp.add_argument("--proposal", required=True)
+    p_cmp.add_argument("--key", required=True)
+    p_cmp.add_argument("--out", required=True)
+    p_cmp.add_argument("--policy-pack", default=None)
+    p_cmp.add_argument("--namespace", default="cli_ledger")
+    p_cmp.add_argument("--no-fincen-xml", action="store_true")
+    p_cmp.add_argument("--log-file", default=None)
+    p_cmp.add_argument("--log-key", default=None)
+    p_cmp.add_argument("--log-id", default="argus-local-log")
+    p_cmp.set_defaults(func=_cmd_compile)
+
+    p_app = sub.add_parser("approve")
+    p_app.add_argument("--bundle", required=True)
+    p_app.add_argument("--reviewer-id", required=True)
+    p_app.add_argument("--key", required=True)
+    p_app.add_argument("--out", required=True)
+    p_app.add_argument("--decision", default="APPROVED", choices=("APPROVED", "CHANGES_REQUESTED"))
+    p_app.add_argument("--note", default="")
+    p_app.set_defaults(func=_cmd_approve)
+
+    p_vb = sub.add_parser("verify-bundle")
+    p_vb.add_argument("--bundle", required=True)
+    p_vb.add_argument("--compiler-pub", required=True)
+    p_vb.add_argument("--reviewer-pub", default=None)
+    p_vb.add_argument("--log-pub", default=None)
+    p_vb.add_argument("--source-dir", default=None)
+    p_vb.add_argument("--policy-pack", default=None)
+    p_vb.add_argument("--require-approval", action="store_true")
+    p_vb.add_argument("--require-scitt", action="store_true")
+    p_vb.set_defaults(func=_cmd_verify_bundle)
+
+    p_fx = sub.add_parser("validate-fincen")
+    p_fx.add_argument("--xml", required=True)
+    p_fx.set_defaults(func=_cmd_validate_fincen)
+
+    p_la = sub.add_parser("log-append")
+    p_la.add_argument("--bundle", required=True)
+    p_la.add_argument("--log-file", required=True)
+    p_la.add_argument("--log-key", required=True)
+    p_la.add_argument("--log-id", default="argus-local-log")
+    p_la.add_argument("--out-receipt", default=None)
+    p_la.add_argument("--out-sth", default=None)
+    p_la.set_defaults(func=_cmd_log_append)
+
+    p_lc = sub.add_parser("log-verify-consistency")
+    p_lc.add_argument("--first-sth", required=True)
+    p_lc.add_argument("--log-pub", required=True)
+    p_lc.add_argument("--second-sth", default=None)
+    p_lc.add_argument("--proof", default=None)
+    p_lc.add_argument("--log-file", default=None)
+    p_lc.add_argument("--log-key", default=None)
+    p_lc.set_defaults(func=_cmd_log_verify_consistency)
+
+    p_sd = sub.add_parser("disclose")
+    p_sd.add_argument("--bundle", required=True)
+    p_sd.add_argument("--fields", required=True)
+    p_sd.add_argument("--out", default=None)
+    p_sd.set_defaults(func=_cmd_disclose)
+
+    p_vsd = sub.add_parser("verify-disclosure")
+    p_vsd.add_argument("--proof", required=True)
+    p_vsd.add_argument("--expected-root", default=None)
+    p_vsd.add_argument("--log-pub", default=None)
+    p_vsd.set_defaults(func=_cmd_verify_disclosure)
+
+    p_iso = sub.add_parser("ingest-iso20022")
+    p_iso.add_argument("--xml", required=True)
+    p_iso.add_argument("--out", required=True)
+    p_iso.add_argument("--namespace", default="iso20022_pacs008")
+    p_iso.set_defaults(func=_cmd_ingest_iso20022)
+
+    p_fbo = sub.add_parser("reconcile-fbo")
+    p_fbo.add_argument("--camt053", required=True)
+    p_fbo.add_argument("--owners", required=True)
+    p_fbo.add_argument("--pacs008", default=None)
+    p_fbo.add_argument("--key", default=None)
+    p_fbo.add_argument("--log-file", default=None)
+    p_fbo.add_argument("--log-key", default=None)
+    p_fbo.add_argument("--log-id", default="argus-fbo-log")
+    p_fbo.add_argument("--out", default=None)
+    p_fbo.set_defaults(func=_cmd_reconcile_fbo)
+
+    p_bm = sub.add_parser("benchmark")
+    p_bm.add_argument("--output", required=True)
+    p_bm.add_argument("--seed", type=int, default=42)
+    p_bm.add_argument("--cases-per-typology", type=int, default=4)
+    p_bm.add_argument("--amlworld-trans", default=None)
+    p_bm.add_argument("--amlworld-patterns", default=None)
+    p_bm.add_argument("--benign-controls", type=int, default=50)
+    p_bm.add_argument("--max-bg-txs", type=int, default=250)
+    p_bm.add_argument("--ego-hops", type=int, default=2)
+    p_bm.add_argument("--compare-smt-policy", action="store_true")
+    p_bm.add_argument("--live-provider", default=None, choices=("openai", "anthropic", "gemini"))
+    p_bm.add_argument("--live-model", default=None)
+    p_bm.add_argument("--live-limit", type=int, default=10)
+    p_bm.set_defaults(func=_cmd_benchmark)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    if not raw_argv:
+        print(_format_top_level_help(), file=sys.stderr)
+        return 2
+    if raw_argv in (["-h"], ["--help"]):
+        print(_format_top_level_help())
+        return 0
+    if raw_argv in (["-V"], ["--version"]):
+        from . import __version__
+
+        print(f"argus-verify {__version__}")
+        return 0
+    if raw_argv == ["--schema"]:
+        _emit(_build_cli_schema(None), fmt="json")
+        return 0
+    if len(raw_argv) == 2 and raw_argv[0] in VISIBLE_VERBS and raw_argv[1] == "--schema":
+        _emit(_build_cli_schema(raw_argv[0]), fmt="json")
+        return 0
+
+    first = raw_argv[0]
+    if not first.startswith("-") and first not in VISIBLE_VERBS and first not in LEGACY_ALIASES:
+        allowed = ",".join(VISIBLE_VERBS)
+        msg = f"invalid command {first!r} (choose from {{{allowed}}}; run `argus --help`)"
+        want_json = "--format" in raw_argv and "json" in raw_argv
+        _emit(
+            {
+                "error": msg,
+                "error_type": "UnknownCommandError",
+                "exit_code": 2,
+                "visible_verbs": list(VISIBLE_VERBS),
+            },
+            fmt="json" if want_json else "text",
+            text_summary=f"argus: error: {msg}",
+            err=True,
+        )
+        return 2
+
     parser = build_parser()
-    args = parser.parse_args(argv)
-    return int(args.func(args))
+    args = parser.parse_args(raw_argv)
+    try:
+        return int(args.func(args))
+    except (OSError, ValueError, KeyError, UnicodeDecodeError) as exc:
+        err_fmt = str(getattr(args, "format", "json"))
+        _emit(
+            {
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "exit_code": 2,
+                "verified": False,
+            },
+            fmt=err_fmt,
+            text_summary=f"ERROR ({type(exc).__name__}): {exc}",
+            err=True,
+        )
+        return 2
 
 
 if __name__ == "__main__":

@@ -1,14 +1,14 @@
-"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–3).
+"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–4).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 72 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 92 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`72 / 72` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`92 / 92` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
-    python scripts/mutation_gate.py --workers 6 --only M01,M14,M41,M61,M72
+    python scripts/mutation_gate.py --workers 6 --only M01,M14,M41,M61,M85,M92
 """
 from __future__ import annotations
 
@@ -883,6 +883,162 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement='    if False and (not _SAFE_BUNDLE_ID_RE.fullmatch(bundle_id) or ".." in bundle_id):',
         fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_6_enclave_zero_salt_transit_disclose_and_path_traversal_blocked",),
     ),
+    # ── Layer-4 DX, 5-Verb CLI, Live Demo, Stdlib Adapter & PEP 562 Mutants (M85–M92) ─
+    ComplianceMutant(
+        mutant_id="M85",
+        module="argus_verify.demo",
+        description="Layer-4 regression: bypass live pi_SQL LIMIT 2 truncation verification guard in run_demo",
+        target=(
+            "        if (\n"
+            '            trunc_cert.status != "FAILED"\n'
+            '            or "SQL_LIMIT_TRUNCATION" not in trunc_codes\n'
+            "            or trunc_cert.omitted_row_count != 3\n"
+            "        ):"
+        ),
+        replacement="        if False:",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_demo_live_four_morphism_chain_and_cli_json",),
+    ),
+    ComplianceMutant(
+        mutant_id="M86",
+        module="argus_verify.demo",
+        description="Layer-4 regression: bypass live pi_COSE smuggled unsigned_payload.exe rejection check in run_demo",
+        target=(
+            "        if tampered_audit.verified or not any(\n"
+            '            "unsigned_payload.exe" in err or "ZIP archive security violation" in err\n'
+            "            for err in tampered_audit.errors\n"
+            "        ):"
+        ),
+        replacement="        if False:",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_demo_live_four_morphism_chain_and_cli_json",),
+    ),
+    ComplianceMutant(
+        mutant_id="M87",
+        module="argus_verify.cli",
+        description="Layer-4 regression: return exit code 0 instead of fail-closed 1 on FAILED argus audit-sql",
+        target='    return 0 if cert.status == "VERIFIED" else 1',
+        replacement="    return 0",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_cli_5_mece_verbs_json_and_fail_closed_exit_codes",),
+    ),
+    ComplianceMutant(
+        mutant_id="M88",
+        module="argus_verify.cli",
+        description="Layer-4 regression: return exit code 0 instead of fail-closed 1 on failed argus verify proposal",
+        target="        return 0 if res.passed else 1",
+        replacement="        return 0",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_cli_5_mece_verbs_json_and_fail_closed_exit_codes",),
+    ),
+    ComplianceMutant(
+        mutant_id="M89",
+        module="argus_verify.cli",
+        description="Layer-4 regression: leak legacy verb into VISIBLE_VERBS breaking 5-verb Granola CLI prune",
+        target='VISIBLE_VERBS: tuple[str, ...] = ("demo", "verify", "audit-sql", "replay", "serve")',
+        replacement='VISIBLE_VERBS: tuple[str, ...] = ("demo", "verify", "audit-sql", "replay", "serve", "keygen")',
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_cli_help_strictly_5_mece_verbs_and_sub_150ms_latency",),
+    ),
+    ComplianceMutant(
+        mutant_id="M90",
+        module="argus_verify.llm_adapter",
+        description="Layer-4 security regression: bypass proposer (case_id, subject_id) substitution check",
+        target="    if proposal.case_id != expected_case_id or proposal.subject_id != expected_subject_id:",
+        replacement="    if False and (proposal.case_id != expected_case_id or proposal.subject_id != expected_subject_id):",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_llm_adapter_subject_substitution_size_cap_and_ssrf_guards",),
+    ),
+    ComplianceMutant(
+        mutant_id="M91",
+        module="argus_verify.llm_adapter",
+        description="Layer-4 DoS regression: bypass 256 KiB HTTP response body size cap in _read_bounded_with_deadline",
+        target="        if total > cap:",
+        replacement="        if False and total > cap:",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_llm_adapter_subject_substitution_size_cap_and_ssrf_guards",),
+    ),
+    ComplianceMutant(
+        mutant_id="M92",
+        module="argus_verify",
+        description="Layer-4 PEP 562 regression: eagerly import verifier submodule inside argus_verify/__init__.py",
+        target="# PEP 562 lazy module boundary: do NOT add eager submodule imports here.",
+        replacement="from . import verifier as _eager_leak",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_pep562_lazy_import_purity_and_5_line_sdk",),
+    ),
+    # ── Layer-4 Frontier Red-Team Mutants (M93–M100) ─────────────────────────
+    ComplianceMutant(
+        mutant_id="M93",
+        module="argus_verify.llm_adapter",
+        description="EXPLOIT_L4_1A/B regression: bypass link-local/IMDS/unspecified/multicast SSRF check in _validate_single_ip",
+        target="    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:",
+        replacement="    if False and (ip.is_link_local or ip.is_unspecified or ip.is_multicast):",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_exploit_l4_1_ssrf_imds_vpc_redirect_exfil_and_slowloris_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M94",
+        module="argus_verify.llm_adapter",
+        description="EXPLOIT_L4_1C regression: re-enable 302 HTTP redirects in _NoRedirectHandler leaking x-api-key/x-goog-api-key",
+        target=(
+            "        raise LLMAdapterTransportError(\n"
+            '            f"HTTP {code} redirect to {urllib.parse.urlsplit(newurl).scheme or \'unknown\'} endpoint "\n'
+            '            "is forbidden on proposer API requests (protects API keys against redirect exfiltration)"\n'
+            "        )"
+        ),
+        replacement="        return super().redirect_request(req, fp, code, msg, headers, newurl)",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_exploit_l4_1_ssrf_imds_vpc_redirect_exfil_and_slowloris_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M95",
+        module="argus_verify.llm_adapter",
+        description="EXPLOIT_L4_2 regression: bypass duplicate JSON object key rejection in _reject_duplicate_json_keys",
+        target="        if k in obj:",
+        replacement="        if False and k in obj:",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_exploit_l4_2_duplicate_json_keys_mapping_floats_and_multi_fence_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M96",
+        module="argus_verify.llm_adapter",
+        description="EXPLOIT_L4_1D regression: neutralize monotonic wall-clock deadline allowing Slowloris trickle-read hang",
+        target="    deadline = time.monotonic() + timeout",
+        replacement="    deadline = time.monotonic() + 3600.0",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_exploit_l4_1_ssrf_imds_vpc_redirect_exfil_and_slowloris_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M97",
+        module="argus_verify.cli",
+        description="EXPLOIT_L4_3A regression: bypass unknown top-level verb guard leaking all 14 hidden legacy aliases",
+        target='    if not first.startswith("-") and first not in VISIBLE_VERBS and first not in LEGACY_ALIASES:',
+        replacement='    if False and not first.startswith("-"):',
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_exploit_l4_3_agent_cli_schema_version_zero_leak_structured_errors_positional_and_stdin",),
+    ),
+    ComplianceMutant(
+        mutant_id="M98",
+        module="argus_verify.cli",
+        description="EXPLOIT_L4_3B regression: return rc=0 instead of semantic rc=2 on structured CLI input/validation error boundary",
+        target=(
+            '            text_summary=f"ERROR ({type(exc).__name__}): {exc}",\n'
+            "            err=True,\n"
+            "        )\n"
+            "        return 2"
+        ),
+        replacement=(
+            '            text_summary=f"ERROR ({type(exc).__name__}): {exc}",\n'
+            "            err=True,\n"
+            "        )\n"
+            "        return 0"
+        ),
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_exploit_l4_3_agent_cli_schema_version_zero_leak_structured_errors_positional_and_stdin",),
+    ),
+    ComplianceMutant(
+        mutant_id="M99",
+        module="argus_verify.demo",
+        description="EXPLOIT_L4_5 regression: bypass live bidirectional $5.00 coffee UNGROUNDED_DEFENSIVE_SAR check in run_demo",
+        target='    if coffee_res.passed or "UNGROUNDED_DEFENSIVE_SAR" not in coffee_codes:',
+        replacement="    if False:",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_demo_live_four_morphism_chain_and_cli_json",),
+    ),
+    ComplianceMutant(
+        mutant_id="M100",
+        module="scripts.pre_commit_guard",
+        description="EXPLOIT_L4_6 regression: bypass FORBIDDEN_ARCHIVE_PATH Exit-Code-2 guard allowing archive/ resurrection",
+        target="        if _is_archive_path(path):",
+        replacement="        if False and _is_archive_path(path):",
+        fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_pre_commit_guardrail_exit_code_2_and_repo_hygiene",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""
@@ -905,7 +1061,9 @@ fast_tests = payload["fast_tests"]
 if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
 
-mod_path = repo_root / Path(*mod_name.split(".")).with_suffix(".py")
+pkg_init = repo_root / Path(*mod_name.split(".")) / "__init__.py"
+is_pkg = pkg_init.exists()
+mod_path = pkg_init if is_pkg else repo_root / Path(*mod_name.split(".")).with_suffix(".py")
 if not mod_path.exists():
     print(json.dumps({"status": "INCOMPETENT", "detail": f"Missing source file {mod_path}"}))
     sys.exit(0)
@@ -935,11 +1093,16 @@ class _MutatedLoader(importlib.abc.Loader):
 class _MutatedFinder(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path, target=None):
         if fullname == mod_name:
-            return importlib.machinery.ModuleSpec(
+            spec = importlib.machinery.ModuleSpec(
                 name=fullname,
                 loader=_MutatedLoader(),
                 origin=str(mod_path),
+                is_package=is_pkg,
             )
+            spec.has_location = True
+            if is_pkg:
+                spec.submodule_search_locations = [str(mod_path.parent)]
+            return spec
         return None
 
 
@@ -953,7 +1116,20 @@ except Exception as exc:
 
 import pytest
 
-base_args = ["-q", "-x", "-p", "no:cacheprovider", "--no-header", "--tb=no"]
+base_args = [
+    "-q",
+    "-x",
+    "-p",
+    "no:cacheprovider",
+    "-p",
+    "no:faker",
+    "-p",
+    "no:anyio",
+    "-p",
+    "no:asyncio",
+    "--no-header",
+    "--tb=no",
+]
 rc = int(pytest.main([*base_args, *fast_tests]))
 if rc == 1:
     print(json.dumps({"status": "KILLED", "detail": "killed_by_fast_target"}))
@@ -1038,13 +1214,13 @@ def run_single_mutant(mutant: ComplianceMutant) -> MutantOutcome:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the 84-mutant in-memory source-level compliance mutation gate."
+        description="Run the 92-mutant in-memory source-level compliance mutation gate."
     )
     parser.add_argument(
         "--workers",
         type=int,
-        default=min(6, max(1, os.cpu_count() or 4)),
-        help="Parallel isolated worker count (default: min(6, cpu_count)).",
+        default=min(8, max(1, os.cpu_count() or 6)),
+        help="Parallel isolated worker count (default: min(8, cpu_count)).",
     )
     parser.add_argument(
         "--only",

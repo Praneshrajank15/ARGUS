@@ -11,7 +11,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sys
 import time
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -903,3 +905,32 @@ def replay_override_fixtures(
         failed_count=failed_count,
         items=items,
     )
+
+
+class _CallableReplayModule(types.ModuleType):
+    """Keep `argus_verify.replay(...)` callable even after `import argus_verify.replay` binds this submodule."""
+
+    def __call__(
+        self,
+        cases: Sequence[HistoricalCohortCase] | Path | str | bytes,
+        *,
+        ledger: CanonicalLedger | Mapping[str, Any] | Path | str | None = None,
+        policy: BankPolicyPack | Path | str | None = None,
+        smt_config: SMTConfig | None = None,
+        replayed_at_utc: str | None = None,
+        namespace: str = "sdk_replay",
+    ) -> CohortReplayReport:
+        from . import _replay_sdk
+
+        return _replay_sdk(
+            cases,
+            ledger=ledger,
+            policy=policy,
+            smt_config=smt_config,
+            replayed_at_utc=replayed_at_utc,
+            namespace=namespace,
+        )
+
+
+if __name__ in sys.modules:
+    sys.modules[__name__].__class__ = _CallableReplayModule

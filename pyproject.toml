@@ -20,6 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Security :: Cryptography",
+    "Typing :: Typed",
 ]
 dependencies = [
     "cryptography>=43.0.0",
@@ -50,11 +51,15 @@ dev = [
 ]
 
 [project.scripts]
+argus = "argus_verify.cli:main"
 argus-verify = "argus_verify.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["argus_verify*", "benchmarks*"]
+
+[tool.setuptools.package-data]
+argus_verify = ["py.typed"]
 
 [tool.mypy]
 python_version = "3.11"

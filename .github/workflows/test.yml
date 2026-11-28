@@ -31,6 +31,8 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ -v
+      - name: Run zero-key 4-Morphism argus demo (pure-Python core)
+        run: argus demo --format json
       - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark (pure-Python core)
         env:
           PYTHONHASHSEED: "0"
@@ -56,15 +58,17 @@ jobs:
         run: ruff check argus_verify benchmarks tests scripts
       - name: Type-check with mypy --strict
         run: mypy --strict argus_verify benchmarks tests scripts
-      - name: Run full test suite with Z3 SMT and coverage (>=89%)
+      - name: Run full test suite with Z3 SMT and coverage (>=90.0%)
         env:
           PYTHONHASHSEED: "0"
-        run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=89 -v
-      - name: Run 40-mutant source-level compliance mutation gate (100% kill required)
+        run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
+      - name: Run 100-mutant source-level compliance mutation gate (100% kill required)
         env:
           PYTHONHASHSEED: "0"
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B scripts/mutation_gate.py
+      - name: Run zero-key 4-Morphism argus demo (Z3 SMT)
+        run: argus demo --format json
       - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark
         env:
           PYTHONHASHSEED: "0"

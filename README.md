@@ -46,127 +46,53 @@ pip install -e ".[dev,sidecar,smt]"
 
 ---
 
-## Quickstart
+## Quickstart (`<= 2.0s` Zero-Key Cold Start)
 
-### 1. Formally Audit a Custom Bank Policy Pack & Verify with Minimal UNSAT Core (`[smt]`)
-
-```python
-from argus_verify import (
-    SMTConfig,
-    VerificationPolicy,
-    us_bsa_institutional_policy_pack,
-    verify_and_repair,
-    verify_policy_pack_smt,
-)
-
-# 1. Pre-deployment Z3 formal audit: proves 0 contradictions, 0 dead rules, statutory floor preserved
-pack = us_bsa_institutional_policy_pack(verified_payroll_entities=["ENT-ACME-PAYROLL"])
-audit = verify_policy_pack_smt(pack)
-assert audit.passed and audit.floor_preserved_proof is True
-print("Pinned RFC-8785 policy_digest:", audit.policy_digest)
-
-# 2. Wrap any untrusted LLM/agent in verifier-guided self-healing repair with Z3 UNSAT cores
-policy = VerificationPolicy(bank_policy_pack=pack, smt_config=SMTConfig(rlimit=2_000_000, timeout_ms=2_000))
-run = verify_and_repair(my_llm_proposer_fn, ledger, max_retries=3, policy=policy)
-if not run.succeeded or run.proposal is None:
-    raise SystemExit(
-        f"Fail-closed ({run.final_verification.smt_status}): "
-        f"core={run.final_verification.smt_unsat_core}"
-    )
-```
-
-### 2. Compile Policy-Pinned Ed25519 + SCITT Bundle & Selective Disclosure
-
-```python
-from pathlib import Path
-from argus_verify import (
-    Ed25519Signer,
-    TransparencyLog,
-    compile_signed_bundle,
-    create_selective_disclosure,
-    sign_approval_envelope,
-    verify_bundle_zip,
-    verify_selective_disclosure,
-    write_bundle_zip,
-)
-
-compiler_signer = Ed25519Signer.generate()
-reviewer_signer = Ed25519Signer.generate()
-log_signer = Ed25519Signer.generate()
-scitt_log = TransparencyLog("bank-aml-log-01", log_signer)
-
-bundle = compile_signed_bundle(
-    run.proposal,
-    ledger,
-    compiler_signer,
-    policy=policy,               # pins policy_digest into manifest, receipt, SaltedClaimTree & SCITT
-    include_fincen_xml=True,
-    transparency_log=scitt_log,
-)
-approval = sign_approval_envelope(
-    bundle, reviewer_id="bsa-officer-02", reviewer_signer=reviewer_signer, current_ledger_digest=bundle.ledger_digest
-)
-zip_path = write_bundle_zip(bundle, Path("case_approved.zip"), approval=approval)
-
-audit = verify_bundle_zip(
-    zip_path,
-    compiler_public_key_pem=compiler_signer.public_key_pem(),
-    reviewer_public_key_pem=reviewer_signer.public_key_pem(),
-    log_public_key_pem=log_signer.public_key_pem(),
-    policy_pack=pack,
-    require_approval=True,
-    require_scitt=True,
-)
-assert audit.verified and audit.policy_status == "VERIFIED"
-
-# Zero-PII selective disclosure proving policy_digest & verification status against SCITT log
-sd = create_selective_disclosure(
-    bundle.bundle_id,
-    bundle.claim_tree,
-    ["policy_digest", "disposition", "verification_status"],
-    scitt_leaf_payload=bundle.audit_receipt,
-    scitt_inclusion_proof=bundle.scitt_inclusion_proof,
-)
-ok_sd, _ = verify_selective_disclosure(
-    sd, expected_field_root=bundle.field_merkle_root, log_public_key_pem=log_signer.public_key_pem()
-)
-assert ok_sd
-```
-
-### 3. Production CLI Workflow (15 Subcommands)
+### 1. Run the Live 4-Morphism Proof Showcase (Zero API Keys, Zero PEM Keygens)
 
 ```bash
-# Static Z3 formal policy audit & baseline regression diff
-argus-verify policy-check --policy-pack ./bank_policy.json
-argus-verify policy-check --policy-pack ./bank_policy_v2.json --diff-against ./bank_policy_v1.json
-
-# Generate Ed25519 keypairs (compiler, independent reviewer, SCITT transparency log)
-argus-verify keygen --out-dir ./keys --name compiler
-argus-verify keygen --out-dir ./keys --name reviewer
-argus-verify keygen --out-dir ./keys --name log
-
-# Verify proposal + fail-closed compile with pinned BankPolicyPack & SCITT registration
-argus-verify verify-proposal --ledger ./ledger.json --proposal ./proposal.json --policy-pack ./bank_policy.json
-argus-verify compile --ledger ./ledger.json --proposal ./proposal.json --policy-pack ./bank_policy.json \
-  --key ./keys/compiler.pem --log-file ./scitt.jsonl --log-key ./keys/log.pem --out ./draft.zip
-
-# Independent reviewer approval & offline cryptographic + policy_digest audit
-argus-verify approve --bundle ./draft.zip --reviewer-id bsa-officer-2 --key ./keys/reviewer.pem --out ./approved.zip
-argus-verify verify-bundle --bundle ./approved.zip --policy-pack ./bank_policy.json \
-  --compiler-pub ./keys/compiler.pub.pem --reviewer-pub ./keys/reviewer.pub.pem \
-  --log-pub ./keys/log.pub.pem --require-approval --require-scitt
-
-# RFC 9162 log consistency, selective disclosure, ISO 20022 & FDIC Part 375 FBO reconciliation
-argus-verify log-append --bundle ./approved.zip --log-file ./scitt.jsonl --log-key ./keys/log.pem --out-sth ./sth1.json
-argus-verify log-verify-consistency --first-sth ./sth1.json --log-file ./scitt.jsonl --log-key ./keys/log.pem --log-pub ./keys/log.pub.pem
-argus-verify disclose --bundle ./approved.zip --fields policy_digest,disposition,verification_status --out ./sd.json
-argus-verify verify-disclosure --proof ./sd.json --log-pub ./keys/log.pub.pem
-argus-verify ingest-iso20022 --xml ./pacs008.xml --out ./iso_ledger.json
-argus-verify reconcile-fbo --camt053 ./camt053.xml --owners ./owners.json --pacs008 ./pacs008.xml --out ./fbo_att.json
-
-# Stateless FastAPI sidecar (/v1/policy/check, /v1/verify, /v1/verify-disposition, /v1/compile, /v1/reconcile/fbo, ...)
-argus-verify serve --host 127.0.0.1 --port 8080
+pip install -e ".[smt]"   # or `pip install -e .` for strict 4-dependency pure-Python mode
+argus demo                # runs live pi_SQL + pi_Z3/IR + pi_COSE + tamper rejection in <= 2.0s
+argus demo --format json  # machine-verifiable JSON output for agents and CI
 ```
+
+### 2. 5-Line Python SDK (PEP 562 Lazy Imports, `< 60 ms` Cold Import)
+
+```python
+import argus_verify
+
+cert   = argus_verify.audit_sql("SELECT * FROM transactions ORDER BY id", "./warehouse.sqlite")
+policy = argus_verify.compile_policy("./bank_sop.yaml")
+report = argus_verify.verify(ledger, proposal, policy=policy.pack)
+bundle = argus_verify.seal(ledger, proposal, policy=policy.pack, out_path="case_sealed.zip")
+diff   = argus_verify.replay("./historical_cohort.csv", ledger=ledger, policy=policy.pack)
+```
+
+### 3. 24-Hr Swappable Zero-Extra-Dep Proposer Adapter (`llm_adapter.py`)
+
+```python
+from argus_verify import OpenAICompatibleAdapter, AnthropicAdapter, GeminiAdapter, OllamaAdapter, propose_with_repair
+
+# Swap OpenAI / Anthropic / Gemini (x-goog-api-key header) / air-gapped Ollama with 0 extra deps:
+adapter = OllamaAdapter(model="llama3.1:8b")  # or OpenAICompatibleAdapter / AnthropicAdapter / GeminiAdapter
+run = propose_with_repair(adapter, ledger, case_id="CASE-001", subject_id="ENT-APEX", max_retries=3)
+assert run.succeeded and run.proposal is not None
+```
+
+### 4. Production Agent-First CLI Surface — 5 MECE Verbs (`< 150 ms` `--help`, `--schema`, `--format json`)
+
+```bash
+argus demo                                                                       # <=2.0s zero-key 4-Morphism demo
+argus --schema                                                                   # machine-readable JSON CLI & proposal schema
+argus verify ./case_sealed.zip --compiler-pub ./compiler.pub.pem --require-scitt # positional auto-detection (.zip/.xml/.yaml/.json)
+argus verify --ledger ./ledger.json --proposal - --seal ./out.zip --key ./k.pem  # bounded stdin pipe ('-') for agents
+argus verify --policy-pack ./bank_sop.yaml --diff-against ./baseline_sop.json    # Z3 static audit & regression diff
+argus audit-sql --sql "SELECT * FROM transactions" --warehouse ./warehouse.db    # anti-LIMIT / fan-out / float proof
+argus replay --cohort ./legacy_cohort.csv --ledger ./ledger.json --policy-pack ./bank_sop.yaml
+argus serve --host 127.0.0.1 --port 8080                                         # hardened FastAPI sidecar
+```
+
+*(All 14 legacy `argus-verify` subcommands — `keygen`, `policy-check`, `verify-proposal`, `compile`, `approve`, `verify-bundle`, `validate-fincen`, `log-append`, `log-verify-consistency`, `disclose`, `verify-disclosure`, `ingest-iso20022`, `reconcile-fbo`, `benchmark` — remain supported as hidden 400-day backward-compatible aliases.)*
 
 ---
 
@@ -233,34 +159,13 @@ PYTHONHASHSEED=0 argus-verify benchmark --output benchmarks/results/adversarial_
 
 ---
 
-## Repository Structure
+## Repository Structure & Licensing
 
-```text
-argus_verify/                  # Core SDK, CLI, SCITT, ISO 20022, FBO, Policy AST & optional [smt]/sidecar
-  ├── canonical.py             # Float-forbidding RFC-8785 JCS + dynamic-precision exact Decimal math
-  ├── ledger.py                # Canonical ledger, double-posting collapse, reversals, temporal ownership
-  ├── crypto.py                # Ed25519 signer, domain-separated signatures, KMS/HSM Signer protocol
-  ├── proposer.py              # Untrusted AI/LLM proposal, dispositions & ClaimAST schemas
-  ├── completeness.py          # Anti-cherry-picking completeness + counterfactual NO-SAR refutation
-  ├── policy.py                # Pure-Python declarative BankPolicyPack AST, safe expr parser & RFC-8785 digest
-  ├── smt_policy.py            # Optional [smt] Z3 QF_LIA static auditor, MUS cores, 0-1 UBO subset solver
-  ├── prose_ast.py             # Deep prose/Unicode auditor (amount-bound directions) + Grounded Prose AST
-  ├── repair.py                # Verifier-guided multi-turn self-healing repair loop (+ Z3 MUS directives)
-  ├── verifier.py              # Zero-LLM deterministic verification engine (v1.1)
-  ├── transparency.py          # IETF SCITT (RFC 9942/9943) & RFC 9162 append-only Merkle log
-  ├── selective_disclosure.py  # Salted HMAC-SHA256 Merkle field-level selective disclosure (commits policy_digest)
-  ├── fincen_xml.py            # FinCEN SAR XML Schema 2.0 (EFilingBatchXML) compiler & validator
-  ├── reconciliation.py        # FDIC 12 CFR Part 375 3-way custodial FBO reconciliation engine
-  ├── bundle.py                # Signed .zip Evidence Bundles, policy_digest pinning, SCITT & tipping-off receipt
-  ├── server.py                # Optional stateless FastAPI verification sidecar (v1.1 + /v1/policy/check)
-  ├── cli.py                   # `argus-verify` CLI (15 subcommands including `policy-check`)
-  └── adapters/                # Canonical CSV, bounded-RAM streaming IBM AMLworld & ISO 20022 adapters
-benchmarks/                    # 20-class adversarial + real Kaggle 5.07M-row benchmark harness & JSON reports
-tests/                         # 50-test zero-mock pytest suite (~89.8% coverage + core-without-Z3 purity test)
-SPEC.md                        # ARGUS-PC-SAR v1.1 protocol specification
-.github/workflows/test.yml     # Dual CI: verify-core-4deps (NO Z3) + verify-smt-z3 (WITH Z3) + SBOM
-archive/                       # Archived legacy Forge/Tracer/A2A/workbench prototypes (git history preserved)
-```
+See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–4 module map, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
+
+- **Open-Source Core:** Licensed under [Apache License 2.0](LICENSE) (free forever for self-hosted verification, offline auditor/examiner inspection, and academic/RLVR benchmarking — zero runtime license keys).
+- **Enterprise Commercial Boundary:** See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for managed multi-tenant SaaS, white-label OEM/trademark licensing, HSM/KMS enclaves, and institutional MRM validation packages.
+- **Pre-Commit Guardrail:** Arm deterministic `Exit Code 2` checks via `git config core.hooksPath .githooks`.
 
 ---
 
@@ -269,6 +174,7 @@ archive/                       # Archived legacy Forge/Tracer/A2A/workbench prot
 ```bash
 mypy --strict argus_verify benchmarks tests scripts
 ruff check argus_verify benchmarks tests scripts
-PYTHONHASHSEED=0 pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=89 -v
+PYTHONHASHSEED=0 pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=89.5 -v
 PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 python -B scripts/mutation_gate.py
+argus demo --format json
 ```

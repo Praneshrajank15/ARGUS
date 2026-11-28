@@ -1,597 +1,1591 @@
-"""argus-verify: Proof-Carrying AML Investigation, Auto-Disposition, Formal Z3 Policy & Custodial Verification Protocol.
+"""argus-verify: Proof-Carrying Financial Compliance Verification Protocol (v2.0 Layer-4 SDK).
 
-Verifies untrusted AI/LLM investigation proposals and autonomous alert dismissals against
-pinned financial ledgers, refutes unsafe No-SAR dispositions counterfactually and via optional
-Z3 SMT formal bank policy verification (`argus-verify[smt]`), compiles Ed25519-signed RFC-8785
-Evidence Bundles with IETF SCITT Merkle transparency receipts and salted selective disclosure,
-ingests ISO 20022 pacs.008/camt.053 rails with FDIC Part 375 custodial FBO reconciliation, and
-emits validated FinCEN SAR XML Schema 2.0 drafts.
+Primary 5-line Python SDK (PEP 562 lazy-loaded, <60 ms cold import):
+    import argus_verify
+
+    cert   = argus_verify.audit_sql("SELECT * FROM transactions", warehouse_path)
+    policy = argus_verify.compile_policy("bank_sop.yaml")
+    report = argus_verify.verify(ledger, proposal, policy=policy.pack)
+    bundle = argus_verify.seal(ledger, proposal, policy=policy.pack, out_path="case.zip")
+    diff   = argus_verify.replay(cohort_csv_path, ledger=ledger, policy=policy.pack)
+
+All advanced protocol classes, functions, and domain constants remain 100% importable
+from `argus_verify` on demand via PEP 562 `__getattr__` with full `mypy --strict` typing.
 """
-from .adapters.amlworld import (
-    ALL_AMLWORLD_TOPOLOGIES,
-    AMLWorldCase,
-    AMLWorldPattern,
-    StreamingExtractionResult,
-    StreamingExtractionStats,
-    generate_synthetic_amlworld_suite,
-    load_amlworld_dataset,
-    stream_extract_amlworld_cases,
+from __future__ import annotations
+
+import sys as _sys
+from typing import TYPE_CHECKING, Any
+
+_PRE_IMPORT_SUBMODULES: frozenset[str] = frozenset(
+    m for m in _sys.modules if m.startswith("argus_verify.")
 )
-from .adapters.iso20022 import (
-    Camt053Entry,
-    Camt053Statement,
-    ISO20022Error,
-    parse_iso20022_camt053,
-    parse_iso20022_pacs008,
-)
-from .bundle import (
-    ALLOWED_BUNDLE_MEMBERS,
-    BUNDLE_SPEC_VERSION,
-    FIXED_ZIP_DATE_TIME,
-    MAX_BUNDLE_COMPRESSION_RATIO,
-    MAX_BUNDLE_UNCOMPRESSED_BYTES,
-    BundleError,
-    BundleSecurityError,
-    CompiledBundle,
-    OfflineAuditReport,
-    ReviewerIndependenceError,
-    SignedApproval,
-    StaleEvidenceError,
-    VerificationFailedError,
-    add_approval_to_bundle_zip,
-    compile_signed_bundle,
-    compute_bundle_payload_digest,
-    read_hardened_bundle_zip,
-    sign_approval_envelope,
-    verify_bundle_files,
-    verify_bundle_zip,
-    write_bundle_zip,
-)
-from .canonical import (
-    CanonicalError,
-    canonical_digest,
-    canonical_json,
-    decimal_string,
-    domain_sha256,
-    exact_sum,
-    exact_sum_strings,
-    parse_positive_money,
-    parse_utc_timestamp,
-    sha256_hex,
-    uuid7,
-    uuid7_from_digest,
-)
-from .claim_ir import (
-    EXCLUSION_REASON_CODES,
-    QUALITATIVE_OVERRIDE_HOLE_KINDS,
-    AggregateMetricBinding,
-    ClaimIR,
-    ClaimIRError,
-    EventLegBinding,
-    ExclusionReasonCode,
-    FlowChainBinding,
-    StructuredExclusion,
-    TemporalOwnershipBinding,
-    TypedHole,
-    TypedHoleKind,
-    compile_claim_ir_to_claims,
-    compile_claim_ir_to_proposal,
-    compile_claim_ir_to_sections,
-    validate_exclusion_explanation,
-)
-from .completeness import (
-    DEFAULT_FX_RATES_TO_USD,
-    CompletenessPolicy,
-    CompletenessReport,
-    CounterfactualPolicy,
-    LayeringSearchResult,
-    check_material_completeness,
-    convert_amount_to_usd_exact,
-    resolve_subject_accounts,
-    verify_disposition_claims_and_counterfactuals,
-)
-from .cose_scitt import (
-    COSE_ALG_EDDSA,
-    COSE_HDR_CONTENT_TYPE,
-    COSE_HDR_CRIT,
-    COSE_HDR_RECEIPTS,
-    COSE_SIGN1_TAG,
-    VDS_RFC9162_SHA256,
-    CborError,
-    CborTag,
-    cbor_dumps,
-    cbor_loads,
-    encode_cose_consistency_receipt,
-    encode_cose_inclusion_receipt,
-    encode_cose_sign1,
-    encode_scitt_transparent_statement,
-    inspect_cose_inclusion_metadata,
-    verify_cose_consistency_receipt,
-    verify_cose_inclusion_receipt,
-    verify_cose_sign1,
-    verify_scitt_transparent_statement,
-)
-from .crypto import (
-    APPROVAL_SIG_DOMAIN,
-    BUNDLE_SIG_DOMAIN,
-    RECEIPT_SIG_DOMAIN,
-    CryptoError,
-    Ed25519Signer,
-    SignatureEnvelope,
-    Signer,
-    compute_key_id,
-    verify_ed25519_raw_bytes,
-    verify_ed25519_signature,
-)
-from .fincen_xml import (
-    FilingInstitutionConfig,
-    FinCENCompilationResult,
-    FinCENXMLValidationResult,
-    compile_fincen_sar_xml,
-    fincen_whole_dollar_ceiling,
-    validate_fincen_sar_xml,
-)
-from .ledger import (
-    LEDGER_SCHEMA_VERSION,
-    AccountRecord,
-    CanonicalLedger,
-    EntityRecord,
-    LedgerError,
-    LedgerIntegrityError,
-    RecordProvenance,
-    RelationshipRecord,
-    SourceFileMeta,
-    TransactionRecord,
-    is_conserved_fx,
-)
-from .policy import (
-    ALL_POLICY_ATTRIBUTES,
-    ALL_POLICY_METRICS,
-    DECIMAL_METRICS,
-    INTEGER_METRICS,
-    MAX_AST_DEPTH,
-    MAX_AST_NODES,
-    MAX_POLICY_RULES,
-    POLICY_DIGEST_DOMAIN,
-    POLICY_SCHEMA_VERSION,
-    AllOfExpr,
-    AnyOfExpr,
-    BankPolicyPack,
-    EntityAttributePredicate,
-    ExactPolicyEvalSummary,
-    ImpliesExpr,
-    MetricComparison,
-    NotExpr,
-    PolicyError,
-    PolicyExpr,
-    PolicyRule,
-    RatioComparison,
-    SubjectMetricSnapshot,
-    UBOSubsetRule,
-    amlworld_tuned_policy_pack,
-    ast_metrics,
-    baas_sponsor_bank_policy_pack,
-    evaluate_policy_expr_exact,
-    evaluate_policy_pack_exact,
-    extract_subject_policy_metrics,
-    parse_policy_expr,
-    resolve_ubo_cluster_accounts,
-    us_bsa_institutional_policy_pack,
-)
-from .policy_compiler import (
-    CompiledPolicyArtifact,
-    PolicyCompilationError,
-    compile_policy_from_csv,
-    compile_policy_from_json,
-    compile_policy_from_yaml,
-    compile_sop_policy,
-)
-from .proposer import (
-    FORBIDDEN_AGENT_DELEGATION_SCOPES,
-    AgentDelegation,
-    AnalystInterpretation,
-    CountEventsClaim,
-    FactualClaim,
-    FlowPathClaim,
-    NarrativeSections,
-    NoThresholdBreachClaim,
-    ProposedInvestigation,
-    ReconciliationStatusClaim,
-    ReversalClearanceClaim,
-    SumByCurrencyClaim,
-    TemporalOwnershipClaim,
-    TimeWindowClaim,
-)
-from .prose_ast import (
-    GroundedSpanProof,
-    ProseDiagnostic,
-    audit_prose_directions,
-    compile_grounded_prose,
-    extract_prose_counts,
-    extract_prose_dates,
-    extract_spelled_amounts,
-    find_unicode_smuggling_issues,
-    parse_english_number,
-    scan_unicode_smuggling,
-    strip_invisible_and_normalize_for_audit,
-)
-from .reconciliation import (
-    FBO_ATTESTATION_DIGEST_DOMAIN,
-    FBO_ATTESTATION_SIG_DOMAIN,
-    REGULATORY_PROFILE_METADATA,
-    BeneficialOwnerBalance,
-    FboReconciliationAttestation,
-    FboReconciliationBreak,
-    reconcile_custodial_fbo,
-    verify_fbo_attestation,
-)
-from .repair import (
-    RepairDirective,
-    RepairFeedback,
-    RepairRunResult,
-    apply_deterministic_repair_directives,
-    build_repair_feedback,
-    verify_and_repair,
-)
-from .replay import (
-    ALL_REPLAY_CATEGORIES,
-    OVERRIDE_FIXTURE_DIGEST_DOMAIN,
-    OVERRIDE_FIXTURE_SIG_DOMAIN,
-    OVERRIDE_FIXTURE_VERSION,
-    REPLAY_REPORT_DIGEST_DOMAIN,
-    REPLAY_REPORT_VERSION,
-    CaseReplayOutcome,
-    CohortReplayReport,
-    HistoricalCohortCase,
-    LegacyDisposition,
-    MLROOverrideFixture,
-    OverrideRegressionItem,
-    OverrideRegressionReport,
-    ReplayCategory,
-    ReplayError,
-    export_mlro_override_fixture,
-    load_historical_cohort_csv,
-    normalize_legacy_disposition,
-    replay_historical_cohort,
-    replay_override_fixtures,
-    verify_mlro_override_fixture,
-)
-from .selective_disclosure import (
-    DisclosedFieldProof,
-    SaltedClaimTree,
-    SaltedFieldLeaf,
-    SelectiveDisclosureProof,
-    create_selective_disclosure,
-    verify_salted_claim_tree,
-    verify_selective_disclosure,
-)
-from .smt_policy import (
-    PolicyRegressionReport,
-    SMTConfig,
-    SMTPolicyEvalResult,
-    SMTUnavailableError,
-    SMTViolationSpec,
-    StaticPolicyAuditReport,
-    StaticPolicyFinding,
-    check_policy_regression_smt,
-    is_smt_available,
-    verify_policy_pack_smt,
-    verify_proposal_with_policy_smt,
-)
-from .sql_proof import (
-    SQL_PROOF_DIGEST_DOMAIN,
-    SQL_PROOF_SIG_DOMAIN,
-    SQL_PROOF_VERSION,
-    SQL_RESULTSET_DIGEST_DOMAIN,
-    EpistemicBaseline,
-    RelationalAuditSpec,
-    RelationalOracleResult,
-    SQLAuditConfig,
-    SQLCompletenessCertificate,
-    SQLProofError,
-    SQLProofViolation,
-    audit_sql_query,
-    compute_result_set_digest,
-    evaluate_relational_spec_exact,
-    is_duckdb_available,
-    load_csv_tables_to_readonly_sqlite,
-    verify_sql_certificate_signature,
-)
-from .transparency import (
-    STH_DIGEST_DOMAIN,
-    STH_SIG_DOMAIN,
-    ConsistencyProof,
-    InclusionProof,
-    JsonlFileLogStore,
-    LogStore,
-    MemoryLogStore,
-    SignedTreeHead,
-    TransparencyError,
-    TransparencyLog,
-    verify_consistency_proof,
-    verify_inclusion_proof,
-    verify_signed_tree_head,
-)
-from .verifier import (
-    VERIFIER_VERSION,
-    VerificationPolicy,
-    VerificationResult,
-    Violation,
-    extract_narrative_amounts,
-    verify_investigation,
-)
+
+# PEP 562 lazy module boundary: do NOT add eager submodule imports here.
 
 __version__ = "1.1.0"
 
+if TYPE_CHECKING:
+    import sqlite3
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+    from .adapters.amlworld import (
+        ALL_AMLWORLD_TOPOLOGIES as ALL_AMLWORLD_TOPOLOGIES,
+    )
+    from .adapters.amlworld import (
+        AMLWorldCase as AMLWorldCase,
+    )
+    from .adapters.amlworld import (
+        AMLWorldPattern as AMLWorldPattern,
+    )
+    from .adapters.amlworld import (
+        StreamingExtractionResult as StreamingExtractionResult,
+    )
+    from .adapters.amlworld import (
+        StreamingExtractionStats as StreamingExtractionStats,
+    )
+    from .adapters.amlworld import (
+        generate_synthetic_amlworld_suite as generate_synthetic_amlworld_suite,
+    )
+    from .adapters.amlworld import (
+        load_amlworld_dataset as load_amlworld_dataset,
+    )
+    from .adapters.amlworld import (
+        stream_extract_amlworld_cases as stream_extract_amlworld_cases,
+    )
+    from .adapters.csv_intake import (
+        load_canonical_csv_bytes as load_canonical_csv_bytes,
+    )
+    from .adapters.csv_intake import (
+        load_canonical_csv_dir as load_canonical_csv_dir,
+    )
+    from .adapters.iso20022 import (
+        Camt053Entry as Camt053Entry,
+    )
+    from .adapters.iso20022 import (
+        Camt053Statement as Camt053Statement,
+    )
+    from .adapters.iso20022 import (
+        ISO20022Error as ISO20022Error,
+    )
+    from .adapters.iso20022 import (
+        parse_iso20022_camt053 as parse_iso20022_camt053,
+    )
+    from .adapters.iso20022 import (
+        parse_iso20022_pacs008 as parse_iso20022_pacs008,
+    )
+    from .bundle import (
+        ALLOWED_BUNDLE_MEMBERS as ALLOWED_BUNDLE_MEMBERS,
+    )
+    from .bundle import (
+        BUNDLE_SPEC_VERSION as BUNDLE_SPEC_VERSION,
+    )
+    from .bundle import (
+        FIXED_ZIP_DATE_TIME as FIXED_ZIP_DATE_TIME,
+    )
+    from .bundle import (
+        MAX_BUNDLE_COMPRESSION_RATIO as MAX_BUNDLE_COMPRESSION_RATIO,
+    )
+    from .bundle import (
+        MAX_BUNDLE_UNCOMPRESSED_BYTES as MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    )
+    from .bundle import (
+        BundleError as BundleError,
+    )
+    from .bundle import (
+        BundleSecurityError as BundleSecurityError,
+    )
+    from .bundle import (
+        CompiledBundle as CompiledBundle,
+    )
+    from .bundle import (
+        OfflineAuditReport as OfflineAuditReport,
+    )
+    from .bundle import (
+        ReviewerIndependenceError as ReviewerIndependenceError,
+    )
+    from .bundle import (
+        SignedApproval as SignedApproval,
+    )
+    from .bundle import (
+        StaleEvidenceError as StaleEvidenceError,
+    )
+    from .bundle import (
+        VerificationFailedError as VerificationFailedError,
+    )
+    from .bundle import (
+        add_approval_to_bundle_zip as add_approval_to_bundle_zip,
+    )
+    from .bundle import (
+        compile_signed_bundle as compile_signed_bundle,
+    )
+    from .bundle import (
+        compute_bundle_payload_digest as compute_bundle_payload_digest,
+    )
+    from .bundle import (
+        read_hardened_bundle_zip as read_hardened_bundle_zip,
+    )
+    from .bundle import (
+        sign_approval_envelope as sign_approval_envelope,
+    )
+    from .bundle import (
+        verify_bundle_files as verify_bundle_files,
+    )
+    from .bundle import (
+        verify_bundle_zip as verify_bundle_zip,
+    )
+    from .bundle import (
+        write_bundle_zip as write_bundle_zip,
+    )
+    from .canonical import (
+        CanonicalError as CanonicalError,
+    )
+    from .canonical import (
+        canonical_digest as canonical_digest,
+    )
+    from .canonical import (
+        canonical_json as canonical_json,
+    )
+    from .canonical import (
+        decimal_string as decimal_string,
+    )
+    from .canonical import (
+        domain_sha256 as domain_sha256,
+    )
+    from .canonical import (
+        exact_sum as exact_sum,
+    )
+    from .canonical import (
+        exact_sum_strings as exact_sum_strings,
+    )
+    from .canonical import (
+        parse_positive_money as parse_positive_money,
+    )
+    from .canonical import (
+        parse_utc_timestamp as parse_utc_timestamp,
+    )
+    from .canonical import (
+        sha256_hex as sha256_hex,
+    )
+    from .canonical import (
+        uuid7 as uuid7,
+    )
+    from .canonical import (
+        uuid7_from_digest as uuid7_from_digest,
+    )
+    from .claim_ir import (
+        EXCLUSION_REASON_CODES as EXCLUSION_REASON_CODES,
+    )
+    from .claim_ir import (
+        QUALITATIVE_OVERRIDE_HOLE_KINDS as QUALITATIVE_OVERRIDE_HOLE_KINDS,
+    )
+    from .claim_ir import (
+        AggregateMetricBinding as AggregateMetricBinding,
+    )
+    from .claim_ir import (
+        ClaimIR as ClaimIR,
+    )
+    from .claim_ir import (
+        ClaimIRError as ClaimIRError,
+    )
+    from .claim_ir import (
+        EventLegBinding as EventLegBinding,
+    )
+    from .claim_ir import (
+        ExclusionReasonCode as ExclusionReasonCode,
+    )
+    from .claim_ir import (
+        FlowChainBinding as FlowChainBinding,
+    )
+    from .claim_ir import (
+        StructuredExclusion as StructuredExclusion,
+    )
+    from .claim_ir import (
+        TemporalOwnershipBinding as TemporalOwnershipBinding,
+    )
+    from .claim_ir import (
+        TypedHole as TypedHole,
+    )
+    from .claim_ir import (
+        TypedHoleKind as TypedHoleKind,
+    )
+    from .claim_ir import (
+        compile_claim_ir_to_claims as compile_claim_ir_to_claims,
+    )
+    from .claim_ir import (
+        compile_claim_ir_to_proposal as compile_claim_ir_to_proposal,
+    )
+    from .claim_ir import (
+        compile_claim_ir_to_sections as compile_claim_ir_to_sections,
+    )
+    from .claim_ir import (
+        validate_exclusion_explanation as validate_exclusion_explanation,
+    )
+    from .completeness import (
+        DEFAULT_FX_RATES_TO_USD as DEFAULT_FX_RATES_TO_USD,
+    )
+    from .completeness import (
+        CompletenessPolicy as CompletenessPolicy,
+    )
+    from .completeness import (
+        CompletenessReport as CompletenessReport,
+    )
+    from .completeness import (
+        CounterfactualPolicy as CounterfactualPolicy,
+    )
+    from .completeness import (
+        LayeringSearchResult as LayeringSearchResult,
+    )
+    from .completeness import (
+        check_material_completeness as check_material_completeness,
+    )
+    from .completeness import (
+        convert_amount_to_usd_exact as convert_amount_to_usd_exact,
+    )
+    from .completeness import (
+        resolve_subject_accounts as resolve_subject_accounts,
+    )
+    from .completeness import (
+        verify_disposition_claims_and_counterfactuals as verify_disposition_claims_and_counterfactuals,
+    )
+    from .cose_scitt import (
+        COSE_ALG_EDDSA as COSE_ALG_EDDSA,
+    )
+    from .cose_scitt import (
+        COSE_HDR_CONTENT_TYPE as COSE_HDR_CONTENT_TYPE,
+    )
+    from .cose_scitt import (
+        COSE_HDR_CRIT as COSE_HDR_CRIT,
+    )
+    from .cose_scitt import (
+        COSE_HDR_RECEIPTS as COSE_HDR_RECEIPTS,
+    )
+    from .cose_scitt import (
+        COSE_SIGN1_TAG as COSE_SIGN1_TAG,
+    )
+    from .cose_scitt import (
+        VDS_RFC9162_SHA256 as VDS_RFC9162_SHA256,
+    )
+    from .cose_scitt import (
+        CborError as CborError,
+    )
+    from .cose_scitt import (
+        CborTag as CborTag,
+    )
+    from .cose_scitt import (
+        cbor_dumps as cbor_dumps,
+    )
+    from .cose_scitt import (
+        cbor_loads as cbor_loads,
+    )
+    from .cose_scitt import (
+        encode_cose_consistency_receipt as encode_cose_consistency_receipt,
+    )
+    from .cose_scitt import (
+        encode_cose_inclusion_receipt as encode_cose_inclusion_receipt,
+    )
+    from .cose_scitt import (
+        encode_cose_sign1 as encode_cose_sign1,
+    )
+    from .cose_scitt import (
+        encode_scitt_transparent_statement as encode_scitt_transparent_statement,
+    )
+    from .cose_scitt import (
+        inspect_cose_inclusion_metadata as inspect_cose_inclusion_metadata,
+    )
+    from .cose_scitt import (
+        verify_cose_consistency_receipt as verify_cose_consistency_receipt,
+    )
+    from .cose_scitt import (
+        verify_cose_inclusion_receipt as verify_cose_inclusion_receipt,
+    )
+    from .cose_scitt import (
+        verify_cose_sign1 as verify_cose_sign1,
+    )
+    from .cose_scitt import (
+        verify_scitt_transparent_statement as verify_scitt_transparent_statement,
+    )
+    from .crypto import (
+        APPROVAL_SIG_DOMAIN as APPROVAL_SIG_DOMAIN,
+    )
+    from .crypto import (
+        BUNDLE_SIG_DOMAIN as BUNDLE_SIG_DOMAIN,
+    )
+    from .crypto import (
+        RECEIPT_SIG_DOMAIN as RECEIPT_SIG_DOMAIN,
+    )
+    from .crypto import (
+        CryptoError as CryptoError,
+    )
+    from .crypto import (
+        Ed25519Signer as Ed25519Signer,
+    )
+    from .crypto import (
+        SignatureEnvelope as SignatureEnvelope,
+    )
+    from .crypto import (
+        Signer as Signer,
+    )
+    from .crypto import (
+        compute_key_id as compute_key_id,
+    )
+    from .crypto import (
+        verify_ed25519_raw_bytes as verify_ed25519_raw_bytes,
+    )
+    from .crypto import (
+        verify_ed25519_signature as verify_ed25519_signature,
+    )
+    from .demo import (
+        DemoIntegrityError as DemoIntegrityError,
+    )
+    from .demo import (
+        DemoReport as DemoReport,
+    )
+    from .demo import (
+        run_demo as run_demo,
+    )
+    from .fincen_xml import (
+        FilingInstitutionConfig as FilingInstitutionConfig,
+    )
+    from .fincen_xml import (
+        FinCENCompilationResult as FinCENCompilationResult,
+    )
+    from .fincen_xml import (
+        FinCENXMLValidationResult as FinCENXMLValidationResult,
+    )
+    from .fincen_xml import (
+        compile_fincen_sar_xml as compile_fincen_sar_xml,
+    )
+    from .fincen_xml import (
+        fincen_whole_dollar_ceiling as fincen_whole_dollar_ceiling,
+    )
+    from .fincen_xml import (
+        validate_fincen_sar_xml as validate_fincen_sar_xml,
+    )
+    from .ledger import (
+        LEDGER_SCHEMA_VERSION as LEDGER_SCHEMA_VERSION,
+    )
+    from .ledger import (
+        AccountRecord as AccountRecord,
+    )
+    from .ledger import (
+        CanonicalLedger as CanonicalLedger,
+    )
+    from .ledger import (
+        EntityRecord as EntityRecord,
+    )
+    from .ledger import (
+        LedgerError as LedgerError,
+    )
+    from .ledger import (
+        LedgerIntegrityError as LedgerIntegrityError,
+    )
+    from .ledger import (
+        RecordProvenance as RecordProvenance,
+    )
+    from .ledger import (
+        RelationshipRecord as RelationshipRecord,
+    )
+    from .ledger import (
+        SourceFileMeta as SourceFileMeta,
+    )
+    from .ledger import (
+        TransactionRecord as TransactionRecord,
+    )
+    from .ledger import (
+        is_conserved_fx as is_conserved_fx,
+    )
+    from .llm_adapter import (
+        DEFAULT_TIMEOUT_SECONDS as DEFAULT_TIMEOUT_SECONDS,
+    )
+    from .llm_adapter import (
+        LOOPBACK_HOSTS as LOOPBACK_HOSTS,
+    )
+    from .llm_adapter import (
+        MAX_LLM_RESPONSE_BYTES as MAX_LLM_RESPONSE_BYTES,
+    )
+    from .llm_adapter import (
+        MAX_TIMEOUT_SECONDS as MAX_TIMEOUT_SECONDS,
+    )
+    from .llm_adapter import (
+        AnthropicAdapter as AnthropicAdapter,
+    )
+    from .llm_adapter import (
+        CallableProposerAdapter as CallableProposerAdapter,
+    )
+    from .llm_adapter import (
+        GeminiAdapter as GeminiAdapter,
+    )
+    from .llm_adapter import (
+        LLMAdapterConfigError as LLMAdapterConfigError,
+    )
+    from .llm_adapter import (
+        LLMAdapterError as LLMAdapterError,
+    )
+    from .llm_adapter import (
+        LLMAdapterTransportError as LLMAdapterTransportError,
+    )
+    from .llm_adapter import (
+        LLMAdapterValidationError as LLMAdapterValidationError,
+    )
+    from .llm_adapter import (
+        OllamaAdapter as OllamaAdapter,
+    )
+    from .llm_adapter import (
+        OpenAICompatibleAdapter as OpenAICompatibleAdapter,
+    )
+    from .llm_adapter import (
+        ProposerAdapter as ProposerAdapter,
+    )
+    from .llm_adapter import (
+        build_proposer_prompt as build_proposer_prompt,
+    )
+    from .llm_adapter import (
+        parse_and_validate_proposal as parse_and_validate_proposal,
+    )
+    from .llm_adapter import (
+        propose_with_repair as propose_with_repair,
+    )
+    from .llm_adapter import (
+        strip_markdown_fences as strip_markdown_fences,
+    )
+    from .policy import (
+        ALL_POLICY_ATTRIBUTES as ALL_POLICY_ATTRIBUTES,
+    )
+    from .policy import (
+        ALL_POLICY_METRICS as ALL_POLICY_METRICS,
+    )
+    from .policy import (
+        DECIMAL_METRICS as DECIMAL_METRICS,
+    )
+    from .policy import (
+        INTEGER_METRICS as INTEGER_METRICS,
+    )
+    from .policy import (
+        MAX_AST_DEPTH as MAX_AST_DEPTH,
+    )
+    from .policy import (
+        MAX_AST_NODES as MAX_AST_NODES,
+    )
+    from .policy import (
+        MAX_POLICY_RULES as MAX_POLICY_RULES,
+    )
+    from .policy import (
+        POLICY_DIGEST_DOMAIN as POLICY_DIGEST_DOMAIN,
+    )
+    from .policy import (
+        POLICY_SCHEMA_VERSION as POLICY_SCHEMA_VERSION,
+    )
+    from .policy import (
+        AllOfExpr as AllOfExpr,
+    )
+    from .policy import (
+        AnyOfExpr as AnyOfExpr,
+    )
+    from .policy import (
+        BankPolicyPack as BankPolicyPack,
+    )
+    from .policy import (
+        EntityAttributePredicate as EntityAttributePredicate,
+    )
+    from .policy import (
+        ExactPolicyEvalSummary as ExactPolicyEvalSummary,
+    )
+    from .policy import (
+        ImpliesExpr as ImpliesExpr,
+    )
+    from .policy import (
+        MetricComparison as MetricComparison,
+    )
+    from .policy import (
+        NotExpr as NotExpr,
+    )
+    from .policy import (
+        PolicyError as PolicyError,
+    )
+    from .policy import (
+        PolicyExpr as PolicyExpr,
+    )
+    from .policy import (
+        PolicyRule as PolicyRule,
+    )
+    from .policy import (
+        RatioComparison as RatioComparison,
+    )
+    from .policy import (
+        SubjectMetricSnapshot as SubjectMetricSnapshot,
+    )
+    from .policy import (
+        UBOSubsetRule as UBOSubsetRule,
+    )
+    from .policy import (
+        amlworld_tuned_policy_pack as amlworld_tuned_policy_pack,
+    )
+    from .policy import (
+        ast_metrics as ast_metrics,
+    )
+    from .policy import (
+        baas_sponsor_bank_policy_pack as baas_sponsor_bank_policy_pack,
+    )
+    from .policy import (
+        evaluate_policy_expr_exact as evaluate_policy_expr_exact,
+    )
+    from .policy import (
+        evaluate_policy_pack_exact as evaluate_policy_pack_exact,
+    )
+    from .policy import (
+        extract_subject_policy_metrics as extract_subject_policy_metrics,
+    )
+    from .policy import (
+        parse_policy_expr as parse_policy_expr,
+    )
+    from .policy import (
+        resolve_ubo_cluster_accounts as resolve_ubo_cluster_accounts,
+    )
+    from .policy import (
+        us_bsa_institutional_policy_pack as us_bsa_institutional_policy_pack,
+    )
+    from .policy_compiler import (
+        CompiledPolicyArtifact as CompiledPolicyArtifact,
+    )
+    from .policy_compiler import (
+        PolicyCompilationError as PolicyCompilationError,
+    )
+    from .policy_compiler import (
+        compile_policy_from_csv as compile_policy_from_csv,
+    )
+    from .policy_compiler import (
+        compile_policy_from_json as compile_policy_from_json,
+    )
+    from .policy_compiler import (
+        compile_policy_from_yaml as compile_policy_from_yaml,
+    )
+    from .policy_compiler import (
+        compile_sop_policy as compile_sop_policy,
+    )
+    from .proposer import (
+        FORBIDDEN_AGENT_DELEGATION_SCOPES as FORBIDDEN_AGENT_DELEGATION_SCOPES,
+    )
+    from .proposer import (
+        AgentDelegation as AgentDelegation,
+    )
+    from .proposer import (
+        AnalystInterpretation as AnalystInterpretation,
+    )
+    from .proposer import (
+        CountEventsClaim as CountEventsClaim,
+    )
+    from .proposer import (
+        FactualClaim as FactualClaim,
+    )
+    from .proposer import (
+        FlowPathClaim as FlowPathClaim,
+    )
+    from .proposer import (
+        NarrativeSections as NarrativeSections,
+    )
+    from .proposer import (
+        NoThresholdBreachClaim as NoThresholdBreachClaim,
+    )
+    from .proposer import (
+        ProposedInvestigation as ProposedInvestigation,
+    )
+    from .proposer import (
+        ReconciliationStatusClaim as ReconciliationStatusClaim,
+    )
+    from .proposer import (
+        ReversalClearanceClaim as ReversalClearanceClaim,
+    )
+    from .proposer import (
+        SumByCurrencyClaim as SumByCurrencyClaim,
+    )
+    from .proposer import (
+        TemporalOwnershipClaim as TemporalOwnershipClaim,
+    )
+    from .proposer import (
+        TimeWindowClaim as TimeWindowClaim,
+    )
+    from .prose_ast import (
+        GroundedSpanProof as GroundedSpanProof,
+    )
+    from .prose_ast import (
+        ProseDiagnostic as ProseDiagnostic,
+    )
+    from .prose_ast import (
+        audit_prose_directions as audit_prose_directions,
+    )
+    from .prose_ast import (
+        compile_grounded_prose as compile_grounded_prose,
+    )
+    from .prose_ast import (
+        extract_prose_counts as extract_prose_counts,
+    )
+    from .prose_ast import (
+        extract_prose_dates as extract_prose_dates,
+    )
+    from .prose_ast import (
+        extract_spelled_amounts as extract_spelled_amounts,
+    )
+    from .prose_ast import (
+        find_unicode_smuggling_issues as find_unicode_smuggling_issues,
+    )
+    from .prose_ast import (
+        parse_english_number as parse_english_number,
+    )
+    from .prose_ast import (
+        scan_unicode_smuggling as scan_unicode_smuggling,
+    )
+    from .prose_ast import (
+        strip_invisible_and_normalize_for_audit as strip_invisible_and_normalize_for_audit,
+    )
+    from .reconciliation import (
+        FBO_ATTESTATION_DIGEST_DOMAIN as FBO_ATTESTATION_DIGEST_DOMAIN,
+    )
+    from .reconciliation import (
+        FBO_ATTESTATION_SIG_DOMAIN as FBO_ATTESTATION_SIG_DOMAIN,
+    )
+    from .reconciliation import (
+        REGULATORY_PROFILE_METADATA as REGULATORY_PROFILE_METADATA,
+    )
+    from .reconciliation import (
+        BeneficialOwnerBalance as BeneficialOwnerBalance,
+    )
+    from .reconciliation import (
+        FboReconciliationAttestation as FboReconciliationAttestation,
+    )
+    from .reconciliation import (
+        FboReconciliationBreak as FboReconciliationBreak,
+    )
+    from .reconciliation import (
+        reconcile_custodial_fbo as reconcile_custodial_fbo,
+    )
+    from .reconciliation import (
+        verify_fbo_attestation as verify_fbo_attestation,
+    )
+    from .repair import (
+        RepairDirective as RepairDirective,
+    )
+    from .repair import (
+        RepairFeedback as RepairFeedback,
+    )
+    from .repair import (
+        RepairRunResult as RepairRunResult,
+    )
+    from .repair import (
+        apply_deterministic_repair_directives as apply_deterministic_repair_directives,
+    )
+    from .repair import (
+        build_repair_feedback as build_repair_feedback,
+    )
+    from .repair import (
+        verify_and_repair as verify_and_repair,
+    )
+    from .replay import (
+        ALL_REPLAY_CATEGORIES as ALL_REPLAY_CATEGORIES,
+    )
+    from .replay import (
+        OVERRIDE_FIXTURE_DIGEST_DOMAIN as OVERRIDE_FIXTURE_DIGEST_DOMAIN,
+    )
+    from .replay import (
+        OVERRIDE_FIXTURE_SIG_DOMAIN as OVERRIDE_FIXTURE_SIG_DOMAIN,
+    )
+    from .replay import (
+        OVERRIDE_FIXTURE_VERSION as OVERRIDE_FIXTURE_VERSION,
+    )
+    from .replay import (
+        REPLAY_REPORT_DIGEST_DOMAIN as REPLAY_REPORT_DIGEST_DOMAIN,
+    )
+    from .replay import (
+        REPLAY_REPORT_VERSION as REPLAY_REPORT_VERSION,
+    )
+    from .replay import (
+        CaseReplayOutcome as CaseReplayOutcome,
+    )
+    from .replay import (
+        CohortReplayReport as CohortReplayReport,
+    )
+    from .replay import (
+        HistoricalCohortCase as HistoricalCohortCase,
+    )
+    from .replay import (
+        LegacyDisposition as LegacyDisposition,
+    )
+    from .replay import (
+        MLROOverrideFixture as MLROOverrideFixture,
+    )
+    from .replay import (
+        OverrideRegressionItem as OverrideRegressionItem,
+    )
+    from .replay import (
+        OverrideRegressionReport as OverrideRegressionReport,
+    )
+    from .replay import (
+        ReplayCategory as ReplayCategory,
+    )
+    from .replay import (
+        ReplayError as ReplayError,
+    )
+    from .replay import (
+        export_mlro_override_fixture as export_mlro_override_fixture,
+    )
+    from .replay import (
+        load_historical_cohort_csv as load_historical_cohort_csv,
+    )
+    from .replay import (
+        normalize_legacy_disposition as normalize_legacy_disposition,
+    )
+    from .replay import (
+        replay_historical_cohort as replay_historical_cohort,
+    )
+    from .replay import (
+        replay_override_fixtures as replay_override_fixtures,
+    )
+    from .replay import (
+        verify_mlro_override_fixture as verify_mlro_override_fixture,
+    )
+    from .selective_disclosure import (
+        DisclosedFieldProof as DisclosedFieldProof,
+    )
+    from .selective_disclosure import (
+        SaltedClaimTree as SaltedClaimTree,
+    )
+    from .selective_disclosure import (
+        SaltedFieldLeaf as SaltedFieldLeaf,
+    )
+    from .selective_disclosure import (
+        SelectiveDisclosureProof as SelectiveDisclosureProof,
+    )
+    from .selective_disclosure import (
+        create_selective_disclosure as create_selective_disclosure,
+    )
+    from .selective_disclosure import (
+        verify_salted_claim_tree as verify_salted_claim_tree,
+    )
+    from .selective_disclosure import (
+        verify_selective_disclosure as verify_selective_disclosure,
+    )
+    from .server import (
+        create_sidecar_app as create_sidecar_app,
+    )
+    from .smt_policy import (
+        PolicyRegressionReport as PolicyRegressionReport,
+    )
+    from .smt_policy import (
+        SMTConfig as SMTConfig,
+    )
+    from .smt_policy import (
+        SMTPolicyEvalResult as SMTPolicyEvalResult,
+    )
+    from .smt_policy import (
+        SMTUnavailableError as SMTUnavailableError,
+    )
+    from .smt_policy import (
+        SMTViolationSpec as SMTViolationSpec,
+    )
+    from .smt_policy import (
+        StaticPolicyAuditReport as StaticPolicyAuditReport,
+    )
+    from .smt_policy import (
+        StaticPolicyFinding as StaticPolicyFinding,
+    )
+    from .smt_policy import (
+        check_policy_regression_smt as check_policy_regression_smt,
+    )
+    from .smt_policy import (
+        is_smt_available as is_smt_available,
+    )
+    from .smt_policy import (
+        verify_policy_pack_smt as verify_policy_pack_smt,
+    )
+    from .smt_policy import (
+        verify_proposal_with_policy_smt as verify_proposal_with_policy_smt,
+    )
+    from .sql_proof import (
+        SQL_PROOF_DIGEST_DOMAIN as SQL_PROOF_DIGEST_DOMAIN,
+    )
+    from .sql_proof import (
+        SQL_PROOF_SIG_DOMAIN as SQL_PROOF_SIG_DOMAIN,
+    )
+    from .sql_proof import (
+        SQL_PROOF_VERSION as SQL_PROOF_VERSION,
+    )
+    from .sql_proof import (
+        SQL_RESULTSET_DIGEST_DOMAIN as SQL_RESULTSET_DIGEST_DOMAIN,
+    )
+    from .sql_proof import (
+        EpistemicBaseline as EpistemicBaseline,
+    )
+    from .sql_proof import (
+        RelationalAuditSpec as RelationalAuditSpec,
+    )
+    from .sql_proof import (
+        RelationalOracleResult as RelationalOracleResult,
+    )
+    from .sql_proof import (
+        SQLAuditConfig as SQLAuditConfig,
+    )
+    from .sql_proof import (
+        SQLCompletenessCertificate as SQLCompletenessCertificate,
+    )
+    from .sql_proof import (
+        SQLProofError as SQLProofError,
+    )
+    from .sql_proof import (
+        SQLProofViolation as SQLProofViolation,
+    )
+    from .sql_proof import (
+        audit_sql_query as audit_sql_query,
+    )
+    from .sql_proof import (
+        compute_result_set_digest as compute_result_set_digest,
+    )
+    from .sql_proof import (
+        evaluate_relational_spec_exact as evaluate_relational_spec_exact,
+    )
+    from .sql_proof import (
+        is_duckdb_available as is_duckdb_available,
+    )
+    from .sql_proof import (
+        load_csv_tables_to_readonly_sqlite as load_csv_tables_to_readonly_sqlite,
+    )
+    from .sql_proof import (
+        verify_sql_certificate_signature as verify_sql_certificate_signature,
+    )
+    from .transparency import (
+        STH_DIGEST_DOMAIN as STH_DIGEST_DOMAIN,
+    )
+    from .transparency import (
+        STH_SIG_DOMAIN as STH_SIG_DOMAIN,
+    )
+    from .transparency import (
+        ConsistencyProof as ConsistencyProof,
+    )
+    from .transparency import (
+        InclusionProof as InclusionProof,
+    )
+    from .transparency import (
+        JsonlFileLogStore as JsonlFileLogStore,
+    )
+    from .transparency import (
+        LogStore as LogStore,
+    )
+    from .transparency import (
+        MemoryLogStore as MemoryLogStore,
+    )
+    from .transparency import (
+        SignedTreeHead as SignedTreeHead,
+    )
+    from .transparency import (
+        TransparencyError as TransparencyError,
+    )
+    from .transparency import (
+        TransparencyLog as TransparencyLog,
+    )
+    from .transparency import (
+        verify_consistency_proof as verify_consistency_proof,
+    )
+    from .transparency import (
+        verify_inclusion_proof as verify_inclusion_proof,
+    )
+    from .transparency import (
+        verify_signed_tree_head as verify_signed_tree_head,
+    )
+    from .verifier import (
+        VERIFIER_VERSION as VERIFIER_VERSION,
+    )
+    from .verifier import (
+        VerificationPolicy as VerificationPolicy,
+    )
+    from .verifier import (
+        VerificationResult as VerificationResult,
+    )
+    from .verifier import (
+        Violation as Violation,
+    )
+    from .verifier import (
+        extract_narrative_amounts as extract_narrative_amounts,
+    )
+    from .verifier import (
+        verify_investigation as verify_investigation,
+    )
+
+
+# ── Primary <= 5-Line Ergonomic Python SDK Entrypoints (Lazy Internal Imports) ──
+
+
+def _coerce_ledger(
+    ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
+    *,
+    namespace: str = "sdk_ledger",
+) -> CanonicalLedger:
+    import json
+    from pathlib import Path
+
+    from .adapters.csv_intake import load_canonical_csv_dir
+    from .ledger import CanonicalLedger
+    from .proposer import ProposedInvestigation
+
+    if isinstance(ledger, ProposedInvestigation):
+        raise TypeError(
+            "Expected CanonicalLedger as first argument (ledger, proposal); "
+            "got ProposedInvestigation instead"
+        )
+    if isinstance(ledger, CanonicalLedger):
+        return ledger
+    if isinstance(ledger, (str, Path)):
+        p = Path(ledger)
+        if p.is_dir():
+            return load_canonical_csv_dir(p, namespace)
+        return CanonicalLedger.from_dict(json.loads(p.read_text(encoding="utf-8")))
+    return CanonicalLedger.from_dict(dict(ledger))
+
+
+def _coerce_proposal(
+    proposal: ProposedInvestigation | Mapping[str, Any] | Path | str,
+) -> ProposedInvestigation:
+    from pathlib import Path
+
+    from .ledger import CanonicalLedger
+    from .proposer import ProposedInvestigation
+
+    if isinstance(proposal, CanonicalLedger):
+        raise TypeError(
+            "Expected ProposedInvestigation as second argument (ledger, proposal); "
+            "got CanonicalLedger instead"
+        )
+    if isinstance(proposal, ProposedInvestigation):
+        return proposal
+    if isinstance(proposal, (str, Path)):
+        return ProposedInvestigation.model_validate_json(Path(proposal).read_text(encoding="utf-8"))
+    return ProposedInvestigation.model_validate(proposal)
+
+
+def _safe_existing_file(source: Path | str) -> Path | None:
+    """Safely check if a path string points to an existing file without ENAMETOOLONG/WinError 123."""
+    from pathlib import Path
+
+    if isinstance(source, Path):
+        return source if source.is_file() else None
+    if "\n" in source or "\r" in source or "\x00" in source or len(source) > 1024:
+        return None
+    p = Path(source)
+    try:
+        return p if p.is_file() else None
+    except OSError:
+        return None
+
+
+def _load_or_compile_policy_pack(source: Path | str) -> BankPolicyPack:
+    """Load either a compiled BankPolicyPack JSON or compile an SOP YAML/CSV/JSON policy file."""
+    from pathlib import Path
+
+    from .policy import BankPolicyPack
+    from .policy_compiler import compile_policy_from_json, compile_sop_policy
+
+    p = Path(source)
+    if p.suffix.lower() in (".yaml", ".yml", ".csv"):
+        return compile_sop_policy(p, require_smt_audit=False).pack
+    raw = p.read_text(encoding="utf-8")
+    try:
+        return BankPolicyPack.model_validate_json(raw)
+    except Exception:
+        return compile_policy_from_json(raw.encode("utf-8"), require_smt_audit=False).pack
+
+
+def _coerce_verification_policy(
+    policy: VerificationPolicy | BankPolicyPack | Path | str | None,
+) -> VerificationPolicy | None:
+    from pathlib import Path
+
+    from .policy import BankPolicyPack
+    from .verifier import VerificationPolicy
+
+    if policy is None:
+        return None
+    if isinstance(policy, VerificationPolicy):
+        return policy
+    if isinstance(policy, BankPolicyPack):
+        return VerificationPolicy(bank_policy_pack=policy)
+    if isinstance(policy, (str, Path)):
+        pack = _load_or_compile_policy_pack(policy)
+        return VerificationPolicy(bank_policy_pack=pack)
+    raise TypeError(f"Unsupported policy argument type: {type(policy).__name__}")
+
+
+def verify(
+    ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
+    proposal: ProposedInvestigation | Mapping[str, Any] | Path | str,
+    *,
+    policy: VerificationPolicy | BankPolicyPack | Path | str | None = None,
+    namespace: str = "sdk_ledger",
+) -> VerificationResult:
+    """Deterministically verify an untrusted proposal against a pinned CanonicalLedger."""
+    from .verifier import verify_investigation
+
+    led = _coerce_ledger(ledger, namespace=namespace)
+    prop = _coerce_proposal(proposal)
+    ver_pol = _coerce_verification_policy(policy)
+    return verify_investigation(prop, led, policy=ver_pol)
+
+
+def audit_sql(
+    sql: str,
+    warehouse: str | Path | sqlite3.Connection | Mapping[str, Path | bytes | str] | Any,
+    *,
+    config: SQLAuditConfig | None = None,
+    params: Sequence[Any] | Mapping[str, Any] | None = None,
+    signer: Signer | None = None,
+    audited_at_utc: str | None = None,
+) -> SQLCompletenessCertificate:
+    """Audit an untrusted SQL query against a read-only warehouse or CSV table mapping."""
+    from collections.abc import Mapping as _Mapping
+
+    from .sql_proof import audit_sql_query, load_csv_tables_to_readonly_sqlite
+
+    if isinstance(warehouse, _Mapping):
+        conn = load_csv_tables_to_readonly_sqlite(warehouse)
+        try:
+            return audit_sql_query(
+                sql,
+                conn,
+                config=config,
+                params=params,
+                signer=signer,
+                audited_at_utc=audited_at_utc,
+            )
+        finally:
+            conn.close()
+    return audit_sql_query(
+        sql,
+        warehouse,
+        config=config,
+        params=params,
+        signer=signer,
+        audited_at_utc=audited_at_utc,
+    )
+
+
+def compile_policy(
+    source: Path | str | bytes | Mapping[str, Any],
+    *,
+    source_format: str | None = None,
+    baseline_pack: BankPolicyPack | None = None,
+    require_smt_audit: bool = False,
+    smt_config: SMTConfig | None = None,
+) -> CompiledPolicyArtifact:
+    """Compile a bank SOP policy (JSON/YAML/CSV/dict) into a verified BankPolicyPack artifact."""
+    from collections.abc import Mapping as _Mapping
+
+    from .policy_compiler import compile_policy_from_json, compile_sop_policy
+
+    if isinstance(source, _Mapping):
+        import json
+
+        return compile_policy_from_json(
+            json.dumps(dict(source)).encode("utf-8"),
+            baseline_pack=baseline_pack,
+            require_smt_audit=require_smt_audit,
+            smt_config=smt_config,
+        )
+    fmt_lit: Any = source_format
+    resolved_file = _safe_existing_file(source) if isinstance(source, str) else None
+    return compile_sop_policy(
+        resolved_file if resolved_file is not None else source,
+        fmt=fmt_lit,
+        baseline_pack=baseline_pack,
+        require_smt_audit=require_smt_audit,
+        smt_config=smt_config,
+    )
+
+
+def seal(
+    ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
+    proposal: ProposedInvestigation | Mapping[str, Any] | Path | str,
+    *,
+    signer: Signer | None = None,
+    policy: VerificationPolicy | BankPolicyPack | Path | str | None = None,
+    out_path: Path | str | None = None,
+    transparency_log: TransparencyLog | None = None,
+    include_fincen_xml: bool = True,
+    compiled_at_utc: str | None = None,
+    namespace: str = "sdk_ledger",
+) -> CompiledBundle:
+    """Verify and compile a signed RFC-8785 / RFC-9942 Evidence Bundle (optionally writing `.zip`)."""
+    from pathlib import Path
+
+    from .bundle import compile_signed_bundle, write_bundle_zip
+    from .crypto import Ed25519Signer
+
+    led = _coerce_ledger(ledger, namespace=namespace)
+    prop = _coerce_proposal(proposal)
+    ver_pol = _coerce_verification_policy(policy)
+    eff_signer = signer if signer is not None else Ed25519Signer.generate()
+    bundle = compile_signed_bundle(
+        prop,
+        led,
+        eff_signer,
+        policy=ver_pol,
+        include_fincen_xml=include_fincen_xml,
+        transparency_log=transparency_log,
+        compiled_at_utc=compiled_at_utc,
+    )
+    if out_path is not None:
+        write_bundle_zip(bundle, Path(out_path))
+    return bundle
+
+
+def _replay_sdk(
+    cases: Sequence[HistoricalCohortCase] | Path | str | bytes,
+    *,
+    ledger: CanonicalLedger | Mapping[str, Any] | Path | str | None = None,
+    policy: BankPolicyPack | Path | str | None = None,
+    smt_config: SMTConfig | None = None,
+    replayed_at_utc: str | None = None,
+    namespace: str = "sdk_replay",
+) -> CohortReplayReport:
+    """Shadow-audit a historical bank disposition cohort read-only against argus-verify."""
+    from pathlib import Path
+
+    from .policy import BankPolicyPack
+    from .replay import load_historical_cohort_csv, replay_historical_cohort
+
+    cohort_cases = (
+        load_historical_cohort_csv(cases)
+        if isinstance(cases, (Path, str, bytes))
+        else list(cases)
+    )
+    default_led = _coerce_ledger(ledger, namespace=namespace) if ledger is not None else None
+    pack: BankPolicyPack | None = None
+    if isinstance(policy, BankPolicyPack):
+        pack = policy
+    elif isinstance(policy, (str, Path)):
+        pack = _load_or_compile_policy_pack(policy)
+    return replay_historical_cohort(
+        cohort_cases,
+        default_ledger=default_led,
+        policy_pack=pack,
+        smt_config=smt_config,
+        replayed_at_utc=replayed_at_utc,
+    )
+
+
+def replay(
+    cases: Sequence[HistoricalCohortCase] | Path | str | bytes,
+    *,
+    ledger: CanonicalLedger | Mapping[str, Any] | Path | str | None = None,
+    policy: BankPolicyPack | Path | str | None = None,
+    smt_config: SMTConfig | None = None,
+    replayed_at_utc: str | None = None,
+    namespace: str = "sdk_replay",
+) -> CohortReplayReport:
+    """Shadow-audit a historical bank disposition cohort read-only against argus-verify."""
+    return _replay_sdk(
+        cases,
+        ledger=ledger,
+        policy=policy,
+        smt_config=smt_config,
+        replayed_at_utc=replayed_at_utc,
+        namespace=namespace,
+    )
+
+
+# ── PEP 562 Lazy Export Registry (100% Backward Compatible With All v1.1/v2.0 Symbols) ──
+
+_LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
+    ".adapters.amlworld": (
+        "ALL_AMLWORLD_TOPOLOGIES",
+        "AMLWorldCase",
+        "AMLWorldPattern",
+        "StreamingExtractionResult",
+        "StreamingExtractionStats",
+        "generate_synthetic_amlworld_suite",
+        "load_amlworld_dataset",
+        "stream_extract_amlworld_cases",
+    ),
+    ".adapters.csv_intake": (
+        "load_canonical_csv_bytes",
+        "load_canonical_csv_dir",
+    ),
+    ".adapters.iso20022": (
+        "Camt053Entry",
+        "Camt053Statement",
+        "ISO20022Error",
+        "parse_iso20022_camt053",
+        "parse_iso20022_pacs008",
+    ),
+    ".bundle": (
+        "ALLOWED_BUNDLE_MEMBERS",
+        "BUNDLE_SPEC_VERSION",
+        "FIXED_ZIP_DATE_TIME",
+        "MAX_BUNDLE_COMPRESSION_RATIO",
+        "MAX_BUNDLE_UNCOMPRESSED_BYTES",
+        "BundleError",
+        "BundleSecurityError",
+        "CompiledBundle",
+        "OfflineAuditReport",
+        "ReviewerIndependenceError",
+        "SignedApproval",
+        "StaleEvidenceError",
+        "VerificationFailedError",
+        "add_approval_to_bundle_zip",
+        "compile_signed_bundle",
+        "compute_bundle_payload_digest",
+        "read_hardened_bundle_zip",
+        "sign_approval_envelope",
+        "verify_bundle_files",
+        "verify_bundle_zip",
+        "write_bundle_zip",
+    ),
+    ".canonical": (
+        "CanonicalError",
+        "canonical_digest",
+        "canonical_json",
+        "decimal_string",
+        "domain_sha256",
+        "exact_sum",
+        "exact_sum_strings",
+        "parse_positive_money",
+        "parse_utc_timestamp",
+        "sha256_hex",
+        "uuid7",
+        "uuid7_from_digest",
+    ),
+    ".claim_ir": (
+        "EXCLUSION_REASON_CODES",
+        "QUALITATIVE_OVERRIDE_HOLE_KINDS",
+        "AggregateMetricBinding",
+        "ClaimIR",
+        "ClaimIRError",
+        "EventLegBinding",
+        "ExclusionReasonCode",
+        "FlowChainBinding",
+        "StructuredExclusion",
+        "TemporalOwnershipBinding",
+        "TypedHole",
+        "TypedHoleKind",
+        "compile_claim_ir_to_claims",
+        "compile_claim_ir_to_proposal",
+        "compile_claim_ir_to_sections",
+        "validate_exclusion_explanation",
+    ),
+    ".completeness": (
+        "DEFAULT_FX_RATES_TO_USD",
+        "CompletenessPolicy",
+        "CompletenessReport",
+        "CounterfactualPolicy",
+        "LayeringSearchResult",
+        "check_material_completeness",
+        "convert_amount_to_usd_exact",
+        "resolve_subject_accounts",
+        "verify_disposition_claims_and_counterfactuals",
+    ),
+    ".cose_scitt": (
+        "COSE_ALG_EDDSA",
+        "COSE_HDR_CONTENT_TYPE",
+        "COSE_HDR_CRIT",
+        "COSE_HDR_RECEIPTS",
+        "COSE_SIGN1_TAG",
+        "VDS_RFC9162_SHA256",
+        "CborError",
+        "CborTag",
+        "cbor_dumps",
+        "cbor_loads",
+        "encode_cose_consistency_receipt",
+        "encode_cose_inclusion_receipt",
+        "encode_cose_sign1",
+        "encode_scitt_transparent_statement",
+        "inspect_cose_inclusion_metadata",
+        "verify_cose_consistency_receipt",
+        "verify_cose_inclusion_receipt",
+        "verify_cose_sign1",
+        "verify_scitt_transparent_statement",
+    ),
+    ".crypto": (
+        "APPROVAL_SIG_DOMAIN",
+        "BUNDLE_SIG_DOMAIN",
+        "RECEIPT_SIG_DOMAIN",
+        "CryptoError",
+        "Ed25519Signer",
+        "SignatureEnvelope",
+        "Signer",
+        "compute_key_id",
+        "verify_ed25519_raw_bytes",
+        "verify_ed25519_signature",
+    ),
+    ".demo": (
+        "DemoIntegrityError",
+        "DemoReport",
+        "run_demo",
+    ),
+    ".fincen_xml": (
+        "FilingInstitutionConfig",
+        "FinCENCompilationResult",
+        "FinCENXMLValidationResult",
+        "compile_fincen_sar_xml",
+        "fincen_whole_dollar_ceiling",
+        "validate_fincen_sar_xml",
+    ),
+    ".ledger": (
+        "LEDGER_SCHEMA_VERSION",
+        "AccountRecord",
+        "CanonicalLedger",
+        "EntityRecord",
+        "LedgerError",
+        "LedgerIntegrityError",
+        "RecordProvenance",
+        "RelationshipRecord",
+        "SourceFileMeta",
+        "TransactionRecord",
+        "is_conserved_fx",
+    ),
+    ".llm_adapter": (
+        "DEFAULT_TIMEOUT_SECONDS",
+        "LOOPBACK_HOSTS",
+        "MAX_LLM_RESPONSE_BYTES",
+        "MAX_TIMEOUT_SECONDS",
+        "AnthropicAdapter",
+        "CallableProposerAdapter",
+        "GeminiAdapter",
+        "LLMAdapterConfigError",
+        "LLMAdapterError",
+        "LLMAdapterTransportError",
+        "LLMAdapterValidationError",
+        "OllamaAdapter",
+        "OpenAICompatibleAdapter",
+        "ProposerAdapter",
+        "build_proposer_prompt",
+        "parse_and_validate_proposal",
+        "propose_with_repair",
+        "strip_markdown_fences",
+    ),
+    ".policy": (
+        "ALL_POLICY_ATTRIBUTES",
+        "ALL_POLICY_METRICS",
+        "DECIMAL_METRICS",
+        "INTEGER_METRICS",
+        "MAX_AST_DEPTH",
+        "MAX_AST_NODES",
+        "MAX_POLICY_RULES",
+        "POLICY_DIGEST_DOMAIN",
+        "POLICY_SCHEMA_VERSION",
+        "AllOfExpr",
+        "AnyOfExpr",
+        "BankPolicyPack",
+        "EntityAttributePredicate",
+        "ExactPolicyEvalSummary",
+        "ImpliesExpr",
+        "MetricComparison",
+        "NotExpr",
+        "PolicyError",
+        "PolicyExpr",
+        "PolicyRule",
+        "RatioComparison",
+        "SubjectMetricSnapshot",
+        "UBOSubsetRule",
+        "amlworld_tuned_policy_pack",
+        "ast_metrics",
+        "baas_sponsor_bank_policy_pack",
+        "evaluate_policy_expr_exact",
+        "evaluate_policy_pack_exact",
+        "extract_subject_policy_metrics",
+        "parse_policy_expr",
+        "resolve_ubo_cluster_accounts",
+        "us_bsa_institutional_policy_pack",
+    ),
+    ".policy_compiler": (
+        "CompiledPolicyArtifact",
+        "PolicyCompilationError",
+        "compile_policy_from_csv",
+        "compile_policy_from_json",
+        "compile_policy_from_yaml",
+        "compile_sop_policy",
+    ),
+    ".proposer": (
+        "FORBIDDEN_AGENT_DELEGATION_SCOPES",
+        "AgentDelegation",
+        "AnalystInterpretation",
+        "CountEventsClaim",
+        "FactualClaim",
+        "FlowPathClaim",
+        "NarrativeSections",
+        "NoThresholdBreachClaim",
+        "ProposedInvestigation",
+        "ReconciliationStatusClaim",
+        "ReversalClearanceClaim",
+        "SumByCurrencyClaim",
+        "TemporalOwnershipClaim",
+        "TimeWindowClaim",
+    ),
+    ".prose_ast": (
+        "GroundedSpanProof",
+        "ProseDiagnostic",
+        "audit_prose_directions",
+        "compile_grounded_prose",
+        "extract_prose_counts",
+        "extract_prose_dates",
+        "extract_spelled_amounts",
+        "find_unicode_smuggling_issues",
+        "parse_english_number",
+        "scan_unicode_smuggling",
+        "strip_invisible_and_normalize_for_audit",
+    ),
+    ".reconciliation": (
+        "FBO_ATTESTATION_DIGEST_DOMAIN",
+        "FBO_ATTESTATION_SIG_DOMAIN",
+        "REGULATORY_PROFILE_METADATA",
+        "BeneficialOwnerBalance",
+        "FboReconciliationAttestation",
+        "FboReconciliationBreak",
+        "reconcile_custodial_fbo",
+        "verify_fbo_attestation",
+    ),
+    ".repair": (
+        "RepairDirective",
+        "RepairFeedback",
+        "RepairRunResult",
+        "apply_deterministic_repair_directives",
+        "build_repair_feedback",
+        "verify_and_repair",
+    ),
+    ".replay": (
+        "ALL_REPLAY_CATEGORIES",
+        "OVERRIDE_FIXTURE_DIGEST_DOMAIN",
+        "OVERRIDE_FIXTURE_SIG_DOMAIN",
+        "OVERRIDE_FIXTURE_VERSION",
+        "REPLAY_REPORT_DIGEST_DOMAIN",
+        "REPLAY_REPORT_VERSION",
+        "CaseReplayOutcome",
+        "CohortReplayReport",
+        "HistoricalCohortCase",
+        "LegacyDisposition",
+        "MLROOverrideFixture",
+        "OverrideRegressionItem",
+        "OverrideRegressionReport",
+        "ReplayCategory",
+        "ReplayError",
+        "export_mlro_override_fixture",
+        "load_historical_cohort_csv",
+        "normalize_legacy_disposition",
+        "replay_historical_cohort",
+        "replay_override_fixtures",
+        "verify_mlro_override_fixture",
+    ),
+    ".selective_disclosure": (
+        "DisclosedFieldProof",
+        "SaltedClaimTree",
+        "SaltedFieldLeaf",
+        "SelectiveDisclosureProof",
+        "create_selective_disclosure",
+        "verify_salted_claim_tree",
+        "verify_selective_disclosure",
+    ),
+    ".server": (
+        "create_sidecar_app",
+    ),
+    ".smt_policy": (
+        "PolicyRegressionReport",
+        "SMTConfig",
+        "SMTPolicyEvalResult",
+        "SMTUnavailableError",
+        "SMTViolationSpec",
+        "StaticPolicyAuditReport",
+        "StaticPolicyFinding",
+        "check_policy_regression_smt",
+        "is_smt_available",
+        "verify_policy_pack_smt",
+        "verify_proposal_with_policy_smt",
+    ),
+    ".sql_proof": (
+        "SQL_PROOF_DIGEST_DOMAIN",
+        "SQL_PROOF_SIG_DOMAIN",
+        "SQL_PROOF_VERSION",
+        "SQL_RESULTSET_DIGEST_DOMAIN",
+        "EpistemicBaseline",
+        "RelationalAuditSpec",
+        "RelationalOracleResult",
+        "SQLAuditConfig",
+        "SQLCompletenessCertificate",
+        "SQLProofError",
+        "SQLProofViolation",
+        "audit_sql_query",
+        "compute_result_set_digest",
+        "evaluate_relational_spec_exact",
+        "is_duckdb_available",
+        "load_csv_tables_to_readonly_sqlite",
+        "verify_sql_certificate_signature",
+    ),
+    ".transparency": (
+        "STH_DIGEST_DOMAIN",
+        "STH_SIG_DOMAIN",
+        "ConsistencyProof",
+        "InclusionProof",
+        "JsonlFileLogStore",
+        "LogStore",
+        "MemoryLogStore",
+        "SignedTreeHead",
+        "TransparencyError",
+        "TransparencyLog",
+        "verify_consistency_proof",
+        "verify_inclusion_proof",
+        "verify_signed_tree_head",
+    ),
+    ".verifier": (
+        "VERIFIER_VERSION",
+        "VerificationPolicy",
+        "VerificationResult",
+        "Violation",
+        "extract_narrative_amounts",
+        "verify_investigation",
+    ),
+}
+
+_SYMBOL_TO_MODULE: dict[str, str] = {
+    sym: mod for mod, syms in _LAZY_MODULE_EXPORTS.items() for sym in syms
+}
+
+PRIMARY_SDK_EXPORTS: tuple[str, ...] = (
+    "verify",
+    "audit_sql",
+    "compile_policy",
+    "seal",
+    "replay",
+)
+
 __all__ = [
     "__version__",
-    "ALL_AMLWORLD_TOPOLOGIES",
-    "ALL_POLICY_ATTRIBUTES",
-    "ALL_POLICY_METRICS",
-    "ALL_REPLAY_CATEGORIES",
-    "ALLOWED_BUNDLE_MEMBERS",
-    "APPROVAL_SIG_DOMAIN",
-    "BUNDLE_SIG_DOMAIN",
-    "BUNDLE_SPEC_VERSION",
-    "COSE_ALG_EDDSA",
-    "COSE_HDR_CONTENT_TYPE",
-    "COSE_HDR_CRIT",
-    "COSE_HDR_RECEIPTS",
-    "COSE_SIGN1_TAG",
-    "DECIMAL_METRICS",
-    "DEFAULT_FX_RATES_TO_USD",
-    "EXCLUSION_REASON_CODES",
-    "FBO_ATTESTATION_DIGEST_DOMAIN",
-    "FBO_ATTESTATION_SIG_DOMAIN",
-    "FIXED_ZIP_DATE_TIME",
-    "FORBIDDEN_AGENT_DELEGATION_SCOPES",
-    "INTEGER_METRICS",
-    "LEDGER_SCHEMA_VERSION",
-    "MAX_AST_DEPTH",
-    "MAX_AST_NODES",
-    "MAX_BUNDLE_COMPRESSION_RATIO",
-    "MAX_BUNDLE_UNCOMPRESSED_BYTES",
-    "MAX_POLICY_RULES",
-    "OVERRIDE_FIXTURE_DIGEST_DOMAIN",
-    "OVERRIDE_FIXTURE_SIG_DOMAIN",
-    "OVERRIDE_FIXTURE_VERSION",
-    "POLICY_DIGEST_DOMAIN",
-    "POLICY_SCHEMA_VERSION",
-    "QUALITATIVE_OVERRIDE_HOLE_KINDS",
-    "RECEIPT_SIG_DOMAIN",
-    "REGULATORY_PROFILE_METADATA",
-    "REPLAY_REPORT_DIGEST_DOMAIN",
-    "REPLAY_REPORT_VERSION",
-    "SQL_PROOF_DIGEST_DOMAIN",
-    "SQL_PROOF_SIG_DOMAIN",
-    "SQL_PROOF_VERSION",
-    "SQL_RESULTSET_DIGEST_DOMAIN",
-    "STH_DIGEST_DOMAIN",
-    "STH_SIG_DOMAIN",
-    "VDS_RFC9162_SHA256",
-    "VERIFIER_VERSION",
-    "AMLWorldCase",
-    "AMLWorldPattern",
-    "AccountRecord",
-    "AgentDelegation",
-    "AggregateMetricBinding",
-    "AllOfExpr",
-    "AnalystInterpretation",
-    "AnyOfExpr",
-    "BankPolicyPack",
-    "BeneficialOwnerBalance",
-    "BundleError",
-    "BundleSecurityError",
-    "Camt053Entry",
-    "Camt053Statement",
-    "CanonicalError",
+    "PRIMARY_SDK_EXPORTS",
+    *PRIMARY_SDK_EXPORTS,
+    "run_demo",
     "CanonicalLedger",
-    "CaseReplayOutcome",
-    "CborError",
-    "CborTag",
-    "ClaimIR",
-    "ClaimIRError",
-    "CohortReplayReport",
-    "CompiledBundle",
-    "CompiledPolicyArtifact",
-    "CompletenessPolicy",
-    "CompletenessReport",
-    "ConsistencyProof",
-    "CountEventsClaim",
-    "CounterfactualPolicy",
-    "CryptoError",
-    "DisclosedFieldProof",
-    "Ed25519Signer",
-    "EntityAttributePredicate",
-    "EntityRecord",
-    "EpistemicBaseline",
-    "EventLegBinding",
-    "ExactPolicyEvalSummary",
-    "ExclusionReasonCode",
-    "FactualClaim",
-    "FboReconciliationAttestation",
-    "FboReconciliationBreak",
-    "FilingInstitutionConfig",
-    "FinCENCompilationResult",
-    "FinCENXMLValidationResult",
-    "FlowChainBinding",
-    "FlowPathClaim",
-    "GroundedSpanProof",
-    "HistoricalCohortCase",
-    "ISO20022Error",
-    "ImpliesExpr",
-    "InclusionProof",
-    "JsonlFileLogStore",
-    "LayeringSearchResult",
-    "LedgerError",
-    "LedgerIntegrityError",
-    "LegacyDisposition",
-    "LogStore",
-    "MLROOverrideFixture",
-    "OverrideRegressionItem",
-    "OverrideRegressionReport",
-    "MemoryLogStore",
-    "MetricComparison",
-    "NarrativeSections",
-    "NoThresholdBreachClaim",
-    "NotExpr",
-    "OfflineAuditReport",
-    "PolicyCompilationError",
-    "PolicyError",
-    "PolicyExpr",
-    "PolicyRegressionReport",
-    "PolicyRule",
     "ProposedInvestigation",
-    "ProseDiagnostic",
-    "RatioComparison",
-    "ReconciliationStatusClaim",
-    "RecordProvenance",
-    "RelationalAuditSpec",
-    "RelationalOracleResult",
-    "RelationshipRecord",
-    "RepairDirective",
-    "RepairFeedback",
-    "RepairRunResult",
-    "ReplayCategory",
-    "ReplayError",
-    "ReversalClearanceClaim",
-    "ReviewerIndependenceError",
-    "SMTConfig",
-    "SMTPolicyEvalResult",
-    "SMTUnavailableError",
-    "SMTViolationSpec",
-    "SQLAuditConfig",
-    "SQLCompletenessCertificate",
-    "SQLProofError",
-    "SQLProofViolation",
-    "SaltedClaimTree",
-    "SaltedFieldLeaf",
-    "SelectiveDisclosureProof",
-    "SignatureEnvelope",
-    "SignedApproval",
-    "SignedTreeHead",
-    "Signer",
-    "SourceFileMeta",
-    "StaleEvidenceError",
-    "StaticPolicyAuditReport",
-    "StaticPolicyFinding",
-    "StreamingExtractionResult",
-    "StreamingExtractionStats",
-    "StructuredExclusion",
-    "SubjectMetricSnapshot",
-    "SumByCurrencyClaim",
-    "TemporalOwnershipBinding",
-    "TemporalOwnershipClaim",
-    "TimeWindowClaim",
-    "TransactionRecord",
-    "TransparencyError",
-    "TransparencyLog",
+    "ClaimIR",
     "TypedHole",
-    "TypedHoleKind",
-    "UBOSubsetRule",
-    "VerificationFailedError",
+    "BankPolicyPack",
+    "SQLCompletenessCertificate",
     "VerificationPolicy",
     "VerificationResult",
-    "Violation",
-    "add_approval_to_bundle_zip",
-    "amlworld_tuned_policy_pack",
-    "apply_deterministic_repair_directives",
-    "ast_metrics",
-    "audit_prose_directions",
-    "audit_sql_query",
-    "baas_sponsor_bank_policy_pack",
-    "build_repair_feedback",
-    "canonical_digest",
-    "canonical_json",
-    "cbor_dumps",
-    "cbor_loads",
-    "check_material_completeness",
-    "check_policy_regression_smt",
-    "compile_claim_ir_to_claims",
-    "compile_claim_ir_to_proposal",
-    "compile_claim_ir_to_sections",
-    "compile_fincen_sar_xml",
-    "compile_grounded_prose",
-    "compile_policy_from_csv",
-    "compile_policy_from_json",
-    "compile_policy_from_yaml",
-    "compile_signed_bundle",
-    "compile_sop_policy",
-    "compute_bundle_payload_digest",
-    "compute_key_id",
-    "compute_result_set_digest",
-    "convert_amount_to_usd_exact",
-    "create_selective_disclosure",
-    "decimal_string",
-    "domain_sha256",
-    "encode_cose_consistency_receipt",
-    "encode_cose_inclusion_receipt",
-    "encode_cose_sign1",
-    "encode_scitt_transparent_statement",
-    "evaluate_policy_expr_exact",
-    "evaluate_policy_pack_exact",
-    "evaluate_relational_spec_exact",
-    "exact_sum",
-    "exact_sum_strings",
-    "export_mlro_override_fixture",
-    "extract_narrative_amounts",
-    "extract_prose_counts",
-    "extract_prose_dates",
-    "extract_spelled_amounts",
-    "extract_subject_policy_metrics",
-    "fincen_whole_dollar_ceiling",
-    "find_unicode_smuggling_issues",
-    "generate_synthetic_amlworld_suite",
-    "inspect_cose_inclusion_metadata",
-    "is_conserved_fx",
-    "is_duckdb_available",
-    "is_smt_available",
-    "load_amlworld_dataset",
-    "load_csv_tables_to_readonly_sqlite",
-    "load_historical_cohort_csv",
-    "normalize_legacy_disposition",
-    "parse_english_number",
-    "parse_iso20022_camt053",
-    "parse_iso20022_pacs008",
-    "parse_policy_expr",
-    "parse_positive_money",
-    "parse_utc_timestamp",
-    "read_hardened_bundle_zip",
-    "reconcile_custodial_fbo",
-    "replay_historical_cohort",
-    "replay_override_fixtures",
-    "resolve_subject_accounts",
-    "resolve_ubo_cluster_accounts",
-    "scan_unicode_smuggling",
-    "sha256_hex",
-    "sign_approval_envelope",
-    "stream_extract_amlworld_cases",
-    "strip_invisible_and_normalize_for_audit",
-    "us_bsa_institutional_policy_pack",
-    "uuid7",
-    "uuid7_from_digest",
-    "validate_exclusion_explanation",
-    "validate_fincen_sar_xml",
-    "verify_and_repair",
-    "verify_bundle_files",
-    "verify_bundle_zip",
-    "verify_consistency_proof",
-    "verify_cose_consistency_receipt",
-    "verify_cose_inclusion_receipt",
-    "verify_cose_sign1",
-    "verify_disposition_claims_and_counterfactuals",
-    "verify_ed25519_raw_bytes",
-    "verify_ed25519_signature",
-    "verify_fbo_attestation",
-    "verify_inclusion_proof",
-    "verify_investigation",
-    "verify_mlro_override_fixture",
-    "verify_policy_pack_smt",
-    "verify_proposal_with_policy_smt",
-    "verify_salted_claim_tree",
-    "verify_scitt_transparent_statement",
-    "verify_selective_disclosure",
-    "verify_signed_tree_head",
-    "verify_sql_certificate_signature",
-    "write_bundle_zip",
+    "CompiledBundle",
+    "ProposerAdapter",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    mod_rel = _SYMBOL_TO_MODULE.get(name)
+    if mod_rel is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod = importlib.import_module(mod_rel, __name__)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | set(_SYMBOL_TO_MODULE))
+
+
+_EAGER_IMPORTED_SUBMODULES: tuple[str, ...] = tuple(
+    sorted(m for m in _sys.modules if m.startswith("argus_verify.") and m not in _PRE_IMPORT_SUBMODULES)
+)
