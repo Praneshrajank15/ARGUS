@@ -1,14 +1,14 @@
-"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–2).
+"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–3).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 50 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 72 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`50 / 50` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`72 / 72` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
-    python scripts/mutation_gate.py --workers 6 --only M01,M14,M41,M50
+    python scripts/mutation_gate.py --workers 6 --only M01,M14,M41,M61,M72
 """
 from __future__ import annotations
 
@@ -663,6 +663,226 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement="            elif False and sql_certificate is None and sql_public_key_pem is not None:",
         fast_tests=("tests/test_sql_proof.py::test_self_contained_offline_zip_sql_certificate_verification_and_schema_exfil_block",),
     ),
+    # ── Layer-3 Sovereign Non-Repudiation & Shadow Replay Mutants (M61–M72) ──
+    ComplianceMutant(
+        mutant_id="M61",
+        module="argus_verify.cose_scitt",
+        description="Bypass RFC 8949 canonical map-key strict ordering & duplicate-key check in CBOR decoder",
+        target="            if prev_raw is not None and k_raw <= prev_raw:",
+        replacement="            if False and prev_raw is not None and k_raw <= prev_raw:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_rfc8949_cbor_fail_closed_rejections_floats_indefinite_noncanonical_unsorted_keys",),
+    ),
+    ComplianceMutant(
+        mutant_id="M62",
+        module="argus_verify.cose_scitt",
+        description="Bypass RFC 9052 COSE_Sign1 EdDSA (-8) signature verification in verify_cose_sign1",
+        target='    ok, err = verify_ed25519_raw_bytes(public_key_pem, cbor_dumps(["Signature1", prot_bstr, external_aad, signed_payload]), sig, expected_key_id=kid_str)',
+        replacement="    ok, err = True, None",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_ed25519_raw_bytes_and_rfc9052_cose_sign1_tamper_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M63",
+        module="argus_verify.cose_scitt",
+        description="Corrupt RFC 9162 leaf domain prefix (0x00 -> 0x01) in RFC 9942 COSE inclusion verification",
+        target='    fn, sn, r = leaf_index, tree_size - 1, hashlib.sha256(b"\\x00" + entry_bytes).digest()',
+        replacement='    fn, sn, r = leaf_index, tree_size - 1, hashlib.sha256(b"\\x01" + entry_bytes).digest()',
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_rfc9942_inclusion_receipts_exhaustive_sizes_1_to_17_and_vds_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M64",
+        module="argus_verify.bundle",
+        description="BUG_8a regression: replace fixed 1980-01-01 ZipInfo timestamp with wall-clock time",
+        target="    zi = zipfile.ZipInfo(filename=arcname, date_time=FIXED_ZIP_DATE_TIME)",
+        replacement="    zi = zipfile.ZipInfo(filename=arcname, date_time=datetime.now(UTC).timetuple()[:6])",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug8a_zip_byte_determinism_across_2_seconds",),
+    ),
+    ComplianceMutant(
+        mutant_id="M65",
+        module="argus_verify.bundle",
+        description="BUG_13b regression: bypass ALLOWED_BUNDLE_MEMBERS check allowing unsigned_payload.exe",
+        target="            if fname not in ALLOWED_BUNDLE_MEMBERS:",
+        replacement="            if False and fname not in ALLOWED_BUNDLE_MEMBERS:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug13b_unsigned_smuggled_member_rejected_in_verify_and_approve",),
+    ),
+    ComplianceMutant(
+        mutant_id="M66",
+        module="argus_verify.bundle",
+        description="BUG_13b regression: weaken 20:1 ZIP-bomb compression ratio ceiling to 100000:1",
+        target="MAX_BUNDLE_COMPRESSION_RATIO: float = 20.0",
+        replacement="MAX_BUNDLE_COMPRESSION_RATIO: float = 100000.0",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug13b_zip_bomb_ratio_and_uncompressed_size_cap_rejected",),
+    ),
+    ComplianceMutant(
+        mutant_id="M67",
+        module="argus_verify.bundle",
+        description="BUG_13a regression: ignore embedded policy_pack.json during offline verify_bundle_zip",
+        target="        effective_policy_pack = policy_pack or embedded_policy_pack",
+        replacement="        effective_policy_pack = policy_pack",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug13a_offline_self_contained_policy_pack_achieves_verified_and_rejects_deletion",),
+    ),
+    ComplianceMutant(
+        mutant_id="M68",
+        module="argus_verify.bundle",
+        description="BUG_8c regression: skip full embedded_ledger.ledger_digest() == ledger_digest check",
+        target="            if recomputed_ledger_digest != ledger_digest:",
+        replacement="            if False and recomputed_ledger_digest != ledger_digest:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug8c_full_ledger_snapshot_uncited_tx_tamper_rejected",),
+    ),
+    ComplianceMutant(
+        mutant_id="M69",
+        module="argus_verify.selective_disclosure",
+        description="BUG_14a regression: accept duplicate (index, field_name) selective disclosures",
+        target="        if df.index in seen_indices or df.field_name in seen_names:",
+        replacement="        if False and (df.index in seen_indices or df.field_name in seen_names):",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug14_bound_total_committed_fields_and_duplicate_disclosure_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M70",
+        module="argus_verify.selective_disclosure",
+        description="BUG_14b regression: ignore total_committed_fields binding in scitt_leaf_payload",
+        target="        if type(leaf_total) is not int or leaf_total != proof.total_committed_fields:",
+        replacement="        if False and (type(leaf_total) is not int or leaf_total != proof.total_committed_fields):",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug14_bound_total_committed_fields_and_duplicate_disclosure_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M71",
+        module="argus_verify.server",
+        description="BUG_9 regression: leak raw 256-bit salts in POST /v1/compile HTTP response",
+        target=(
+            "        # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.\n"
+            "        return {\n"
+            '            "bundle_id": bundle.bundle_id,'
+        ),
+        replacement=(
+            "        return {\n"
+            '            "salts": bundle.claim_tree.to_salts_dict(),\n'
+            '            "bundle_id": bundle.bundle_id,'
+        ),
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug9_sidecar_salt_scrubbing_and_custodian_vault_sink",),
+    ),
+    ComplianceMutant(
+        mutant_id="M72",
+        module="argus_verify.replay",
+        description="SH16 regression: classify Z3-refuted legacy NO_SAR false dismissals as CONFIRMED_MATCH",
+        target=(
+            '    if legacy_disposition == "NO_SAR" and (bool(codes & _FALSE_DISMISSAL_CODES) or sql_failed):\n'
+            '        return "FALSE_DISMISSAL_CAUGHT"'
+        ),
+        replacement=(
+            '    if legacy_disposition == "NO_SAR" and (bool(codes & _FALSE_DISMISSAL_CODES) or sql_failed):\n'
+            '        return "CONFIRMED_MATCH"'
+        ),
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_historical_cohort_replay_all_five_mece_categories",),
+    ),
+    # ── Layer-3 Frontier Hardening & Red-Team Mutants (M73–M84) ────────────
+    ComplianceMutant(
+        mutant_id="M73",
+        module="argus_verify.bundle",
+        description="EXPLOIT_1A/1B regression: bypass PKWARE [0..EOF] canonical ZIP framing verifier (allows polyglot/trailing bytes)",
+        target="    _verify_canonical_zip_framing(raw_archive_bytes, max_entries=MAX_BUNDLE_ZIP_ENTRIES)",
+        replacement="    pass",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_1_pkware_polyglot_trailing_ghost_lfh_and_header_spoof_rejected",),
+    ),
+    ComplianceMutant(
+        mutant_id="M74",
+        module="argus_verify.bundle",
+        description="EXPLOIT_1D regression: bypass LFH-vs-CDFH metadata equality check in PKWARE ZIP verifier",
+        target=(
+            "        if (lfh_flags, lfh_method, lfh_crc, lfh_comp, lfh_uncomp, lfh_fname) != (\n"
+            "            cd_flags,\n"
+            "            cd_method,\n"
+            "            cd_crc,\n"
+            "            cd_comp,\n"
+            "            cd_uncomp,\n"
+            "            cd_fname,\n"
+            "        ):"
+        ),
+        replacement="        if False:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_1_pkware_polyglot_trailing_ghost_lfh_and_header_spoof_rejected",),
+    ),
+    ComplianceMutant(
+        mutant_id="M75",
+        module="argus_verify.bundle",
+        description="EXPLOIT_1C regression: bypass expected_offset == cd_offset check allowing unreferenced ghost LFH entries",
+        target="    if expected_offset != cd_offset:",
+        replacement="    if False and expected_offset != cd_offset:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_1_pkware_polyglot_trailing_ghost_lfh_and_header_spoof_rejected",),
+    ),
+    ComplianceMutant(
+        mutant_id="M76",
+        module="argus_verify.cose_scitt",
+        description="EXPLOIT_2a regression: ignore RFC 9052 Section 3.1 unknown crit(2) critical header extensions",
+        target="        if COSE_HDR_CRIT in prot and (not isinstance(prot[COSE_HDR_CRIT], list) or not prot[COSE_HDR_CRIT] or any(type(x) not in (int, str) or x not in prot or x not in _KNOWN_CRIT for x in prot[COSE_HDR_CRIT])):",
+        replacement="        if False:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_2_and_3_rfc9052_crit_kid_and_rfc9943_transparent_statement",),
+    ),
+    ComplianceMutant(
+        mutant_id="M77",
+        module="argus_verify.cose_scitt",
+        description="EXPLOIT_2b regression: bypass strict non-empty bstr kid(4) type check in COSE_Sign1",
+        target="        if (COSE_HDR_KID in prot or COSE_HDR_KID in unprot) and (not isinstance(raw_kid, bytes) or not raw_kid):",
+        replacement="        if False:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_2_and_3_rfc9052_crit_kid_and_rfc9943_transparent_statement",),
+    ),
+    ComplianceMutant(
+        mutant_id="M78",
+        module="argus_verify.cose_scitt",
+        description="EXPLOIT_3 regression: skip RFC 9943 embedded unprotected receipt(394) verification in Transparent Statements",
+        target="        if not (res := verify_cose_inclusion_receipt(payload, rcpt, log_public_key_pem, expected_log_id=expected_log_id))[0]:",
+        replacement="        if False and not (res := verify_cose_inclusion_receipt(payload, rcpt, log_public_key_pem, expected_log_id=expected_log_id))[0]:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_2_and_3_rfc9052_crit_kid_and_rfc9943_transparent_statement",),
+    ),
+    ComplianceMutant(
+        mutant_id="M79",
+        module="argus_verify.bundle",
+        description="EXPLOIT_5 regression: skip salts.json <-> manifest.json committed claim bijection check",
+        target="                if actual_sd != expected_sd:",
+        replacement="                if False and actual_sd != expected_sd:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_4_and_5_salts_manifest_bait_and_switch_mlro_preapproval_and_dual_receipt_split_brain",),
+    ),
+    ComplianceMutant(
+        mutant_id="M80",
+        module="argus_verify.bundle",
+        description="EXPLOIT_4a regression: skip pre-approval salts.json integrity check in add_approval_to_bundle_zip",
+        target=(
+            "        if not ok_salts:\n"
+            '            raise BundleError(f"Cannot approve tampered bundle: salts.json integrity failed ({\'; \'.join(salts_errs)})")'
+        ),
+        replacement="        if False and not ok_salts:\n            raise BundleError('never')",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_4_and_5_salts_manifest_bait_and_switch_mlro_preapproval_and_dual_receipt_split_brain",),
+    ),
+    ComplianceMutant(
+        mutant_id="M81",
+        module="argus_verify.bundle",
+        description="EXPLOIT_9 regression: disable 4-dep offline bidirectional UNGROUNDED_DEFENSIVE_SAR rejection when Z3 is absent",
+        target='                elif proposal.disposition == "SAR_ESCALATION_DRAFT" and not exact_eval.escalation_required and not has_qualitative_hole:',
+        replacement='                elif False and proposal.disposition == "SAR_ESCALATION_DRAFT":',
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_9_4dep_offline_rejects_6000_dollar_ungrounded_defensive_sar",),
+    ),
+    ComplianceMutant(
+        mutant_id="M82",
+        module="argus_verify.transparency",
+        description="EXPLOIT_7 regression: bypass trailing-newline torn-write detection in JsonlFileLogStore",
+        target='        if not tail.endswith(b"\\n"):',
+        replacement='        if False and not tail.endswith(b"\\n"):',
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_7_jsonl_torn_write_and_inplace_disk_tamper_rejected",),
+    ),
+    ComplianceMutant(
+        mutant_id="M83",
+        module="argus_verify.replay",
+        description="EXPLOIT_8 regression: silently drop hallucinated/ineligible legacy cited_event_ids during CSV replay",
+        target="    if invalid_or_ineligible_cited:",
+        replacement="    if False and invalid_or_ineligible_cited:",
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_8_replay_preserves_hallucinated_citations_and_runs_override_regression_flywheel",),
+    ),
+    ComplianceMutant(
+        mutant_id="M84",
+        module="argus_verify.server",
+        description="EXPLOIT_6 regression: bypass _SAFE_BUNDLE_ID_RE path-traversal guard on enclave /v1/disclose vault lookup",
+        target='    if not _SAFE_BUNDLE_ID_RE.fullmatch(bundle_id) or ".." in bundle_id:',
+        replacement='    if False and (not _SAFE_BUNDLE_ID_RE.fullmatch(bundle_id) or ".." in bundle_id):',
+        fast_tests=("tests/test_cose_scitt_and_replay.py::test_exploit_l3_6_enclave_zero_salt_transit_disclose_and_path_traversal_blocked",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""
@@ -818,7 +1038,7 @@ def run_single_mutant(mutant: ComplianceMutant) -> MutantOutcome:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the 50-mutant in-memory source-level compliance mutation gate."
+        description="Run the 84-mutant in-memory source-level compliance mutation gate."
     )
     parser.add_argument(
         "--workers",

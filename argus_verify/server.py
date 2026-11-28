@@ -7,6 +7,11 @@ VPC LLM agents) without requiring a database migration or workflow rewrite.
 from __future__ import annotations
 
 import base64
+import json
+import os
+import re
+import secrets
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
@@ -34,7 +39,7 @@ from .smt_policy import (
     is_smt_available,
     verify_policy_pack_smt,
 )
-from .transparency import InclusionProof, TransparencyLog
+from .transparency import InclusionProof, JsonlFileLogStore, LogStore, MemoryLogStore, TransparencyLog
 from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
 
 
@@ -92,9 +97,13 @@ class VerifyBundleRequest(BaseModel):
     approval_b64: str | None = None
     audit_receipt_b64: str | None = None
     scitt_receipt_b64: str | None = None
+    scitt_cose_receipt_b64: str | None = None
+    scitt_statement_b64: str | None = None
+    policy_pack_b64: str | None = None
     compiler_public_key_pem: str | None = None
     reviewer_public_key_pem: str | None = None
     log_public_key_pem: str | None = None
+    expected_log_id: str | None = None
     policy_pack: dict[str, Any] | None = None
     expected_policy_digest: str | None = None
     require_approval: bool = False
@@ -123,20 +132,86 @@ class SelectiveDiscloseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     bundle_id: str
-    salts: dict[str, Any]
+    salts: dict[str, Any] | None = None
     reveal_fields: list[str]
     scitt_leaf_payload: dict[str, Any] | None = None
     scitt_inclusion_proof: dict[str, Any] | None = None
+    scitt_cose_receipt_b64: str | None = None
+
+
+_SAFE_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_vault_bundle_id(bundle_id: str) -> str:
+    """Strictly validate a bundle_id before vault filesystem lookup to block path traversal."""
+    if not _SAFE_BUNDLE_ID_RE.fullmatch(bundle_id) or ".." in bundle_id:
+        raise ValueError("Invalid bundle_id for custodian salt vault access")
+    return bundle_id
+
+
+def _write_custodian_salts_atomic(salts_sink_dir: Path, bundle_id: str, salts_bytes: bytes) -> Path:
+    """Atomically seal raw 256-bit salts inside the custodian enclave with owner-only (0o600) permissions."""
+    safe_id = _validate_vault_bundle_id(bundle_id)
+    salts_sink_dir.mkdir(parents=True, exist_ok=True)
+    final_path = salts_sink_dir / f"{safe_id}.salts.json"
+    tmp_path = salts_sink_dir / f".{safe_id}.{secrets.token_hex(8)}.tmp"
+    try:
+        tmp_path.write_bytes(salts_bytes)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, final_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return final_path
+
+
+def _load_signer_from_env(env_var: str) -> Ed25519Signer | None:
+    """Load an Ed25519Signer from an environment variable containing inline PEM or a PEM file path."""
+    raw = os.environ.get(env_var)
+    if not raw or not raw.strip():
+        return None
+    stripped = raw.strip()
+    if "BEGIN" in stripped:
+        pem_bytes = stripped.replace("\\n", "\n").encode("utf-8")
+        try:
+            return Ed25519Signer.from_private_pem(pem_bytes)
+        except Exception:
+            raise ValueError(f"Environment variable {env_var} contains malformed private PEM key material") from None
+    pem_path = Path(stripped)
+    if pem_path.is_file():
+        try:
+            return Ed25519Signer.from_private_pem(pem_path.read_bytes())
+        except Exception:
+            raise ValueError(f"Private PEM file referenced by {env_var} is unreadable or malformed") from None
+    raise ValueError(f"Environment variable {env_var} is neither valid inline PEM nor an existing file path")
 
 
 def create_sidecar_app(
     *,
     compiler_signer: Ed25519Signer | None = None,
     transparency_log: TransparencyLog | None = None,
+    custodian_salts_dir: Path | None = None,
 ) -> FastAPI:
-    """Create the stateless argus-verify v1.1 HTTP sidecar service."""
-    signer = compiler_signer or Ed25519Signer.generate()
-    tlog = transparency_log or TransparencyLog("argus-sidecar-log", Ed25519Signer.generate())
+    """Create the stateless argus-verify v1.1 HTTP sidecar service with persistent env identity & zero-salt-leak."""
+    signer = compiler_signer or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM") or Ed25519Signer.generate()
+    if transparency_log is not None:
+        tlog = transparency_log
+    else:
+        log_signer = (
+            _load_signer_from_env("ARGUS_LOG_KEY_PEM")
+            or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM")
+            or Ed25519Signer.generate()
+        )
+        log_store_path = os.environ.get("ARGUS_LOG_STORE_PATH", "").strip()
+        store: LogStore = JsonlFileLogStore(Path(log_store_path)) if log_store_path else MemoryLogStore()
+        log_id = os.environ.get("ARGUS_LOG_ID", "").strip() or "argus-sidecar-log"
+        tlog = TransparencyLog(log_id, log_signer, store=store)
+
+    env_salts_dir = os.environ.get("ARGUS_CUSTODIAN_SALTS_DIR", "").strip()
+    salts_sink_dir: Path | None = custodian_salts_dir or (Path(env_salts_dir) if env_salts_dir else None)
 
     app = FastAPI(
         title="argus-verify Verification Sidecar",
@@ -325,6 +400,10 @@ def create_sidecar_app(
                 },
             ) from None
 
+        if salts_sink_dir is not None:
+            _write_custodian_salts_atomic(salts_sink_dir, bundle.bundle_id, bundle.salts_bytes)
+
+        # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
         return {
             "bundle_id": bundle.bundle_id,
             "disposition": bundle.disposition,
@@ -338,7 +417,21 @@ def create_sidecar_app(
             "audit_receipt": bundle.audit_receipt,
             "signatures": bundle.signatures,
             "scitt_inclusion_proof": bundle.scitt_inclusion_proof.to_dict() if bundle.scitt_inclusion_proof else None,
-            "salts": bundle.claim_tree.to_salts_dict(),
+            "scitt_cose_receipt_b64": (
+                base64.b64encode(bundle.scitt_cose_bytes).decode("ascii")
+                if bundle.scitt_cose_bytes is not None
+                else None
+            ),
+            "scitt_statement_b64": (
+                base64.b64encode(bundle.scitt_statement_bytes).decode("ascii")
+                if bundle.scitt_statement_bytes is not None
+                else None
+            ),
+            "policy_pack_b64": (
+                base64.b64encode(bundle.policy_pack_bytes).decode("ascii")
+                if bundle.policy_pack_bytes is not None
+                else None
+            ),
             "narrative_b64": base64.b64encode(bundle.narrative_bytes).decode("ascii"),
             "manifest_b64": base64.b64encode(bundle.manifest_bytes).decode("ascii"),
             "signatures_b64": base64.b64encode(bundle.signatures_bytes).decode("ascii"),
@@ -354,7 +447,11 @@ def create_sidecar_app(
             log_pem = (
                 req.log_public_key_pem.encode("utf-8")
                 if req.log_public_key_pem
-                else (tlog.signer.public_key_pem() if req.scitt_receipt_b64 else None)
+                else (
+                    tlog.signer.public_key_pem()
+                    if (req.scitt_receipt_b64 or req.scitt_cose_receipt_b64 or req.scitt_statement_b64)
+                    else None
+                )
             )
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             report = verify_bundle_files(
@@ -365,9 +462,13 @@ def create_sidecar_app(
                 approval_bytes=base64.b64decode(req.approval_b64) if req.approval_b64 else None,
                 audit_receipt_bytes=base64.b64decode(req.audit_receipt_b64) if req.audit_receipt_b64 else None,
                 scitt_receipt_bytes=base64.b64decode(req.scitt_receipt_b64) if req.scitt_receipt_b64 else None,
+                scitt_cose_bytes=base64.b64decode(req.scitt_cose_receipt_b64) if req.scitt_cose_receipt_b64 else None,
+                scitt_statement_bytes=base64.b64decode(req.scitt_statement_b64) if req.scitt_statement_b64 else None,
+                policy_pack_bytes=base64.b64decode(req.policy_pack_b64) if req.policy_pack_b64 else None,
                 compiler_public_key_pem=pub_pem,
                 reviewer_public_key_pem=rev_pem,
                 log_public_key_pem=log_pem,
+                expected_log_id=req.expected_log_id,
                 policy_pack=pack,
                 expected_policy_digest=req.expected_policy_digest,
                 require_approval=req.require_approval,
@@ -417,14 +518,26 @@ def create_sidecar_app(
     @app.post("/v1/disclose")
     def disclose_endpoint(req: SelectiveDiscloseRequest) -> dict[str, Any]:
         try:
-            tree = SaltedClaimTree.from_salts_dict(req.salts)
+            if req.salts is not None:
+                salts_payload = req.salts
+            else:
+                if salts_sink_dir is None:
+                    raise ValueError("salts omitted and no custodian salts vault configured")
+                safe_id = _validate_vault_bundle_id(req.bundle_id)
+                vault_file = salts_sink_dir / f"{safe_id}.salts.json"
+                if not vault_file.is_file():
+                    raise ValueError(f"Custodian salts vault entry not found for bundle_id '{safe_id}'")
+                salts_payload = json.loads(vault_file.read_bytes().decode("utf-8"))
+            tree = SaltedClaimTree.from_salts_dict(salts_payload)
             scitt_proof = InclusionProof.from_dict(req.scitt_inclusion_proof) if req.scitt_inclusion_proof else None
+            cose_raw = base64.b64decode(req.scitt_cose_receipt_b64) if req.scitt_cose_receipt_b64 else None
             proof = create_selective_disclosure(
                 req.bundle_id,
                 tree,
                 req.reveal_fields,
                 scitt_leaf_payload=req.scitt_leaf_payload,
                 scitt_inclusion_proof=scitt_proof,
+                scitt_cose_receipt_bytes=cose_raw,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid selective disclosure request: {exc}") from None

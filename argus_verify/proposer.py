@@ -11,7 +11,42 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .canonical import parse_utc_timestamp
 from .claim_ir import StructuredExclusion, TypedHole
+
+FORBIDDEN_AGENT_DELEGATION_SCOPES: frozenset[str] = frozenset({
+    "SIGN_FILING",
+    "APPROVE_BUNDLE",
+    "EXPORT_SALTS",
+    "WAIVE_STATUTORY_FLOOR",
+    "FILE_FINCEN_SAR",
+})
+
+
+class AgentDelegation(BaseModel):
+    """Attenuated SyntheticPrincipal / AI-Agent-ID delegation metadata bound into manifest.json."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str = Field(min_length=1, max_length=128)
+    delegator_principal_id: str = Field(min_length=1, max_length=128)
+    allowed_scopes: list[str] = Field(min_length=1)
+    session_id: str | None = Field(default=None, max_length=128)
+    expires_at_utc: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_delegation(self) -> AgentDelegation:
+        if self.agent_id.strip() == self.delegator_principal_id.strip():
+            raise ValueError("AgentDelegation agent_id cannot equal delegator_principal_id")
+        for scope in self.allowed_scopes:
+            norm = scope.strip().upper()
+            if not norm:
+                raise ValueError("AgentDelegation allowed_scopes cannot contain blank entries")
+            if norm in FORBIDDEN_AGENT_DELEGATION_SCOPES:
+                raise ValueError(f"Forbidden un-attenuated synthetic principal scope: {norm}")
+        if self.expires_at_utc is not None:
+            parse_utc_timestamp(self.expires_at_utc)
+        return self
 
 
 class SumByCurrencyClaim(BaseModel):
@@ -176,6 +211,7 @@ class ProposedInvestigation(BaseModel):
     sections: NarrativeSections
     interpretations: list[AnalystInterpretation] = Field(default_factory=list)
     contributors: list[str] = Field(default_factory=list)
+    agent_delegation: AgentDelegation | None = None
     revision_number: int = Field(default=1, ge=1)
     parent_bundle_digest: str | None = Field(default=None, max_length=64)
 

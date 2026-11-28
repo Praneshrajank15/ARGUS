@@ -128,6 +128,10 @@ class Ed25519Signer:
             encryption_algorithm=encryption,
         )
 
+    def sign_bytes(self, data: bytes) -> bytes:
+        """Sign raw protocol bytes directly (RFC 8032 PureEdDSA, e.g., COSE_Sign1 Sig_structure)."""
+        return self._private_key.sign(data)
+
     def sign_digest(self, domain: bytes, digest_hex: str) -> str:
         msg = _signing_input(domain, digest_hex)
         sig = self._private_key.sign(msg)
@@ -182,3 +186,29 @@ def verify_ed25519_signature(
         return False, "Ed25519 signature verification failed (tampered payload or wrong key)"
     except CryptoError as exc:
         return False, str(exc)
+
+
+def verify_ed25519_raw_bytes(
+    public_key_pem: bytes,
+    message: bytes,
+    signature: bytes,
+    *,
+    expected_key_id: str | None = None,
+) -> tuple[bool, str | None]:
+    """Verify a raw 64-byte RFC 8032 Ed25519 signature over raw protocol bytes (e.g., COSE_Sign1)."""
+    try:
+        pub = serialization.load_pem_public_key(public_key_pem)
+    except Exception as exc:
+        return False, f"Invalid public key PEM: {type(exc).__name__}"
+    if not isinstance(pub, Ed25519PublicKey):
+        return False, "Public key is not an Ed25519 key"
+    actual_kid = compute_key_id(public_key_pem)
+    if expected_key_id and actual_kid != expected_key_id:
+        return False, f"Key ID mismatch: signature claims {expected_key_id}, supplied public key is {actual_kid}"
+    if len(signature) != 64:
+        return False, f"Invalid Ed25519 signature length ({len(signature)} bytes, expected 64)"
+    try:
+        pub.verify(signature, message)
+        return True, None
+    except InvalidSignature:
+        return False, "Ed25519 signature verification failed (tampered payload or wrong key)"

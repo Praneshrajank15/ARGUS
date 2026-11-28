@@ -9,9 +9,12 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from argus_verify.adapters.amlworld import generate_synthetic_amlworld_suite, load_amlworld_dataset
+from argus_verify.bundle import compile_signed_bundle
 from argus_verify.cli import main as cli_main
+from argus_verify.crypto import Ed25519Signer
 from argus_verify.proposer import SumByCurrencyClaim
 from argus_verify.server import create_sidecar_app
+from argus_verify.transparency import TransparencyLog
 from benchmarks.amlworld_benchmark import (
     build_clean_proposal,
     run_iso20022_fbo_benchmark,
@@ -228,14 +231,18 @@ def test_stateless_fastapi_sidecar_v1_endpoints() -> None:
     assert vd_body["passed"] is False
     assert any(d["code"] == "COUNTERFACTUAL_FALSE_DISMISSAL" for d in vd_body["repair_directives"])
 
-    # Compile signed bundle + SCITT log over HTTP
+    # Compile signed bundle + SCITT log over HTTP (BUG_9: zero salt bytes leaked over HTTP!)
     c_resp = client.post("/v1/compile", json={"ledger": case.ledger.to_dict(), "proposal": clean.model_dump()})
     assert c_resp.status_code == 200
     body = c_resp.json()
+    assert "salts" not in body
+    assert "salt_hex" not in c_resp.text
     assert body["audit_receipt"]["bsa_tipping_off_redacted"] is True
+    assert body["audit_receipt"]["total_committed_fields"] >= 14
     assert body["scitt_inclusion_proof"] is not None
+    assert body["scitt_cose_receipt_b64"] is not None
 
-    # Verify compiled bundle + SCITT receipt back via HTTP
+    # Verify compiled bundle + RFC 9942 COSE & legacy JSON SCITT receipts back via HTTP
     scitt_b64 = base64.b64encode(json.dumps(body["scitt_inclusion_proof"]).encode("utf-8")).decode("ascii")
     vb_resp = client.post("/v1/verify-bundle", json={
         "narrative_b64": body["narrative_b64"],
@@ -244,6 +251,7 @@ def test_stateless_fastapi_sidecar_v1_endpoints() -> None:
         "fincen_xml_b64": body["fincen_xml_b64"],
         "audit_receipt_b64": body["audit_receipt_b64"],
         "scitt_receipt_b64": scitt_b64,
+        "scitt_cose_receipt_b64": body["scitt_cose_receipt_b64"],
         "compiler_public_key_pem": pub_info["public_key_pem"],
         "log_public_key_pem": pub_info["log_public_key_pem"],
         "require_scitt": True,
@@ -252,13 +260,21 @@ def test_stateless_fastapi_sidecar_v1_endpoints() -> None:
     assert vb_resp.json()["verified"] is True
     assert vb_resp.json()["scitt_log_status"] == "VERIFIED"
 
-    # Selective disclosure endpoint
+    # Selective disclosure endpoint using custodian-sealed salts (never sourced from /v1/compile HTTP body)
+    custodian_log = TransparencyLog("custodian-log", Ed25519Signer.generate())
+    custodian_bundle = compile_signed_bundle(
+        clean,
+        case.ledger,
+        Ed25519Signer.generate(),
+        transparency_log=custodian_log,
+    )
+    assert custodian_bundle.scitt_inclusion_proof is not None
     sd_resp = client.post("/v1/disclose", json={
-        "bundle_id": body["bundle_id"],
-        "salts": body["salts"],
+        "bundle_id": custodian_bundle.bundle_id,
+        "salts": custodian_bundle.claim_tree.to_salts_dict(),
         "reveal_fields": ["disposition", "verification_status"],
-        "scitt_leaf_payload": body["audit_receipt"],
-        "scitt_inclusion_proof": body["scitt_inclusion_proof"],
+        "scitt_leaf_payload": custodian_bundle.audit_receipt,
+        "scitt_inclusion_proof": custodian_bundle.scitt_inclusion_proof.to_dict(),
     })
     assert sd_resp.status_code == 200
     assert len(sd_resp.json()["disclosed_fields"]) == 2

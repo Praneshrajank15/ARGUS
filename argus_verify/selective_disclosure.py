@@ -13,6 +13,7 @@ Aligned with IETF `draft-jangra-scitt-digest-evidence`:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import secrets
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .canonical import canonical_json
+from .cose_scitt import inspect_cose_inclusion_metadata, verify_cose_inclusion_receipt
 from .transparency import (
     InclusionProof,
     build_inclusion_path,
@@ -149,9 +151,10 @@ class SelectiveDisclosureProof:
     disclosed_fields: list[DisclosedFieldProof]
     scitt_leaf_payload: dict[str, Any] | None = None
     scitt_inclusion_proof: InclusionProof | None = None
+    scitt_cose_receipt_b64: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "sd_proof_version": "argus-sd-proof-v1",
             "bundle_id": self.bundle_id,
             "field_merkle_root": self.field_merkle_root,
@@ -160,6 +163,9 @@ class SelectiveDisclosureProof:
             "scitt_leaf_payload": self.scitt_leaf_payload,
             "scitt_inclusion_proof": self.scitt_inclusion_proof.to_dict() if self.scitt_inclusion_proof else None,
         }
+        if self.scitt_cose_receipt_b64 is not None:
+            out["scitt_cose_receipt_b64"] = self.scitt_cose_receipt_b64
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SelectiveDisclosureProof:
@@ -174,7 +180,52 @@ class SelectiveDisclosureProof:
                 if data.get("scitt_inclusion_proof")
                 else None
             ),
+            scitt_cose_receipt_b64=(
+                str(data["scitt_cose_receipt_b64"])
+                if data.get("scitt_cose_receipt_b64")
+                else None
+            ),
         )
+
+
+def verify_salted_claim_tree(
+    tree: SaltedClaimTree,
+    *,
+    expected_field_root: str | None = None,
+    expected_total_fields: int | None = None,
+) -> tuple[bool, list[str]]:
+    """Independently recompute every salted leaf commitment and Merkle root of a sealed SaltedClaimTree."""
+    errors: list[str] = []
+    if not tree.leaves:
+        errors.append("SaltedClaimTree contains zero leaves")
+        return False, errors
+    if expected_total_fields is not None and len(tree.leaves) != expected_total_fields:
+        errors.append(
+            f"SaltedClaimTree leaf count ({len(tree.leaves)}) does not match expected total_committed_fields ({expected_total_fields})"
+        )
+    seen_names: set[str] = set()
+    leaf_hashes: list[bytes] = []
+    for expected_idx, lf in enumerate(tree.leaves):
+        if lf.index != expected_idx:
+            errors.append(f"SaltedClaimTree non-contiguous leaf index {lf.index} (expected {expected_idx})")
+        if lf.field_name in seen_names:
+            errors.append(f"SaltedClaimTree duplicate field_name '{lf.field_name}'")
+        seen_names.add(lf.field_name)
+        try:
+            comm = _field_commitment_bytes(lf.field_name, lf.value, lf.salt_hex)
+        except Exception as exc:
+            errors.append(f"SaltedClaimTree field '{lf.field_name}' malformed commitment/salt: {exc}")
+            continue
+        if comm.hex() != lf.commitment_hex:
+            errors.append(f"SaltedClaimTree commitment mismatch for field '{lf.field_name}'")
+        leaf_hashes.append(merkle_leaf_hash(comm))
+    if len(leaf_hashes) == len(tree.leaves):
+        recomputed_root = compute_merkle_root(leaf_hashes).hex()
+        if recomputed_root != tree.field_merkle_root:
+            errors.append("SaltedClaimTree field_merkle_root does not match recomputed RFC 9162 root")
+        if expected_field_root is not None and recomputed_root != expected_field_root:
+            errors.append("SaltedClaimTree recomputed root does not match expected field_merkle_root")
+    return len(errors) == 0, errors
 
 
 def create_selective_disclosure(
@@ -184,8 +235,13 @@ def create_selective_disclosure(
     *,
     scitt_leaf_payload: dict[str, Any] | None = None,
     scitt_inclusion_proof: InclusionProof | None = None,
+    scitt_cose_receipt_bytes: bytes | None = None,
 ) -> SelectiveDisclosureProof:
     """Create a cryptographic disclosure revealing ONLY `reveal_fields` from a sealed claim tree."""
+    if not reveal_fields:
+        raise ValueError("reveal_fields must contain at least one field name")
+    if len(reveal_fields) != len(set(reveal_fields)):
+        raise ValueError("Duplicate field names are forbidden in reveal_fields")
     by_name = {lf.field_name: lf for lf in claim_tree.leaves}
     missing = [f for f in reveal_fields if f not in by_name]
     if missing:
@@ -206,6 +262,9 @@ def create_selective_disclosure(
             )
         )
 
+    effective_cose = scitt_cose_receipt_bytes or (
+        scitt_inclusion_proof.cose_receipt_bytes if scitt_inclusion_proof is not None else None
+    )
     return SelectiveDisclosureProof(
         bundle_id=bundle_id,
         field_merkle_root=claim_tree.field_merkle_root,
@@ -213,6 +272,9 @@ def create_selective_disclosure(
         disclosed_fields=disclosed,
         scitt_leaf_payload=scitt_leaf_payload,
         scitt_inclusion_proof=scitt_inclusion_proof,
+        scitt_cose_receipt_b64=(
+            base64.b64encode(effective_cose).decode("ascii") if effective_cose is not None else None
+        ),
     )
 
 
@@ -245,18 +307,38 @@ def verify_selective_disclosure(
     proof: SelectiveDisclosureProof,
     *,
     expected_field_root: str | None = None,
+    expected_total_fields: int | None = None,
     log_public_key_pem: bytes | None = None,
+    expected_log_id: str | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify every selectively disclosed field against the sealed Merkle root (and optional SCITT Transparency Log)."""
+    """Verify every selectively disclosed field against the sealed Merkle root, bound count, and SCITT log."""
     errors: list[str] = []
     target_root = expected_field_root or proof.field_merkle_root
     if expected_field_root and proof.field_merkle_root != expected_field_root:
         errors.append("Selective disclosure field_merkle_root does not match expected_field_root")
 
+    if proof.total_committed_fields < 1:
+        errors.append("Selective disclosure total_committed_fields must be >= 1")
+    if expected_total_fields is not None and proof.total_committed_fields != expected_total_fields:
+        errors.append(
+            f"Selective disclosure total_committed_fields ({proof.total_committed_fields}) "
+            f"does not match expected ({expected_total_fields})"
+        )
     if not proof.disclosed_fields:
         errors.append("Selective disclosure proof contains zero disclosed fields")
+    elif proof.total_committed_fields >= 1 and len(proof.disclosed_fields) > proof.total_committed_fields:
+        errors.append("Selective disclosure contains more disclosed fields than total_committed_fields")
 
+    seen_indices: set[int] = set()
+    seen_names: set[str] = set()
     for df in proof.disclosed_fields:
+        if df.index in seen_indices or df.field_name in seen_names:
+            errors.append(
+                f"Duplicate selective disclosure entry rejected (index={df.index}, field='{df.field_name}')"
+            )
+            continue
+        seen_indices.add(df.index)
+        seen_names.add(df.field_name)
         try:
             comm = _field_commitment_bytes(df.field_name, df.value, df.salt_hex)
         except Exception as exc:
@@ -268,20 +350,57 @@ def verify_selective_disclosure(
                 f"Field '{df.field_name}' Merkle inclusion failed (tampered value, salt, or sibling path)"
             )
 
-    if proof.scitt_inclusion_proof is not None:
+    if proof.scitt_leaf_payload is not None:
+        if proof.scitt_leaf_payload.get("field_merkle_root") != target_root:
+            errors.append("SCITT leaf payload field_merkle_root does not bind this selective disclosure tree")
+        leaf_total = proof.scitt_leaf_payload.get("total_committed_fields")
+        if type(leaf_total) is not int or leaf_total != proof.total_committed_fields:
+            errors.append(
+                f"SCITT leaf payload total_committed_fields ({leaf_total!r}) does not bind proof total_committed_fields ({proof.total_committed_fields})"
+            )
+
+    has_scitt = proof.scitt_inclusion_proof is not None or proof.scitt_cose_receipt_b64 is not None
+    if has_scitt:
         if proof.scitt_leaf_payload is None:
             errors.append("SCITT inclusion proof present without scitt_leaf_payload")
-        elif proof.scitt_leaf_payload.get("field_merkle_root") != target_root:
-            errors.append("SCITT leaf payload field_merkle_root does not bind this selective disclosure tree")
         elif log_public_key_pem is None:
             errors.append("log_public_key_pem required to verify attached SCITT Transparency Log receipt")
         else:
-            ok_log, err_log = verify_inclusion_proof(
-                canonical_json(proof.scitt_leaf_payload),
-                proof.scitt_inclusion_proof,
-                log_public_key_pem,
-            )
-            if not ok_log:
-                errors.append(f"SCITT Transparency Log inclusion verification failed: {err_log}")
+            leaf_bytes = canonical_json(proof.scitt_leaf_payload)
+            if proof.scitt_inclusion_proof is not None:
+                if expected_log_id is not None and proof.scitt_inclusion_proof.log_id != expected_log_id:
+                    errors.append(
+                        f"SCITT JSON inclusion proof log_id ({proof.scitt_inclusion_proof.log_id}) does not match expected ({expected_log_id})"
+                    )
+                ok_log, err_log = verify_inclusion_proof(
+                    leaf_bytes,
+                    proof.scitt_inclusion_proof,
+                    log_public_key_pem,
+                )
+                if not ok_log:
+                    errors.append(f"SCITT Transparency Log inclusion verification failed: {err_log}")
+            if proof.scitt_cose_receipt_b64 is not None:
+                try:
+                    cose_raw = base64.b64decode(proof.scitt_cose_receipt_b64)
+                    ok_cose, err_cose = verify_cose_inclusion_receipt(
+                        leaf_bytes,
+                        cose_raw,
+                        log_public_key_pem,
+                        expected_log_id=expected_log_id,
+                    )
+                    if not ok_cose:
+                        errors.append(f"SCITT RFC 9942 COSE inclusion verification failed: {err_cose}")
+                    elif proof.scitt_inclusion_proof is not None:
+                        cmeta = inspect_cose_inclusion_metadata(cose_raw)
+                        if cmeta is None or (
+                            cmeta[0] != proof.scitt_inclusion_proof.log_id
+                            or cmeta[1] != proof.scitt_inclusion_proof.tree_size
+                            or cmeta[2] != proof.scitt_inclusion_proof.leaf_index
+                        ):
+                            errors.append(
+                                "Dual-receipt split-brain detected in selective disclosure: COSE and JSON receipts disagree"
+                            )
+                except Exception as exc:
+                    errors.append(f"Malformed SCITT COSE receipt base64: {exc}")
 
     return len(errors) == 0, errors

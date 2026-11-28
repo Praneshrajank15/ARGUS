@@ -8,14 +8,21 @@ Section 2.1.4.2 append-only consistency proofs.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .canonical import canonical_json, domain_sha256
-from .crypto import Signer, verify_ed25519_signature
+from .cose_scitt import (
+    encode_cose_consistency_receipt,
+    encode_cose_inclusion_receipt,
+)
+from .crypto import Ed25519Signer, Signer, verify_ed25519_signature
 
 STH_DIGEST_DOMAIN = b"argus.scitt.sth.v1"
 STH_SIG_DOMAIN = b"argus.scitt.sth.sig.v1"
@@ -132,9 +139,10 @@ class InclusionProof:
     leaf_hash: str
     audit_path: list[str]
     sth: SignedTreeHead
+    cose_receipt_bytes: bytes | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "receipt_profile": "argus-scitt-merkle-v1",
             "log_id": self.log_id,
             "leaf_index": self.leaf_index,
@@ -143,9 +151,13 @@ class InclusionProof:
             "audit_path": list(self.audit_path),
             "sth": self.sth.to_dict(),
         }
+        if self.cose_receipt_bytes is not None:
+            out["cose_receipt_b64"] = base64.b64encode(self.cose_receipt_bytes).decode("ascii")
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> InclusionProof:
+        cose_b64 = data.get("cose_receipt_b64")
         return cls(
             log_id=str(data["log_id"]),
             leaf_index=int(data["leaf_index"]),
@@ -153,6 +165,7 @@ class InclusionProof:
             leaf_hash=str(data["leaf_hash"]),
             audit_path=list(data["audit_path"]),
             sth=SignedTreeHead.from_dict(data["sth"]),
+            cose_receipt_bytes=base64.b64decode(str(cose_b64)) if cose_b64 else None,
         )
 
 
@@ -167,9 +180,10 @@ class ConsistencyProof:
     second_root: str
     consistency_path: list[str]
     second_sth: SignedTreeHead
+    cose_receipt_bytes: bytes | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "proof_type": "rfc9162-consistency-v1",
             "log_id": self.log_id,
             "first_size": self.first_size,
@@ -179,9 +193,13 @@ class ConsistencyProof:
             "consistency_path": list(self.consistency_path),
             "second_sth": self.second_sth.to_dict(),
         }
+        if self.cose_receipt_bytes is not None:
+            out["cose_receipt_b64"] = base64.b64encode(self.cose_receipt_bytes).decode("ascii")
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ConsistencyProof:
+        cose_b64 = data.get("cose_receipt_b64")
         return cls(
             log_id=str(data["log_id"]),
             first_size=int(data["first_size"]),
@@ -190,6 +208,7 @@ class ConsistencyProof:
             second_root=str(data["second_root"]),
             consistency_path=list(data["consistency_path"]),
             second_sth=SignedTreeHead.from_dict(data["second_sth"]),
+            cose_receipt_bytes=base64.b64decode(str(cose_b64)) if cose_b64 else None,
         )
 
 
@@ -334,42 +353,151 @@ class LogStore(Protocol):
 class MemoryLogStore:
     def __init__(self) -> None:
         self._entries: list[bytes] = []
+        self._leaf_hashes: list[bytes] = []
 
     def load_entries(self) -> list[bytes]:
         return list(self._entries)
 
+    def leaf_hashes(self) -> list[bytes]:
+        return list(self._leaf_hashes)
+
+    def entry_count(self) -> int:
+        return len(self._entries)
+
     def append_entry(self, entry_bytes: bytes) -> int:
         idx = len(self._entries)
         self._entries.append(entry_bytes)
+        self._leaf_hashes.append(merkle_leaf_hash(entry_bytes))
         return idx
 
 
 class JsonlFileLogStore:
-    """Append-only file-backed NDJSON store for local & CLI SCITT Transparency Logs."""
+    """O(1) append-only crash-safe NDJSON store for local & CLI SCITT Transparency Logs."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, fsync: bool = False) -> None:
         self.path = path
+        self._fsync = fsync
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._entries: list[bytes] | None = None
+        self._hashes: list[bytes] | None = None
+        self._offset: int = 0
+        self._rolling_sha256: bytes = hashlib.sha256(b"").digest()
+
+    @staticmethod
+    def _validate_jsonl_entry(entry_bytes: bytes) -> None:
+        if not entry_bytes or b"\n" in entry_bytes or b"\r" in entry_bytes:
+            raise TransparencyError("JSONL transparency leaf bytes must be non-empty single-line records without raw newlines")
+        try:
+            parsed = json.loads(entry_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise TransparencyError(f"Corrupted or non-JSON transparency log entry: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise TransparencyError("JSONL transparency log entry must decode to a JSON object")
+
+    def _advance_rolling_hash(self, record: bytes) -> None:
+        self._rolling_sha256 = hashlib.sha256(self._rolling_sha256 + record).digest()
+
+    def _sync_from_disk(self) -> None:
+        if not self.path.exists():
+            if self._entries is not None and self._offset > 0:
+                raise TransparencyError(f"Append-only JSONL log disappeared/truncated on disk: {self.path}")
+            self._entries = []
+            self._hashes = []
+            self._offset = 0
+            self._rolling_sha256 = hashlib.sha256(b"").digest()
+            return
+        cur_size = self.path.stat().st_size
+        if self._entries is None:
+            self._entries = []
+            self._hashes = []
+            self._offset = 0
+            self._rolling_sha256 = hashlib.sha256(b"").digest()
+        elif cur_size < self._offset:
+            raise TransparencyError(
+                f"Append-only JSONL log truncated on disk ({cur_size} < {self._offset}): {self.path}"
+            )
+        if cur_size == self._offset:
+            return
+        assert self._hashes is not None
+        with self.path.open("rb") as fh:
+            fh.seek(self._offset)
+            tail = fh.read(cur_size - self._offset)
+        if not tail.endswith(b"\n"):
+            raise TransparencyError(f"Torn or unterminated JSONL log record on disk: {self.path}")
+        new_entries: list[bytes] = []
+        new_hashes: list[bytes] = []
+        new_rolling = self._rolling_sha256
+        for raw_line in tail[:-1].split(b"\n"):
+            self._validate_jsonl_entry(raw_line)
+            new_entries.append(raw_line)
+            new_hashes.append(merkle_leaf_hash(raw_line))
+            new_rolling = hashlib.sha256(new_rolling + raw_line + b"\n").digest()
+        self._entries.extend(new_entries)
+        self._hashes.extend(new_hashes)
+        self._rolling_sha256 = new_rolling
+        self._offset = cur_size
+
+    def verify_disk_integrity(self) -> tuple[bool, str | None]:
+        """Re-stream the full JSONL file on disk to detect same-size in-place byte tampering."""
+        try:
+            self._sync_from_disk()
+        except TransparencyError as exc:
+            return False, str(exc)
+        if not self.path.exists():
+            return (True, None) if self._offset == 0 else (False, "Log file missing on disk")
+        raw = self.path.read_bytes()
+        if len(raw) != self._offset:
+            return False, f"Log file size mismatch ({len(raw)} != {self._offset})"
+        if raw and not raw.endswith(b"\n"):
+            return False, "Torn or unterminated JSONL log file on disk"
+        recomputed = hashlib.sha256(b"").digest()
+        lines = raw[:-1].split(b"\n") if raw else []
+        assert self._hashes is not None
+        if len(lines) != len(self._hashes):
+            return False, f"Log line count mismatch ({len(lines)} != {len(self._hashes)})"
+        for idx, line in enumerate(lines):
+            if merkle_leaf_hash(line) != self._hashes[idx]:
+                return False, f"In-place disk tampering detected at JSONL leaf index {idx}"
+            recomputed = hashlib.sha256(recomputed + line + b"\n").digest()
+        if recomputed != self._rolling_sha256:
+            return False, "Rolling prefix SHA-256 mismatch on JSONL log file"
+        return True, None
 
     def load_entries(self) -> list[bytes]:
-        if not self.path.exists():
-            return []
-        entries: list[bytes] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped:
-                entries.append(stripped.encode("utf-8"))
-        return entries
+        self._sync_from_disk()
+        assert self._entries is not None
+        return list(self._entries)
+
+    def leaf_hashes(self) -> list[bytes]:
+        self._sync_from_disk()
+        assert self._hashes is not None
+        return list(self._hashes)
+
+    def entry_count(self) -> int:
+        self._sync_from_disk()
+        assert self._entries is not None
+        return len(self._entries)
 
     def append_entry(self, entry_bytes: bytes) -> int:
-        existing = self.load_entries()
+        self._validate_jsonl_entry(entry_bytes)
+        self._sync_from_disk()
+        assert self._entries is not None and self._hashes is not None
+        idx = len(self._entries)
+        record = entry_bytes + b"\n"
         with self.path.open("ab") as fh:
-            fh.write(entry_bytes + b"\n")
-        return len(existing)
+            fh.write(record)
+            fh.flush()
+            if self._fsync:
+                os.fsync(fh.fileno())
+        self._entries.append(entry_bytes)
+        self._hashes.append(merkle_leaf_hash(entry_bytes))
+        self._advance_rolling_hash(record)
+        self._offset += len(record)
+        return idx
 
 
 class TransparencyLog:
-    """IETF SCITT-aligned append-only Merkle Transparency Log storing digest-only receipts."""
+    """IETF SCITT (RFC 9942 / RFC 9943) append-only Merkle Transparency Log storing digest-only receipts."""
 
     def __init__(self, log_id: str, signer: Signer, store: LogStore | None = None) -> None:
         self.log_id = log_id
@@ -377,14 +505,17 @@ class TransparencyLog:
         self.store: LogStore = store or MemoryLogStore()
 
     def _leaf_hashes(self) -> list[bytes]:
+        if isinstance(self.store, (MemoryLogStore, JsonlFileLogStore)):
+            return self.store.leaf_hashes()
         return [merkle_leaf_hash(entry) for entry in self.store.load_entries()]
 
     @property
     def tree_size(self) -> int:
+        if isinstance(self.store, (MemoryLogStore, JsonlFileLogStore)):
+            return self.store.entry_count()
         return len(self.store.load_entries())
 
-    def current_sth(self, *, timestamp_utc: str | None = None) -> SignedTreeHead:
-        hashes = self._leaf_hashes()
+    def _sth_from_hashes(self, hashes: list[bytes], *, timestamp_utc: str | None = None) -> SignedTreeHead:
         root_hex = compute_merkle_root(hashes).hex()
         ts = timestamp_utc or datetime.now(UTC).isoformat()
         body = {
@@ -405,37 +536,69 @@ class TransparencyLog:
             signature_b64=sig,
         )
 
-    def append_digest_leaf(self, leaf_payload: dict[str, Any], *, timestamp_utc: str | None = None) -> tuple[bytes, InclusionProof]:
-        """Append a canonical digest-only leaf (zero PII) and return (leaf_bytes, InclusionProof)."""
+    def current_sth(self, *, timestamp_utc: str | None = None) -> SignedTreeHead:
+        return self._sth_from_hashes(self._leaf_hashes(), timestamp_utc=timestamp_utc)
+
+    def append_digest_leaf(
+        self,
+        leaf_payload: dict[str, Any],
+        *,
+        timestamp_utc: str | None = None,
+    ) -> tuple[bytes, InclusionProof]:
+        """Append a canonical digest-only leaf (zero PII) and return (leaf_bytes, InclusionProof + RFC 9942 COSE)."""
         leaf_bytes = canonical_json(leaf_payload)
         leaf_index = self.store.append_entry(leaf_bytes)
         hashes = self._leaf_hashes()
-        sth = self.current_sth(timestamp_utc=timestamp_utc)
-        audit_path = [h.hex() for h in build_inclusion_path(hashes, leaf_index)]
+        sth = self._sth_from_hashes(hashes, timestamp_utc=timestamp_utc)
+        audit_nodes = build_inclusion_path(hashes, leaf_index)
+        cose_bytes: bytes | None = None
+        if isinstance(self.signer, Ed25519Signer):
+            cose_bytes = encode_cose_inclusion_receipt(
+                self.signer,
+                log_id=self.log_id,
+                tree_size=len(hashes),
+                leaf_index=leaf_index,
+                root_hash_bytes=bytes.fromhex(sth.root_hash),
+                audit_path_bytes=audit_nodes,
+                timestamp_utc=sth.timestamp_utc,
+            )
         proof = InclusionProof(
             log_id=self.log_id,
             leaf_index=leaf_index,
             tree_size=len(hashes),
             leaf_hash=hashes[leaf_index].hex(),
-            audit_path=audit_path,
+            audit_path=[h.hex() for h in audit_nodes],
             sth=sth,
+            cose_receipt_bytes=cose_bytes,
         )
         return leaf_bytes, proof
 
     def consistency_proof(self, first_size: int, *, second_sth: SignedTreeHead | None = None) -> ConsistencyProof:
-        """Generate an RFC 9162 consistency proof from an earlier tree_size up to the current tree."""
+        """Generate an RFC 9162 consistency proof (+ RFC 9942 COSE receipt) from an earlier tree_size."""
         hashes = self._leaf_hashes()
-        sth2 = second_sth or self.current_sth()
+        sth2 = second_sth or self._sth_from_hashes(hashes)
         if sth2.tree_size != len(hashes):
             raise TransparencyError("Supplied second_sth does not match current store size")
         first_root = compute_merkle_root(hashes[:first_size]).hex()
-        path = [h.hex() for h in build_consistency_path(hashes, first_size)]
+        path_nodes = build_consistency_path(hashes, first_size)
+        cose_bytes: bytes | None = None
+        if isinstance(self.signer, Ed25519Signer):
+            cose_bytes = encode_cose_consistency_receipt(
+                self.signer,
+                log_id=self.log_id,
+                first_size=first_size,
+                second_size=len(hashes),
+                second_root_bytes=bytes.fromhex(sth2.root_hash),
+                consistency_path_bytes=path_nodes,
+                timestamp_utc=sth2.timestamp_utc,
+            )
         return ConsistencyProof(
             log_id=self.log_id,
             first_size=first_size,
             second_size=len(hashes),
             first_root=first_root,
             second_root=sth2.root_hash,
-            consistency_path=path,
+            consistency_path=[h.hex() for h in path_nodes],
             second_sth=sth2,
+            cose_receipt_bytes=cose_bytes,
         )

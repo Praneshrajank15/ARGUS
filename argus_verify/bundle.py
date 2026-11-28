@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import struct
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -24,11 +25,25 @@ from pathlib import Path
 from typing import Any
 
 from .adapters.csv_intake import MAX_ROWS_PER_FILE, REQUIRED_HEADERS
-from .canonical import canonical_digest, canonical_json, domain_sha256, sha256_hex, uuid7_from_digest
+from .canonical import (
+    canonical_digest,
+    canonical_json,
+    domain_sha256,
+    parse_utc_timestamp,
+    sha256_hex,
+    uuid7_from_digest,
+)
+from .cose_scitt import (
+    encode_scitt_transparent_statement,
+    inspect_cose_inclusion_metadata,
+    verify_cose_inclusion_receipt,
+    verify_scitt_transparent_statement,
+)
 from .crypto import (
     APPROVAL_SIG_DOMAIN,
     BUNDLE_SIG_DOMAIN,
     RECEIPT_SIG_DOMAIN,
+    Ed25519Signer,
     Signer,
     verify_ed25519_signature,
 )
@@ -42,19 +57,25 @@ from .ledger import (
     CanonicalLedger,
     EntityRecord,
     RelationshipRecord,
+    SourceFileMeta,
     TransactionRecord,
     _BaseRecord,
     collapse_double_postings,
 )
-from .policy import BankPolicyPack
+from .policy import (
+    BankPolicyPack,
+    evaluate_policy_pack_exact,
+    extract_subject_policy_metrics,
+)
 from .proposer import (
+    AgentDelegation,
     NoThresholdBreachClaim,
     ProposedInvestigation,
     ReversalClearanceClaim,
     TemporalOwnershipClaim,
 )
-from .selective_disclosure import SaltedClaimTree
-from .smt_policy import SMTConfig
+from .selective_disclosure import SaltedClaimTree, verify_salted_claim_tree
+from .smt_policy import SMTConfig, is_smt_available
 from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
 from .transparency import InclusionProof, TransparencyLog, verify_inclusion_proof
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
@@ -64,9 +85,31 @@ PAYLOAD_DIGEST_DOMAIN = b"argus.bundle.payload.v1"
 APPROVAL_DIGEST_DOMAIN = b"argus.approval.envelope.v1"
 RECEIPT_DIGEST_DOMAIN = b"argus.audit.receipt.v1"
 
+FIXED_ZIP_DATE_TIME: tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0)
+MAX_BUNDLE_UNCOMPRESSED_BYTES: int = 50 * 1024 * 1024  # 50 MB hard cap
+MAX_BUNDLE_COMPRESSION_RATIO: float = 20.0
+MAX_BUNDLE_ZIP_ENTRIES: int = 16
+ALLOWED_BUNDLE_MEMBERS: frozenset[str] = frozenset({
+    "narrative.txt",
+    "manifest.json",
+    "signatures.json",
+    "audit_receipt.json",
+    "salts.json",
+    "fincen_sar.xml",
+    "approval.json",
+    "scitt_receipt.json",
+    "scitt_receipt.cose",
+    "scitt_statement.cose",
+    "policy_pack.json",
+})
+
 
 class BundleError(ValueError):
     """Base error for proof-carrying bundle compilation or approval failures."""
+
+
+class BundleSecurityError(BundleError):
+    """Raised on ZIP-bomb, path-traversal, duplicate-entry, or unsigned-member archive attacks."""
 
 
 class VerificationFailedError(BundleError):
@@ -109,6 +152,9 @@ class CompiledBundle:
     verification: VerificationResult
     scitt_inclusion_proof: InclusionProof | None = None
     policy_digest: str | None = None
+    policy_pack_bytes: bytes | None = None
+    scitt_cose_bytes: bytes | None = None
+    scitt_statement_bytes: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -358,14 +404,34 @@ def compile_signed_bundle(
     )
 
     policy_meta: dict[str, Any] | None = None
+    policy_pack_bytes: bytes | None = None
+    policy_pack_sha256: str | None = None
     if policy is not None and policy.bank_policy_pack is not None:
+        policy_pack_bytes = canonical_json(policy.bank_policy_pack.model_dump(mode="json"))
+        policy_pack_sha256 = sha256_hex(policy_pack_bytes)
         policy_meta = {
             "policy_id": policy.bank_policy_pack.policy_id,
             "policy_version": policy.bank_policy_pack.policy_version,
             "policy_digest": ver.policy_digest,
+            "policy_pack_sha256": policy_pack_sha256,
         }
 
-    contributors = sorted(set(proposal.contributors))
+    delegation_meta: dict[str, Any] | None = None
+    contributors_set = set(proposal.contributors)
+    if proposal.agent_delegation is not None:
+        if proposal.agent_delegation.expires_at_utc is not None:
+            exp_dt = parse_utc_timestamp(proposal.agent_delegation.expires_at_utc)
+            comp_dt = parse_utc_timestamp(compiled_at)
+            if comp_dt > exp_dt:
+                raise BundleError(
+                    f"Expired AgentDelegation for '{proposal.agent_delegation.agent_id}' "
+                    f"(expired {proposal.agent_delegation.expires_at_utc}, compiled {compiled_at})"
+                )
+        contributors_set.add(proposal.agent_delegation.agent_id)
+        delegation_meta = proposal.agent_delegation.model_dump()
+
+    contributors = sorted(contributors_set)
+    full_ledger_snapshot = ledger.to_dict()
     manifest: dict[str, Any] = {
         "spec_version": BUNDLE_SPEC_VERSION,
         "filing_status": "REVIEW_PACKAGE_NOT_FILED",
@@ -379,6 +445,7 @@ def compile_signed_bundle(
             "parent_bundle_digest": proposal.parent_bundle_digest,
             "typologies": sorted(set(proposal.typologies)),
             "material_contributors": contributors,
+            "agent_delegation": delegation_meta,
             "proposer_model": proposal.proposer_model,
             "proposer_prompt_digest": proposal.proposer_prompt_digest,
             "declared_window_start_utc": proposal.declared_window_start_utc,
@@ -393,6 +460,13 @@ def compile_signed_bundle(
             "schema_version": ledger.schema_version,
             "ledger_digest": ver.ledger_digest,
             "reconciliation": ledger.reconciliation,
+            "snapshot": {
+                "entities": full_ledger_snapshot["entities"],
+                "accounts": full_ledger_snapshot["accounts"],
+                "relationships": full_ledger_snapshot["relationships"],
+                "transactions": full_ledger_snapshot["transactions"],
+                "source_files": full_ledger_snapshot["source_files"],
+            },
         },
         "policy": policy_meta,
         "verification": {
@@ -465,6 +539,7 @@ def compile_signed_bundle(
         else None
     )
 
+    total_committed_fields = len(claim_tree.leaves)
     signatures: dict[str, Any] = {
         "spec_version": BUNDLE_SPEC_VERSION,
         "bundle_id": bundle_id,
@@ -474,8 +549,11 @@ def compile_signed_bundle(
         "manifest_sha256": manifest_hash,
         "fincen_xml_sha256": fincen_xml_hash,
         "field_merkle_root": claim_tree.field_merkle_root,
+        "total_committed_fields": total_committed_fields,
         "compiler_signature": compiler_sig,
     }
+    if policy_pack_sha256 is not None:
+        signatures["policy_pack_sha256"] = policy_pack_sha256
     if sql_proof_digest_val is not None:
         signatures["sql_proof_digest"] = sql_proof_digest_val
     signatures_bytes = canonical_json(signatures)
@@ -490,6 +568,7 @@ def compile_signed_bundle(
         "ledger_digest": ver.ledger_digest,
         "policy_digest": ver.policy_digest,
         "field_merkle_root": claim_tree.field_merkle_root,
+        "total_committed_fields": total_committed_fields,
         "claims_checked": ver.claims_checked,
         "narrative_amounts_checked": ver.narrative_amounts_checked,
         "verification_status": ver.status,
@@ -518,8 +597,20 @@ def compile_signed_bundle(
     audit_receipt_bytes = canonical_json(audit_receipt)
 
     scitt_proof: InclusionProof | None = None
+    scitt_cose_bytes: bytes | None = None
+    scitt_statement_bytes: bytes | None = None
     if transparency_log is not None:
         _, scitt_proof = transparency_log.append_digest_leaf(audit_receipt, timestamp_utc=compiled_at)
+        scitt_cose_bytes = scitt_proof.cose_receipt_bytes
+        if scitt_cose_bytes is not None and isinstance(compiler_signer, Ed25519Signer):
+            scitt_statement_bytes = encode_scitt_transparent_statement(
+                compiler_signer,
+                audit_receipt_bytes,
+                issuer=compiler_signer.key_id,
+                subject=bundle_id,
+                cose_receipts=[scitt_cose_bytes],
+                timestamp_utc=compiled_at,
+            )
 
     return CompiledBundle(
         bundle_id=bundle_id,
@@ -541,6 +632,9 @@ def compile_signed_bundle(
         verification=ver,
         scitt_inclusion_proof=scitt_proof,
         policy_digest=ver.policy_digest,
+        policy_pack_bytes=policy_pack_bytes,
+        scitt_cose_bytes=scitt_cose_bytes,
+        scitt_statement_bytes=scitt_statement_bytes,
     )
 
 
@@ -613,33 +707,319 @@ def sign_approval_envelope(
     )
 
 
+def _build_expected_sd_claims(
+    bundle_id: str,
+    manifest: Mapping[str, Any],
+    payload_digest: str,
+) -> dict[str, Any]:
+    """Reconstruct the canonical 14-field selective-disclosure claim map directly from manifest.json."""
+    raw_case = manifest.get("case")
+    case_meta: Mapping[str, Any] = raw_case if isinstance(raw_case, Mapping) else {}
+    raw_ledger = manifest.get("ledger")
+    ledger_meta: Mapping[str, Any] = raw_ledger if isinstance(raw_ledger, Mapping) else {}
+    raw_recon = ledger_meta.get("reconciliation")
+    recon_meta: Mapping[str, Any] = raw_recon if isinstance(raw_recon, Mapping) else {}
+    raw_ver = manifest.get("verification")
+    ver_meta: Mapping[str, Any] = raw_ver if isinstance(raw_ver, Mapping) else {}
+    raw_pol = manifest.get("policy")
+    pol_meta: Mapping[str, Any] = raw_pol if isinstance(raw_pol, Mapping) else {}
+    policy_digest = ver_meta.get("policy_digest")
+    if policy_digest is None and pol_meta:
+        policy_digest = pol_meta.get("policy_digest")
+    return {
+        "bundle_id": bundle_id,
+        "case_id": case_meta.get("case_id"),
+        "subject_id": case_meta.get("subject_id"),
+        "disposition": manifest.get("disposition"),
+        "classification": manifest.get("classification"),
+        "typologies": sorted(set(case_meta.get("typologies") or [])),
+        "reconciliation_status": str(recon_meta.get("status", "UNVERIFIED")),
+        "verification_status": ver_meta.get("status"),
+        "claims_checked": ver_meta.get("claims_checked"),
+        "computed_totals_by_currency": ver_meta.get("computed_totals_by_currency") or {},
+        "ledger_digest": ledger_meta.get("ledger_digest"),
+        "policy_digest": policy_digest,
+        "payload_digest": payload_digest,
+        "proposer_model": case_meta.get("proposer_model"),
+    }
+
+
+def _verify_canonical_zip_framing(raw_bytes: bytes, *, max_entries: int = MAX_BUNDLE_ZIP_ENTRIES) -> None:
+    """Enforce exact [0..EOF] PKWARE ZIP byte-partition completeness (CVE-2025-8291 / polyglot / ghost-LFH defense)."""
+    file_len = len(raw_bytes)
+    if file_len < 22 or raw_bytes[:4] != b"PK\x03\x04":
+        raise BundleSecurityError("ZIP archive rejected: missing initial Local File Header or prepended polyglot bytes")
+
+    eocd_pos = file_len - 22
+    if raw_bytes[eocd_pos : eocd_pos + 4] != b"PK\x05\x06":
+        raise BundleSecurityError("ZIP archive rejected: trailing post-EOCD bytes, comment, or missing EOCD record")
+    disk_num, cd_disk, disk_entries, total_entries, cd_size, cd_offset, comment_len = struct.unpack_from(
+        "<HHHHIIH", raw_bytes, eocd_pos + 4
+    )
+    if (
+        disk_num != 0
+        or cd_disk != 0
+        or comment_len != 0
+        or disk_entries != total_entries
+        or total_entries == 0
+        or total_entries > max_entries
+        or total_entries == 0xFFFF
+        or cd_size == 0xFFFFFFFF
+        or cd_offset == 0xFFFFFFFF
+        or cd_offset + cd_size != eocd_pos
+    ):
+        raise BundleSecurityError("ZIP archive rejected: invalid EOCD bounds, multi-disk, ZIP64 locator, or trailing data")
+
+    cd_records: list[tuple[int, int, int, int, int, int, bytes]] = []
+    cd_cursor = cd_offset
+    for _ in range(total_entries):
+        if cd_cursor + 46 > eocd_pos or raw_bytes[cd_cursor : cd_cursor + 4] != b"PK\x01\x02":
+            raise BundleSecurityError("ZIP archive rejected: malformed Central Directory File Header")
+        (
+            _vm,
+            _vn,
+            cd_flags,
+            cd_method,
+            _mt,
+            _md,
+            cd_crc,
+            cd_comp,
+            cd_uncomp,
+            cd_fname_len,
+            cd_extra_len,
+            cd_comment_len,
+            cd_disk_start,
+            _ia,
+            _ea,
+            lfh_offset,
+        ) = struct.unpack_from("<HHHHHHIIIHHHHHII", raw_bytes, cd_cursor + 4)
+        if (
+            cd_disk_start != 0
+            or (cd_flags & 0x08) != 0
+            or cd_comp == 0xFFFFFFFF
+            or cd_uncomp == 0xFFFFFFFF
+            or lfh_offset == 0xFFFFFFFF
+        ):
+            raise BundleSecurityError("ZIP archive rejected: data-descriptor streaming or ZIP64 sentinel forbidden")
+        cd_next = cd_cursor + 46 + cd_fname_len + cd_extra_len + cd_comment_len
+        if cd_next > eocd_pos:
+            raise BundleSecurityError("ZIP archive rejected: Central Directory entry exceeds EOCD boundary")
+        cd_fname = raw_bytes[cd_cursor + 46 : cd_cursor + 46 + cd_fname_len]
+        cd_records.append((lfh_offset, cd_flags, cd_method, cd_crc, cd_comp, cd_uncomp, cd_fname))
+        cd_cursor = cd_next
+
+    if cd_cursor != eocd_pos:
+        raise BundleSecurityError("ZIP archive rejected: gap between Central Directory entries and EOCD")
+
+    expected_offset = 0
+    for lfh_offset, cd_flags, cd_method, cd_crc, cd_comp, cd_uncomp, cd_fname in sorted(cd_records, key=lambda r: r[0]):
+        if lfh_offset != expected_offset:
+            raise BundleSecurityError(
+                "ZIP archive rejected: overlapping entries, byte gap, or unreferenced ghost Local File Header"
+            )
+        if lfh_offset + 30 > cd_offset or raw_bytes[lfh_offset : lfh_offset + 4] != b"PK\x03\x04":
+            raise BundleSecurityError("ZIP archive rejected: missing or truncated Local File Header")
+        (
+            _lv,
+            lfh_flags,
+            lfh_method,
+            _lmt,
+            _lmd,
+            lfh_crc,
+            lfh_comp,
+            lfh_uncomp,
+            lfh_fname_len,
+            lfh_extra_len,
+        ) = struct.unpack_from("<HHHHHIIIHH", raw_bytes, lfh_offset + 4)
+        lfh_end = lfh_offset + 30 + lfh_fname_len + lfh_extra_len + lfh_comp
+        if lfh_end > cd_offset:
+            raise BundleSecurityError("ZIP archive rejected: Local File Header payload overlaps Central Directory")
+        lfh_fname = raw_bytes[lfh_offset + 30 : lfh_offset + 30 + lfh_fname_len]
+        if (lfh_flags, lfh_method, lfh_crc, lfh_comp, lfh_uncomp, lfh_fname) != (
+            cd_flags,
+            cd_method,
+            cd_crc,
+            cd_comp,
+            cd_uncomp,
+            cd_fname,
+        ):
+            raise BundleSecurityError(
+                f"ZIP parser differential rejected: LFH metadata diverges from Central Directory for {cd_fname!r}"
+            )
+        expected_offset = lfh_end
+
+    if expected_offset != cd_offset:
+        raise BundleSecurityError(
+            "ZIP archive rejected: unreferenced ghost Local File Header or byte gap before Central Directory"
+        )
+
+
+def _write_deterministic_zip_member(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+    """Write a bit-deterministic ZIP entry using fixed 1980-01-01 timestamp and 0o644 Unix permissions."""
+    zi = zipfile.ZipInfo(filename=arcname, date_time=FIXED_ZIP_DATE_TIME)
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.create_system = 3
+    zi.external_attr = (0o100644 & 0xFFFF) << 16
+    zi.flag_bits = 0
+    zf.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+
+
+def read_hardened_bundle_zip(
+    zip_path: Path,
+    *,
+    max_uncompressed_bytes: int = MAX_BUNDLE_UNCOMPRESSED_BYTES,
+    max_compression_ratio: float = MAX_BUNDLE_COMPRESSION_RATIO,
+) -> dict[str, bytes]:
+    """Read and validate a .zip bundle archive against ZipSlip, ZIP bombs, duplicate entries & unsigned members."""
+    try:
+        file_size = zip_path.stat().st_size
+        if file_size > max_uncompressed_bytes:
+            raise BundleSecurityError(
+                f"ZIP archive file size ({file_size}) exceeds maximum ({max_uncompressed_bytes} bytes)"
+            )
+        raw_archive_bytes = zip_path.read_bytes()
+    except BundleSecurityError:
+        raise
+    except OSError as exc:
+        raise BundleSecurityError(f"Invalid or unreadable ZIP bundle archive: {exc}") from None
+
+    _verify_canonical_zip_framing(raw_archive_bytes, max_entries=MAX_BUNDLE_ZIP_ENTRIES)
+
+    try:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(raw_archive_bytes), "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise BundleSecurityError(f"Invalid or unreadable ZIP bundle archive: {exc}") from None
+
+    with zf_ctx as zf:
+        infos = zf.infolist()
+        if not infos:
+            raise BundleSecurityError("Empty ZIP bundle archive rejected")
+        if len(infos) > MAX_BUNDLE_ZIP_ENTRIES:
+            raise BundleSecurityError(
+                f"ZIP bundle archive entry count ({len(infos)}) exceeds maximum ({MAX_BUNDLE_ZIP_ENTRIES})"
+            )
+
+        seen_names: set[str] = set()
+        for zi in infos:
+            fname = zi.filename
+            if (
+                not fname
+                or fname.startswith(("/", "\\"))
+                or "/" in fname
+                or "\\" in fname
+                or ".." in fname
+                or ":" in fname
+                or any(ord(ch) < 32 for ch in fname)
+                or fname != fname.strip()
+            ):
+                raise BundleSecurityError(f"Illegal or path-traversal ZIP member name rejected: {fname!r}")
+            if fname in seen_names:
+                raise BundleSecurityError(f"Duplicate ZIP central-directory entry rejected: {fname!r}")
+            seen_names.add(fname)
+            if fname not in ALLOWED_BUNDLE_MEMBERS:
+                raise BundleSecurityError(f"Unsigned or non-allowlisted ZIP archive member rejected: {fname!r}")
+            if zi.flag_bits & 0x1:
+                raise BundleSecurityError(f"Encrypted ZIP member forbidden: {fname!r}")
+            if zi.file_size > max_uncompressed_bytes:
+                raise BundleSecurityError(
+                    f"ZIP bomb rejected: member '{fname}' declared size ({zi.file_size}) exceeds {max_uncompressed_bytes} bytes"
+                )
+
+        members: dict[str, bytes] = {}
+        total_uncompressed = 0
+        total_compressed = 0
+        for zi in infos:
+            comp_size = max(1, int(zi.compress_size))
+            total_compressed += comp_size
+            chunks: list[bytes] = []
+            member_size = 0
+            try:
+                with zf.open(zi, "r") as stream:
+                    while True:
+                        chunk = stream.read(65_536)
+                        if not chunk:
+                            break
+                        member_size += len(chunk)
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > max_uncompressed_bytes:
+                            raise BundleSecurityError(
+                                f"ZIP bomb rejected: uncompressed bytes exceeded {max_uncompressed_bytes}"
+                            )
+                        if member_size > 1024 and (member_size / comp_size) > max_compression_ratio:
+                            raise BundleSecurityError(
+                                f"ZIP bomb rejected: member '{zi.filename}' compression ratio "
+                                f"{member_size / comp_size:.1f}:1 exceeds {max_compression_ratio:.1f}:1"
+                            )
+                        chunks.append(chunk)
+            except BundleSecurityError:
+                raise
+            except Exception as exc:
+                raise BundleSecurityError(f"Corrupted ZIP member '{zi.filename}': {exc}") from None
+            if member_size > 0 and (member_size / comp_size) > max_compression_ratio:
+                raise BundleSecurityError(
+                    f"ZIP bomb rejected: member '{zi.filename}' compression ratio "
+                    f"{member_size / comp_size:.1f}:1 exceeds {max_compression_ratio:.1f}:1"
+                )
+            members[zi.filename] = b"".join(chunks)
+
+        if total_uncompressed > 0 and (total_uncompressed / max(1, total_compressed)) > max_compression_ratio:
+            raise BundleSecurityError(
+                f"ZIP bomb rejected: aggregate compression ratio "
+                f"{total_uncompressed / max(1, total_compressed):.1f}:1 exceeds {max_compression_ratio:.1f}:1"
+            )
+
+    for required_name in ("narrative.txt", "manifest.json", "signatures.json"):
+        if required_name not in members:
+            raise BundleSecurityError(f"ZIP bundle archive missing required member: {required_name}")
+    return members
+
+
 def write_bundle_zip(
     bundle: CompiledBundle,
     zip_path: Path,
     *,
     approval: SignedApproval | None = None,
     scitt_inclusion_proof: InclusionProof | None = None,
+    scitt_cose_bytes: bytes | None = None,
+    scitt_statement_bytes: bytes | None = None,
 ) -> Path:
-    """Write an immutable, deterministic .zip Evidence Bundle ready for offline auditor verification."""
+    """Write an immutable, bit-deterministic .zip Evidence Bundle ready for offline auditor verification."""
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     effective_scitt = scitt_inclusion_proof or bundle.scitt_inclusion_proof
+    effective_cose = (
+        scitt_cose_bytes
+        or bundle.scitt_cose_bytes
+        or (effective_scitt.cose_receipt_bytes if effective_scitt is not None else None)
+    )
+    effective_statement = scitt_statement_bytes or bundle.scitt_statement_bytes
+    members: dict[str, bytes] = {
+        "narrative.txt": bundle.narrative_bytes,
+        "manifest.json": bundle.manifest_bytes,
+        "signatures.json": bundle.signatures_bytes,
+        "audit_receipt.json": bundle.audit_receipt_bytes,
+        "salts.json": bundle.salts_bytes,
+    }
+    if bundle.fincen_xml_bytes is not None:
+        members["fincen_sar.xml"] = bundle.fincen_xml_bytes
+    if bundle.policy_pack_bytes is not None:
+        members["policy_pack.json"] = bundle.policy_pack_bytes
+    if approval is not None:
+        approval_doc = {
+            "envelope": approval.envelope,
+            "envelope_digest": approval.envelope_digest,
+            "signature": approval.signature,
+        }
+        members["approval.json"] = canonical_json(approval_doc)
+    if effective_scitt is not None:
+        members["scitt_receipt.json"] = canonical_json(effective_scitt.to_dict())
+    if effective_cose is not None:
+        members["scitt_receipt.cose"] = effective_cose
+    if effective_statement is not None:
+        members["scitt_statement.cose"] = effective_statement
+
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("narrative.txt", bundle.narrative_bytes)
-        zf.writestr("manifest.json", bundle.manifest_bytes)
-        zf.writestr("signatures.json", bundle.signatures_bytes)
-        zf.writestr("audit_receipt.json", bundle.audit_receipt_bytes)
-        zf.writestr("salts.json", bundle.salts_bytes)
-        if bundle.fincen_xml_bytes is not None:
-            zf.writestr("fincen_sar.xml", bundle.fincen_xml_bytes)
-        if approval is not None:
-            approval_doc = {
-                "envelope": approval.envelope,
-                "envelope_digest": approval.envelope_digest,
-                "signature": approval.signature,
-            }
-            zf.writestr("approval.json", canonical_json(approval_doc))
-        if effective_scitt is not None:
-            zf.writestr("scitt_receipt.json", canonical_json(effective_scitt.to_dict()))
+        for arcname in sorted(members):
+            _write_deterministic_zip_member(zf, arcname, members[arcname])
     return zip_path
 
 
@@ -654,19 +1034,25 @@ def add_approval_to_bundle_zip(
     current_ledger_digest: str | None = None,
     require_distinct_signing_key: bool = True,
 ) -> SignedApproval:
-    """Read an existing compiled bundle .zip, sign an independent approval envelope, and write approved .zip."""
-    with zipfile.ZipFile(source_zip, "r") as zf:
-        names = set(zf.namelist())
-        narrative_bytes = zf.read("narrative.txt")
-        manifest_bytes = zf.read("manifest.json")
-        signatures_bytes = zf.read("signatures.json")
-        receipt_bytes = zf.read("audit_receipt.json")
-        salts_bytes = zf.read("salts.json") if "salts.json" in names else b"{}"
-        fincen_xml_bytes = zf.read("fincen_sar.xml") if "fincen_sar.xml" in names else None
-        scitt_bytes = zf.read("scitt_receipt.json") if "scitt_receipt.json" in names else None
+    """Read an existing hardened bundle .zip, sign an independent approval envelope, and write approved .zip."""
+    members = read_hardened_bundle_zip(source_zip)
+    narrative_bytes = members["narrative.txt"]
+    manifest_bytes = members["manifest.json"]
+    signatures_bytes = members["signatures.json"]
+    receipt_bytes = members.get("audit_receipt.json", b"{}")
+    salts_bytes = members.get("salts.json", b"{}")
+    fincen_xml_bytes = members.get("fincen_sar.xml")
+    scitt_bytes = members.get("scitt_receipt.json")
+    scitt_cose_bytes = members.get("scitt_receipt.cose")
+    scitt_statement_bytes = members.get("scitt_statement.cose")
+    policy_pack_bytes = members.get("policy_pack.json")
 
     manifest = json.loads(manifest_bytes.decode("utf-8"))
+    if canonical_json(manifest) != manifest_bytes:
+        raise BundleError("Cannot approve bundle: manifest.json is not canonical RFC-8785")
     signatures = json.loads(signatures_bytes.decode("utf-8"))
+    if canonical_json(signatures) != signatures_bytes:
+        raise BundleError("Cannot approve bundle: signatures.json is not canonical RFC-8785")
     audit_receipt = json.loads(receipt_bytes.decode("utf-8"))
     scitt_proof = InclusionProof.from_dict(json.loads(scitt_bytes.decode("utf-8"))) if scitt_bytes else None
 
@@ -676,12 +1062,46 @@ def add_approval_to_bundle_zip(
     payload_digest = compute_bundle_payload_digest(narrative_hash, manifest_hash, fincen_hash)
     if payload_digest != signatures.get("payload_digest"):
         raise BundleError("Cannot approve tampered bundle: payload_digest mismatch")
+    expected_pack_sha = (manifest.get("policy") or {}).get("policy_pack_sha256") if isinstance(manifest.get("policy"), dict) else None
+    if expected_pack_sha is not None and (policy_pack_bytes is None or sha256_hex(policy_pack_bytes) != expected_pack_sha):
+        raise BundleError("Cannot approve tampered bundle: embedded policy_pack.json missing or digest mismatch")
 
-    claim_tree = (
-        SaltedClaimTree.from_salts_dict(json.loads(salts_bytes.decode("utf-8")))
-        if salts_bytes != b"{}"
-        else SaltedClaimTree(field_merkle_root=signatures.get("field_merkle_root", ""), leaves=[])
+    expected_field_root = str(signatures.get("field_merkle_root", ""))
+    expected_total_fields = (
+        int(signatures["total_committed_fields"])
+        if isinstance(signatures.get("total_committed_fields"), int)
+        and not isinstance(signatures.get("total_committed_fields"), bool)
+        else None
     )
+    if receipt_bytes != b"{}":
+        rcpt_body = {k: v for k, v in audit_receipt.items() if k not in ("receipt_digest", "receipt_signature")}
+        if (
+            canonical_json(audit_receipt) != receipt_bytes
+            or audit_receipt.get("payload_digest") != payload_digest
+            or audit_receipt.get("receipt_digest") != canonical_digest(rcpt_body, domain=RECEIPT_DIGEST_DOMAIN)
+            or (expected_field_root and audit_receipt.get("field_merkle_root") != expected_field_root)
+            or (expected_total_fields is not None and audit_receipt.get("total_committed_fields") != expected_total_fields)
+        ):
+            raise BundleError("Cannot approve tampered bundle: audit_receipt.json integrity check failed")
+
+    if salts_bytes != b"{}":
+        try:
+            claim_tree = SaltedClaimTree.from_salts_dict(json.loads(salts_bytes.decode("utf-8")))
+        except Exception as exc:
+            raise BundleError(f"Cannot approve tampered bundle: malformed salts.json ({exc})") from None
+        ok_salts, salts_errs = verify_salted_claim_tree(
+            claim_tree,
+            expected_field_root=expected_field_root or None,
+            expected_total_fields=expected_total_fields,
+        )
+        if not ok_salts:
+            raise BundleError(f"Cannot approve tampered bundle: salts.json integrity failed ({'; '.join(salts_errs)})")
+        expected_sd = _build_expected_sd_claims(str(signatures["bundle_id"]), manifest, payload_digest)
+        actual_sd = {lf.field_name: lf.value for lf in claim_tree.leaves}
+        if actual_sd != expected_sd:
+            raise BundleError("Cannot approve tampered bundle: salts.json claims diverge from manifest.json")
+    else:
+        claim_tree = SaltedClaimTree(field_merkle_root=expected_field_root, leaves=[])
     reconstructed = CompiledBundle(
         bundle_id=signatures["bundle_id"],
         classification=manifest.get("classification", "PRE_SAR_INVESTIGATION"),
@@ -702,6 +1122,9 @@ def add_approval_to_bundle_zip(
         verification=VerificationResult(True, "PASSED", "", "", 0, 0, {}, [], 0.0),
         scitt_inclusion_proof=scitt_proof,
         policy_digest=(manifest.get("verification") or {}).get("policy_digest"),
+        policy_pack_bytes=policy_pack_bytes,
+        scitt_cose_bytes=scitt_cose_bytes,
+        scitt_statement_bytes=scitt_statement_bytes,
     )
     approval = sign_approval_envelope(
         reconstructed,
@@ -712,7 +1135,14 @@ def add_approval_to_bundle_zip(
         current_ledger_digest=current_ledger_digest,
         require_distinct_signing_key=require_distinct_signing_key,
     )
-    write_bundle_zip(reconstructed, dest_zip, approval=approval, scitt_inclusion_proof=scitt_proof)
+    write_bundle_zip(
+        reconstructed,
+        dest_zip,
+        approval=approval,
+        scitt_inclusion_proof=scitt_proof,
+        scitt_cose_bytes=scitt_cose_bytes,
+        scitt_statement_bytes=scitt_statement_bytes,
+    )
     return approval
 
 
@@ -725,9 +1155,14 @@ def verify_bundle_files(
     approval_bytes: bytes | None = None,
     audit_receipt_bytes: bytes | None = None,
     scitt_receipt_bytes: bytes | None = None,
+    scitt_cose_bytes: bytes | None = None,
+    scitt_statement_bytes: bytes | None = None,
+    policy_pack_bytes: bytes | None = None,
+    salts_bytes: bytes | None = None,
     compiler_public_key_pem: bytes | None = None,
     reviewer_public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
+    expected_log_id: str | None = None,
     source_files_by_id: dict[str, bytes] | None = None,
     policy_pack: BankPolicyPack | None = None,
     expected_policy_digest: str | None = None,
@@ -737,6 +1172,7 @@ def verify_bundle_files(
     expected_sql_proof_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
+    require_embedded_policy_file: bool = False,
 ) -> OfflineAuditReport:
     """Offline auditor verifier: checks Ed25519 signatures, SCITT inclusion, RFC-8785, claims, FinCEN XML & CSVs."""
     errors: list[str] = []
@@ -795,16 +1231,123 @@ def verify_bundle_files(
     if manifest.get("filing_status") != "REVIEW_PACKAGE_NOT_FILED":
         errors.append("Manifest missing explicit REVIEW_PACKAGE_NOT_FILED status")
 
-    # Policy digest pinning check against audit_receipt.json and caller expectations
+    # Policy digest & embedded canonical policy_pack.json pinning check
     policy_status = "PINNED_NOT_RECHECKED" if manifest_policy_digest else "NOT_PINNED"
+    manifest_policy_obj = manifest.get("policy") if isinstance(manifest.get("policy"), dict) else None
+    pinned_policy_pack_sha = (
+        str(manifest_policy_obj["policy_pack_sha256"])
+        if manifest_policy_obj is not None and manifest_policy_obj.get("policy_pack_sha256")
+        else None
+    )
+    if "policy_pack_sha256" in signatures and signatures.get("policy_pack_sha256") != pinned_policy_pack_sha:
+        policy_status = "FAILED"
+        errors.append("signatures.json policy_pack_sha256 does not match manifest policy metadata")
+
+    receipt_doc_parsed: dict[str, Any] | None = None
+    expected_total_fields = (
+        int(signatures["total_committed_fields"])
+        if isinstance(signatures.get("total_committed_fields"), int)
+        and not isinstance(signatures.get("total_committed_fields"), bool)
+        else None
+    )
     if audit_receipt_bytes is not None:
         try:
             _rcpt_check = json.loads(audit_receipt_bytes.decode("utf-8"))
+            if not isinstance(_rcpt_check, dict):
+                raise ValueError("audit_receipt.json must decode to a JSON object")
+            receipt_doc_parsed = _rcpt_check
+            if canonical_json(_rcpt_check) != audit_receipt_bytes:
+                errors.append("audit_receipt.json bytes are not canonical RFC-8785")
             if "policy_digest" in _rcpt_check and _rcpt_check.get("policy_digest") != manifest_policy_digest:
                 policy_status = "FAILED"
                 errors.append("audit_receipt.json policy_digest does not match manifest policy_digest")
+            if _rcpt_check.get("payload_digest") != computed_payload_digest:
+                errors.append("audit_receipt.json payload_digest does not match bundle payload_digest")
+            if _rcpt_check.get("ledger_digest") != ledger_digest:
+                errors.append("audit_receipt.json ledger_digest does not match manifest ledger_digest")
+            if field_merkle_root and _rcpt_check.get("field_merkle_root") != field_merkle_root:
+                errors.append("audit_receipt.json field_merkle_root does not match signatures.json")
+            rcpt_total_fields = _rcpt_check.get("total_committed_fields")
+            if expected_total_fields is not None:
+                if type(rcpt_total_fields) is not int or rcpt_total_fields != expected_total_fields:
+                    errors.append("audit_receipt.json total_committed_fields does not match signatures.json")
+            elif rcpt_total_fields is not None and (type(rcpt_total_fields) is not int or rcpt_total_fields < 1):
+                errors.append("audit_receipt.json total_committed_fields must be a positive integer")
+            rcpt_sig = _rcpt_check.get("receipt_signature")
+            rcpt_body = {
+                k: v for k, v in _rcpt_check.items() if k not in ("receipt_digest", "receipt_signature")
+            }
+            recomputed_rcpt_digest = canonical_digest(rcpt_body, domain=RECEIPT_DIGEST_DOMAIN)
+            if _rcpt_check.get("receipt_digest") != recomputed_rcpt_digest:
+                errors.append("audit_receipt.json receipt_digest does not match canonical receipt body")
+            elif compiler_public_key_pem is not None and isinstance(rcpt_sig, dict):
+                ok_rcpt, rcpt_err = verify_ed25519_signature(
+                    compiler_public_key_pem,
+                    RECEIPT_SIG_DOMAIN,
+                    recomputed_rcpt_digest,
+                    str(rcpt_sig.get("signature_b64", "")),
+                    expected_key_id=rcpt_sig.get("key_id"),
+                )
+                if not ok_rcpt or rcpt_sig.get("signed_digest") != recomputed_rcpt_digest:
+                    errors.append(f"audit_receipt.json Ed25519 signature invalid: {rcpt_err or 'signed_digest mismatch'}")
         except Exception as exc:
             errors.append(f"Malformed audit_receipt.json: {exc}")
+
+    if salts_bytes is not None and salts_bytes != b"{}":
+        try:
+            salts_obj = json.loads(salts_bytes.decode("utf-8"))
+            salts_tree = SaltedClaimTree.from_salts_dict(salts_obj)
+            ok_salts, salts_errs = verify_salted_claim_tree(
+                salts_tree,
+                expected_field_root=field_merkle_root or None,
+                expected_total_fields=expected_total_fields,
+            )
+            if not ok_salts:
+                for se in salts_errs:
+                    errors.append(f"Sealed salts.json integrity check failed: {se}")
+            else:
+                expected_sd = _build_expected_sd_claims(
+                    str(signatures.get("bundle_id", "")),
+                    manifest,
+                    computed_payload_digest,
+                )
+                actual_sd = {lf.field_name: lf.value for lf in salts_tree.leaves}
+                if actual_sd != expected_sd:
+                    errors.append(
+                        "Sealed salts.json committed field values diverge from manifest.json (commitment bait-and-switch rejected)"
+                    )
+        except Exception as exc:
+            errors.append(f"Malformed sealed salts.json: {exc}")
+
+    embedded_policy_pack: BankPolicyPack | None = None
+    if policy_pack_bytes is not None:
+        if pinned_policy_pack_sha is None:
+            policy_status = "FAILED"
+            errors.append("Unpinned policy_pack.json present in bundle without manifest policy_pack_sha256")
+        else:
+            try:
+                raw_pack_obj = json.loads(policy_pack_bytes.decode("utf-8"))
+                if canonical_json(raw_pack_obj) != policy_pack_bytes:
+                    policy_status = "FAILED"
+                    errors.append("Embedded policy_pack.json bytes are not canonical RFC-8785")
+                if sha256_hex(policy_pack_bytes) != pinned_policy_pack_sha:
+                    policy_status = "FAILED"
+                    errors.append("Embedded policy_pack.json SHA-256 does not match manifest policy_pack_sha256")
+                parsed_emb_pack = BankPolicyPack.model_validate(raw_pack_obj)
+                if manifest_policy_digest is None or parsed_emb_pack.policy_digest() != manifest_policy_digest:
+                    policy_status = "FAILED"
+                    errors.append(
+                        f"Embedded policy_pack.json policy_digest ({parsed_emb_pack.policy_digest()}) "
+                        f"does not match manifest policy_digest ({manifest_policy_digest})"
+                    )
+                else:
+                    embedded_policy_pack = parsed_emb_pack
+            except Exception as exc:
+                policy_status = "FAILED"
+                errors.append(f"Malformed embedded policy_pack.json: {exc}")
+    elif require_embedded_policy_file and pinned_policy_pack_sha is not None and policy_pack is None:
+        policy_status = "FAILED"
+        errors.append("Manifest pins policy_pack_sha256, but policy_pack.json is missing from .zip bundle")
 
     if expected_policy_digest is not None:
         if manifest_policy_digest != expected_policy_digest:
@@ -1022,63 +1565,142 @@ def verify_bundle_files(
             reviewer_sig_status = "FAILED"
             errors.append(f"Malformed approval.json: {exc}")
 
-    # 4. IETF SCITT Transparency Log Inclusion Proof verification
+    # 4. IETF SCITT Transparency Log Inclusion Proof verification (RFC 9942 COSE + 400-day JSON compat)
+    eff_cose_bytes = scitt_cose_bytes
+    eff_json_scitt_bytes = scitt_receipt_bytes
+    if eff_cose_bytes is None and eff_json_scitt_bytes is not None and eff_json_scitt_bytes[:1] == b"\xd2":
+        eff_cose_bytes = eff_json_scitt_bytes
+        eff_json_scitt_bytes = None
+
     scitt_status = "NOT_SUPPLIED"
-    if scitt_receipt_bytes is None:
+    if eff_cose_bytes is None and eff_json_scitt_bytes is None and scitt_statement_bytes is None:
         if require_scitt:
             scitt_status = "MISSING"
             errors.append("SCITT Transparency Log inclusion receipt is required but missing")
     else:
-        if audit_receipt_bytes is None:
+        if audit_receipt_bytes is None or receipt_doc_parsed is None:
             scitt_status = "FAILED"
-            errors.append("SCITT receipt supplied without audit_receipt.json leaf bytes")
+            errors.append("SCITT receipt supplied without valid audit_receipt.json leaf bytes")
         elif log_public_key_pem is None:
             scitt_status = "NOT_VERIFIED_LOG_KEY_NOT_SUPPLIED"
             if require_scitt:
                 errors.append("Transparency log public key required to verify SCITT receipt")
         else:
-            try:
-                inc = InclusionProof.from_dict(json.loads(scitt_receipt_bytes.decode("utf-8")))
-                receipt_doc = json.loads(audit_receipt_bytes.decode("utf-8"))
-                if receipt_doc.get("payload_digest") != computed_payload_digest:
-                    scitt_status = "FAILED"
-                    errors.append("audit_receipt.json payload_digest does not match bundle payload_digest")
-                elif field_merkle_root and receipt_doc.get("field_merkle_root") != field_merkle_root:
-                    scitt_status = "FAILED"
-                    errors.append("audit_receipt.json field_merkle_root does not match signatures.json")
+            scitt_ok = True
+            if receipt_doc_parsed.get("payload_digest") != computed_payload_digest:
+                scitt_ok = False
+                errors.append("audit_receipt.json payload_digest does not match bundle payload_digest")
+            if field_merkle_root and receipt_doc_parsed.get("field_merkle_root") != field_merkle_root:
+                scitt_ok = False
+                errors.append("audit_receipt.json field_merkle_root does not match signatures.json")
+            leaf_canonical = canonical_json(receipt_doc_parsed)
+            cose_meta: tuple[str | None, int, int] | None = None
+            if scitt_ok and eff_cose_bytes is not None:
+                ok_cose, err_cose = verify_cose_inclusion_receipt(
+                    leaf_canonical,
+                    eff_cose_bytes,
+                    log_public_key_pem,
+                    expected_log_id=expected_log_id,
+                )
+                if not ok_cose:
+                    scitt_ok = False
+                    errors.append(f"SCITT RFC 9942 COSE receipt verification failed: {err_cose}")
                 else:
+                    cose_meta = inspect_cose_inclusion_metadata(eff_cose_bytes)
+            if scitt_ok and eff_json_scitt_bytes is not None:
+                try:
+                    inc = InclusionProof.from_dict(json.loads(eff_json_scitt_bytes.decode("utf-8")))
+                    if expected_log_id is not None and inc.log_id != expected_log_id:
+                        scitt_ok = False
+                        errors.append(
+                            f"SCITT JSON receipt log_id ({inc.log_id}) does not match expected ({expected_log_id})"
+                        )
                     ok_scitt, err_scitt = verify_inclusion_proof(
-                        canonical_json(receipt_doc), inc, log_public_key_pem
+                        leaf_canonical, inc, log_public_key_pem
                     )
-                    if ok_scitt:
-                        scitt_status = "VERIFIED"
-                    else:
-                        scitt_status = "FAILED"
-                        errors.append(f"SCITT Transparency Log verification failed: {err_scitt}")
-            except Exception as exc:
-                scitt_status = "FAILED"
-                errors.append(f"Malformed SCITT receipt: {exc}")
+                    if not ok_scitt:
+                        scitt_ok = False
+                        errors.append(f"SCITT Transparency Log JSON receipt verification failed: {err_scitt}")
+                    elif cose_meta is not None and (
+                        cose_meta[0] != inc.log_id
+                        or cose_meta[1] != inc.tree_size
+                        or cose_meta[2] != inc.leaf_index
+                    ):
+                        scitt_ok = False
+                        errors.append(
+                            "Dual-receipt split-brain detected: scitt_receipt.cose and scitt_receipt.json disagree on (log_id, tree_size, leaf_index)"
+                        )
+                except Exception as exc:
+                    scitt_ok = False
+                    errors.append(f"Malformed legacy SCITT JSON receipt: {exc}")
+            if scitt_ok and scitt_statement_bytes is not None:
+                if compiler_public_key_pem is None:
+                    scitt_ok = False
+                    errors.append("Compiler public key required to verify RFC 9943 scitt_statement.cose")
+                else:
+                    ok_stmt, stmt_payload, err_stmt = verify_scitt_transparent_statement(
+                        scitt_statement_bytes,
+                        compiler_public_key_pem,
+                        log_public_key_pem,
+                        expected_subject=str(signatures.get("bundle_id", "")) or None,
+                        expected_log_id=expected_log_id,
+                    )
+                    if not ok_stmt or stmt_payload != leaf_canonical:
+                        scitt_ok = False
+                        errors.append(
+                            f"SCITT RFC 9943 Transparent Statement verification failed: {err_stmt or 'statement payload diverges from audit_receipt.json'}"
+                        )
+            scitt_status = "VERIFIED" if scitt_ok else "FAILED"
 
-    # 5. Embedded cited ledger deterministic re-verification
+    # 5. Embedded full ledger snapshot & deterministic claim/policy re-verification
     claim_status = "FAILED"
     claims_checked = 0
     try:
-        cited = manifest.get("cited_records") or []
-        ents = [r["payload"] for r in cited if r["kind"] == "entities"]
-        accts = [r["payload"] for r in cited if r["kind"] == "accounts"]
-        rels = [r["payload"] for r in cited if r["kind"] == "relationships"]
-        txs = [r["payload"] for r in cited if r["kind"] == "transactions"]
-        embedded_ledger = CanonicalLedger.build(
-            namespace=(manifest.get("ledger") or {}).get("namespace", "embedded"),
-            entities=ents,
-            accounts=accts,
-            relationships=rels,
-            transactions=txs,
-            validate_references=False,
-        )
-        embedded_ledger.reconciliation = (manifest.get("ledger") or {}).get("reconciliation") or embedded_ledger.reconciliation
+        ledger_hdr = manifest.get("ledger") or {}
+        snap = ledger_hdr.get("snapshot") if isinstance(ledger_hdr, dict) else None
+        if isinstance(snap, dict) and "transactions" in snap:
+            embedded_ledger = CanonicalLedger.build(
+                namespace=str(ledger_hdr.get("namespace", "embedded")),
+                entities=snap.get("entities") or [],
+                accounts=snap.get("accounts") or [],
+                relationships=snap.get("relationships") or [],
+                transactions=snap.get("transactions") or [],
+                source_files=[SourceFileMeta(**sf) for sf in (snap.get("source_files") or [])],
+                validate_references=False,
+            )
+            embedded_ledger.reconciliation = ledger_hdr.get("reconciliation") or embedded_ledger.reconciliation
+            recomputed_ledger_digest = embedded_ledger.ledger_digest()
+            if recomputed_ledger_digest != ledger_digest:
+                errors.append(
+                    f"Embedded full ledger snapshot digest ({recomputed_ledger_digest}) "
+                    f"does not match pinned ledger_digest ({ledger_digest})"
+                )
+        else:
+            cited = manifest.get("cited_records") or []
+            ents = [r["payload"] for r in cited if r["kind"] == "entities"]
+            accts = [r["payload"] for r in cited if r["kind"] == "accounts"]
+            rels = [r["payload"] for r in cited if r["kind"] == "relationships"]
+            txs = [r["payload"] for r in cited if r["kind"] == "transactions"]
+            embedded_ledger = CanonicalLedger.build(
+                namespace=str(ledger_hdr.get("namespace", "embedded")),
+                entities=ents,
+                accounts=accts,
+                relationships=rels,
+                transactions=txs,
+                validate_references=False,
+            )
+            embedded_ledger.reconciliation = ledger_hdr.get("reconciliation") or embedded_ledger.reconciliation
 
         case_meta = manifest.get("case") or {}
+        delegation_raw = case_meta.get("agent_delegation")
+        if delegation_raw is not None:
+            deleg_obj = AgentDelegation.model_validate(delegation_raw)
+            if deleg_obj.agent_id not in set(case_meta.get("material_contributors") or []):
+                errors.append("Manifest agent_delegation agent_id is missing from material_contributors")
+            if deleg_obj.expires_at_utc is not None and manifest.get("compiled_at_utc"):
+                if parse_utc_timestamp(str(manifest["compiled_at_utc"])) > parse_utc_timestamp(deleg_obj.expires_at_utc):
+                    errors.append("Manifest compiled_at_utc exceeds agent_delegation expires_at_utc")
+
         proposal = ProposedInvestigation.model_validate({
             "case_id": case_meta["case_id"],
             "subject_id": case_meta["subject_id"],
@@ -1099,27 +1721,52 @@ def verify_bundle_files(
             "sections": manifest.get("sections"),
             "interpretations": manifest.get("analyst_interpretations") or [],
             "contributors": case_meta.get("material_contributors") or [],
+            "agent_delegation": delegation_raw,
             "revision_number": case_meta.get("revision_number", 1),
             "parent_bundle_digest": case_meta.get("parent_bundle_digest"),
         })
+
+        effective_policy_pack = policy_pack or embedded_policy_pack
+        use_smt_recheck = effective_policy_pack is not None and (policy_pack is not None or is_smt_available())
         recheck_policy = (
-            VerificationPolicy(bank_policy_pack=policy_pack, smt_config=smt_config)
-            if policy_pack is not None
+            VerificationPolicy(bank_policy_pack=effective_policy_pack, smt_config=smt_config)
+            if use_smt_recheck
             else None
         )
         recheck = verify_investigation(proposal, embedded_ledger, policy=recheck_policy)
         claims_checked = recheck.claims_checked
         if recheck.passed:
-            claim_status = "VERIFIED"
-            if policy_pack is not None and policy_status != "FAILED":
+            if effective_policy_pack is not None and not use_smt_recheck:
+                # 4-dep pure-Python fallback (no z3 installed): evaluate Cedar-DRT-proven exact lattice
+                snaps = extract_subject_policy_metrics(
+                    proposal,
+                    embedded_ledger,
+                    effective_policy_pack,
+                )
+                exact_eval = evaluate_policy_pack_exact(effective_policy_pack, snaps)
+                has_qualitative_hole = any(
+                    h.qualifies_for_qualitative_sar_override for h in proposal.typed_holes
+                )
+                if proposal.disposition == "AUTO_DISPOSITION_NO_SAR" and exact_eval.escalation_required:
+                    policy_status = "FAILED"
+                    errors.append("Embedded BankPolicyPack exact offline evaluation refuted AUTO_DISPOSITION_NO_SAR")
+                elif proposal.disposition == "SAR_ESCALATION_DRAFT" and not exact_eval.escalation_required and not has_qualitative_hole:
+                    policy_status = "FAILED"
+                    errors.append("Embedded BankPolicyPack exact offline evaluation rejected UNGROUNDED_DEFENSIVE_SAR")
+                elif policy_status != "FAILED":
+                    policy_status = "VERIFIED"
+            elif effective_policy_pack is not None and policy_status != "FAILED":
                 policy_status = "VERIFIED"
+            claim_status = "VERIFIED" if not any("Embedded full ledger snapshot" in e for e in errors) else "FAILED"
         else:
             claim_status = "FAILED"
-            if policy_pack is not None:
+            if effective_policy_pack is not None:
                 policy_status = "FAILED"
             for viol in recheck.violations:
                 errors.append(f"Claim/narrative re-verification failed [{viol.code}]: {viol.message}")
     except Exception as exc:
+        if type(exc).__name__ == "SMTUnavailableError":
+            raise
         errors.append(f"Embedded claim re-verification crashed: {type(exc).__name__}: {exc}")
 
     # 6. FinCEN SAR XML 2.0 validation
@@ -1253,6 +1900,7 @@ def verify_bundle_zip(
     compiler_public_key_pem: bytes | None = None,
     reviewer_public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
+    expected_log_id: str | None = None,
     source_dir: Path | None = None,
     policy_pack: BankPolicyPack | None = None,
     expected_policy_digest: str | None = None,
@@ -1262,17 +1910,44 @@ def verify_bundle_zip(
     expected_sql_proof_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
+    strict_raise: bool = False,
 ) -> OfflineAuditReport:
-    """Verify an exported .zip Evidence Bundle offline."""
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        names = set(zf.namelist())
-        narrative_bytes = zf.read("narrative.txt")
-        manifest_bytes = zf.read("manifest.json")
-        signatures_bytes = zf.read("signatures.json")
-        fincen_xml_bytes = zf.read("fincen_sar.xml") if "fincen_sar.xml" in names else None
-        approval_bytes = zf.read("approval.json") if "approval.json" in names else None
-        audit_receipt_bytes = zf.read("audit_receipt.json") if "audit_receipt.json" in names else None
-        scitt_receipt_bytes = zf.read("scitt_receipt.json") if "scitt_receipt.json" in names else None
+    """Verify an exported .zip Evidence Bundle offline with ZIP-bomb, allowlist, & embedded policy hardening."""
+    try:
+        members = read_hardened_bundle_zip(zip_path)
+    except BundleSecurityError as exc:
+        if strict_raise:
+            raise
+        return OfflineAuditReport(
+            verified=False,
+            payload_digest="",
+            ledger_digest="",
+            field_merkle_root="",
+            compiler_signature_status="FAILED",
+            reviewer_signature_status="NOT_CHECKED",
+            scitt_log_status="NOT_CHECKED",
+            claim_verification_status="FAILED",
+            fincen_xml_status="NOT_CHECKED",
+            provenance_status="NOT_CHECKED",
+            provenance_files_checked=0,
+            claims_checked=0,
+            classification="UNKNOWN",
+            disposition="UNKNOWN",
+            errors=[f"ZIP archive security violation: {exc}"],
+            verification_limits="Archive rejected by hardened ZIP intake perimeter before parsing.",
+        )
+
+    narrative_bytes = members["narrative.txt"]
+    manifest_bytes = members["manifest.json"]
+    signatures_bytes = members["signatures.json"]
+    fincen_xml_bytes = members.get("fincen_sar.xml")
+    approval_bytes = members.get("approval.json")
+    audit_receipt_bytes = members.get("audit_receipt.json")
+    scitt_receipt_bytes = members.get("scitt_receipt.json")
+    scitt_cose_bytes = members.get("scitt_receipt.cose")
+    scitt_statement_bytes = members.get("scitt_statement.cose")
+    policy_pack_bytes = members.get("policy_pack.json")
+    salts_bytes = members.get("salts.json")
 
     source_map: dict[str, bytes] | None = None
     if source_dir is not None:
@@ -1293,9 +1968,14 @@ def verify_bundle_zip(
         approval_bytes=approval_bytes,
         audit_receipt_bytes=audit_receipt_bytes,
         scitt_receipt_bytes=scitt_receipt_bytes,
+        scitt_cose_bytes=scitt_cose_bytes,
+        scitt_statement_bytes=scitt_statement_bytes,
+        policy_pack_bytes=policy_pack_bytes,
+        salts_bytes=salts_bytes,
         compiler_public_key_pem=compiler_public_key_pem,
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
+        expected_log_id=expected_log_id,
         source_files_by_id=source_map,
         policy_pack=policy_pack,
         expected_policy_digest=expected_policy_digest,
@@ -1305,4 +1985,5 @@ def verify_bundle_zip(
         expected_sql_proof_digest=expected_sql_proof_digest,
         require_approval=require_approval,
         require_scitt=require_scitt,
+        require_embedded_policy_file=True,
     )
