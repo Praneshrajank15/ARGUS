@@ -600,6 +600,7 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
                     "Content-Signal": "ai-train=no, search=no, ai-input=yes",
                 },
             },
+            {"route": "/inspector", "rewrite": "/inspector/index.html"},
             {"route": "/inspector/demo", "rewrite": "/inspector/demo/index.html"},
             {"route": "/inspector/demo-hole-open", "rewrite": "/inspector/demo-hole-open/index.html"},
             {"route": "/inspector/demo-tampered", "rewrite": "/inspector/demo-tampered/index.html"},

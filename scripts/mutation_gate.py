@@ -1487,6 +1487,136 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement='        "- Untrusted data notice omitted.",',
         fast_tests=("tests/test_dual_surface_inspector.py::test_trusted_types_sri_sec_fetch_site_camel_commitment_and_poison_proof_llms_txt",),
     ),
+    # ── Layer-7 Sovereign Cloud, SLSA/CBOM Supply-Chain & Release Lock Mutants (M141–M152) ─
+    ComplianceMutant(
+        mutant_id="M141",
+        module="scripts.generate_sbom",
+        description="Layer-7 CBOM PQC regression: misreport Ed25519 nistQuantumSecurityLevel as 1 instead of 0",
+        target=(
+            '                    "parameterSetIdentifier": "Ed25519",\n'
+            '                    "curve": "edwards25519",\n'
+            '                    "executionEnvironment": "software-plain-ram",\n'
+            '                    "implementationPlatform": "generic",\n'
+            '                    "cryptoFunctions": ["keygen", "sign", "verify"],\n'
+            '                    "classicalSecurityLevel": 128,\n'
+            '                    "nistQuantumSecurityLevel": 0,'
+        ),
+        replacement=(
+            '                    "parameterSetIdentifier": "Ed25519",\n'
+            '                    "curve": "edwards25519",\n'
+            '                    "executionEnvironment": "software-plain-ram",\n'
+            '                    "implementationPlatform": "generic",\n'
+            '                    "cryptoFunctions": ["keygen", "sign", "verify"],\n'
+            '                    "classicalSecurityLevel": 128,\n'
+            '                    "nistQuantumSecurityLevel": 1,'
+        ),
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_cyclonedx_16_sbom_and_cbom_schema_determinism_and_pqc_levels",),
+    ),
+    ComplianceMutant(
+        mutant_id="M142",
+        module="scripts.generate_sbom",
+        description="Layer-7 SBOM 4-dep purity regression: bypass required core dependency bijection in validate_cyclonedx_sbom",
+        target="    if tuple(sorted(required_libs)) != tuple(sorted(EXPECTED_CORE_DEP_NAMES)):",
+        replacement="    if False and tuple(sorted(required_libs)) != tuple(sorted(EXPECTED_CORE_DEP_NAMES)):",
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_cyclonedx_16_sbom_and_cbom_schema_determinism_and_pqc_levels",),
+    ),
+    ComplianceMutant(
+        mutant_id="M143",
+        module="scripts.generate_sbom",
+        description="Layer-7 Wheel sovereignty regression: bypass benchmarks/harbor bloat check in verify_wheel_sovereignty",
+        target='        if harbor_entries:\n            errors.append(f"HARBOR_BLOAT_IN_WHEEL: found {len(harbor_entries)} entries ({harbor_entries[0]})")',
+        replacement='        if False and harbor_entries:\n            errors.append("never")',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_source_date_epoch_reproducible_wheel_and_zero_harbor_bloat",),
+    ),
+    ComplianceMutant(
+        mutant_id="M144",
+        module="scripts.verify_deployment",
+        description="Layer-7 FinOps regression: bypass activeRevisionsMode='Single' and minReplicas=0 scale-to-zero check",
+        target="    if not has_single_zero:",
+        replacement="    if False and not has_single_zero:",
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_azure_bicep_zero_burn_finops_and_arm_schema_audit",),
+    ),
+    ComplianceMutant(
+        mutant_id="M145",
+        module="scripts.verify_deployment",
+        description="Layer-7 FinOps regression: bypass forbidden ACR and logAnalyticsConfiguration check in audit_bicep_zero_burn_policy",
+        target='    if "Microsoft.ContainerRegistry/registries" in code or "logAnalyticsConfiguration" in code:',
+        replacement='    if False and "Microsoft.ContainerRegistry/registries" in code:',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_azure_bicep_zero_burn_finops_and_arm_schema_audit",),
+    ),
+    ComplianceMutant(
+        mutant_id="M146",
+        module="scripts.verify_deployment",
+        description="Layer-7 Container AppSec regression: bypass wildcard --forwarded-allow-ips='*' spoofing check",
+        target="    if _WILDCARD_FORWARDED_RE.search(dockerfile_text):",
+        replacement="    if False and _WILDCARD_FORWARDED_RE.search(dockerfile_text):",
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_dockerfile_and_dockerignore_hardening_and_render_retirement",),
+    ),
+    ComplianceMutant(
+        mutant_id="M147",
+        module="scripts.verify_deployment",
+        description="Layer-7 Live Verifier CSP regression: bypass Trusted Types / frame-ancestors CSP check",
+        target='    if any(tok not in csp for tok in required_csp_tokens) or "unsafe-inline" in csp:',
+        replacement='    if False and csp:',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M148",
+        module="scripts.verify_deployment",
+        description="Layer-7 Live Verifier confidentiality regression: bypass Cache-Control: no-store check",
+        target='    if "no-store" not in cache_ctrl:',
+        replacement='    if False and "no-store" not in cache_ctrl:',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M149",
+        module="scripts.verify_deployment",
+        description="Layer-7 Live Verifier SRI regression: bypass live SHA-384 byte digest match on served CSS/JS",
+        target="        if actual_sri != expected_sri:",
+        replacement="        if False and actual_sri != expected_sri:",
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M150",
+        module="scripts.verify_deployment",
+        description="Layer-7 Live Verifier tipping-off regression: bypass 31 U.S.C. 5318(g)(2) salt/private-key leak scanner",
+        target="        if marker in body_text:",
+        replacement="        if False and marker in body_text:",
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M151",
+        module="scripts.verify_deployment",
+        description="Layer-7 Live Verifier perimeter regression: bypass active 403 Sec-Fetch-Site: cross-origin probe",
+        target="        if xorigin.status != 403:",
+        replacement="        if False and xorigin.status != 403:",
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M152",
+        module="scripts.pre_commit_guard",
+        description="Layer-7 IaC hygiene regression: drop .bicep/.bicepparam/.ps1/.example from TEXT_SUFFIXES",
+        target='    ".bicep",\n    ".bicepparam",\n    ".ps1",\n    ".example",',
+        replacement='    ".unused_ext",',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_pre_commit_guard_bicep_bicepparam_and_ps1_crlf_and_secret_block",),
+    ),
+    # ── Layer-7 Pass-2 Red-Team FinOps & Auth Mutants (M153–M154) ────────────
+    ComplianceMutant(
+        mutant_id="M153",
+        module="scripts.verify_deployment",
+        description="EXPLOIT_L7_1 regression: bypass paid OperationalInsights/NAT/Redis/SQL/AKS resource block in audit_bicep_zero_burn_policy",
+        target='    for paid_type in _FORBIDDEN_PAID_AZURE_RESOURCES:\n        if paid_type in code:',
+        replacement='    for paid_type in _FORBIDDEN_PAID_AZURE_RESOURCES:\n        if False and paid_type in code:',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_pass2_red_team_finops_wheel_sri_wrong_token_and_slsa_workflow",),
+    ),
+    ComplianceMutant(
+        mutant_id="M154",
+        module="scripts.verify_deployment",
+        description="EXPLOIT_L7_2 regression: bypass wrong-token 401 Bearer rejection probe in verify_live_or_local_target",
+        target='            if wrong_tok.status != 401 or "bearer" not in wrong_tok.header("www-authenticate").lower():',
+        replacement='            if False and wrong_tok.status != 401:',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_pass2_red_team_finops_wheel_sri_wrong_token_and_slsa_workflow",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""

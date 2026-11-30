@@ -1,11 +1,12 @@
-# `argus-verify` v1.1 — Proof-Carrying Financial Compliance Verification Protocol
+# `argus-verify` v2.0 — Proof-Carrying Financial Compliance Verification Protocol
 
-**Deterministic AML claim verification, exact/partial reversal & FX conservation, counterfactual auto-disposition refutation, optional Z3 SMT (`[smt]`) formal bank policy verification, deep semantic prose & Unicode auditing, RFC 9162 / SCITT Merkle transparency with salted selective disclosure, ISO 20022 (`pacs.008` / `camt.053`), Proposed FDIC 12 CFR Part 375 (`89 FR 80135`) custodial FBO & enacted `GENIUS Act` (`Pub. L. 119-27`) 1:1 stablecoin reserve reconciliation, FinCEN SAR XML Schema 2.0 compilation, and real 5.07M-row Kaggle IBM AMLworld empirical validation — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`).**
+**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface WebCrypto + CaMeL`), anti-Goodhart `FinBench-AML-Verify` RLVR (`Engine 2`), ISO 20022 / Proposed FDIC Part 375 custodial FBO & enacted `GENIUS Act` (`Pub. L. 119-27`) 6-decimal stablecoin reserve reconciliation, FinCEN SAR XML 2.0 compilation, CycloneDX `1.6` `SBOM + CBOM`, keyless SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `154/154` compliance mutants killed).**
 
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](#installation)
-[![Version](https://img.shields.io/badge/version-1.1.0-indigo.svg)](pyproject.toml)
-[![Protocol](https://img.shields.io/badge/spec-ARGUS--PC--SAR--v1.1-emerald.svg)](SPEC.md)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](pyproject.toml)
+[![Release Architecture](https://img.shields.io/badge/architecture-v2.0%20(Layers%200--7)-indigo.svg)](CHANGELOG.md)
+[![Wire Protocol](https://img.shields.io/badge/wire%20semver-1.1.0%20(argus--pc--sar--v1.1)-emerald.svg)](SPEC.md)
+[![SBOM + CBOM](https://img.shields.io/badge/CycloneDX-1.6%20SBOM%2BCBOM-0f766e.svg)](sbom.cdx.json)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
 
 ---
 
@@ -212,9 +213,33 @@ PYTHONHASHSEED=0 python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404 -
 
 ---
 
+## Zero-Burn `$0.00/mo` Sovereign Cloud, CycloneDX `1.6` `SBOM + CBOM` & SLSA v1.0 Provenance
+
+`argus-verify` runs `100%` cloud-agnostically (air-gapped CLI, Python SDK, bit-reproducible `.whl`, or any `--read-only` OCI container). For zero-cost hosted demonstrations, [infra/azure/main.bicep](infra/azure/main.bicep) ships a mathematically audited **`$0.00/mo` permanent Azure Always Free** reference stack:
+
+- **Zero Billable-at-Idle Resources:** Zero Azure Container Registry (`ghcr.io` immutable `@sha256` pulls), `appLogsConfiguration.destination: 'none'` (zero Log Analytics workspace), `activeRevisionsMode: 'Single'`, `minReplicas: 0` / `maxReplicas: 1` on `0.25 vCPU / 0.5 GiB` Consumption (`200` active compute hours/mo free), Azure Static Web Apps `'Free'` SKU (zero local Node/npm via `argus demo --export-ui` + `skip_app_build: true`), `@secure()` `secretRef` Ed25519 identity across scale-to-zero, conditional `$1.00/mo` `Microsoft.Consumption/budgets` guard, and opt-in `enableCosmosFreeTier = false`.
+- **Supply-Chain & Cryptographic Inventory (`SBOM + CBOM`):** [sbom.cdx.json](sbom.cdx.json) catalogs all `4` core dependencies (`pkg:pypi/...`) and all `5` cryptographic primitives (`Ed25519` `Q=0`, `SHA-256` `Q=2`, `SHA-384` `Q=4`, `HMAC-SHA256` `Q=2`, `COSE_Sign1` `Q=0`) alongside [SECURITY.md](SECURITY.md)'s NIST IR 8547 / FIPS 204 (`ML-DSA-65`) roadmap.
+
+```bash
+# 1. Verify deterministic CycloneDX 1.6 SBOM+CBOM and build a SOURCE_DATE_EPOCH bit-reproducible wheel
+python -B scripts/generate_sbom.py --check --build-reproducible-wheel /tmp/argus_wheel
+
+# 2. Audit Azure Always Free Bicep FinOps & hardened @sha256 Dockerfile invariants
+python -B scripts/verify_deployment.py --audit-iac
+
+# 3. Preview or deploy the $0.00/mo Azure Always Free stack (zero secrets on argv, zero local Node/npm)
+pwsh -File infra/azure/deploy.ps1 -DryRun
+
+# 4. Run live post-deploy security probe (CSP3 + Trusted Types, live SHA-384 SRI, CaMeL /md, 401/403/413, 0-Salt)
+python -B scripts/verify_deployment.py --url https://<your-sidecar>.azurecontainerapps.io --mode sidecar
+python -B scripts/verify_deployment.py --url https://<your-swa>.azurestaticapps.net --mode swa
+```
+
+---
+
 ## Repository Structure & Licensing
 
-See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–6 module map, [DESIGN.md](DESIGN.md) for the machine-enforced Swiss-Ledger UI specification, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
+See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–7 module map, [DESIGN.md](DESIGN.md) for the machine-enforced Swiss-Ledger UI specification, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, [SECURITY.md](SECURITY.md) for the threat model & post-quantum cryptographic roadmap, [CHANGELOG.md](CHANGELOG.md) for the Layers 0–7 release ledger, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
 
 - **Open-Source Core:** Licensed under [Apache License 2.0](LICENSE) (free forever for self-hosted verification, offline auditor/examiner inspection, and academic/RLVR benchmarking — zero runtime license keys).
 - **Enterprise Commercial Boundary:** See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for managed multi-tenant SaaS, white-label OEM/trademark licensing, HSM/KMS enclaves, and institutional MRM validation packages.
@@ -227,6 +252,9 @@ See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–6 module map, [D
 ```bash
 mypy --strict argus_verify benchmarks tests scripts
 ruff check argus_verify benchmarks tests scripts
+python -B scripts/pre_commit_guard.py --all-tracked --skip-tools
+python -B scripts/generate_sbom.py --check
+python -B scripts/verify_deployment.py --audit-iac
 PYTHONHASHSEED=0 pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
 PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 python -B scripts/mutation_gate.py
 PYTHONHASHSEED=0 python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404

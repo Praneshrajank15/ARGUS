@@ -1,0 +1,11 @@
+// Safe zero-secret parameter template for infra/azure/main.bicep.
+// Copy to main.bicepparam (untracked) or pass secrets via infra/azure/deploy.ps1.
+using './main.bicep'
+
+param namePrefix = 'argus-verify'
+param location = 'eastus2'
+param swaLocation = 'eastus2'
+param containerImage = 'ghcr.io/praneshrajank15/argus-verify:latest'
+param forwardedAllowIps = '127.0.0.1'
+param budgetAlertEmails = []
+param enableCosmosFreeTier = false

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=70.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -56,13 +56,20 @@ dev = [
 argus = "argus_verify.cli:main"
 argus-verify = "argus_verify.cli:main"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["argus_verify*", "benchmarks*"]
+exclude = ["benchmarks.harbor*", "benchmarks.results*"]
 
 [tool.setuptools.package-data]
 argus_verify = ["py.typed"]
 "argus_verify.ui" = ["assets/*.css", "assets/*.js"]
+
+[tool.setuptools.exclude-package-data]
+benchmarks = ["harbor/*", "harbor/**", "results/*", "results/**"]
 
 [tool.mypy]
 python_version = "3.11"

@@ -1,17 +1,25 @@
 # =============================================================================
-# argus-verify v1.1.0 — Docker Build Context Exclusions
-# Keeps build context tiny (<1 MB) while retaining README.md for pyproject.toml
+# argus-verify v2.0 — Docker Build Context Exclusions
+# Keeps build context minimal (<1 MB) while retaining package metadata & specs
 # =============================================================================
 
 # Version control & CI
 .git
 .gitignore
 .github/
+.githooks/
 
-# Archived legacy prototypes & local datasets (never ship in container context)
+# Archived legacy prototypes, local datasets, Harbor task containers & notes
 archive/
 data/
+knowledge_base/
+benchmarks/harbor/
 benchmarks/results/
+
+# Cloud IaC, local scripts & generated SBOM (built/run outside runtime container)
+infra/
+scripts/
+sbom.cdx.json
 
 # Virtual environments & caches
 .venv
@@ -54,11 +62,13 @@ build/
 outputs/
 results/
 
-# Deployment manifests (not needed inside container)
+# Local compose manifests (not needed inside container)
 docker-compose*.yml
-render.yaml
 
-# Documentation & License (keep README.md and LICENSE for packaging and compliance)
+# Documentation & License (retain README.md, LICENSE, DESIGN.md, SECURITY.md, CHANGELOG.md)
 *.md
 !README.md
 !LICENSE
+!DESIGN.md
+!SECURITY.md
+!CHANGELOG.md

@@ -21,12 +21,12 @@
 - **Pre-Commit Hook:** Run `git config core.hooksPath .githooks` to arm the self-enforcing `Exit Code 2` guardrail (`scripts/pre_commit_guard.py`).
 
 ## 4. Mandatory 5-Command Verification Gate
-Run all five locally before opening a PR or closing a milestone:
+Run lightweight targeted checks locally (or full matrix on CI runners) before closing a milestone:
 ```bash
 .venv/Scripts/python.exe -m mypy --strict argus_verify benchmarks tests scripts
 .venv/Scripts/python.exe -m ruff check argus_verify benchmarks tests scripts
-.venv/Scripts/python.exe -m pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=89.5 -v
+.venv/Scripts/python.exe -m pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
 .venv/Scripts/python.exe -B scripts/mutation_gate.py
 .venv/Scripts/argus.exe demo --format json
 ```
-Every gate must pass with `0` type errors, `0` lint issues, `>= 90.0%` coverage, `100.0%` mutants killed (`0` survivors, `0` incompetent), and `argus demo` in `<= 2.0s` (`rc=0`).
+Every gate must pass with `0` type errors, `0` lint issues, `>= 90.0%` coverage, `100.0%` mutants killed (`154/154`, `0` survivors, `0` incompetent), `scripts/generate_sbom.py --check`, `scripts/verify_deployment.py --audit-iac`, and `argus demo` in `<= 2.0s` (`rc=0`).

@@ -1,0 +1,234 @@
+name: argus-verify Release, SLSA Attestation & Zero-Burn Azure CD
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      deploy_swa:
+        description: "Upload zero-CDN Glass Proof Inspector bundle to Azure Static Web Apps (requires AZURE_STATIC_WEB_APPS_API_TOKEN secret)"
+        required: false
+        type: boolean
+        default: false
+      swa_url:
+        description: "Optional live Azure SWA HTTPS URL for post-deploy scripts/verify_deployment.py verification"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-wheel-sbom-attest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build SOURCE_DATE_EPOCH reproducible wheel, verify CycloneDX 1.6 SBOM+CBOM & audit IaC
+        env:
+          PYTHONHASHSEED: "0"
+          SOURCE_DATE_EPOCH: "1795996800"
+        run: |
+          python -m pip install --upgrade pip
+          pip install "setuptools>=70.1"
+          mkdir -p dist /tmp/repro_check_a /tmp/repro_check_b
+          python -B scripts/generate_sbom.py --check --build-reproducible-wheel /tmp/repro_check_a
+          python -B scripts/generate_sbom.py --check --build-reproducible-wheel /tmp/repro_check_b
+          SHA_A="$(sha256sum /tmp/repro_check_a/*.whl | awk '{print $1}')"
+          SHA_B="$(sha256sum /tmp/repro_check_b/*.whl | awk '{print $1}')"
+          test "${SHA_A}" = "${SHA_B}"
+          cp /tmp/repro_check_a/*.whl dist/
+          python -B scripts/verify_deployment.py --audit-iac
+          sha256sum dist/*.whl sbom.cdx.json > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+      - name: Attest SLSA v1.0 Build Provenance for reproducible wheel (Sigstore OIDC)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.whl
+      - name: Attest CycloneDX 1.6 SBOM + CBOM for reproducible wheel (Sigstore OIDC)
+        uses: actions/attest-sbom@v4
+        with:
+          subject-path: dist/*.whl
+          sbom-path: sbom.cdx.json
+      - name: Upload release wheel, checksums & CycloneDX 1.6 SBOM+CBOM
+        uses: actions/upload-artifact@v6
+        with:
+          name: argus-verify-release-artifacts
+          path: |
+            dist/*.whl
+            dist/SHA256SUMS.txt
+            sbom.cdx.json
+
+  publish-hardened-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [build-wheel-sbom-attest]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      image_name: ${{ steps.meta.outputs.image_name }}
+      image_digest: ${{ steps.build.outputs.digest }}
+      image_ref: ${{ steps.meta.outputs.image_name }}@${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compute lowercase GHCR image name and tags
+        id: meta
+        run: |
+          OWNER_LC="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_NAME="ghcr.io/${OWNER_LC}/argus-verify"
+          SHA_SHORT="${GITHUB_SHA::12}"
+          TAGS="${IMAGE_NAME}:latest,${IMAGE_NAME}:sha-${SHA_SHORT}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAGS="${TAGS},${IMAGE_NAME}:${GITHUB_REF_NAME}"
+          fi
+          echo "image_name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "tags=${TAGS}" >> "${GITHUB_OUTPUT}"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push hardened multi-stage OCI image to GHCR (Zero ACR)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          provenance: false
+          sbom: false
+      - name: Attest SLSA v1.0 Build Provenance for OCI image (Sigstore OIDC)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image_name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Attest CycloneDX 1.6 SBOM + CBOM for OCI image (Sigstore OIDC)
+        uses: actions/attest-sbom@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image_name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: sbom.cdx.json
+          push-to-registry: true
+
+  deploy-azure-swa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build-wheel-sbom-attest]
+    if: >-
+      vars.AZURE_SWA_ENABLED == 'true' ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy_swa == true)
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Export zero-CDN Glass Proof Inspector static bundle (4-dep core, zero Node)
+        run: |
+          pip install --no-cache-dir -e .
+          argus demo --export-ui /tmp/argus_swa_dist --format json
+          python -c "from pathlib import Path; sz = Path('/tmp/argus_swa_dist/staticwebapp.config.json').stat().st_size; assert sz <= 20480, sz; print(f'SWA_CONFIG_BYTES={sz}')"
+      - name: Deploy static Dual-Surface Inspector to Azure Static Web Apps (Free SKU)
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          action: "upload"
+          app_location: "/tmp/argus_swa_dist"
+          output_location: ""
+          skip_app_build: true
+      - name: Verify live Azure Static Web Apps HTTPS security headers, SRI & CaMeL /md
+        env:
+          TARGET_SWA_URL: ${{ inputs.swa_url || vars.AZURE_SWA_URL }}
+        if: env.TARGET_SWA_URL != ''
+        run: |
+          sleep 15
+          python -B scripts/verify_deployment.py --url "${TARGET_SWA_URL}" --mode swa
+
+  deploy-azure-aca:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [publish-hardened-image]
+    if: >-
+      vars.AZURE_CLIENT_ID != '' &&
+      vars.AZURE_TENANT_ID != '' &&
+      vars.AZURE_SUBSCRIPTION_ID != '' &&
+      vars.AZURE_RESOURCE_GROUP != ''
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Azure OIDC Secretless Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy $0.00/mo Azure Always Free Bicep stack with @sha256-pinned GHCR image
+        env:
+          IMAGE_REF: ${{ needs.publish-hardened-image.outputs.image_ref }}
+          RG_NAME: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_LOCATION: ${{ vars.AZURE_LOCATION || 'eastus2' }}
+          SWA_LOCATION: ${{ vars.AZURE_SWA_LOCATION || 'eastus2' }}
+          ARGUS_API_TOKEN: ${{ secrets.ARGUS_API_TOKEN }}
+          ARGUS_SIGNING_KEY_PEM: ${{ secrets.ARGUS_SIGNING_KEY_PEM }}
+          ARGUS_LOG_KEY_PEM: ${{ secrets.ARGUS_LOG_KEY_PEM }}
+        run: |
+          PARAMS_FILE="$(mktemp)"
+          chmod 600 "${PARAMS_FILE}"
+          trap 'rm -f "${PARAMS_FILE}"' EXIT
+          python - <<'PY' > "${PARAMS_FILE}"
+          import json, os
+          payload = {
+              "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+              "contentVersion": "1.0.0.0",
+              "parameters": {
+                  "location": {"value": os.environ["AZURE_LOCATION"]},
+                  "swaLocation": {"value": os.environ["SWA_LOCATION"]},
+                  "containerImage": {"value": os.environ["IMAGE_REF"]},
+                  "forwardedAllowIps": {"value": "127.0.0.1"},
+                  "argusApiToken": {"value": os.environ.get("ARGUS_API_TOKEN", "")},
+                  "argusSigningKeyPem": {"value": os.environ.get("ARGUS_SIGNING_KEY_PEM", "")},
+                  "argusLogKeyPem": {"value": os.environ.get("ARGUS_LOG_KEY_PEM", "")},
+                  "enableCosmosFreeTier": {"value": False},
+              },
+          }
+          print(json.dumps(payload))
+          PY
+          az bicep build --file infra/azure/main.bicep --stdout > /dev/null
+          SIDECAR_URL="$(az deployment group create \
+            --resource-group "${RG_NAME}" \
+            --template-file infra/azure/main.bicep \
+            --parameters "@${PARAMS_FILE}" \
+            --query properties.outputs.sidecarHttpsUrl.value \
+            -o tsv)"
+          echo "SIDECAR_URL=${SIDECAR_URL}" >> "${GITHUB_ENV}"
+      - name: Verify live Azure Container Apps HTTPS endpoint (CSP3, SRI, CaMeL, 401/403/413, 0-Salt)
+        env:
+          ARGUS_API_TOKEN: ${{ secrets.ARGUS_API_TOKEN }}
+        run: |
+          if [ -n "${ARGUS_API_TOKEN}" ]; then
+            python -B scripts/verify_deployment.py --url "${SIDECAR_URL}" --mode sidecar --api-token-env ARGUS_API_TOKEN
+          else
+            python -B scripts/verify_deployment.py --url "${SIDECAR_URL}" --mode sidecar
+          fi

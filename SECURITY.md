@@ -1,0 +1,52 @@
+# Security Policy & Cryptographic Posture (`argus-verify` v2.0)
+
+> **Wire Protocol / Package SemVer:** `1.1.0` (`argus-pc-sar-v1.1`) · **Architecture Release:** `v2.0` (Layers 0–7)
+> **Machine-Readable SBOM + CBOM:** [sbom.cdx.json](sbom.cdx.json) (CycloneDX `1.6`, verified via `python -B scripts/generate_sbom.py --check`)
+
+---
+
+## 1. Architectural Threat Model (Untrusted Proposer $\to$ Trusted 4-Morphism Verifier)
+
+`argus-verify` assumes that **all upstream LLM / agentic proposers, warehouse SQL queries, HTTP headers, client browsers, and exported `.zip` bundles are potentially adversarial**:
+
+| Trust Boundary | Untrusted Input | Fail-Closed Control |
+| :--- | :--- | :--- |
+| **$\pi_{\text{SQL}}$ Warehouse Boundary** | Agent-authored SQL queries & warehouse joins | 5-layer read-only SQLite sandbox (`?mode=ro`, `query_only`, `DEFENSIVE`, C-level authorizer, VDBE budget), 6 shadow counter-query provers (`LIMIT`, join chasm, fan-out, float drift, 3VL `NULL`, `DISTINCT`/`HAVING`), and Ed25519 `SQLCompletenessCertificate` bound to `CanonicalLedger`. |
+| **$\pi_{\text{Z3}}$ / $\pi_{\text{IR}}$ Policy & Prose Boundary** | Probabilistic LLM proposals, SAR narratives, Unicode strings | Zero runtime LLM calls inside `argus_verify/`; exact `Decimal` arithmetic (`0` binary floats), `10^10`-scaled `QF_LIA` Z3 SMT (`rlimit`/`timeout` fail-closed `SMT_SOLVER_UNKNOWN_ESCALATE`), `ClaimIR` + Cyrus Omar `TypedHole` ($\square_{\text{MLRO}}$), UTS #39 confusable/BiDi/Tag scanner, and anti-SSRF/zero-redirect/256-KiB `llm_adapter.py`. |
+| **$\pi_{\text{COSE}}$ Archive & Confidentiality Boundary** | `.zip` evidence bundles, SCITT receipts, selective disclosure requests | PKWARE `[0..EOF]` byte-partition parser (`CVE-2025-8291`, `<= 50 MB`, `<= 20:1`, 10-member allowlist), pure-stdlib RFC 8949/9052/9942/9943 `COSE_Sign1`, and `31 U.S.C. § 5318(g)(2)` zero-salt-leak `/v1/compile` + `0o600` enclave `/v1/disclose`. |
+| **$\pi_{\text{UI/MD}}$ Dual-Surface & Sidecar Perimeter** | Browser requests, static HTML hosts, agent markdown consumers | Pure-ASGI streaming `10 MiB` `413` cap, RFC 9112 `TE-CL`/`CL-CL` `400`, `Sec-Fetch-Site: cross-origin` `403`, length-hiding SHA-256 + `hmac.compare_digest` bearer auth (`401`), W3C CSP3 + `require-trusted-types-for 'script'; trusted-types 'none'`, `sha384` SRI, `Cache-Control: no-store`, browser `SubtleCrypto` `Ed25519` re-verification, and 128-bit CSPRNG `CaMeL` Spotlighting `/md`. |
+| **Layer-7 Supply-Chain & Cloud Perimeter** | Wheels, container images, proxy headers, cloud deployments | `SOURCE_DATE_EPOCH` bit-reproducible wheels (`4` core deps, `0` Harbor bloat), `@sha256:`-pinned multi-stage `Dockerfile` (`USER appuser` `1000:1000`, `HOME=/tmp`, `TMPDIR=/tmp`, `--forwarded-allow-ips="${ARGUS_FORWARDED_ALLOW_IPS:-127.0.0.1}"`), keyless Sigstore SLSA v1.0 attestations, and `argv`-clean Azure Bicep (`@secure()` secrets, HTTPS-only `allowInsecure: false`). |
+
+---
+
+## 2. Cryptographic Inventory (CBOM Summary) & NIST Post-Quantum Transition Roadmap
+
+The complete machine-readable inventory lives in [sbom.cdx.json](sbom.cdx.json) (`type: "cryptographic-asset"`):
+
+| Primitive | Standard | Classical Level | NIST Quantum Level | Scope in `argus-verify` | Post-Quantum Agility (NIST IR 8547 / FIPS 204) |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| **`Ed25519`** | RFC 8032 | `128`-bit | **`0`** | Domain-separated (`argus.ed25519.v1`) compiler seals, MLRO approvals, SQL proofs, SCITT STHs, FBO attestations, browser `SubtleCrypto` | Pluggable `Signer` protocol (`crypto.py`) + versioned `SIGNATURE_PROTOCOL_PREFIX` allow clean migration to hybrid **`Ed25519 + ML-DSA-65`** (`Q=3`) without altering ledger or ClaimIR schemas. |
+| **`COSE_Sign1` (`EdDSA -8`)** | RFC 8949 / 9052 / 9942 / 9943 | `128`-bit | **`0`** | Binary SCITT inclusion/consistency receipts (`vds=1`) and `394` Transparent Statements | Protected header `alg` (`1`) + `crit` (`2`) dispatch cleanly supports IETF COSE `ML-DSA` algorithm IDs as standards finalize. |
+| **`SHA-256`** | FIPS 180-4 / RFC 9162 | `128`-bit collision (`256` preimage) | **`2`** | `19` NUL-delimited `argus.*` content domains over RFC 8785 JCS + RFC 9162 `0x00`/`0x01` Merkle trees + `CaMeL` verdict commitments | Quantum-safe at NIST Category 2; no immediate transition required. |
+| **`SHA-384`** | FIPS 180-4 / W3C SRI | `192`-bit collision | **`4`** | `integrity="sha384-..."` Subresource Integrity over `inspector.css` & `inspector.js` | Quantum-safe at NIST Category 4. |
+| **`HMAC-SHA256`** | RFC 2104 / FIPS 198-1 | `256`-bit key | **`2`** | `SaltedClaimTree` (`argus.sd.field.v1`, 256-bit salts), constant-time bearer digest comparison, `KernelGuard` (`argus.kernelguard.v1`) | Quantum-safe at NIST Category 2 with 256-bit entropy keys. |
+
+---
+
+## 3. Scale-to-Zero (`minReplicas: 0`) Identity & State Boundary
+
+When deployed on Azure Container Apps Consumption (`minReplicas: 0`, `maxReplicas: 1`, `activeRevisionsMode: 'Single'`, `appLogsConfiguration.destination: 'none'`):
+- **Cryptographic Identity Continuity:** Supplying `argusSigningKeyPem` (and optionally `argusLogKeyPem`) via `@secure()` Container App secrets (`secretRef` -> `ARGUS_SIGNING_KEY_PEM`) preserves the exact `Ed25519` public key and `key_id` across every cold start. Without `ARGUS_SIGNING_KEY_PEM`, cold starts generate an ephemeral `Ed25519` keypair suitable only for public demos.
+- **Stateless Self-Verifying Outputs vs. Ephemeral Memory:** Detached `RFC 9942` `.cose` receipts, `audit_receipt.json`, `signatures.json`, and exported `.zip` bundles verify `100%` offline forever against `/v1/public-key`. In-memory `MemoryLogStore` (`scitt_tree_size`) and the `128`-entry `InspectorBundleStore` dynamic ring buffer reset on scale-to-zero eviction unless backed by mounted storage (`ARGUS_LOG_STORE_PATH`, `ARGUS_BUNDLE_STORE_DIR`) or an externalized persistence store.
+
+---
+
+## 4. Supported Versions & Coordinated Disclosure
+
+| Series | Status | Notes |
+| :--- | :---: | :--- |
+| **`v2.0` Architecture (`argus-verify 1.1.0` / `argus-pc-sar-v1.1`)** | **Supported** | Active release lock (`Layers 0–7`, Python `3.11`–`3.14`). |
+| Pre-Layer-7 development snapshots | Unsupported | Upgrade to the latest attested `v2.0` release commit/tag. |
+
+- **Reporting a Vulnerability:** Please report security or cryptographic findings privately via GitHub Security Advisories on `Praneshrajank15/ARGUS` rather than opening a public issue. Never include real customer PII, SAR narratives, live `salts.json`, or private PEM keys in bug reports.
+- **Response Target:** Acknowledgment within 72 hours; reproducible proofs of concept are converted into permanent regression tests and `scripts/mutation_gate.py` compliance mutants before patch release.

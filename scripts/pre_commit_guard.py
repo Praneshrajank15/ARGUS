@@ -49,6 +49,10 @@ TEXT_SUFFIXES: frozenset[str] = frozenset({
     ".txt",
     ".xml",
     ".csv",
+    ".bicep",
+    ".bicepparam",
+    ".ps1",
+    ".example",
 })
 
 FORBIDDEN_FILENAMES: frozenset[str] = frozenset({"salts.json"})
@@ -61,6 +65,8 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("GITHUB_PAT", re.compile(r"\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,})\b")),
     ("AWS_ACCESS_KEY_ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("AZURE_STORAGE_KEY", re.compile(r"AccountKey=[A-Za-z0-9+/=]{60,}")),
+    ("AZURE_SAS_TOKEN", re.compile(r"SharedAccessSignature\s+sr=")),
 )
 
 _UNITTEST_MOCK_RE = re.compile(r"(?m)^\s*(?:from\s+unittest(?:\.mock)?\s+import|import\s+unittest\.mock)\b")

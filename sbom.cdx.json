@@ -1,0 +1,358 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:294a1d9f-75a0-58b8-b919-51bd05321c67",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-11-30T00:00:00Z",
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "argus-verify-sbom-cbom-generator",
+          "version": "1.1.0"
+        }
+      ]
+    },
+    "component": {
+      "type": "application",
+      "bom-ref": "pkg:pypi/argus-verify@1.1.0",
+      "name": "argus-verify",
+      "version": "1.1.0",
+      "purl": "pkg:pypi/argus-verify@1.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "argus:architecture-release",
+          "value": "v2.0"
+        },
+        {
+          "name": "argus:wire-protocol",
+          "value": "argus-pc-sar-v1.1"
+        },
+        {
+          "name": "argus:core-dependency-count",
+          "value": "4"
+        },
+        {
+          "name": "argus:cbom-asset-count",
+          "value": "5"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/cryptography",
+      "name": "cryptography",
+      "version": ">=43.0.0",
+      "scope": "required",
+      "purl": "pkg:pypi/cryptography",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0 OR BSD-3-Clause"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "argus:version-constraint",
+          "value": ">=43.0.0"
+        },
+        {
+          "name": "argus:dependency-tier",
+          "value": "core-4dep"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pydantic",
+      "name": "pydantic",
+      "version": ">=2.9.0",
+      "scope": "required",
+      "purl": "pkg:pypi/pydantic",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "argus:version-constraint",
+          "value": ">=2.9.0"
+        },
+        {
+          "name": "argus:dependency-tier",
+          "value": "core-4dep"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/rfc8785",
+      "name": "rfc8785",
+      "version": ">=0.1.4",
+      "scope": "required",
+      "purl": "pkg:pypi/rfc8785",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "argus:version-constraint",
+          "value": ">=0.1.4"
+        },
+        {
+          "name": "argus:dependency-tier",
+          "value": "core-4dep"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/tzdata",
+      "name": "tzdata",
+      "version": ">=2024.1",
+      "scope": "required",
+      "purl": "pkg:pypi/tzdata",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "argus:version-constraint",
+          "value": ">=2024.1"
+        },
+        {
+          "name": "argus:dependency-tier",
+          "value": "core-4dep"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/ed25519-rfc8032",
+      "name": "Ed25519 (RFC 8032)",
+      "description": "Domain-separated asymmetric signatures (`argus.ed25519.v1`) for compiler seals, MLRO approvals, SQL completeness certificates, SCITT STHs, FBO attestations, and client-side W3C SubtleCrypto browser re-verification.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.3.101.112",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "Ed25519",
+          "curve": "edwards25519",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "properties": [
+        {
+          "name": "argus:rfc",
+          "value": "RFC 8032"
+        },
+        {
+          "name": "argus:domain-prefix",
+          "value": "argus.ed25519.v1"
+        },
+        {
+          "name": "argus:modules",
+          "value": "argus_verify/crypto.py, argus_verify/ui/assets/inspector.js"
+        },
+        {
+          "name": "argus:pqc-transition-target",
+          "value": "Hybrid Ed25519 + ML-DSA-65 (NIST FIPS 204 / NIST IR 8547, Q=3) via versioned protocol prefix"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/sha256-fips180-4",
+      "name": "SHA-256 (FIPS 180-4 / RFC 9162)",
+      "description": "NUL-delimited domain-separated content digests over RFC 8785 JCS JSON, RFC 9162 0x00/0x01 Merkle trees, bundle payload digests, and CaMeL verdict commitments.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.1",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 2
+        }
+      },
+      "properties": [
+        {
+          "name": "argus:rfc",
+          "value": "FIPS 180-4, RFC 8785, RFC 9162"
+        },
+        {
+          "name": "argus:domain-count",
+          "value": "19"
+        },
+        {
+          "name": "argus:domains",
+          "value": "argus.approval.envelope.v1,argus.audit.receipt.v1,argus.bundle.payload.v1,argus.ed25519.v1,argus.fbo.reconciliation.sig.v1,argus.fbo.reconciliation.v1,argus.inspector.verdict.v1,argus.ledger.snapshot.v1,argus.policy.pack.v1,argus.replay.override.sig.v1,argus.replay.override.v1,argus.replay.report.v1,argus.scitt.leaf.v1,argus.scitt.sth.sig.v1,argus.scitt.sth.v1,argus.sql.proof.sig.v1,argus.sql.proof.v1,argus.sql.resultset.v1,argus.sql.schema.v1"
+        },
+        {
+          "name": "argus:merkle-framing",
+          "value": "0x00 leaf / 0x01 internal node (RFC 9162)"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/sha384-w3c-sri",
+      "name": "SHA-384 (FIPS 180-4 / W3C SRI)",
+      "description": "Subresource Integrity pinning (`integrity=\"sha384-...\"`) over zero-CDN inspector.css and inspector.js assets delivered by the sidecar and Azure SWA.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.2",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "384",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 192,
+          "nistQuantumSecurityLevel": 4
+        }
+      },
+      "properties": [
+        {
+          "name": "argus:rfc",
+          "value": "FIPS 180-4, W3C Subresource Integrity"
+        },
+        {
+          "name": "argus:modules",
+          "value": "argus_verify/ui/security.py, argus_verify/ui/html_renderer.py"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/hmac-sha256-rfc2104",
+      "name": "HMAC-SHA256 (RFC 2104 / FIPS 198-1)",
+      "description": "256-bit salted field-level Merkle selective disclosure commitments (`SaltedClaimTree`, 31 U.S.C. 5318(g)(2) tipping-off protection), length-hiding constant-time bearer auth, and KernelGuard deterministic RLVR seed derivation.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.2.840.113549.2.9",
+        "algorithmProperties": {
+          "primitive": "mac",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "tag",
+            "verify"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 2
+        }
+      },
+      "properties": [
+        {
+          "name": "argus:rfc",
+          "value": "RFC 2104, FIPS 198-1"
+        },
+        {
+          "name": "argus:domain-prefix",
+          "value": "argus.sd.field.v1, argus.kernelguard.v1"
+        },
+        {
+          "name": "argus:modules",
+          "value": "argus_verify/selective_disclosure.py, argus_verify/server.py, benchmarks/finbench_rlvr.py"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/cose-sign1-rfc9052-scitt",
+      "name": "COSE_Sign1 EdDSA (-8) / IETF SCITT (RFC 9942 & 9943)",
+      "description": "Pure-stdlib RFC 8949 Core Deterministic CBOR + RFC 9052 COSE_Sign1 (`alg=-8`, `crit`, `bstr kid`) carrying RFC 9942 VDS=1 (`RFC9162_SHA256`) inclusion/consistency receipts and RFC 9943 header 394 Transparent Statements.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.3.101.112",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "COSE-Alg-EdDSA(-8)",
+          "curve": "edwards25519",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "properties": [
+        {
+          "name": "argus:rfc",
+          "value": "RFC 8949, RFC 9052, RFC 9942, RFC 9943"
+        },
+        {
+          "name": "argus:cose-headers",
+          "value": "alg=1(-8), crit=2, kid=4, cwt=15, receipts=394, vds=395(1), vdp=396"
+        },
+        {
+          "name": "argus:modules",
+          "value": "argus_verify/cose_scitt.py, argus_verify/transparency.py"
+        },
+        {
+          "name": "argus:pqc-transition-target",
+          "value": "IETF COSE ML-DSA algorithm registration via COSE protected header `alg` dispatch"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:pypi/argus-verify@1.1.0",
+      "dependsOn": [
+        "pkg:pypi/cryptography",
+        "pkg:pypi/pydantic",
+        "pkg:pypi/rfc8785",
+        "pkg:pypi/tzdata",
+        "crypto/ed25519-rfc8032",
+        "crypto/sha256-fips180-4",
+        "crypto/sha384-w3c-sri",
+        "crypto/hmac-sha256-rfc2104",
+        "crypto/cose-sign1-rfc9052-scitt"
+      ]
+    }
+  ]
+}
