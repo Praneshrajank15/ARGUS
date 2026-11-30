@@ -35,7 +35,7 @@ The complete machine-readable inventory lives in [sbom.cdx.json](sbom.cdx.json) 
 
 ## 3. Scale-to-Zero (`minReplicas: 0`) Identity & State Boundary
 
-When deployed on Azure Container Apps Consumption (`minReplicas: 0`, `maxReplicas: 1`, `activeRevisionsMode: 'Single'`, `appLogsConfiguration.destination: 'none'`):
+When deployed on Azure Container Apps Consumption (`minReplicas: 0`, `maxReplicas: 1`, `activeRevisionsMode: 'Single'`, `appLogsConfiguration` omitted -> zero Log Analytics):
 - **Cryptographic Identity Continuity:** Supplying `argusSigningKeyPem` (and optionally `argusLogKeyPem`) via `@secure()` Container App secrets (`secretRef` -> `ARGUS_SIGNING_KEY_PEM`) preserves the exact `Ed25519` public key and `key_id` across every cold start. Without `ARGUS_SIGNING_KEY_PEM`, cold starts generate an ephemeral `Ed25519` keypair suitable only for public demos.
 - **Stateless Self-Verifying Outputs vs. Ephemeral Memory:** Detached `RFC 9942` `.cose` receipts, `audit_receipt.json`, `signatures.json`, and exported `.zip` bundles verify `100%` offline forever against `/v1/public-key`. In-memory `MemoryLogStore` (`scitt_tree_size`) and the `128`-entry `InspectorBundleStore` dynamic ring buffer reset on scale-to-zero eviction unless backed by mounted storage (`ARGUS_LOG_STORE_PATH`, `ARGUS_BUNDLE_STORE_DIR`) or an externalized persistence store.
 

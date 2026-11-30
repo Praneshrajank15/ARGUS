@@ -147,8 +147,11 @@ def audit_bicep_zero_burn_policy(bicep_text: str) -> list[str]:
         if paid_type in code:
             errors.append(f"BICEP_FORBIDDEN_PAID_SERVICE: {paid_type} breaks $0.00/mo Always Free envelope")
 
-    if not re.search(r"destination\s*:\s*'none'", code):
-        errors.append("BICEP_LOGS_NOT_DISABLED: appLogsConfiguration.destination must be 'none'")
+    if re.search(r"appLogsConfiguration\s*:", code) or re.search(r"destination\s*:\s*'(?:log-analytics|azure-monitor|none)'", code):
+        errors.append(
+            "BICEP_LOGS_MISCONFIGURED: omit appLogsConfiguration completely on managedEnvironments@2024-03-01 "
+            "(live ARM rejects literal 'none' and paid 'log-analytics'/'azure-monitor' breaks $0.00/mo)"
+        )
 
     has_single_zero = bool(
         re.search(r"activeRevisionsMode\s*:\s*'Single'", code)

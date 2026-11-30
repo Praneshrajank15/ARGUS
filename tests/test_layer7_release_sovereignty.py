@@ -189,11 +189,13 @@ def test_azure_bicep_zero_burn_finops_and_arm_schema_audit(tmp_path: Path) -> No
     bad_revisions = bicep_text.replace("activeRevisionsMode: 'Single'", "activeRevisionsMode: 'Multiple'")
     assert any("BICEP_COMPUTE_BURN_RISK" in e for e in audit_bicep_zero_burn_policy(bad_revisions))
 
-    # Falsifier 2 (kills M145): sneaking billable ACR or Log Analytics workspace MUST fail
+    # Falsifier 2 (kills M145): sneaking billable ACR, Log Analytics, or ARM-invalid appLogsConfiguration MUST fail
     bad_acr = bicep_text + "\nresource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {}\n"
     assert any("BICEP_FORBIDDEN_BILLABLE_RESOURCE" in e for e in audit_bicep_zero_burn_policy(bad_acr))
-    bad_logs = bicep_text.replace("destination: 'none'", "destination: 'log-analytics'\nlogAnalyticsConfiguration: {}", 1)
+    bad_logs = bicep_text.replace("zoneRedundant: false", "appLogsConfiguration: { destination: 'log-analytics', logAnalyticsConfiguration: {} }\n    zoneRedundant: false", 1)
     assert any("BICEP_FORBIDDEN_BILLABLE_RESOURCE" in e for e in audit_bicep_zero_burn_policy(bad_logs))
+    bad_none_logs = bicep_text.replace("zoneRedundant: false", "appLogsConfiguration: { destination: 'none' }\n    zoneRedundant: false", 1)
+    assert any("BICEP_LOGS_MISCONFIGURED" in e for e in audit_bicep_zero_burn_policy(bad_none_logs))
 
     # Falsifier 3: insecure ingress, Cosmos enabled by default, or stripped @secure() MUST fail
     assert audit_bicep_zero_burn_policy(bicep_text.replace("allowInsecure: false", "allowInsecure: true", 1))
@@ -227,6 +229,8 @@ def test_azure_bicep_zero_burn_finops_and_arm_schema_audit(tmp_path: Path) -> No
             assert "Microsoft.OperationalInsights/workspaces" not in res_types
             assert "Microsoft.Web/staticSites" in res_types
             assert "Microsoft.App/managedEnvironments" in res_types
+            env_res = next(r for r in arm["resources"] if r["type"] == "Microsoft.App/managedEnvironments")
+            assert "appLogsConfiguration" not in env_res["properties"]
             assert "Microsoft.App/containerApps" in res_types
             assert "Microsoft.Consumption/budgets" in res_types
             assert arm["parameters"]["argusApiToken"]["type"] == "securestring"

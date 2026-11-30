@@ -4,8 +4,10 @@
 // FinOps Guarantees (Machine-Audited by scripts/verify_deployment.py):
 //   1. ZERO Azure Container Registry (Basic ACR costs ~$5/mo post-trial) ->
 //      pulls immutable OCI images directly from ghcr.io.
-//   2. ZERO Log Analytics Workspace -> appLogsConfiguration.destination = 'none'
-//      with logAnalyticsConfiguration completely omitted.
+//   2. ZERO Log Analytics Workspace -> omit appLogsConfiguration entirely on
+//      managedEnvironments@2024-03-01 (live ARM preflight rejects literal
+//      destination:'none' with InvalidRequestParameterWithDetails; omitting
+//      appLogsConfiguration disables log ingestion at $0.00/mo).
 //   3. Single-Revision Scale-to-Zero -> activeRevisionsMode = 'Single',
 //      minReplicas = 0, maxReplicas = 1 on Consumption (0.25 vCPU / 0.5 GiB =>
 //      200 active compute hours/mo inside the 180k vCPU-s / 360k GiB-s grant).
@@ -170,13 +172,12 @@ resource staticWebApp 'Microsoft.Web/staticSites@2023-12-01' = {
 }
 
 // 2. Azure Container Apps Managed Environment — Consumption only, ZERO Log Analytics
+//    (appLogsConfiguration intentionally omitted: live ARM 2024-03-01 rejects literal 'none'
+//    and defaults cleanly to disabled logging with zero Log Analytics workspace when omitted).
 resource containerAppEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: envName
   location: location
   properties: {
-    appLogsConfiguration: {
-      destination: 'none'
-    }
     zoneRedundant: false
     workloadProfiles: [
       {
