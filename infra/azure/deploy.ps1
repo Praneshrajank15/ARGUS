@@ -92,6 +92,8 @@ try {
     $ApiToken = if ($env:ARGUS_API_TOKEN) { $env:ARGUS_API_TOKEN.Trim() } else { '' }
     $SigningKeyPem = if ($env:ARGUS_SIGNING_KEY_PEM) { $env:ARGUS_SIGNING_KEY_PEM.Trim() } else { '' }
     $LogKeyPem = if ($env:ARGUS_LOG_KEY_PEM) { $env:ARGUS_LOG_KEY_PEM.Trim() } else { '' }
+    $GhcrUser = if ($env:GHCR_USERNAME) { $env:GHCR_USERNAME.Trim() } else { '' }
+    $GhcrPass = if ($env:GHCR_PULL_TOKEN) { $env:GHCR_PULL_TOKEN.Trim() } else { '' }
 
     $ArmParams = [ordered]@{
         '$schema'        = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
@@ -101,6 +103,8 @@ try {
             location             = @{ value = $Location }
             swaLocation          = @{ value = $SwaLocation }
             containerImage       = @{ value = $ContainerImage }
+            ghcrUsername         = @{ value = $GhcrUser }
+            ghcrPassword         = @{ value = $GhcrPass }
             forwardedAllowIps    = @{ value = '127.0.0.1' }
             argusApiToken        = @{ value = $ApiToken }
             argusSigningKeyPem   = @{ value = $SigningKeyPem }

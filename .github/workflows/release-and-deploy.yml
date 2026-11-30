@@ -50,22 +50,55 @@ jobs:
           python -B scripts/verify_deployment.py --audit-iac
           sha256sum dist/*.whl sbom.cdx.json > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
-      - name: Attest SLSA v1.0 Build Provenance for reproducible wheel (Sigstore OIDC)
+          python - <<'PY' > dist/argus-verify.slsa-v1.intoto.json
+          import hashlib, json, os
+          from pathlib import Path
+          whl = next(Path("dist").glob("*.whl"))
+          stmt = {
+              "_type": "https://in-toto.io/Statement/v1",
+              "subject": [
+                  {"name": whl.name, "digest": {"sha256": hashlib.sha256(whl.read_bytes()).hexdigest()}},
+                  {"name": "sbom.cdx.json", "digest": {"sha256": hashlib.sha256(Path("sbom.cdx.json").read_bytes()).hexdigest()}},
+              ],
+              "predicateType": "https://slsa.dev/provenance/v1",
+              "predicate": {
+                  "buildDefinition": {
+                      "buildType": "https://actions.github.io/buildtypes/workflow/v1",
+                      "externalParameters": {
+                          "workflow": {"repository": os.environ["GITHUB_REPOSITORY"], "ref": os.environ["GITHUB_REF"]},
+                          "source_date_epoch": int(os.environ["SOURCE_DATE_EPOCH"]),
+                      },
+                      "resolvedDependencies": [
+                          {"uri": f"git+https://github.com/{os.environ['GITHUB_REPOSITORY']}@{os.environ['GITHUB_SHA']}", "digest": {"gitCommit": os.environ["GITHUB_SHA"]}}
+                      ],
+                  },
+                  "runDetails": {
+                      "builder": {"id": "https://github.com/actions/runner/github-hosted"},
+                      "metadata": {"invocationId": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"},
+                  },
+              },
+          }
+          print(json.dumps(stmt, indent=2))
+          PY
+      - name: Attest SLSA v1.0 Build Provenance for reproducible wheel (Sigstore OIDC, public/enterprise repos)
+        if: github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true'
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/*.whl
-      - name: Attest CycloneDX 1.6 SBOM + CBOM for reproducible wheel (Sigstore OIDC)
+      - name: Attest CycloneDX 1.6 SBOM + CBOM for reproducible wheel (Sigstore OIDC, public/enterprise repos)
+        if: github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true'
         uses: actions/attest-sbom@v4
         with:
           subject-path: dist/*.whl
           sbom-path: sbom.cdx.json
-      - name: Upload release wheel, checksums & CycloneDX 1.6 SBOM+CBOM
+      - name: Upload release wheel, checksums, in-toto SLSA v1.0 provenance & CycloneDX 1.6 SBOM+CBOM
         uses: actions/upload-artifact@v6
         with:
           name: argus-verify-release-artifacts
           path: |
             dist/*.whl
             dist/SHA256SUMS.txt
+            dist/argus-verify.slsa-v1.intoto.json
             sbom.cdx.json
 
   publish-hardened-image:
@@ -112,13 +145,15 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           provenance: false
           sbom: false
-      - name: Attest SLSA v1.0 Build Provenance for OCI image (Sigstore OIDC)
+      - name: Attest SLSA v1.0 Build Provenance for OCI image (Sigstore OIDC, public/enterprise repos)
+        if: github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true'
         uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ steps.meta.outputs.image_name }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
-      - name: Attest CycloneDX 1.6 SBOM + CBOM for OCI image (Sigstore OIDC)
+      - name: Attest CycloneDX 1.6 SBOM + CBOM for OCI image (Sigstore OIDC, public/enterprise repos)
+        if: github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true'
         uses: actions/attest-sbom@v4
         with:
           subject-name: ${{ steps.meta.outputs.image_name }}

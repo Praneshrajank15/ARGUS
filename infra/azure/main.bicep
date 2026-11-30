@@ -35,8 +35,15 @@ param location string = resourceGroup().location
 @description('Azure Static Web Apps control-plane region (restricted to Azure SWA supported regions).')
 param swaLocation string = 'eastus2'
 
-@description('OCI container image reference (public GHCR or @sha256-pinned release image; zero ACR).')
+@description('OCI container image reference (public or private GHCR @sha256-pinned release image; zero ACR).')
 param containerImage string = 'ghcr.io/praneshrajank15/argus-verify:latest'
+
+@description('Optional GHCR username when pulling a private ghcr.io container package (zero ACR; leave empty for public images).')
+param ghcrUsername string = ''
+
+@secure()
+@description('Optional scoped read:packages GHCR token for private ghcr.io images (stored in Container App secrets; zero ACR).')
+param ghcrPassword string = ''
 
 @description('Optional trusted proxy IP/CIDR allowlist for Uvicorn --forwarded-allow-ips (defaults to loopback).')
 param forwardedAllowIps string = '127.0.0.1'
@@ -86,8 +93,22 @@ var containerSecrets = concat(
       name: 'argus-log-key-pem'
       value: argusLogKeyPem
     }
+  ] : [],
+  !empty(ghcrPassword) ? [
+    {
+      name: 'ghcr-pull-token'
+      value: ghcrPassword
+    }
   ] : []
 )
+
+var containerRegistries = !empty(ghcrPassword) && !empty(ghcrUsername) ? [
+  {
+    server: 'ghcr.io'
+    username: ghcrUsername
+    passwordSecretRef: 'ghcr-pull-token'
+  }
+] : []
 
 var baseEnv = [
   {
@@ -181,6 +202,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
         allowInsecure: false
         transport: 'auto'
       }
+      registries: containerRegistries
       secrets: containerSecrets
     }
     template: {
