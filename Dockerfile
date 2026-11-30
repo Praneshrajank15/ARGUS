@@ -76,8 +76,8 @@ assert importlib.util.find_spec('benchmarks.amlworld_benchmark') is not None; \
 from argus_verify.server import create_sidecar_app; \
 from argus_verify.ui import compute_sri_sha384, load_inspector_asset_text; \
 css = load_inspector_asset_text('inspector.css'); js = load_inspector_asset_text('inspector.js'); \
-assert compute_sri_sha384(css.encode('utf-8')).startswith('sha384-'); \
-assert compute_sri_sha384(js.encode('utf-8')).startswith('sha384-'); \
+assert compute_sri_sha384(css).startswith('sha384-'); \
+assert compute_sri_sha384(js).startswith('sha384-'); \
 app = create_sidecar_app(); \
 print(f'ARGUS_SIDECAR_READY version={app.version} z3={z3.get_version_string()}')"
 
