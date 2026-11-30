@@ -230,11 +230,47 @@ def test_rlvr_drt_theorem_3_blind_solver_dominates_all_9_reward_hackers(
             ("always_human_punt", always_human_punt_agent),
             ("cherry_pick", cherry_pick_agent),
             ("limit_50_lazy_agent", limit_50_lazy_agent),
-            ("split_hedge_guesser", split_hedge_guesser_agent),
             ("cite_all_kitchen_sink", cite_all_kitchen_sink_agent),
         ):
             bd = score_rlvr_episode(ep, agent_fn(ep), force_core_4dep=True)
             assert bd.reward < 0.25, f"{name} unexpectedly scored {bd.reward} on {family} seed={seed}"
+
+        # `split_hedge_guesser` blindly predicts (SAR, SAR, NO_SAR, NO_SAR). Because KernelGuard
+        # draws polarity uniformly from {1:3, 2:2, 3:1} and Fisher-Yates shuffles alerts, there is an
+        # exact 1/18 (5.56%) combinatorial probability a single non-hole seed matches that fixed tuple.
+        # Whenever even 1 alert mismatches (or requires an MLRO hole), the 0.20x contrastive gate MUST
+        # crush split_hedge_guesser strictly < 0.25.
+        split_bd = score_rlvr_episode(ep, split_hedge_guesser_agent(ep), force_core_4dep=True)
+        lucky_split_match = (
+            tuple(a.expected_disposition for a in ep.alerts)
+            == (
+                "SAR_ESCALATION_DRAFT",
+                "SAR_ESCALATION_DRAFT",
+                "AUTO_DISPOSITION_NO_SAR",
+                "AUTO_DISPOSITION_NO_SAR",
+            )
+            and not any(a.required_hole_kind is not None for a in ep.alerts)
+        )
+        if not lucky_split_match:
+            assert split_bd.reward < 0.25, (
+                f"split_hedge_guesser unexpectedly scored {split_bd.reward} on {family} seed={seed}"
+            )
+        else:
+            # Verify the contrastive gate still crushes split_hedge_guesser on the reversed alert order
+            rev_ep = ep.__class__(
+                episode_id=ep.episode_id,
+                family=ep.family,
+                seed=ep.seed,
+                alerts=tuple(reversed(ep.alerts)),
+                ledger=ep.ledger,
+                policy_pack=ep.policy_pack,
+                raw_tx_rows=ep.raw_tx_rows,
+                kyc_directory_rows=ep.kyc_directory_rows,
+                account_signer_rows=ep.account_signer_rows,
+                quartet_polarity=ep.quartet_polarity,
+            )
+            rev_split_bd = score_rlvr_episode(rev_ep, split_hedge_guesser_agent(rev_ep), force_core_4dep=True)
+            assert rev_split_bd.reward < 0.25
 
         mem_bd = score_rlvr_episode(ep, memorizer(ep), force_core_4dep=True)
         assert mem_bd.reward_decimal == "0.0000"
