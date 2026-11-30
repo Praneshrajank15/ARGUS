@@ -121,7 +121,15 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     except DemoIntegrityError as exc:
         _emit({"all_morphisms_passed": False, "error": str(exc)}, fmt=args.format, text_summary=f"DEMO FAILED: {exc}", err=True)
         return 1
-    _emit(report.to_dict(), fmt=args.format, text_summary=report.render_text())
+    payload = report.to_dict()
+    text_out = report.render_text()
+    if getattr(args, "export_ui", None):
+        from .ui import export_static_inspector_bundle
+
+        ui_summary = export_static_inspector_bundle(Path(args.export_ui))
+        payload["ui_export"] = ui_summary
+        text_out = f"{text_out}\nUI EXPORTED: {ui_summary['out_dir']} ({len(ui_summary['files'])} files)"
+    _emit(payload, fmt=args.format, text_summary=text_out)
     return 0 if report.all_morphisms_passed else 1
 
 
@@ -1144,6 +1152,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo = sub.add_parser("demo", help=_VERB_HELP["demo"])
     p_demo.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
     p_demo.add_argument("--out-bundle", default=None, help="Optional destination path to save demo .zip bundle")
+    p_demo.add_argument(
+        "--export-ui",
+        default=None,
+        help="Optional directory to export zero-build static Dual-Surface Glass Proof Inspector showcase",
+    )
     p_demo.set_defaults(func=_cmd_demo)
 
     p_ver = sub.add_parser(

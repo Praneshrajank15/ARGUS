@@ -1,21 +1,39 @@
-"""Optional Stateless FastAPI Verification Sidecar (`argus-verify serve`).
+"""Optional Hardened FastAPI Verification Sidecar & Dual-Surface Proof Inspector (`argus serve`).
 
 Drops cleanly alongside any existing AML / LLM / agentic pipeline (Hummingbird,
 Sardine, Unit21, Verafin export, BaaS sponsor bank FBO batch jobs, or internal bank
 VPC LLM agents) without requiring a database migration or workflow rewrite.
+
+Layer-6 Hardening Guarantees:
+  1. Pure-ASGI streaming 10 MiB (10,485,760 B) request body-size guard aborting oversized
+     `Content-Length` AND mid-stream `Transfer-Encoding: chunked` floods with HTTP 413 in O(1) RAM
+     (zero `BaseHTTPMiddleware` full-body buffering).
+  2. Optional `ARGUS_API_TOKEN` length-hiding constant-time (`SHA-256` + `hmac.compare_digest`)
+     bearer authentication (`401` + `WWW-Authenticate: Bearer`; `/health` and `/api/health` open).
+  3. Uniform strict W3C CSP Level 3 (zero `unsafe-inline`, zero CDNs, air-gapped `/docs`),
+     `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+     `Cross-Origin-Opener-Policy: same-origin`, and `Cache-Control: no-store` on every response.
+  4. RFC 9110 `Accept` content negotiation on `/` (preserving default JSON on `*/*`) and
+     `/inspector/{id}` (`HTML` + CSPRNG 128-bit Spotlighting `/md`), backed by a bounded,
+     zero-salt `InspectorBundleStore` (`31 U.S.C. § 5318(g)(2)`).
 """
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
 import secrets
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
 from .bundle import (
@@ -40,7 +58,232 @@ from .smt_policy import (
     verify_policy_pack_smt,
 )
 from .transparency import InclusionProof, JsonlFileLogStore, LogStore, MemoryLogStore, TransparencyLog
+from .ui import (
+    SECURITY_RESPONSE_HEADERS,
+    BundleStoreSecurityError,
+    InspectorBundleStore,
+    estimate_markdown_tokens,
+    load_inspector_asset_text,
+    negotiate_representation,
+    render_inspector_html,
+    render_inspector_markdown,
+    render_inspector_overview_html,
+    render_inspector_overview_markdown,
+    render_llms_txt,
+    render_openapi_docs_html,
+)
 from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
+
+DEFAULT_MAX_REQUEST_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MiB = 10,485,760 bytes
+_CONTENT_LENGTH_RE = re.compile(r"^[0-9]{1,20}$")
+_OPEN_HEALTH_PATHS: frozenset[str] = frozenset({"/health", "/api/health"})
+_AGENT_CONTENT_SIGNAL = "ai-train=no, search=no, ai-input=yes"
+
+
+class _RequestBodyTooLargeError(Exception):
+    """Internal signal raised mid-stream by bounded ASGI receive() when payload crosses 10 MiB."""
+
+
+def _verify_bearer_token_constant_time(auth_header: str | None, expected_token: str) -> bool:
+    """Verify `Authorization: Bearer <token>` using length-hiding SHA-256 + `hmac.compare_digest`."""
+    if not auth_header or not expected_token:
+        return False
+    parts = auth_header.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    supplied = parts[1]
+    if not supplied or supplied != supplied.strip():
+        return False
+    supplied_digest = hashlib.sha256(supplied.encode("utf-8")).digest()
+    expected_digest = hashlib.sha256(expected_token.encode("utf-8")).digest()
+    return hmac.compare_digest(supplied_digest, expected_digest)
+
+
+class _HardenedSidecarASGIMiddleware:
+    """Pure ASGI middleware enforcing streaming 10 MiB body limit, constant-time bearer auth, and security headers."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
+        api_token: str | None = None,
+    ) -> None:
+        if max_body_bytes < 1:
+            raise ValueError("max_body_bytes must be >= 1")
+        self.app = app
+        self.max_body_bytes = int(max_body_bytes)
+        self.api_token = api_token if api_token else None
+
+    async def _send_json_error(
+        self,
+        send: Send,
+        *,
+        status_code: int,
+        detail: str,
+        extra_headers: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        body = json.dumps({"detail": detail}, separators=(",", ":")).encode("utf-8")
+        headers: list[tuple[bytes, bytes]] = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ]
+        for k, v in SECURITY_RESPONSE_HEADERS:
+            headers.append((k.encode("latin-1"), v.encode("latin-1")))
+        for k, v in extra_headers:
+            headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+        await send({"type": "http.response.start", "status": status_code, "headers": headers})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", "/"))
+        raw_headers: Sequence[tuple[bytes, bytes]] = scope.get("headers") or ()
+
+        auth_headers: list[str] = []
+        content_lengths: list[str] = []
+        has_transfer_encoding = False
+        sec_fetch_sites: list[str] = []
+        for raw_k, raw_v in raw_headers:
+            k_lower = raw_k.decode("latin-1").lower()
+            if k_lower == "authorization":
+                auth_headers.append(raw_v.decode("latin-1"))
+            elif k_lower == "content-length":
+                content_lengths.append(raw_v.decode("latin-1").strip())
+            elif k_lower == "transfer-encoding":
+                has_transfer_encoding = True
+            elif k_lower == "sec-fetch-site":
+                sec_fetch_sites.append(raw_v.decode("latin-1").strip().lower())
+
+        # 1. Optional ARGUS_API_TOKEN bearer auth (keep GET/HEAD /health & /api/health open for probes;
+        # reject duplicate Authorization headers to prevent multi-proxy auth confusion).
+        if self.api_token is not None:
+            is_open_probe = method in ("GET", "HEAD") and path in _OPEN_HEALTH_PATHS
+            if not is_open_probe:
+                if len(auth_headers) != 1:
+                    await self._send_json_error(
+                        send,
+                        status_code=401,
+                        detail="Unauthorized: single valid Bearer Authorization header required",
+                        extra_headers=(("www-authenticate", "Bearer"),),
+                    )
+                    return
+                auth_header = auth_headers[0]
+                if not _verify_bearer_token_constant_time(auth_header, self.api_token):
+                    await self._send_json_error(
+                        send,
+                        status_code=401,
+                        detail="Unauthorized: valid Bearer token required",
+                        extra_headers=(("www-authenticate", "Bearer"),),
+                    )
+                    return
+
+        # 1b. W3C Fetch Metadata defense: block cross-origin or conflicting Sec-Fetch-Site write requests
+        if method not in ("GET", "HEAD", "OPTIONS") and (
+            "cross-origin" in sec_fetch_sites or len(set(sec_fetch_sites)) > 1
+        ):
+            await self._send_json_error(
+                send,
+                status_code=403,
+                detail="Cross-origin browser write request blocked by Sec-Fetch-Site policy",
+            )
+            return
+
+        # 2. Strict Content-Length & RFC 9112 §6.3 TE-CL / CL-CL smuggling defense
+        if has_transfer_encoding and content_lengths:
+            await self._send_json_error(
+                send,
+                status_code=400,
+                detail="Conflicting Transfer-Encoding and Content-Length headers rejected (RFC 9112)",
+            )
+            return
+        if content_lengths:
+            unique_cls = set(content_lengths)
+            if len(unique_cls) != 1:
+                await self._send_json_error(
+                    send,
+                    status_code=400,
+                    detail="Conflicting Content-Length headers rejected",
+                )
+                return
+            cl_str = content_lengths[0]
+            if not _CONTENT_LENGTH_RE.fullmatch(cl_str):
+                await self._send_json_error(
+                    send,
+                    status_code=400,
+                    detail="Malformed or negative Content-Length header rejected",
+                )
+                return
+            if int(cl_str) > self.max_body_bytes:
+                await self._send_json_error(
+                    send,
+                    status_code=413,
+                    detail=f"Request body exceeds maximum allowed size of {self.max_body_bytes} bytes",
+                )
+                return
+
+        # 3. Pure-ASGI streaming receive() cap + response security-header injection
+        bytes_received = 0
+        response_started = False
+        too_large_triggered = False
+        sent_too_large = False
+        sec_header_names = frozenset(k.lower().encode("latin-1") for k, _ in SECURITY_RESPONSE_HEADERS)
+
+        async def bounded_receive() -> Message:
+            nonlocal bytes_received, too_large_triggered
+            if too_large_triggered:
+                raise _RequestBodyTooLargeError()
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                if isinstance(chunk, (bytes, bytearray)):
+                    bytes_received += len(chunk)
+                    if bytes_received > self.max_body_bytes:
+                        too_large_triggered = True
+                        raise _RequestBodyTooLargeError()
+            return message
+
+        async def hardened_send(message: Message) -> None:
+            nonlocal response_started, sent_too_large
+            # Even if FastAPI's request parser wraps _RequestBodyTooLargeError into HTTP 400,
+            # deterministically replace that response with HTTP 413 + full security headers.
+            if too_large_triggered:
+                if not sent_too_large and not response_started:
+                    sent_too_large = True
+                    response_started = True
+                    await self._send_json_error(
+                        send,
+                        status_code=413,
+                        detail=f"Request body exceeds maximum allowed size of {self.max_body_bytes} bytes",
+                    )
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+                existing: list[tuple[bytes, bytes]] = [
+                    (k, v)
+                    for k, v in (message.get("headers") or ())
+                    if k.lower() not in sec_header_names
+                ]
+                for sk, sv in SECURITY_RESPONSE_HEADERS:
+                    existing.append((sk.encode("latin-1"), sv.encode("latin-1")))
+                message = {**message, "headers": existing}
+            await send(message)
+
+        try:
+            await self.app(scope, bounded_receive, hardened_send)
+        except _RequestBodyTooLargeError:
+            if not response_started and not sent_too_large:
+                sent_too_large = True
+                response_started = True
+                await self._send_json_error(
+                    send,
+                    status_code=413,
+                    detail=f"Request body exceeds maximum allowed size of {self.max_body_bytes} bytes",
+                )
 
 
 class VerifyRequest(BaseModel):
@@ -189,13 +432,29 @@ def _load_signer_from_env(env_var: str) -> Ed25519Signer | None:
     raise ValueError(f"Environment variable {env_var} is neither valid inline PEM nor an existing file path")
 
 
+def _markdown_response(markdown_text: str) -> Response:
+    return Response(
+        content=markdown_text,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Vary": "Accept",
+            "X-Markdown-Tokens": str(estimate_markdown_tokens(markdown_text)),
+            "Content-Signal": _AGENT_CONTENT_SIGNAL,
+        },
+    )
+
+
 def create_sidecar_app(
     *,
     compiler_signer: Ed25519Signer | None = None,
     transparency_log: TransparencyLog | None = None,
     custodian_salts_dir: Path | None = None,
+    api_token: str | None = None,
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
+    max_inspector_entries: int = 128,
+    bundle_store_dir: Path | None = None,
 ) -> FastAPI:
-    """Create the stateless argus-verify v1.1 HTTP sidecar service with persistent env identity & zero-salt-leak."""
+    """Create the hardened argus-verify HTTP sidecar with Dual-Surface Inspector & zero-salt boundary."""
     signer = compiler_signer or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM") or Ed25519Signer.generate()
     if transparency_log is not None:
         tlog = transparency_log
@@ -213,17 +472,48 @@ def create_sidecar_app(
     env_salts_dir = os.environ.get("ARGUS_CUSTODIAN_SALTS_DIR", "").strip()
     salts_sink_dir: Path | None = custodian_salts_dir or (Path(env_salts_dir) if env_salts_dir else None)
 
+    effective_token: str | None
+    if api_token is not None:
+        effective_token = api_token.strip() or None
+    else:
+        env_tok = os.environ.get("ARGUS_API_TOKEN", "").strip()
+        effective_token = env_tok or None
+
+    env_bundle_dir = os.environ.get("ARGUS_BUNDLE_STORE_DIR", "").strip()
+    effective_bundle_dir: Path | None = bundle_store_dir or (Path(env_bundle_dir) if env_bundle_dir else None)
+
+    env_max_entries = os.environ.get("ARGUS_INSPECTOR_MAX_ENTRIES", "").strip()
+    effective_max_entries = max_inspector_entries
+    if env_max_entries.isdigit() and int(env_max_entries) >= 1:
+        effective_max_entries = int(env_max_entries)
+
+    inspector_store = InspectorBundleStore(
+        max_entries=effective_max_entries,
+        bundle_store_dir=effective_bundle_dir,
+        compiler_public_key_pem=signer.public_key_pem(),
+        log_public_key_pem=tlog.signer.public_key_pem(),
+    )
+
     app = FastAPI(
         title="argus-verify Verification Sidecar",
         description=(
             "Stateless Proof-Carrying AML Investigation, Counterfactual Auto-Disposition, "
             "Z3 Formal Bank Policy SMT Verification, IETF SCITT Transparency, "
-            "FDIC Part 375 FBO Reconciliation & FinCEN SAR XML 2.0 API"
+            "FDIC Part 375 FBO Reconciliation, FinCEN SAR XML 2.0 & Dual-Surface Glass Proof Inspector API"
         ),
         version="1.1.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url="/openapi.json",
+    )
+    app.add_middleware(
+        _HardenedSidecarASGIMiddleware,
+        max_body_bytes=max_request_body_bytes,
+        api_token=effective_token,
     )
     app.state.compiler_signer = signer
     app.state.transparency_log = tlog
+    app.state.inspector_store = inspector_store
 
     def _health_payload() -> dict[str, Any]:
         return {
@@ -237,8 +527,7 @@ def create_sidecar_app(
             "scitt_tree_size": tlog.tree_size,
         }
 
-    @app.get("/")
-    def index() -> dict[str, Any]:
+    def _root_json_payload() -> dict[str, Any]:
         return {
             "service": "argus-verify Verification Sidecar",
             "protocol": "ARGUS-PC-SAR",
@@ -248,9 +537,17 @@ def create_sidecar_app(
             "docs_url": "/docs",
             "openapi_url": "/openapi.json",
             "health_url": "/health",
+            "inspector_url": "/inspector/demo",
             "endpoints": [
                 "GET /health",
                 "GET /api/health",
+                "GET /docs",
+                "GET /llms.txt",
+                "GET /inspector",
+                "GET /inspector/{bundle_id}",
+                "GET /inspector/{bundle_id}/md",
+                "GET /inspector/assets/inspector.css",
+                "GET /inspector/assets/inspector.js",
                 "GET /v1/public-key",
                 "POST /v1/policy/check",
                 "POST /v1/verify",
@@ -265,10 +562,87 @@ def create_sidecar_app(
             ],
         }
 
+    @app.get("/", response_model=None)
+    def index(request: Request) -> Response:
+        chosen = negotiate_representation(
+            request.headers.get("accept"),
+            supported=("application/json", "text/html", "text/markdown"),
+            default="application/json",
+        )
+        if chosen == "text/html":
+            entries = inspector_store.list_index_entries()
+            html_body = render_inspector_overview_html(entries)
+            return HTMLResponse(content=html_body, headers={"Vary": "Accept"})
+        if chosen == "text/markdown":
+            entries = inspector_store.list_index_entries()
+            return _markdown_response(render_inspector_overview_markdown(entries))
+        return JSONResponse(content=_root_json_payload(), headers={"Vary": "Accept"})
+
+    @app.get("/docs", response_class=HTMLResponse, include_in_schema=False)
+    def airgapped_docs() -> HTMLResponse:
+        return HTMLResponse(content=render_openapi_docs_html(app.openapi()))
+
+    @app.get("/llms.txt", response_model=None, include_in_schema=False)
+    def llms_txt_endpoint() -> Response:
+        return _markdown_response(render_llms_txt())
+
     @app.get("/health")
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return _health_payload()
+
+    @app.get("/inspector/assets/inspector.css", include_in_schema=False)
+    def inspector_css_asset() -> Response:
+        return Response(content=load_inspector_asset_text("inspector.css"), media_type="text/css; charset=utf-8")
+
+    @app.get("/inspector/assets/inspector.js", include_in_schema=False)
+    def inspector_js_asset() -> Response:
+        return Response(content=load_inspector_asset_text("inspector.js"), media_type="text/javascript; charset=utf-8")
+
+    @app.get("/inspector", response_model=None)
+    def inspector_overview(request: Request) -> Response:
+        entries = inspector_store.list_index_entries()
+        chosen = negotiate_representation(
+            request.headers.get("accept"),
+            supported=("text/html", "text/markdown", "application/json"),
+            default="text/html",
+        )
+        if chosen == "text/markdown":
+            return _markdown_response(render_inspector_overview_markdown(entries))
+        if chosen == "application/json":
+            return JSONResponse(content={"entries": entries}, headers={"Vary": "Accept"})
+        return HTMLResponse(content=render_inspector_overview_html(entries), headers={"Vary": "Accept"})
+
+    @app.get("/inspector/{target_id}/md", response_model=None)
+    def inspector_markdown_endpoint(target_id: str) -> Response:
+        try:
+            vm = inspector_store.resolve_view_model(target_id)
+        except (BundleStoreSecurityError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if vm is None:
+            raise HTTPException(status_code=404, detail=f"Proof bundle not found: {target_id}")
+        return _markdown_response(render_inspector_markdown(vm))
+
+    @app.get("/inspector/{target_id}", response_model=None)
+    def inspector_html_or_negotiated_endpoint(target_id: str, request: Request) -> Response:
+        try:
+            vm = inspector_store.resolve_view_model(target_id)
+        except (BundleStoreSecurityError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if vm is None:
+            raise HTTPException(status_code=404, detail=f"Proof bundle not found: {target_id}")
+
+        chosen = negotiate_representation(
+            request.headers.get("accept"),
+            supported=("text/html", "text/markdown", "application/json"),
+            default="text/html",
+        )
+        if chosen == "text/markdown":
+            return _markdown_response(render_inspector_markdown(vm))
+        if chosen == "application/json":
+            return JSONResponse(content=vm.to_public_dict(), headers={"Vary": "Accept"})
+        html_doc = render_inspector_html(vm, md_href=f"/inspector/{target_id}/md")
+        return HTMLResponse(content=html_doc, headers={"Vary": "Accept"})
 
     @app.get("/v1/public-key")
     def get_public_key() -> dict[str, str]:
@@ -403,9 +777,18 @@ def create_sidecar_app(
         if salts_sink_dir is not None:
             _write_custodian_salts_atomic(salts_sink_dir, bundle.bundle_id, bundle.salts_bytes)
 
+        # Index strictly salt-free public artifact inside bounded inspector store (bundle_id + case_id)
+        inspector_store.put_compiled_bundle(
+            bundle,
+            compiler_public_key_pem=signer.public_key_pem(),
+            log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
+        )
+
         # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
         return {
             "bundle_id": bundle.bundle_id,
+            "inspector_url": f"/inspector/{bundle.bundle_id}",
+            "inspector_md_url": f"/inspector/{bundle.bundle_id}/md",
             "disposition": bundle.disposition,
             "classification": bundle.classification,
             "payload_digest": bundle.payload_digest,

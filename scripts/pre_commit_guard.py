@@ -36,6 +36,9 @@ CLAUDE_MD_MAX_LINES: int = 79
 TEXT_SUFFIXES: frozenset[str] = frozenset({
     ".py",
     ".md",
+    ".html",
+    ".css",
+    ".js",
     ".toml",
     ".yml",
     ".yaml",

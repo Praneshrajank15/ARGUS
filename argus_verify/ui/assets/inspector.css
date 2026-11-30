@@ -1,0 +1,698 @@
+/* argus-verify Layer-6 Archival Swiss-Ledger Proof Inspector Stylesheet
+ * Strictly enforces DESIGN.md:
+ *   - 3 font-size tokens ONLY (--font-sm, --font-base, --font-lg)
+ *   - Weights 400 and 500 ONLY
+ *   - Mandatory font-variant-numeric: tabular-nums on numeric/forensic columns
+ *   - Distinct non-color border geometry per 4-state verdict lattice (double / dashed / dotted / solid)
+ *   - 100% No-JS semantic readability with CSS :target row illumination
+ */
+
+:root {
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-sm: 0.75rem;
+  --font-base: 0.875rem;
+  --font-lg: 1.125rem;
+  --weight-regular: 400;
+  --weight-medium: 500;
+
+  --bg-paper: #FAFAF8;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F3F4F2;
+  --ink-primary: #111315;
+  --ink-secondary: #4A5058;
+  --border-hairline: #D6D8DC;
+  --border-strong: #111315;
+
+  --verdict-tampered-ink: #8A1C1C;
+  --verdict-tampered-bg: #FDF2F2;
+  --verdict-hole-ink: #6B4400;
+  --verdict-hole-bg: #FEF9EC;
+  --verdict-hole-border: #8A5A00;
+  --verdict-pending-ink: #1E3A5F;
+  --verdict-pending-bg: #F2F6FA;
+  --verdict-approved-ink: #14532D;
+  --verdict-approved-bg: #F2F8F4;
+  --highlight-bg: #F7ECC8;
+  --highlight-border: #6B4400;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background-color: var(--bg-paper);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-weight: var(--weight-regular);
+  line-height: 1.5;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-paper);
+  color: var(--ink-primary);
+  font-size: var(--font-base);
+  font-weight: var(--weight-regular);
+}
+
+h1,
+h2,
+h3,
+h4,
+th,
+dt,
+strong,
+b {
+  font-weight: var(--weight-medium);
+}
+
+h1 {
+  margin: 0;
+  font-size: var(--font-lg);
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
+h2 {
+  margin: 0;
+  font-size: var(--font-base);
+  line-height: 1.35;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+h3 {
+  margin: 0 0 0.35rem 0;
+  font-size: var(--font-sm);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-secondary);
+}
+
+p {
+  margin: 0 0 0.5rem 0;
+}
+
+a {
+  color: var(--ink-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 2px;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  background: var(--ink-primary);
+  color: var(--bg-surface);
+  padding: 0.35rem 0.6rem;
+  font-size: var(--font-sm);
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  left: 0.5rem;
+  top: 0.5rem;
+  z-index: 100;
+}
+
+.page-shell {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 1rem 1.25rem 2rem 1.25rem;
+}
+
+.mono,
+code,
+pre,
+.digest,
+.amount,
+.offset,
+.timestamp,
+.state-token {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular,
+table,
+td,
+th,
+dd {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Top Workpaper Masthead & Contrastive Case Switcher ─────────────────── */
+
+.masthead {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.masthead-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.masthead-subtitle {
+  font-size: var(--font-sm);
+  color: var(--ink-secondary);
+  margin-top: 0.15rem;
+}
+
+.case-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding-top: 0.65rem;
+  font-size: var(--font-sm);
+}
+
+.switcher-label {
+  color: var(--ink-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: var(--weight-medium);
+}
+
+.case-tab {
+  display: inline-block;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-paper);
+  color: var(--ink-primary);
+  text-decoration: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+}
+
+.case-tab[aria-current="page"] {
+  border-color: var(--border-strong);
+  background: var(--ink-primary);
+  color: var(--bg-surface);
+}
+
+.case-tab-md {
+  margin-left: auto;
+  border-style: dashed;
+}
+
+/* ── 4-State Anti-Gaslighting Verdict Banner (Distinct Non-Color Geometry) ─ */
+
+.verdict-banner {
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.75rem;
+  background: var(--bg-surface);
+}
+
+.verdict-tampered {
+  color: var(--verdict-tampered-ink);
+  background: var(--verdict-tampered-bg);
+  border: 4px double var(--verdict-tampered-ink);
+}
+
+.verdict-hole-open {
+  color: var(--verdict-hole-ink);
+  background: var(--verdict-hole-bg);
+  border: 2px dashed var(--verdict-hole-border);
+}
+
+.verdict-pending {
+  color: var(--verdict-pending-ink);
+  background: var(--verdict-pending-bg);
+  border: 2px dotted var(--verdict-pending-ink);
+}
+
+.verdict-approved {
+  color: var(--verdict-approved-ink);
+  background: var(--verdict-approved-bg);
+  border: 1px solid var(--verdict-approved-ink);
+  border-left: 4px solid var(--verdict-approved-ink);
+}
+
+.verdict-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+
+.verdict-token {
+  font-family: var(--font-mono);
+  font-size: var(--font-lg);
+  font-weight: var(--weight-medium);
+}
+
+.verdict-meta {
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+}
+
+.verdict-guidance {
+  font-size: var(--font-base);
+  margin: 0;
+}
+
+.error-list {
+  margin: 0.55rem 0 0 0;
+  padding-left: 1.25rem;
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+}
+
+.error-list li {
+  margin-bottom: 0.2rem;
+}
+
+/* ── Compositional 4-Morphism Proof Chain Strip (pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE) */
+
+.morphism-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin-bottom: 0.75rem;
+}
+
+@media (max-width: 1024px) {
+  .morphism-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .morphism-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.morphism-card {
+  display: block;
+  padding: 0.55rem 0.7rem;
+  text-decoration: none;
+  color: inherit;
+  background: var(--bg-surface);
+}
+
+.morphism-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.4rem;
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  font-weight: var(--weight-medium);
+  margin-bottom: 0.2rem;
+}
+
+.morphism-title {
+  font-size: var(--font-base);
+  font-weight: var(--weight-medium);
+  margin: 0 0 0.15rem 0;
+}
+
+.morphism-detail {
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  color: var(--ink-secondary);
+  margin: 0;
+  word-break: break-word;
+}
+
+.reverse-link-target {
+  cursor: pointer;
+}
+
+.reverse-link-target:hover {
+  background-color: var(--bg-subtle);
+}
+
+/* ── 5-Panel Bento MVQP Structural Grid ─────────────────────────────────── */
+
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  padding: 0.85rem 1rem;
+  min-width: 0;
+}
+
+.panel-span-12 {
+  grid-column: span 12;
+}
+
+.panel-span-7 {
+  grid-column: span 7;
+}
+
+.panel-span-6 {
+  grid-column: span 6;
+}
+
+.panel-span-5 {
+  grid-column: span 5;
+}
+
+@media (max-width: 1024px) {
+  .panel-span-7,
+  .panel-span-6,
+  .panel-span-5 {
+    grid-column: span 12;
+  }
+}
+
+.panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding-bottom: 0.5rem;
+  margin-bottom: 0.65rem;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.panel-kicker {
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  color: var(--ink-secondary);
+}
+
+/* ── Dense Forensic Tables & Key-Value Ledgers ──────────────────────────── */
+
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.45rem 0.85rem;
+  margin: 0 0 0.75rem 0;
+  padding: 0.5rem 0.65rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+}
+
+.kv-item dt {
+  font-size: var(--font-sm);
+  color: var(--ink-secondary);
+  margin: 0;
+}
+
+.kv-item dd {
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  margin: 0.1rem 0 0 0;
+  word-break: break-all;
+}
+
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.forensic-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-sm);
+}
+
+.forensic-table th,
+.forensic-table td {
+  padding: 0.35rem 0.45rem;
+  border-bottom: 1px solid var(--border-hairline);
+  text-align: left;
+  vertical-align: top;
+}
+
+.forensic-table thead th {
+  background: var(--bg-paper);
+  color: var(--ink-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border-top: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+
+.forensic-table td.num,
+.forensic-table th.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.forensic-table tr:target,
+.forensic-table tr.is-highlighted,
+.hole-card:target,
+.hole-card.is-highlighted {
+  background-color: var(--highlight-bg);
+  outline: 2px solid var(--highlight-border);
+  outline-offset: -1px;
+}
+
+/* ── Explicit Monospace State Tokens (Zero Color-Only Encoding) ─────────── */
+
+.state-token {
+  display: inline-block;
+  padding: 0.08rem 0.35rem;
+  font-size: var(--font-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-paper);
+  white-space: nowrap;
+}
+
+.state-ok {
+  color: var(--verdict-approved-ink);
+  background: var(--verdict-approved-bg);
+  border: 1px solid var(--verdict-approved-ink);
+}
+
+.state-warn {
+  color: var(--verdict-hole-ink);
+  background: var(--verdict-hole-bg);
+  border: 1px dashed var(--verdict-hole-border);
+}
+
+.state-fail {
+  color: var(--verdict-tampered-ink);
+  background: var(--verdict-tampered-bg);
+  border: 2px double var(--verdict-tampered-ink);
+}
+
+.state-neutral {
+  color: var(--verdict-pending-ink);
+  background: var(--verdict-pending-bg);
+  border: 1px dotted var(--verdict-pending-ink);
+}
+
+/* ── Panel 3: TypedHole Governance Cards & Offline CLI Sign-Off ─────────── */
+
+.hole-card {
+  padding: 0.65rem 0.75rem;
+  margin-bottom: 0.55rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+}
+
+.hole-card-open {
+  background: var(--verdict-hole-bg);
+  border: 2px dashed var(--verdict-hole-border);
+}
+
+.hole-card-resolved {
+  background: var(--verdict-approved-bg);
+  border: 1px solid var(--verdict-approved-ink);
+  border-left: 3px solid var(--verdict-approved-ink);
+}
+
+.hole-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.4rem;
+  margin-bottom: 0.3rem;
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+}
+
+.cli-box {
+  margin: 0.5rem 0 0 0;
+  padding: 0.55rem 0.65rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* ── Panel 4: Defractor Narrative Proof Tour ────────────────────────────── */
+
+.defractor-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  margin-bottom: 0.65rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+  font-size: var(--font-sm);
+}
+
+.defractor-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.tour-btn {
+  appearance: none;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+  padding: 0.2rem 0.55rem;
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.defractor-drawer {
+  padding: 0.55rem 0.7rem;
+  margin-bottom: 0.7rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-strong);
+  font-size: var(--font-sm);
+}
+
+.narrative-sections {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+@media (max-width: 900px) {
+  .narrative-sections {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.narrative-section {
+  padding: 0.6rem 0.75rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+}
+
+.narrative-body {
+  font-size: var(--font-base);
+  line-height: 1.6;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.proof-span {
+  display: inline;
+  padding: 0.02rem 0.2rem;
+  border-bottom: 1px solid var(--ink-primary);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.proof-span-untrusted {
+  border-bottom: 2px double var(--verdict-tampered-ink);
+  background: var(--verdict-tampered-bg);
+  color: var(--verdict-tampered-ink);
+}
+
+.proof-span-hole {
+  border-bottom: 2px dashed var(--verdict-hole-border);
+  background: var(--verdict-hole-bg);
+  color: var(--verdict-hole-ink);
+}
+
+.proof-span.is-active,
+.proof-span[aria-pressed="true"] {
+  background: var(--highlight-bg);
+  outline: 2px solid var(--highlight-border);
+  outline-offset: 1px;
+}
+
+.workpaper-footer {
+  margin-top: 0.85rem;
+  padding: 0.65rem 0.85rem;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-size: var(--font-sm);
+  color: var(--ink-secondary);
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border-hairline: #111315;
+    --ink-secondary: #111315;
+  }
+}
+
+@media (forced-colors: active) {
+  .verdict-banner,
+  .morphism-card,
+  .panel,
+  .hole-card,
+  .state-token {
+    forced-color-adjust: auto;
+    border-color: CanvasText;
+  }
+  .forensic-table tr:target,
+  .forensic-table tr.is-highlighted,
+  .hole-card:target,
+  .hole-card.is-highlighted,
+  .proof-span.is-active {
+    outline: 2px solid Highlight;
+  }
+}
+
+@media print {
+  body {
+    background: #FFFFFF;
+  }
+  .case-switcher,
+  .defractor-controls,
+  .skip-link {
+    display: none;
+  }
+  .table-scroll {
+    overflow: visible;
+  }
+  .panel,
+  .morphism-card,
+  .hole-card {
+    break-inside: avoid;
+  }
+}

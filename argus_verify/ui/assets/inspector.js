@@ -1,0 +1,647 @@
+/* argus-verify Layer-6 Progressive-Enhancement Defractor Proof Tour & Zero-Trust WebCrypto Audit (`inspector.js`)
+ * Strict browser security invariants:
+ *   - DOM updates use textContent, classList, dataset, and setAttribute exclusively
+ *   - 100% compatible with W3C CSP `require-trusted-types-for 'script'; trusted-types 'none'`
+ *   - Zero dynamic CSS selector interpolation from untrusted IDs (Map lookup via el.dataset only)
+ *   - Bidirectional equivalence-class lineage (`Span <-> Ledger Row <-> Claim <-> Rule <-> TypedHole`)
+ *   - Zero-dep native W3C SubtleCrypto (`SHA-256` + `Ed25519` SPKI) live re-verification
+ */
+(function () {
+  "use strict";
+
+  function ready(fn) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", fn, { once: true });
+    } else {
+      fn();
+    }
+  }
+
+  function bytesToHex(bytes) {
+    var out = "";
+    for (var i = 0; i < bytes.length; i++) {
+      var h = bytes[i].toString(16);
+      out += h.length === 1 ? "0" + h : h;
+    }
+    return out;
+  }
+
+  function pemToDerBytes(pemText) {
+    if (typeof pemText !== "string") {
+      return null;
+    }
+    var cleaned = pemText
+      .replace(/-----BEGIN [A-Z0-9 ]+-----/g, "")
+      .replace(/-----END [A-Z0-9 ]+-----/g, "")
+      .replace(/\s+/g, "");
+    if (!cleaned) {
+      return null;
+    }
+    var bin = window.atob(cleaned);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function base64UrlToBytes(b64u) {
+    if (typeof b64u !== "string" || !b64u) {
+      return null;
+    }
+    var std = b64u.replace(/-/g, "+").replace(/_/g, "/");
+    while (std.length % 4 !== 0) {
+      std += "=";
+    }
+    var bin = window.atob(std);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function concatWithNul(parts) {
+    var total = 0;
+    for (var i = 0; i < parts.length; i++) {
+      total += parts[i].length;
+      if (i > 0) {
+        total += 1;
+      }
+    }
+    var buf = new Uint8Array(total);
+    var offset = 0;
+    for (var j = 0; j < parts.length; j++) {
+      if (j > 0) {
+        buf[offset++] = 0;
+      }
+      buf.set(parts[j], offset);
+      offset += parts[j].length;
+    }
+    return buf;
+  }
+
+  async function verifyArgusEd25519Signature(pemText, sigObj, protocolPrefix) {
+    var enc = new TextEncoder();
+    var spkiBytes = pemToDerBytes(pemText);
+    if (!spkiBytes || spkiBytes.length !== 44) {
+      return { ok: false, reason: "INVALID_SPKI_LENGTH" };
+    }
+    // Check deterministic Ed25519 key_id = "ed25519:" + sha256(raw_32_byte_pub)[:16]
+    var rawPub = spkiBytes.slice(12);
+    var keyHashBuf = await window.crypto.subtle.digest("SHA-256", rawPub);
+    var expectedKeyId = "ed25519:" + bytesToHex(new Uint8Array(keyHashBuf)).slice(0, 16);
+    if (sigObj.key_id !== expectedKeyId) {
+      return { ok: false, reason: "KEY_ID_MISMATCH" };
+    }
+
+    var sigBytes = base64UrlToBytes(sigObj.signature_b64);
+    if (!sigBytes || sigBytes.length !== 64) {
+      return { ok: false, reason: "INVALID_SIGNATURE_LENGTH" };
+    }
+    if (typeof sigObj.signed_digest !== "string" || sigObj.signed_digest.length !== 64) {
+      return { ok: false, reason: "INVALID_SIGNED_DIGEST" };
+    }
+
+    // Exact match to argus_verify.crypto._signing_input:
+    // domain_sha256("argus.ed25519.v1", domain, digest_hex).encode("ascii")
+    var domainInput = concatWithNul([
+      enc.encode(protocolPrefix),
+      enc.encode(sigObj.domain),
+      enc.encode(sigObj.signed_digest),
+    ]);
+    var domainDigestBuf = await window.crypto.subtle.digest("SHA-256", domainInput);
+    var signingInputBytes = enc.encode(bytesToHex(new Uint8Array(domainDigestBuf)));
+
+    var pubKey = await window.crypto.subtle.importKey(
+      "spki",
+      spkiBytes,
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    var verified = await window.crypto.subtle.verify(
+      { name: "Ed25519" },
+      pubKey,
+      sigBytes,
+      signingInputBytes
+    );
+    return verified ? { ok: true, reason: "VERIFIED" } : { ok: false, reason: "INVALID_ED25519_SIG" };
+  }
+
+  async function runZeroTrustWebCryptoAudit(model) {
+    var badgeEl = document.getElementById("webcrypto-audit-status");
+    if (!badgeEl) {
+      return;
+    }
+    var wc = model && model.webcrypto_audit ? model.webcrypto_audit : null;
+    if (!wc) {
+      badgeEl.dataset.webcryptoState = "UNAVAILABLE";
+      badgeEl.textContent = "WEBCRYPTO: NO_ENVELOPE";
+      return;
+    }
+    if (!window.crypto || !window.crypto.subtle) {
+      badgeEl.dataset.webcryptoState = "UNAVAILABLE";
+      badgeEl.textContent = "WEBCRYPTO: UNAVAILABLE_NON_SECURE_CONTEXT";
+      return;
+    }
+
+    var prefix = typeof wc.protocol_prefix === "string" ? wc.protocol_prefix : "argus.ed25519.v1";
+    var failures = [];
+    var compilerState = "MISSING";
+    var mlroState = "NOT_ATTACHED";
+    var receiptState = "NOT_ATTACHED";
+
+    try {
+      if (wc.archive_security_error) {
+        failures.push("ARCHIVE_SECURITY_ERROR");
+      }
+      if (!wc.expected_payload_digest || wc.expected_payload_digest.length !== 64) {
+        failures.push("MISSING_PAYLOAD_DIGEST");
+      }
+
+      // 1. Compiler Ed25519 signature + live payload digest check
+      if (!wc.compiler_public_key_pem || !wc.compiler_signature) {
+        compilerState = "MISSING_KEY_OR_SIG";
+        failures.push("COMPILER_KEY_OR_SIG_MISSING");
+      } else if (wc.expected_payload_digest !== wc.compiler_signature.signed_digest) {
+        compilerState = "PAYLOAD_DIGEST_MISMATCH";
+        failures.push("PAYLOAD_DIGEST_MISMATCH");
+      } else {
+        var compRes = await verifyArgusEd25519Signature(
+          wc.compiler_public_key_pem,
+          wc.compiler_signature,
+          prefix
+        );
+        compilerState = compRes.reason;
+        if (!compRes.ok) {
+          failures.push("COMPILER_" + compRes.reason);
+        }
+      }
+
+      // 2. Independent MLRO Approval Ed25519 signature (if present)
+      if (wc.approval_signature) {
+        if (!wc.reviewer_public_key_pem) {
+          mlroState = "REVIEWER_KEY_MISSING";
+          failures.push("MLRO_KEY_MISSING");
+        } else if (wc.approval_payload_digest !== wc.expected_payload_digest) {
+          mlroState = "APPROVAL_PAYLOAD_MISMATCH";
+          failures.push("APPROVAL_PAYLOAD_MISMATCH");
+        } else if (wc.approval_envelope_digest !== wc.approval_signature.signed_digest) {
+          mlroState = "APPROVAL_ENVELOPE_MISMATCH";
+          failures.push("APPROVAL_ENVELOPE_MISMATCH");
+        } else {
+          var revRes = await verifyArgusEd25519Signature(
+            wc.reviewer_public_key_pem,
+            wc.approval_signature,
+            prefix
+          );
+          mlroState = revRes.reason;
+          if (!revRes.ok) {
+            failures.push("MLRO_" + revRes.reason);
+          }
+          if (
+            wc.compiler_signature &&
+            wc.approval_signature.key_id === wc.compiler_signature.key_id
+          ) {
+            failures.push("SELF_APPROVAL_SAME_KEY_FORBIDDEN");
+          }
+        }
+      }
+
+      // 3. Zero-PII Audit Receipt Ed25519 signature (if present)
+      if (wc.audit_receipt_signature && wc.compiler_public_key_pem) {
+        if (wc.audit_receipt_payload_digest !== wc.expected_payload_digest) {
+          receiptState = "RECEIPT_PAYLOAD_MISMATCH";
+          failures.push("RECEIPT_PAYLOAD_MISMATCH");
+        } else if (wc.audit_receipt_digest !== wc.audit_receipt_signature.signed_digest) {
+          receiptState = "RECEIPT_DIGEST_MISMATCH";
+          failures.push("RECEIPT_DIGEST_MISMATCH");
+        } else {
+          var recRes = await verifyArgusEd25519Signature(
+            wc.compiler_public_key_pem,
+            wc.audit_receipt_signature,
+            prefix
+          );
+          receiptState = recRes.reason;
+          if (!recRes.ok) {
+            failures.push("RECEIPT_" + recRes.reason);
+          }
+        }
+      }
+
+      // 4. Anti-forgery DOM banner consistency check (EU AI Act Art. 14):
+      // A DOM banner claiming VERIFIED_MLRO_APPROVED MUST have verified compiler + verified MLRO
+      // signatures, 0 unresolved TypedHoles, and OfflineAuditReport.verified === true.
+      var domBannerEl = document.getElementById("verdict-banner");
+      if (domBannerEl && domBannerEl.classList.contains("verdict-approved")) {
+        var holesCount =
+          typeof model.unresolved_typed_hole_count === "number" ? model.unresolved_typed_hole_count : 1;
+        var auditOk = Boolean(model.audit_report && model.audit_report.verified === true);
+        if (compilerState !== "VERIFIED" || mlroState !== "VERIFIED" || holesCount !== 0 || !auditOk) {
+          failures.push("FORGED_MLRO_APPROVAL_BANNER");
+        }
+      }
+    } catch (err) {
+      var errName = err && err.name ? String(err.name) : "CRYPTO_ERROR";
+      if (errName === "NotSupportedError") {
+        badgeEl.dataset.webcryptoState = "UNAVAILABLE";
+        badgeEl.textContent = "WEBCRYPTO: ED25519_UNSUPPORTED_IN_BROWSER";
+        return;
+      }
+      failures.push("WEBCRYPTO_" + errName);
+    }
+
+    if (failures.length > 0) {
+      badgeEl.dataset.webcryptoState = "TAMPER_CAUGHT";
+      badgeEl.className = "state-token state-fail";
+      badgeEl.textContent = "WEBCRYPTO_CLIENT_AUDIT: TAMPER_CAUGHT (" + failures.join(", ") + ")";
+
+      // Fail-closed anti-forgery override: if static HTML text forged a non-tampered verdict,
+      // immediately downgrade the top banner to CRITICAL BREAK inside the user's own browser.
+      var bannerEl = document.getElementById("verdict-banner");
+      var tokenEl = document.getElementById("verdict-token");
+      if (bannerEl && !bannerEl.classList.contains("verdict-tampered")) {
+        bannerEl.className = "verdict-banner verdict-tampered";
+        bannerEl.setAttribute("role", "alert");
+        if (tokenEl) {
+          tokenEl.textContent = "[CRITICAL BREAK // CLIENT_WEBCRYPTO_TAMPER_CAUGHT]";
+        }
+      }
+      return;
+    }
+
+    badgeEl.dataset.webcryptoState = "VERIFIED";
+    badgeEl.className =
+      model.verdict === "TAMPERED_OR_FAILED"
+        ? "state-token state-fail"
+        : model.verdict === "MLRO_HOLE_OPEN"
+          ? "state-token state-warn"
+          : "state-token state-ok";
+    badgeEl.textContent =
+      "WEBCRYPTO_CLIENT_AUDIT: COMPILER_ED25519=" +
+      compilerState +
+      " | MLRO_ED25519=" +
+      mlroState +
+      " | RECEIPT_ED25519=" +
+      receiptState;
+  }
+
+  ready(function initInspector() {
+    var dataEl = document.getElementById("argus-inspector-data");
+    if (!dataEl || !dataEl.textContent) {
+      return;
+    }
+
+    var model = null;
+    try {
+      model = JSON.parse(dataEl.textContent);
+    } catch (_err) {
+      return;
+    }
+    if (!model || !Array.isArray(model.spans)) {
+      return;
+    }
+
+    // Launch client-side zero-trust SubtleCrypto Ed25519 re-verification immediately
+    runZeroTrustWebCryptoAudit(model);
+
+    var spanById = new Map();
+    var spansByTx = new Map();
+    var spansByClaim = new Map();
+    var spansByRule = new Map();
+    var spansByHole = new Map();
+
+    function pushMulti(map, key, val) {
+      if (!key) {
+        return;
+      }
+      var list = map.get(key);
+      if (!list) {
+        list = [];
+        map.set(key, list);
+      }
+      list.push(val);
+    }
+
+    for (var i = 0; i < model.spans.length; i++) {
+      var sp = model.spans[i];
+      if (!sp || typeof sp.span_id !== "string") {
+        continue;
+      }
+      spanById.set(sp.span_id, sp);
+      if (Array.isArray(sp.tx_ids)) {
+        for (var ti = 0; ti < sp.tx_ids.length; ti++) {
+          pushMulti(spansByTx, sp.tx_ids[ti], sp.span_id);
+        }
+      }
+      if (sp.claim_id) {
+        pushMulti(spansByClaim, sp.claim_id, sp.span_id);
+      }
+      if (Array.isArray(sp.rule_ids)) {
+        for (var ri = 0; ri < sp.rule_ids.length; ri++) {
+          pushMulti(spansByRule, sp.rule_ids[ri], sp.span_id);
+        }
+      }
+      if (sp.hole_id) {
+        pushMulti(spansByHole, sp.hole_id, sp.span_id);
+      }
+    }
+
+    var txRowMap = new Map();
+    var txEls = document.querySelectorAll("[data-tx-id]");
+    for (var t = 0; t < txEls.length; t++) {
+      var tid = txEls[t].dataset.txId;
+      if (tid) {
+        txRowMap.set(tid, txEls[t]);
+      }
+    }
+
+    var claimRowMap = new Map();
+    var claimEls = document.querySelectorAll("[data-claim-id]");
+    for (var c = 0; c < claimEls.length; c++) {
+      var cid = claimEls[c].dataset.claimId;
+      if (cid) {
+        claimRowMap.set(cid, claimEls[c]);
+      }
+    }
+
+    var ruleRowMap = new Map();
+    var ruleEls = document.querySelectorAll("[data-rule-id]");
+    for (var r = 0; r < ruleEls.length; r++) {
+      var rid = ruleEls[r].dataset.ruleId;
+      if (rid) {
+        ruleRowMap.set(rid, ruleEls[r]);
+      }
+    }
+
+    var holeCardMap = new Map();
+    var holeEls = document.querySelectorAll("[data-hole-id]");
+    for (var h = 0; h < holeEls.length; h++) {
+      var hid = holeEls[h].dataset.holeId;
+      if (hid) {
+        holeCardMap.set(hid, holeEls[h]);
+      }
+    }
+
+    var spanNodes = Array.prototype.slice.call(document.querySelectorAll(".proof-span[data-span-id]"));
+    var spanNodeMap = new Map();
+    for (var sn = 0; sn < spanNodes.length; sn++) {
+      var snId = spanNodes[sn].dataset.spanId;
+      if (snId) {
+        spanNodeMap.set(snId, spanNodes[sn]);
+      }
+    }
+
+    var drawerEl = document.getElementById("defractor-drawer");
+    var prevBtn = document.getElementById("defractor-prev");
+    var nextBtn = document.getElementById("defractor-next");
+    var clearBtn = document.getElementById("defractor-clear");
+
+    var activeIndex = -1;
+    var highlightedNodes = [];
+
+    function clearHighlights(resetDrawer) {
+      for (var k = 0; k < highlightedNodes.length; k++) {
+        highlightedNodes[k].classList.remove("is-highlighted");
+      }
+      highlightedNodes = [];
+      for (var s = 0; s < spanNodes.length; s++) {
+        spanNodes[s].classList.remove("is-active");
+        spanNodes[s].setAttribute("aria-pressed", "false");
+        spanNodes[s].removeAttribute("aria-current");
+      }
+      activeIndex = -1;
+      if (resetDrawer && drawerEl) {
+        drawerEl.textContent =
+          "Bidirectional Defractor ready (" +
+          String(spanNodes.length) +
+          " bound span(s)). Click or press Enter on any narrative span, ledger row, claim, policy rule, or TypedHole to trace full provenance. Press Escape to clear.";
+      }
+    }
+
+    function highlightNode(node) {
+      if (node) {
+        node.classList.add("is-highlighted");
+        highlightedNodes.push(node);
+      }
+    }
+
+    function activateSpanByIndex(index, shouldScroll) {
+      if (index < 0 || index >= spanNodes.length) {
+        return;
+      }
+      clearHighlights(false);
+      var node = spanNodes[index];
+      var sid = node.dataset.spanId || "";
+      var span = spanById.get(sid);
+      if (!span) {
+        return;
+      }
+
+      activeIndex = index;
+      node.classList.add("is-active");
+      node.setAttribute("aria-pressed", "true");
+      node.setAttribute("aria-current", "true");
+
+      var firstTarget = null;
+      if (Array.isArray(span.tx_ids)) {
+        for (var j = 0; j < span.tx_ids.length; j++) {
+          var txNode = txRowMap.get(span.tx_ids[j]);
+          if (txNode) {
+            highlightNode(txNode);
+            if (!firstTarget) {
+              firstTarget = txNode;
+            }
+          }
+        }
+      }
+      if (span.claim_id) {
+        var claimNode = claimRowMap.get(span.claim_id);
+        if (claimNode) {
+          highlightNode(claimNode);
+          if (!firstTarget) {
+            firstTarget = claimNode;
+          }
+        }
+      }
+      if (Array.isArray(span.rule_ids)) {
+        for (var m = 0; m < span.rule_ids.length; m++) {
+          var ruleNode = ruleRowMap.get(span.rule_ids[m]);
+          if (ruleNode) {
+            highlightNode(ruleNode);
+            if (!firstTarget) {
+              firstTarget = ruleNode;
+            }
+          }
+        }
+      }
+      if (span.hole_id) {
+        var holeNode = holeCardMap.get(span.hole_id);
+        if (holeNode) {
+          highlightNode(holeNode);
+          if (!firstTarget) {
+            firstTarget = holeNode;
+          }
+        }
+      }
+
+      if (drawerEl) {
+        var spanBounds = Array.isArray(span.span) && span.span.length === 2
+          ? "[" + String(span.span[0]) + ".." + String(span.span[1]) + ")"
+          : "[?]";
+        var bindingTag = span.verified_binding ? "VERIFIED_BINDING" : "UNTRUSTED_FAILED_BUNDLE";
+        var parts = [
+          "[" + bindingTag + "] " + String(span.section || "") + " " + spanBounds,
+          "text=" + JSON.stringify(String(span.rendered_text || "")),
+          "source=" + String(span.source_kind || "") + ":" + String(span.source_id || ""),
+          "digest=" + String(span.source_digest || "").slice(0, 16) + "...",
+        ];
+        if (Array.isArray(span.tx_ids) && span.tx_ids.length > 0) {
+          parts.push("tx=" + span.tx_ids.join(", "));
+        }
+        if (span.claim_id) {
+          parts.push("claim=" + String(span.claim_id));
+        }
+        if (Array.isArray(span.rule_ids) && span.rule_ids.length > 0) {
+          parts.push("rules=" + span.rule_ids.join(", "));
+        }
+        if (span.hole_id) {
+          parts.push("hole=" + String(span.hole_id));
+        }
+        drawerEl.textContent = parts.join(" | ");
+      }
+
+      if (shouldScroll && firstTarget && typeof firstTarget.scrollIntoView === "function") {
+        firstTarget.scrollIntoView({ block: "nearest", behavior: "auto" });
+      }
+    }
+
+    function activateReverseEntity(kind, id, sourceNode, linkedSpanIds) {
+      clearHighlights(false);
+      highlightNode(sourceNode);
+      var firstSpanNode = null;
+      var summaries = [];
+      if (Array.isArray(linkedSpanIds)) {
+        for (var i = 0; i < linkedSpanIds.length; i++) {
+          var sid = linkedSpanIds[i];
+          var sp = spanById.get(sid);
+          var spEl = spanNodeMap.get(sid);
+          if (spEl) {
+            spEl.classList.add("is-active");
+            spEl.setAttribute("aria-pressed", "true");
+            if (!firstSpanNode) {
+              firstSpanNode = spEl;
+            }
+          }
+          if (sp) {
+            var bnd = Array.isArray(sp.span) && sp.span.length === 2
+              ? "[" + String(sp.span[0]) + ".." + String(sp.span[1]) + ")"
+              : "";
+            summaries.push(String(sp.section || "") + bnd);
+            if (Array.isArray(sp.tx_ids)) {
+              for (var txk = 0; txk < sp.tx_ids.length; txk++) {
+                highlightNode(txRowMap.get(sp.tx_ids[txk]));
+              }
+            }
+            if (sp.claim_id) {
+              highlightNode(claimRowMap.get(sp.claim_id));
+            }
+            if (sp.hole_id) {
+              highlightNode(holeCardMap.get(sp.hole_id));
+            }
+          }
+        }
+      }
+      if (drawerEl) {
+        drawerEl.textContent =
+          "[REVERSE_LINEAGE] " +
+          kind +
+          "=" +
+          id +
+          " | cited_in_narrative_spans=" +
+          (summaries.length > 0 ? summaries.join(", ") : "NONE (context/uncited record)");
+      }
+      if (firstSpanNode && typeof firstSpanNode.scrollIntoView === "function") {
+        firstSpanNode.scrollIntoView({ block: "nearest", behavior: "auto" });
+      }
+    }
+
+    function bindReverseTargets(nodeMap, kind, spanIndexMap) {
+      nodeMap.forEach(function (el, id) {
+        el.addEventListener("click", function () {
+          activateReverseEntity(kind, id, el, spanIndexMap.get(id) || []);
+        });
+        el.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            activateReverseEntity(kind, id, el, spanIndexMap.get(id) || []);
+          }
+        });
+      });
+    }
+
+    bindReverseTargets(txRowMap, "TX", spansByTx);
+    bindReverseTargets(claimRowMap, "CLAIM", spansByClaim);
+    bindReverseTargets(ruleRowMap, "RULE", spansByRule);
+    bindReverseTargets(holeCardMap, "TYPED_HOLE", spansByHole);
+
+    for (var n = 0; n < spanNodes.length; n++) {
+      (function bindSpan(idx) {
+        var el = spanNodes[idx];
+        el.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          activateSpanByIndex(idx, true);
+        });
+        el.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            activateSpanByIndex(idx, true);
+          } else if (ev.key === "ArrowRight") {
+            ev.preventDefault();
+            var nextIdx = (idx + 1) % spanNodes.length;
+            spanNodes[nextIdx].focus();
+            activateSpanByIndex(nextIdx, false);
+          } else if (ev.key === "ArrowLeft") {
+            ev.preventDefault();
+            var prevIdx = (idx - 1 + spanNodes.length) % spanNodes.length;
+            spanNodes[prevIdx].focus();
+            activateSpanByIndex(prevIdx, false);
+          }
+        });
+      })(n);
+    }
+
+    if (prevBtn) {
+      prevBtn.addEventListener("click", function () {
+        if (spanNodes.length === 0) {
+          return;
+        }
+        var idx = activeIndex <= 0 ? spanNodes.length - 1 : activeIndex - 1;
+        spanNodes[idx].focus();
+        activateSpanByIndex(idx, true);
+      });
+    }
+    if (nextBtn) {
+      nextBtn.addEventListener("click", function () {
+        if (spanNodes.length === 0) {
+          return;
+        }
+        var idx = activeIndex < 0 ? 0 : (activeIndex + 1) % spanNodes.length;
+        spanNodes[idx].focus();
+        activateSpanByIndex(idx, true);
+      });
+    }
+    if (clearBtn) {
+      clearBtn.addEventListener("click", function () {
+        clearHighlights(true);
+      });
+    }
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        clearHighlights(true);
+      }
+    });
+  });
+})();

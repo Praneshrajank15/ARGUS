@@ -94,6 +94,29 @@ argus serve --host 127.0.0.1 --port 8080                                        
 
 *(All 14 legacy `argus-verify` subcommands — `keygen`, `policy-check`, `verify-proposal`, `compile`, `approve`, `verify-bundle`, `validate-fincen`, `log-append`, `log-verify-consistency`, `disclose`, `verify-disclosure`, `ingest-iso20022`, `reconcile-fbo`, `benchmark` — remain supported as hidden 400-day backward-compatible aliases.)*
 
+### 5. Dual-Surface Glass Proof Inspector (Human Swiss-Ledger HTML + Agent Spotlighting `/md`)
+
+`argus-verify` includes a zero-build, air-gapped, `4`-dep-compatible Dual-Surface Proof Inspector ([DESIGN.md](DESIGN.md)) serving both human examiners and autonomous agents from one cryptographically verified `InspectorViewModel`:
+
+```bash
+# Serve the hardened Pure-ASGI sidecar + Dual-Surface Proof Inspector locally
+argus serve --host 127.0.0.1 --port 8080
+
+# Browse live-audited contrastive workpapers (HTML) or fetch Spotlighting Markdown for agents:
+#   http://127.0.0.1:8080/inspector/demo             (VERIFIED_MLRO_APPROVED — full 4-Morphism SAR)
+#   http://127.0.0.1:8080/inspector/demo-hole-open   (MLRO_HOLE_OPEN — 314(a) TypedHole withholds XML)
+#   http://127.0.0.1:8080/inspector/demo-tampered    (TAMPERED_OR_FAILED — caught signature/SQL/ledger break)
+#   http://127.0.0.1:8080/inspector/demo/md          (OWASP LLM01 CaMeL + 128-bit Spotlighting Markdown)
+#   http://127.0.0.1:8080/llms.txt                   (Static, poison-proof agent protocol manifest)
+
+# Export a zero-CDN static bundle (HTML + /md + llms.txt + staticwebapp.config.json) for Azure Static Web Apps:
+argus demo --export-ui ./dist/inspector --format json
+```
+
+- **Self-Verifying Workpaper (`WebCrypto` `Ed25519` + 4-Morphism Strip):** Every rendered HTML page embeds strictly public SPKI keys + detached signatures so the user's own browser (`window.crypto.subtle`) independently re-verifies Compiler, MLRO Approval, and Audit Receipt `Ed25519` signatures under W3C `trusted-types 'none'` + `integrity="sha384-..."` SRI — catching post-export HTML forgery fail-closed!
+- **Bidirectional `Defractor` Equivalence Tour:** Click or press `Enter` on any narrative span, ledger row, claim, policy rule, or `TypedHole` across all 6 SAR sections to illuminate its entire connected provenance graph — working with or without JavaScript (`:target`) and on government `forced-colors` / archival print views.
+- **Hardened Sidecar Perimeter:** Pure-ASGI streaming `10 MiB` body cap (`413` in $O(1)$ RAM), RFC 9112 `TE-CL`/`CL-CL` smuggling defense (`400`), `Sec-Fetch-Site: cross-origin` write protection (`403`), optional length-hiding SHA-256 + `hmac.compare_digest` `ARGUS_API_TOKEN` bearer auth (rejecting duplicate `Authorization` headers), W3C CSP3 + Trusted Types `'none'` (air-gapped `/docs`), `Cache-Control: no-store`, and `0` privileged salts (`31 U.S.C. § 5318(g)(2)`).
+
 ---
 
 ## Empirical Proof 1: Real Downloaded Kaggle IBM AMLworld (`HI-Small`, 5,078,345 Rows)
@@ -191,7 +214,7 @@ PYTHONHASHSEED=0 python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404 -
 
 ## Repository Structure & Licensing
 
-See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–5 module map, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
+See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–6 module map, [DESIGN.md](DESIGN.md) for the machine-enforced Swiss-Ledger UI specification, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
 
 - **Open-Source Core:** Licensed under [Apache License 2.0](LICENSE) (free forever for self-hosted verification, offline auditor/examiner inspection, and academic/RLVR benchmarking — zero runtime license keys).
 - **Enterprise Commercial Boundary:** See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for managed multi-tenant SaaS, white-label OEM/trademark licensing, HSM/KMS enclaves, and institutional MRM validation packages.

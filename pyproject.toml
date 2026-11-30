@@ -48,6 +48,8 @@ dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
     "ruff>=0.7.0",
+    "setuptools>=68.0",
+    "wheel",
 ]
 
 [project.scripts]
@@ -60,6 +62,7 @@ include = ["argus_verify*", "benchmarks*"]
 
 [tool.setuptools.package-data]
 argus_verify = ["py.typed"]
+"argus_verify.ui" = ["assets/*.css", "assets/*.js"]
 
 [tool.mypy]
 python_version = "3.11"

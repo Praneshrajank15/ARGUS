@@ -891,6 +891,45 @@ if TYPE_CHECKING:
     from .transparency import (
         verify_signed_tree_head as verify_signed_tree_head,
     )
+    from .ui import (
+        InspectorBundleStore as InspectorBundleStore,
+    )
+    from .ui import (
+        InspectorVerdict as InspectorVerdict,
+    )
+    from .ui import (
+        InspectorViewModel as InspectorViewModel,
+    )
+    from .ui import (
+        MorphismStepVM as MorphismStepVM,
+    )
+    from .ui import (
+        SealedInspectorArtifact as SealedInspectorArtifact,
+    )
+    from .ui import (
+        WebCryptoEnvelopeVM as WebCryptoEnvelopeVM,
+    )
+    from .ui import (
+        build_inspector_view_model as build_inspector_view_model,
+    )
+    from .ui import (
+        build_inspector_view_model_from_zip as build_inspector_view_model_from_zip,
+    )
+    from .ui import (
+        compute_sri_sha384 as compute_sri_sha384,
+    )
+    from .ui import (
+        export_static_inspector_bundle as export_static_inspector_bundle,
+    )
+    from .ui import (
+        render_inspector_html as render_inspector_html,
+    )
+    from .ui import (
+        render_inspector_markdown as render_inspector_markdown,
+    )
+    from .ui import (
+        render_llms_txt as render_llms_txt,
+    )
     from .verifier import (
         VERIFIER_VERSION as VERIFIER_VERSION,
     )
@@ -1529,6 +1568,21 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "verify_consistency_proof",
         "verify_inclusion_proof",
         "verify_signed_tree_head",
+    ),
+    ".ui": (
+        "InspectorBundleStore",
+        "InspectorVerdict",
+        "InspectorViewModel",
+        "MorphismStepVM",
+        "SealedInspectorArtifact",
+        "WebCryptoEnvelopeVM",
+        "build_inspector_view_model",
+        "build_inspector_view_model_from_zip",
+        "compute_sri_sha384",
+        "export_static_inspector_bundle",
+        "render_inspector_html",
+        "render_inspector_markdown",
+        "render_llms_txt",
     ),
     ".verifier": (
         "VERIFIER_VERSION",
