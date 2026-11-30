@@ -32,6 +32,9 @@ param(
     [string[]]$BudgetAlertEmails = @(),
 
     [Parameter(Mandatory = $false)]
+    [bool]$DeployContainerApp = $true,
+
+    [Parameter(Mandatory = $false)]
     [switch]$DryRun,
 
     [Parameter(Mandatory = $false)]
@@ -102,6 +105,7 @@ try {
             namePrefix           = @{ value = $NamePrefix }
             location             = @{ value = $Location }
             swaLocation          = @{ value = $SwaLocation }
+            deployContainerApp   = @{ value = $DeployContainerApp }
             containerImage       = @{ value = $ContainerImage }
             ghcrUsername         = @{ value = $GhcrUser }
             ghcrPassword         = @{ value = $GhcrPass }
@@ -116,21 +120,27 @@ try {
 
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($TempParamsFile, (($ArmParams | ConvertTo-Json -Depth 6) + "`n"), $Utf8NoBom)
-    if ($IsWindows -or ($env:OS -eq 'Windows_NT')) {
+    $IsWinHost = ((Get-Variable -Name IsWindows -ValueOnly -ErrorAction SilentlyContinue) -eq $true) -or ($env:OS -eq 'Windows_NT')
+    if ($IsWinHost) {
         $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         $null = & icacls.exe $TempParamsFile /inheritance:r /grant:r "${CurrentUser}:(R,W)" 2>&1
     }
 
     if ($DryRun -or $WhatIfPreference) {
         Write-Host "[argus-deploy] DryRun/WhatIf mode enabled; validating against resource group '$ResourceGroup'..."
-        $RgExists = & az group exists --name $ResourceGroup -o tsv
-        if ($RgExists -eq 'true') {
-            & az deployment group what-if `
-                --resource-group $ResourceGroup `
-                --template-file $BicepFile `
-                --parameters "@$TempParamsFile"
+        $null = & az account show -o none 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $RgExists = & az group exists --name $ResourceGroup -o tsv
+            if ($RgExists -eq 'true') {
+                & az deployment group what-if `
+                    --resource-group $ResourceGroup `
+                    --template-file $BicepFile `
+                    --parameters "@$TempParamsFile"
+            } else {
+                Write-Host "[argus-deploy] Resource group '$ResourceGroup' does not exist yet; Bicep AST + IaC + SWA export passed."
+            }
         } else {
-            Write-Host "[argus-deploy] Resource group '$ResourceGroup' does not exist yet; Bicep AST + IaC + SWA export passed."
+            Write-Host "[argus-deploy] No active Azure CLI session; offline Bicep AST + IaC + SWA export DryRun passed."
         }
         return
     }

@@ -53,6 +53,7 @@ HTML_META_CSP: str = (
 
 SECURITY_RESPONSE_HEADERS: tuple[tuple[str, str], ...] = (
     ("content-security-policy", SIDECAR_STRICT_CSP),
+    ("strict-transport-security", "max-age=63072000; includeSubDomains"),
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
     ("referrer-policy", "no-referrer"),

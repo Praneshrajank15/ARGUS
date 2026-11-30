@@ -33,13 +33,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Build SOURCE_DATE_EPOCH reproducible wheel, verify CycloneDX 1.6 SBOM+CBOM & audit IaC
+      - name: Build SOURCE_DATE_EPOCH reproducible wheel, verify CycloneDX 1.6 SBOM+CBOM & seal RFC 9943 SCITT + FIPS 204 PQC provenance
         env:
           PYTHONHASHSEED: "0"
           SOURCE_DATE_EPOCH: "1795996800"
         run: |
           python -m pip install --upgrade pip
-          pip install "setuptools>=70.1"
+          pip install "setuptools>=77.0.3"
           mkdir -p dist /tmp/repro_check_a /tmp/repro_check_b
           python -B scripts/generate_sbom.py --check --build-reproducible-wheel /tmp/repro_check_a
           python -B scripts/generate_sbom.py --check --build-reproducible-wheel /tmp/repro_check_b
@@ -47,39 +47,10 @@ jobs:
           SHA_B="$(sha256sum /tmp/repro_check_b/*.whl | awk '{print $1}')"
           test "${SHA_A}" = "${SHA_B}"
           cp /tmp/repro_check_a/*.whl dist/
+          pip install --no-cache-dir dist/*.whl
           python -B scripts/verify_deployment.py --audit-iac
-          sha256sum dist/*.whl sbom.cdx.json > dist/SHA256SUMS.txt
+          python -B scripts/generate_sbom.py --check --attest-release-dir dist --verify-release-dir dist
           cat dist/SHA256SUMS.txt
-          python - <<'PY' > dist/argus-verify.slsa-v1.intoto.json
-          import hashlib, json, os
-          from pathlib import Path
-          whl = next(Path("dist").glob("*.whl"))
-          stmt = {
-              "_type": "https://in-toto.io/Statement/v1",
-              "subject": [
-                  {"name": whl.name, "digest": {"sha256": hashlib.sha256(whl.read_bytes()).hexdigest()}},
-                  {"name": "sbom.cdx.json", "digest": {"sha256": hashlib.sha256(Path("sbom.cdx.json").read_bytes()).hexdigest()}},
-              ],
-              "predicateType": "https://slsa.dev/provenance/v1",
-              "predicate": {
-                  "buildDefinition": {
-                      "buildType": "https://actions.github.io/buildtypes/workflow/v1",
-                      "externalParameters": {
-                          "workflow": {"repository": os.environ["GITHUB_REPOSITORY"], "ref": os.environ["GITHUB_REF"]},
-                          "source_date_epoch": int(os.environ["SOURCE_DATE_EPOCH"]),
-                      },
-                      "resolvedDependencies": [
-                          {"uri": f"git+https://github.com/{os.environ['GITHUB_REPOSITORY']}@{os.environ['GITHUB_SHA']}", "digest": {"gitCommit": os.environ["GITHUB_SHA"]}}
-                      ],
-                  },
-                  "runDetails": {
-                      "builder": {"id": "https://github.com/actions/runner/github-hosted"},
-                      "metadata": {"invocationId": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"},
-                  },
-              },
-          }
-          print(json.dumps(stmt, indent=2))
-          PY
       - name: Attest SLSA v1.0 Build Provenance for reproducible wheel (Sigstore OIDC, public/enterprise repos)
         if: github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true'
         uses: actions/attest-build-provenance@v4
@@ -91,7 +62,7 @@ jobs:
         with:
           subject-path: dist/*.whl
           sbom-path: sbom.cdx.json
-      - name: Upload release wheel, checksums, in-toto SLSA v1.0 provenance & CycloneDX 1.6 SBOM+CBOM
+      - name: Upload release wheel, checksums, RFC 9943 SCITT + FIPS 204 PQC provenance & CycloneDX 1.6 SBOM+CBOM
         uses: actions/upload-artifact@v6
         with:
           name: argus-verify-release-artifacts
@@ -99,6 +70,8 @@ jobs:
             dist/*.whl
             dist/SHA256SUMS.txt
             dist/argus-verify.slsa-v1.intoto.json
+            dist/argus-verify.release.scitt.cose
+            dist/argus-verify.release.pqc.json
             sbom.cdx.json
 
   publish-hardened-image:

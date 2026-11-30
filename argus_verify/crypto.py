@@ -1,13 +1,18 @@
-"""Asymmetric cryptographic signing (Ed25519) and pluggable KMS/HSM signer interface.
+"""Asymmetric cryptographic signing (Ed25519 + NIST FIPS 204 Hybrid ML-DSA-65) and KMS/HSM signer interface.
 
 Replaces unkeyed SHA-256 digest checks with verifiable asymmetric signatures so
-post-export tampering cannot succeed by merely recomputing hashes.
+post-export tampering cannot succeed by merely recomputing hashes. Also provides a
+Strongly Non-Separable Hybrid `Ed25519 + ML-DSA-65` (`FIPS 204`, NIST Quantum
+Security Level 3) signer and verifier backed natively by `cryptography` with zero
+extra package dependencies.
 """
 from __future__ import annotations
 
 import base64
+import importlib
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -19,9 +24,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from .canonical import domain_sha256, sha256_hex
 
 SIGNATURE_PROTOCOL_PREFIX = b"argus.ed25519.v1"
+HYBRID_PQC_PROTOCOL_PREFIX = b"argus.hybrid.ed25519_mldsa65.v1"
 BUNDLE_SIG_DOMAIN = b"argus.bundle.payload.v1"
 APPROVAL_SIG_DOMAIN = b"argus.approval.envelope.v1"
 RECEIPT_SIG_DOMAIN = b"argus.audit.receipt.v1"
+RELEASE_PROVENANCE_SIG_DOMAIN = b"argus.release.provenance.v1"
+HYBRID_PQC_ALGORITHM = "Hybrid-Ed25519-ML-DSA-65"
+MLDSA65_SIGNATURE_BYTES = 3309
+_HEX_LOWER = frozenset("0123456789abcdef")
 
 
 class CryptoError(ValueError):
@@ -212,3 +222,314 @@ def verify_ed25519_raw_bytes(
         return True, None
     except InvalidSignature:
         return False, "Ed25519 signature verification failed (tampered payload or wrong key)"
+
+
+def _load_mldsa65_types() -> tuple[type[Any], type[Any]] | None:
+    """Dynamically probe NIST FIPS 204 ML-DSA-65 support in the installed `cryptography` runtime."""
+    try:
+        mod = importlib.import_module("cryptography.hazmat.primitives.asymmetric.mldsa")
+        priv_cls = getattr(mod, "MLDSA65PrivateKey", None)
+        pub_cls = getattr(mod, "MLDSA65PublicKey", None)
+        if isinstance(priv_cls, type) and isinstance(pub_cls, type):
+            return priv_cls, pub_cls
+        return None
+    except Exception:
+        return None
+
+
+def is_mldsa65_available() -> bool:
+    """Return True when the installed `cryptography`/OpenSSL runtime exposes native FIPS 204 ML-DSA-65."""
+    return _load_mldsa65_types() is not None
+
+
+def _require_mldsa65_types() -> tuple[type[Any], type[Any]]:
+    types = _load_mldsa65_types()
+    if types is None:
+        raise CryptoError(
+            "Native NIST FIPS 204 ML-DSA-65 requires cryptography>=50 with OpenSSL 3.5+/4.0+ support"
+        )
+    return types
+
+
+def _validate_digest_hex(digest_hex: str) -> None:
+    if len(digest_hex) != 64 or not all(ch in _HEX_LOWER for ch in digest_hex):
+        raise CryptoError("Signed digest must be a 64-character lowercase SHA-256 hex string")
+
+
+def _ed25519_pub_and_spki_der(public_key_pem: bytes) -> tuple[Ed25519PublicKey, bytes]:
+    pub = serialization.load_pem_public_key(public_key_pem)
+    if not isinstance(pub, Ed25519PublicKey):
+        raise CryptoError("Expected an Ed25519 public key PEM")
+    spki_der = pub.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return pub, spki_der
+
+
+def _mldsa65_pub_and_spki_der(public_key_pem: bytes) -> tuple[Any, bytes]:
+    _, pub_cls = _require_mldsa65_types()
+    pub = serialization.load_pem_public_key(public_key_pem)
+    if not isinstance(pub, pub_cls):
+        raise CryptoError("Expected an ML-DSA-65 (FIPS 204) public key PEM")
+    spki_der = pub.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return pub, spki_der
+
+
+def compute_hybrid_key_id(ed25519_public_key_pem: bytes, mldsa65_public_key_pem: bytes) -> str:
+    """Derive a deterministic key identifier committing to both Ed25519 and ML-DSA-65 SPKI keys."""
+    _, ed_der = _ed25519_pub_and_spki_der(ed25519_public_key_pem)
+    _, ml_der = _mldsa65_pub_and_spki_der(mldsa65_public_key_pem)
+    digest = domain_sha256(HYBRID_PQC_PROTOCOL_PREFIX, ed_der, ml_der)
+    return f"hybrid-ed25519-mldsa65:{digest[:16]}"
+
+
+def _hybrid_signing_input(
+    domain: bytes,
+    digest_hex: str,
+    ed25519_spki_der: bytes,
+    mldsa65_spki_der: bytes,
+) -> bytes:
+    """Strongly Non-Separable (SNS) hybrid transcript committing protocol, domain, both SPKI keys, and digest."""
+    if not domain:
+        raise CryptoError("Hybrid signing domain must be non-empty bytes")
+    try:
+        domain.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise CryptoError("Hybrid signing domain must be valid ASCII bytes") from exc
+    _validate_digest_hex(digest_hex)
+    return domain_sha256(
+        HYBRID_PQC_PROTOCOL_PREFIX,
+        domain,
+        ed25519_spki_der,
+        mldsa65_spki_der,
+        digest_hex.encode("ascii"),
+    ).encode("ascii")
+
+
+def _verify_mldsa65_component(ml_pub: Any, ml_sig: bytes, transcript: bytes) -> bool:
+    """Verify the NIST FIPS 204 ML-DSA-65 component with explicit protocol context separation."""
+    try:
+        ml_pub.verify(ml_sig, transcript, context=HYBRID_PQC_PROTOCOL_PREFIX)
+        return True
+    except InvalidSignature:
+        return False
+
+
+@dataclass(frozen=True)
+class HybridSignatureEnvelope:
+    """Strongly Non-Separable Hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 (Q=3) signature envelope."""
+
+    algorithm: str
+    key_id: str
+    domain: str
+    signed_digest: str
+    ed25519_key_id: str
+    ed25519_signature_b64: str
+    mldsa65_signature_b64: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "algorithm": self.algorithm,
+            "key_id": self.key_id,
+            "domain": self.domain,
+            "signed_digest": self.signed_digest,
+            "ed25519_key_id": self.ed25519_key_id,
+            "ed25519_signature_b64": self.ed25519_signature_b64,
+            "mldsa65_signature_b64": self.mldsa65_signature_b64,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HybridSignatureEnvelope:
+        required = (
+            "algorithm",
+            "key_id",
+            "domain",
+            "signed_digest",
+            "ed25519_key_id",
+            "ed25519_signature_b64",
+            "mldsa65_signature_b64",
+        )
+        extracted: dict[str, str] = {}
+        for field in required:
+            val = data.get(field)
+            if not isinstance(val, str) or not val:
+                raise CryptoError(f"HybridSignatureEnvelope missing required string field '{field}'")
+            extracted[field] = val
+        return cls(**extracted)
+
+
+class HybridEd25519MLDSA65Signer:
+    """Strongly Non-Separable Hybrid Ed25519 (RFC 8032) + ML-DSA-65 (NIST FIPS 204, Q=3) signer."""
+
+    algorithm: str = HYBRID_PQC_ALGORITHM
+
+    def __init__(self, ed25519_signer: Ed25519Signer, mldsa65_private_key: Any) -> None:
+        priv_cls, _ = _require_mldsa65_types()
+        if not isinstance(ed25519_signer, Ed25519Signer):
+            raise CryptoError("ed25519_signer must be an Ed25519Signer instance")
+        if not isinstance(mldsa65_private_key, priv_cls):
+            raise CryptoError("mldsa65_private_key must be an MLDSA65PrivateKey instance")
+        self._ed25519_signer = ed25519_signer
+        self._mldsa65_private_key = mldsa65_private_key
+        self._ed25519_public_pem = ed25519_signer.public_key_pem()
+        self._mldsa65_public_pem: bytes = mldsa65_private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        _, self._ed25519_spki_der = _ed25519_pub_and_spki_der(self._ed25519_public_pem)
+        _, self._mldsa65_spki_der = _mldsa65_pub_and_spki_der(self._mldsa65_public_pem)
+        self._key_id = compute_hybrid_key_id(self._ed25519_public_pem, self._mldsa65_public_pem)
+
+    @classmethod
+    def generate(cls) -> HybridEd25519MLDSA65Signer:
+        """Generate a fresh hybrid Ed25519 + ML-DSA-65 (FIPS 204) keypair."""
+        priv_cls, _ = _require_mldsa65_types()
+        return cls(Ed25519Signer.generate(), priv_cls.generate())
+
+    @classmethod
+    def from_private_pems(
+        cls,
+        ed25519_pem: bytes,
+        mldsa65_pem: bytes,
+        *,
+        password: bytes | None = None,
+    ) -> HybridEd25519MLDSA65Signer:
+        priv_cls, _ = _require_mldsa65_types()
+        ed_signer = Ed25519Signer.from_private_pem(ed25519_pem, password=password)
+        ml_key = serialization.load_pem_private_key(mldsa65_pem, password=password)
+        if not isinstance(ml_key, priv_cls):
+            raise CryptoError("Private key PEM must be an ML-DSA-65 (FIPS 204) key")
+        return cls(ed_signer, ml_key)
+
+    @property
+    def key_id(self) -> str:
+        return self._key_id
+
+    @property
+    def ed25519_key_id(self) -> str:
+        return self._ed25519_signer.key_id
+
+    @property
+    def ed25519_signer(self) -> Ed25519Signer:
+        return self._ed25519_signer
+
+    def ed25519_public_key_pem(self) -> bytes:
+        return self._ed25519_public_pem
+
+    def mldsa65_public_key_pem(self) -> bytes:
+        return self._mldsa65_public_pem
+
+    def ed25519_private_key_pem(self, *, password: bytes | None = None) -> bytes:
+        return self._ed25519_signer.private_key_pem(password=password)
+
+    def mldsa65_private_key_pem(self, *, password: bytes | None = None) -> bytes:
+        encryption = (
+            serialization.BestAvailableEncryption(password)
+            if password
+            else serialization.NoEncryption()
+        )
+        return bytes(
+            self._mldsa65_private_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=encryption,
+            )
+        )
+
+    def sign_digest(self, domain: bytes, digest_hex: str) -> HybridSignatureEnvelope:
+        """Sign a 64-hex SHA-256 digest with both Ed25519 and FIPS 204 ML-DSA-65 over a key-committed transcript."""
+        transcript = _hybrid_signing_input(
+            domain,
+            digest_hex,
+            self._ed25519_spki_der,
+            self._mldsa65_spki_der,
+        )
+        ed_sig = self._ed25519_signer.sign_bytes(transcript)
+        ml_sig = bytes(self._mldsa65_private_key.sign(transcript, context=HYBRID_PQC_PROTOCOL_PREFIX))
+        return HybridSignatureEnvelope(
+            algorithm=self.algorithm,
+            key_id=self._key_id,
+            domain=domain.decode("ascii"),
+            signed_digest=digest_hex,
+            ed25519_key_id=self._ed25519_signer.key_id,
+            ed25519_signature_b64=base64.urlsafe_b64encode(ed_sig).decode("ascii"),
+            mldsa65_signature_b64=base64.urlsafe_b64encode(ml_sig).decode("ascii"),
+        )
+
+
+def verify_hybrid_ed25519_mldsa65_signature(
+    envelope: HybridSignatureEnvelope | Mapping[str, Any],
+    domain: bytes,
+    digest_hex: str,
+    *,
+    ed25519_public_key_pem: bytes,
+    mldsa65_public_key_pem: bytes,
+    expected_key_id: str | None = None,
+) -> tuple[bool, str | None]:
+    """Fail-closed AND-combiner verification for Strongly Non-Separable Hybrid Ed25519 + ML-DSA-65 envelopes."""
+    if not is_mldsa65_available():
+        return False, "Native NIST FIPS 204 ML-DSA-65 runtime unavailable"
+
+    try:
+        env = envelope if isinstance(envelope, HybridSignatureEnvelope) else HybridSignatureEnvelope.from_dict(envelope)
+    except CryptoError as exc:
+        return False, str(exc)
+
+    if env.algorithm != HYBRID_PQC_ALGORITHM:
+        return False, f"Algorithm downgrade rejected: expected '{HYBRID_PQC_ALGORITHM}', got {env.algorithm!r}"
+
+    try:
+        domain_str = domain.decode("ascii")
+        _validate_digest_hex(digest_hex)
+    except (UnicodeDecodeError, CryptoError) as exc:
+        return False, str(exc)
+
+    if env.domain != domain_str:
+        return False, f"Hybrid domain mismatch: envelope claims {env.domain!r}, expected {domain_str!r}"
+    if env.signed_digest != digest_hex:
+        return False, "Hybrid signed_digest does not match expected target digest"
+
+    try:
+        ed_pub, ed_der = _ed25519_pub_and_spki_der(ed25519_public_key_pem)
+        ml_pub, ml_der = _mldsa65_pub_and_spki_der(mldsa65_public_key_pem)
+    except Exception as exc:
+        return False, f"Invalid hybrid public key PEM: {type(exc).__name__}: {exc}"
+
+    actual_ed_kid = compute_key_id(ed25519_public_key_pem)
+    actual_hybrid_kid = compute_hybrid_key_id(ed25519_public_key_pem, mldsa65_public_key_pem)
+    if env.ed25519_key_id != actual_ed_kid:
+        return False, f"Ed25519 key_id mismatch: envelope={env.ed25519_key_id}, supplied={actual_ed_kid}"
+    if env.key_id != actual_hybrid_kid:
+        return False, f"Hybrid key_id mismatch: envelope={env.key_id}, supplied={actual_hybrid_kid}"
+    if expected_key_id and actual_hybrid_kid != expected_key_id:
+        return False, f"Expected hybrid key_id {expected_key_id}, got {actual_hybrid_kid}"
+
+    try:
+        ed_sig = base64.urlsafe_b64decode(env.ed25519_signature_b64.encode("ascii"))
+        ml_sig = base64.urlsafe_b64decode(env.mldsa65_signature_b64.encode("ascii"))
+    except Exception:
+        return False, "Malformed base64url hybrid signature encoding"
+
+    if len(ed_sig) != 64:
+        return False, f"Invalid Ed25519 signature length ({len(ed_sig)} bytes, expected 64)"
+    if len(ml_sig) != MLDSA65_SIGNATURE_BYTES:
+        return False, f"Invalid ML-DSA-65 signature length ({len(ml_sig)} bytes, expected {MLDSA65_SIGNATURE_BYTES})"
+
+    try:
+        transcript = _hybrid_signing_input(domain, digest_hex, ed_der, ml_der)
+    except CryptoError as exc:
+        return False, str(exc)
+
+    try:
+        ed_pub.verify(ed_sig, transcript)
+    except InvalidSignature:
+        return False, "Hybrid Ed25519 classical signature verification failed"
+
+    if not _verify_mldsa65_component(ml_pub, ml_sig, transcript):
+        return False, "Hybrid ML-DSA-65 post-quantum signature verification failed"
+
+    return True, None

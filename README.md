@@ -1,6 +1,6 @@
 # `argus-verify` v2.0 — Proof-Carrying Financial Compliance Verification Protocol
 
-**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface WebCrypto + CaMeL`), anti-Goodhart `FinBench-AML-Verify` RLVR (`Engine 2`), ISO 20022 / Proposed FDIC Part 375 custodial FBO & enacted `GENIUS Act` (`Pub. L. 119-27`) 6-decimal stablecoin reserve reconciliation, FinCEN SAR XML 2.0 compilation, CycloneDX `1.6` `SBOM + CBOM`, keyless SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `154/154` compliance mutants killed).**
+**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface WebCrypto + CaMeL`), anti-Goodhart `FinBench-AML-Verify` RLVR (`Engine 2`), ISO 20022 / Proposed FDIC Part 375 custodial FBO & enacted `GENIUS Act` (`Pub. L. 119-27`) 6-decimal stablecoin reserve reconciliation, FinCEN SAR XML 2.0 compilation, native NIST `FIPS 204` Hybrid `Ed25519 + ML-DSA-65` (`Q=3`) signatures, AST-locked CycloneDX `1.6` `SBOM + CBOM`, self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `159/159` compliance mutants killed).**
 
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](#installation)
 [![Release Architecture](https://img.shields.io/badge/architecture-v2.0%20(Layers%200--7)-indigo.svg)](CHANGELOG.md)
@@ -217,22 +217,25 @@ PYTHONHASHSEED=0 python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404 -
 
 `argus-verify` runs `100%` cloud-agnostically (air-gapped CLI, Python SDK, bit-reproducible `.whl`, or any `--read-only` OCI container). For zero-cost hosted demonstrations, [infra/azure/main.bicep](infra/azure/main.bicep) ships a mathematically audited **`$0.00/mo` permanent Azure Always Free** reference stack:
 
+- **Live `$0.00/mo` Azure Always Free Reference Deployments (Verified via `scripts/verify_deployment.py` & Live Chrome V8 `WebCrypto`):**
+  - **Zero-CDN Static Dual-Surface Inspector (Azure Static Web Apps `Free`):** `https://happy-bush-0a59ea60f.5.azurestaticapps.net/inspector/demo`
+  - **Hardened FastAPI + Z3 SMT Sidecar (Azure Container Apps Consumption, `minReplicas: 0`):** `https://argus-verify-api-62xhee.kindsand-04870c41.eastus2.azurecontainerapps.io/inspector/demo`
 - **Zero Billable-at-Idle Resources:** Zero Azure Container Registry (`ghcr.io` immutable `@sha256` pulls), `appLogsConfiguration` omitted on `managedEnvironments@2024-03-01` (zero Log Analytics workspace — verified against live Azure ARM `what-if`), `activeRevisionsMode: 'Single'`, `minReplicas: 0` / `maxReplicas: 1` on `0.25 vCPU / 0.5 GiB` Consumption (`200` active compute hours/mo free), Azure Static Web Apps `'Free'` SKU (zero local Node/npm via `argus demo --export-ui` + `skip_app_build: true`), `@secure()` `secretRef` Ed25519 identity across scale-to-zero, conditional `$1.00/mo` `Microsoft.Consumption/budgets` guard, and opt-in `enableCosmosFreeTier = false`.
-- **Supply-Chain & Cryptographic Inventory (`SBOM + CBOM`):** [sbom.cdx.json](sbom.cdx.json) catalogs all `4` core dependencies (`pkg:pypi/...`) and all `5` cryptographic primitives (`Ed25519` `Q=0`, `SHA-256` `Q=2`, `SHA-384` `Q=4`, `HMAC-SHA256` `Q=2`, `COSE_Sign1` `Q=0`) alongside [SECURITY.md](SECURITY.md)'s NIST IR 8547 / FIPS 204 (`ML-DSA-65`) roadmap.
+- **Supply-Chain, Active `FIPS 204` Hybrid PQC & Self-Referential `RFC 9943` SCITT Provenance:** [sbom.cdx.json](sbom.cdx.json) catalogs all `4` core dependencies (`pkg:pypi/...`) and all `6` AST-locked cryptographic primitives — including active Strongly Non-Separable NIST `FIPS 204` Hybrid `Ed25519 + ML-DSA-65` (`Q=3`, zero extra deps) — while `scripts/generate_sbom.py --attest-release-dir` seals every release into an offline-verifiable `RFC 9943` SCITT Transparent Statement (`.scitt.cose`) + `FIPS 204` Hybrid envelope (`.pqc.json`) alongside [SECURITY.md](SECURITY.md).
 
 ```bash
-# 1. Verify deterministic CycloneDX 1.6 SBOM+CBOM and build a SOURCE_DATE_EPOCH bit-reproducible wheel
-python -B scripts/generate_sbom.py --check --build-reproducible-wheel /tmp/argus_wheel
+# 1. Verify AST-locked CycloneDX 1.6 SBOM+CBOM, build PEP 639 wheel & verify SCITT + FIPS 204 release provenance
+python -B scripts/generate_sbom.py --check --build-reproducible-wheel /tmp/argus_wheel --attest-release-dir /tmp/argus_wheel --verify-release-dir /tmp/argus_wheel
 
 # 2. Audit Azure Always Free Bicep FinOps & hardened @sha256 Dockerfile invariants
 python -B scripts/verify_deployment.py --audit-iac
 
-# 3. Preview or deploy the $0.00/mo Azure Always Free stack (zero secrets on argv, zero local Node/npm)
-pwsh -File infra/azure/deploy.ps1 -DryRun
+# 3. Preview or deploy the $0.00/mo Azure Always Free stack (PowerShell 5.1 / 7+, zero secrets on argv, zero Node/npm)
+powershell -NoProfile -File infra/azure/deploy.ps1 -DryRun
 
-# 4. Run live post-deploy security probe (CSP3 + Trusted Types, live SHA-384 SRI, CaMeL /md, 401/403/413, 0-Salt)
-python -B scripts/verify_deployment.py --url https://<your-sidecar>.azurecontainerapps.io --mode sidecar
-python -B scripts/verify_deployment.py --url https://<your-swa>.azurestaticapps.net --mode swa
+# 4. Run live post-deploy security probe (CSP3 + Trusted Types, HSTS, RFC 3986 SHA-384 SRI, CaMeL /md, 401/403/413, 0-Salt)
+python -B scripts/verify_deployment.py --url https://argus-verify-api-62xhee.kindsand-04870c41.eastus2.azurecontainerapps.io --mode sidecar
+python -B scripts/verify_deployment.py --url https://happy-bush-0a59ea60f.5.azurestaticapps.net --mode swa
 ```
 
 ---

@@ -224,11 +224,21 @@ def audit_dockerfile_hardening_policy(
     if "--timeout-keep-alive" not in dockerfile_text or "--limit-max-requests" not in dockerfile_text:
         errors.append("DOCKERFILE_MISSING_UVICORN_BOUNDS: set --timeout-keep-alive and --limit-max-requests")
 
+    if "--no-server-header" not in dockerfile_text:
+        errors.append("DOCKERFILE_MISSING_NO_SERVER_HEADER: pass --no-server-header to Uvicorn to suppress banner")
+
     if "org.opencontainers.image.source" not in dockerfile_text or "org.opencontainers.image.licenses" not in dockerfile_text:
         errors.append("DOCKERFILE_MISSING_OCI_LABELS: org.opencontainers.image.* provenance labels required")
 
     ignore_lines = {ln.strip() for ln in dockerignore_text.splitlines() if ln.strip() and not ln.strip().startswith("#")}
-    for required_line in ("!README.md", "!LICENSE", "!DESIGN.md", "benchmarks/harbor/", "knowledge_base/"):
+    for required_line in (
+        "!README.md",
+        "!LICENSE",
+        "!COMMERCIAL-LICENSE.md",
+        "!DESIGN.md",
+        "benchmarks/harbor/",
+        "knowledge_base/",
+    ):
         if required_line not in ignore_lines:
             errors.append(f"DOCKERIGNORE_MISSING_RULE: {required_line}")
 
@@ -319,6 +329,10 @@ def _check_security_headers(resp: HttpProbeResponse, label: str, failures: list[
     cache_ctrl = resp.header("cache-control").lower()
     if "no-store" not in cache_ctrl:
         failures.append(f"CACHE_CONTROL_NO_STORE_MISSING({label}): observed={cache_ctrl!r}")
+
+    hsts = resp.header("strict-transport-security").lower()
+    if "max-age=" not in hsts:
+        failures.append(f"HSTS_MISSING({label}): observed={hsts!r}")
 
     if resp.header("x-content-type-options").lower() != "nosniff":
         failures.append(f"NOSNIFF_MISSING({label})")
@@ -412,9 +426,8 @@ def verify_live_or_local_target(
         else:
             checks_passed.append(f"inspector:{rel_path}:{expected_verdict}")
         if rel_path == "/inspector/demo":
-            sri_base = f"{root}/inspector/demo/index.html" if mode == "swa" else url
             if _verify_html_sri_assets(
-                sri_base,
+                url,
                 body_text,
                 auth_headers=auth_headers,
                 timeout_s=timeout_s,

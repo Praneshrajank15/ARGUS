@@ -65,10 +65,11 @@ results/
 # Local compose manifests (not needed inside container)
 docker-compose*.yml
 
-# Documentation & License (retain README.md, LICENSE, DESIGN.md, SECURITY.md, CHANGELOG.md)
+# Documentation & License (retain README.md, LICENSE, COMMERCIAL-LICENSE.md, DESIGN.md, SECURITY.md, CHANGELOG.md)
 *.md
 !README.md
 !LICENSE
+!COMMERCIAL-LICENSE.md
 !DESIGN.md
 !SECURITY.md
 !CHANGELOG.md

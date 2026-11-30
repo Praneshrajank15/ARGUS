@@ -313,7 +313,19 @@ if TYPE_CHECKING:
         BUNDLE_SIG_DOMAIN as BUNDLE_SIG_DOMAIN,
     )
     from .crypto import (
+        HYBRID_PQC_ALGORITHM as HYBRID_PQC_ALGORITHM,
+    )
+    from .crypto import (
+        HYBRID_PQC_PROTOCOL_PREFIX as HYBRID_PQC_PROTOCOL_PREFIX,
+    )
+    from .crypto import (
+        MLDSA65_SIGNATURE_BYTES as MLDSA65_SIGNATURE_BYTES,
+    )
+    from .crypto import (
         RECEIPT_SIG_DOMAIN as RECEIPT_SIG_DOMAIN,
+    )
+    from .crypto import (
+        RELEASE_PROVENANCE_SIG_DOMAIN as RELEASE_PROVENANCE_SIG_DOMAIN,
     )
     from .crypto import (
         CryptoError as CryptoError,
@@ -322,19 +334,34 @@ if TYPE_CHECKING:
         Ed25519Signer as Ed25519Signer,
     )
     from .crypto import (
+        HybridEd25519MLDSA65Signer as HybridEd25519MLDSA65Signer,
+    )
+    from .crypto import (
+        HybridSignatureEnvelope as HybridSignatureEnvelope,
+    )
+    from .crypto import (
         SignatureEnvelope as SignatureEnvelope,
     )
     from .crypto import (
         Signer as Signer,
     )
     from .crypto import (
+        compute_hybrid_key_id as compute_hybrid_key_id,
+    )
+    from .crypto import (
         compute_key_id as compute_key_id,
+    )
+    from .crypto import (
+        is_mldsa65_available as is_mldsa65_available,
     )
     from .crypto import (
         verify_ed25519_raw_bytes as verify_ed25519_raw_bytes,
     )
     from .crypto import (
         verify_ed25519_signature as verify_ed25519_signature,
+    )
+    from .crypto import (
+        verify_hybrid_ed25519_mldsa65_signature as verify_hybrid_ed25519_mldsa65_signature,
     )
     from .demo import (
         DemoIntegrityError as DemoIntegrityError,
@@ -1343,14 +1370,23 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ".crypto": (
         "APPROVAL_SIG_DOMAIN",
         "BUNDLE_SIG_DOMAIN",
+        "HYBRID_PQC_ALGORITHM",
+        "HYBRID_PQC_PROTOCOL_PREFIX",
+        "MLDSA65_SIGNATURE_BYTES",
         "RECEIPT_SIG_DOMAIN",
+        "RELEASE_PROVENANCE_SIG_DOMAIN",
         "CryptoError",
         "Ed25519Signer",
+        "HybridEd25519MLDSA65Signer",
+        "HybridSignatureEnvelope",
         "SignatureEnvelope",
         "Signer",
+        "compute_hybrid_key_id",
         "compute_key_id",
+        "is_mldsa65_available",
         "verify_ed25519_raw_bytes",
         "verify_ed25519_signature",
+        "verify_hybrid_ed25519_mldsa65_signature",
     ),
     ".demo": (
         "DemoIntegrityError",

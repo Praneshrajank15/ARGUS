@@ -518,7 +518,7 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
             vm,
             asset_prefix="../assets",
             case_links=rel_links,
-            md_href="./index.md",
+            md_href=f"../{slug}/index.md",
             home_href="../../index.html",
         )
         md_doc = render_inspector_markdown(vm)
@@ -546,10 +546,11 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
     _write_lf_text(out_root / "llms.txt", render_llms_txt())
     files_written.extend(["index.html", "inspector/index.html", "llms.txt"])
 
-    # Azure Static Web Apps Free Tier configuration (globalHeaders + MIME + /md & /llms.txt rewrites)
+    # Azure Static Web Apps Free Tier configuration (globalHeaders + MIME + RFC 3986 /assets/* & /md rewrites)
     swa_config: dict[str, Any] = {
         "globalHeaders": {
             "Content-Security-Policy": SIDECAR_STRICT_CSP,
+            "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "no-referrer",
@@ -577,6 +578,16 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
                 },
             },
             {
+                "route": "/assets/inspector.css",
+                "rewrite": "/inspector/assets/inspector.css",
+                "headers": {"Content-Type": "text/css; charset=utf-8"},
+            },
+            {
+                "route": "/assets/inspector.js",
+                "rewrite": "/inspector/assets/inspector.js",
+                "headers": {"Content-Type": "text/javascript; charset=utf-8"},
+            },
+            {
                 "route": "/inspector/demo/md",
                 "rewrite": "/inspector/demo/index.md",
                 "headers": {
@@ -600,6 +611,33 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
                     "Content-Signal": "ai-train=no, search=no, ai-input=yes",
                 },
             },
+            {
+                "route": "/demo/index.md",
+                "rewrite": "/inspector/demo/index.md",
+                "headers": {
+                    "Content-Type": "text/markdown; charset=utf-8",
+                    "Content-Signal": "ai-train=no, search=no, ai-input=yes",
+                },
+            },
+            {
+                "route": "/demo-hole-open/index.md",
+                "rewrite": "/inspector/demo-hole-open/index.md",
+                "headers": {
+                    "Content-Type": "text/markdown; charset=utf-8",
+                    "Content-Signal": "ai-train=no, search=no, ai-input=yes",
+                },
+            },
+            {
+                "route": "/demo-tampered/index.md",
+                "rewrite": "/inspector/demo-tampered/index.md",
+                "headers": {
+                    "Content-Type": "text/markdown; charset=utf-8",
+                    "Content-Signal": "ai-train=no, search=no, ai-input=yes",
+                },
+            },
+            {"route": "/demo/index.html", "rewrite": "/inspector/demo/index.html"},
+            {"route": "/demo-hole-open/index.html", "rewrite": "/inspector/demo-hole-open/index.html"},
+            {"route": "/demo-tampered/index.html", "rewrite": "/inspector/demo-tampered/index.html"},
             {"route": "/inspector", "rewrite": "/inspector/index.html"},
             {"route": "/inspector/demo", "rewrite": "/inspector/demo/index.html"},
             {"route": "/inspector/demo-hole-open", "rewrite": "/inspector/demo-hole-open/index.html"},

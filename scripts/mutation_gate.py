@@ -1617,6 +1617,58 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement='            if False and wrong_tok.status != 401:',
         fast_tests=("tests/test_layer7_release_sovereignty.py::test_pass2_red_team_finops_wheel_sri_wrong_token_and_slsa_workflow",),
     ),
+    # ── Layer-7 Phase-2 Frontier Elevation Mutants (M155–M159) ───────────────
+    ComplianceMutant(
+        mutant_id="M155",
+        module="argus_verify.ui.showcase",
+        description="Live SWA RFC 3986 regression: drop /assets/inspector.js root rewrite breaking live Chrome V8 WebCrypto on /inspector/demo",
+        target=(
+            '            {\n'
+            '                "route": "/assets/inspector.js",\n'
+            '                "rewrite": "/inspector/assets/inspector.js",\n'
+            '                "headers": {"Content-Type": "text/javascript; charset=utf-8"},\n'
+            '            },'
+        ),
+        replacement=(
+            '            {\n'
+            '                "route": "/assets/mutated-missing.js",\n'
+            '                "rewrite": "/inspector/assets/inspector.js",\n'
+            '            },'
+        ),
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M156",
+        module="argus_verify.crypto",
+        description="NIST FIPS 204 Hybrid PQC regression: bypass ML-DSA-65 post-quantum signature verification in AND-combiner",
+        target='    if not _verify_mldsa65_component(ml_pub, ml_sig, transcript):\n        return False, "Hybrid ML-DSA-65 post-quantum signature verification failed"',
+        replacement='    if False and not _verify_mldsa65_component(ml_pub, ml_sig, transcript):\n        return False, "bypassed"',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_fips204_hybrid_ed25519_mldsa65_strong_non_separability_and_anti_downgrade",),
+    ),
+    ComplianceMutant(
+        mutant_id="M157",
+        module="scripts.generate_sbom",
+        description="Self-referential provenance regression: bypass FIPS 204 Hybrid verification in verify_release_provenance",
+        target='        if not pqc_ok:\n            errors.append(f"HYBRID_FIPS204_VERIFY_FAILED: {pqc_err}")',
+        replacement='        if False and not pqc_ok:\n            errors.append("bypassed")',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_self_referential_rfc9943_scitt_and_pqc_release_provenance_and_ps51_dryrun",),
+    ),
+    ComplianceMutant(
+        mutant_id="M158",
+        module="scripts.generate_sbom",
+        description="AST-locked CBOM regression: bypass live AST argus.* domain bijection check in validate_cyclonedx_sbom",
+        target='    if repo_root is not None:\n        errors.extend(_validate_cbom_ast_domain_bijection(crypto_by_ref.get("crypto/sha256-fips180-4"), repo_root))',
+        replacement='    if False and repo_root is not None:\n        errors.extend([])',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_cyclonedx_16_sbom_and_cbom_schema_determinism_and_pqc_levels",),
+    ),
+    ComplianceMutant(
+        mutant_id="M159",
+        module="scripts.verify_deployment",
+        description="Transport security regression: bypass Strict-Transport-Security (HSTS) max-age check in _check_security_headers",
+        target='    if "max-age=" not in hsts:\n        failures.append(f"HSTS_MISSING({label}): observed={hsts!r}")',
+        replacement='    if False and "max-age=" not in hsts:\n        failures.append("bypassed")',
+        fast_tests=("tests/test_layer7_release_sovereignty.py::test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""

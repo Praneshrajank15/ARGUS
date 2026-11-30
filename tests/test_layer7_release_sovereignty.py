@@ -1,20 +1,26 @@
-"""Layer-7 Sovereign Release, Zero-Burn Azure FinOps, SLSA/CBOM & Live Loopback Verification Suite.
+"""Layer-7 Sovereign Release, Zero-Burn Azure FinOps, FIPS 204 Hybrid PQC, SCITT Provenance & Live Loopback Verification Suite.
 
-Zero `unittest.mock` usage: executes real isolated-temp `SOURCE_DATE_EPOCH` wheel builds,
-real CycloneDX 1.6 SBOM+CBOM generation & validation, real Bicep AST compilation (`az bicep build`
-when available), real `ThreadingHTTPServer` / `uvicorn.Server` loopback HTTP servers, real Ed25519
-keys, and real adversarial falsifiers killing compliance mutants `M141`–`M152`.
+Zero `unittest.mock` usage: executes real isolated-temp PEP 639 `SOURCE_DATE_EPOCH` wheel builds,
+real AST-locked CycloneDX 1.6 SBOM+CBOM generation & validation, real Bicep AST compilation (`az bicep build`
+when available), real Windows PowerShell 5.1 `-DryRun` verification, real `ThreadingHTTPServer` /
+`uvicorn.Server` loopback HTTP servers, real NIST FIPS 204 `ML-DSA-65` + `Ed25519` hybrid signatures
+(with Hypothesis Strong Non-Separability PBT), real self-referential RFC 9943 SCITT release provenance,
+and real adversarial falsifiers killing compliance mutants `M141`–`M159`.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.server
+import importlib
 import json
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
+import warnings
 import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -22,8 +28,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
-from argus_verify.crypto import Ed25519Signer
+import argus_verify
+from argus_verify.crypto import (
+    HYBRID_PQC_ALGORITHM,
+    MLDSA65_SIGNATURE_BYTES,
+    RELEASE_PROVENANCE_SIG_DOMAIN,
+    Ed25519Signer,
+    HybridEd25519MLDSA65Signer,
+    compute_hybrid_key_id,
+    is_mldsa65_available,
+    verify_hybrid_ed25519_mldsa65_signature,
+)
 from argus_verify.server import create_sidecar_app
 from argus_verify.ui.showcase import export_static_inspector_bundle
 from scripts.generate_sbom import (
@@ -31,9 +49,12 @@ from scripts.generate_sbom import (
     EXPECTED_CORE_DEP_NAMES,
     EXPECTED_CRYPTO_QUANTUM_LEVELS,
     build_reproducible_wheel,
+    discover_live_argus_domains,
     generate_cyclonedx_sbom,
+    seal_release_provenance,
     serialize_sbom_json,
     validate_cyclonedx_sbom,
+    verify_release_provenance,
     verify_wheel_sovereignty,
 )
 from scripts.generate_sbom import main as sbom_cli_main
@@ -84,6 +105,7 @@ def _run_swa_emulator(
     *,
     drop_trusted_types: bool = False,
     drop_no_store: bool = False,
+    drop_hsts: bool = False,
     corrupt_js_asset: bool = False,
     leak_salt_marker: bool = False,
     bypass_401_403: bool = False,
@@ -100,6 +122,8 @@ def _run_swa_emulator(
         global_headers["Content-Security-Policy"] = "default-src 'self'"
     if drop_no_store:
         global_headers["Cache-Control"] = "public, max-age=3600"
+    if drop_hsts:
+        global_headers.pop("Strict-Transport-Security", None)
 
     class _SwaHandler(http.server.BaseHTTPRequestHandler):
         def _dispatch(self, method: str) -> None:
@@ -318,7 +342,7 @@ def test_cyclonedx_16_sbom_and_cbom_schema_determinism_and_pqc_levels(tmp_path: 
     }
     assert {"z3-solver", "fastapi", "uvicorn"}.issubset(opt_names)
 
-    # Confirm exact 4 core deps and exact 5 CBOM quantum levels
+    # Confirm exact 4 core deps and exact 6 CBOM quantum levels (including FIPS 204 ML-DSA-65 Q=3)
     req_names = [
         c["name"] for c in bom["components"] if c.get("type") == "library" and c.get("scope") == "required"
     ]
@@ -329,6 +353,11 @@ def test_cyclonedx_16_sbom_and_cbom_schema_determinism_and_pqc_levels(tmp_path: 
         if c.get("type") == "cryptographic-asset"
     }
     assert cbom_map == dict(EXPECTED_CRYPTO_QUANTUM_LEVELS)
+    assert cbom_map["crypto/mldsa65-fips204"] == 3
+    live_domains = discover_live_argus_domains(REPO_ROOT)
+    assert len(live_domains) >= 21
+    assert "argus.hybrid.ed25519_mldsa65.v1" in live_domains
+    assert "argus.release.provenance.v1" in live_domains
 
     # Falsifier 1 (kills M141): inflating Ed25519 nistQuantumSecurityLevel to 1 MUST fail
     bad_pqc = json.loads(json.dumps(bom))
@@ -348,6 +377,15 @@ def test_cyclonedx_16_sbom_and_cbom_schema_determinism_and_pqc_levels(tmp_path: 
         "purl": "pkg:pypi/requests",
     })
     assert any("Core 4-dep purity mismatch" in e for e in validate_cyclonedx_sbom(bad_deps))
+
+    # Falsifier 3 (kills M158): dropping a live AST domain from CBOM argus:domains MUST fail
+    bad_domains = json.loads(json.dumps(bom))
+    for comp in bad_domains["components"]:
+        if comp.get("bom-ref") == "crypto/sha256-fips180-4":
+            for prop in comp["properties"]:
+                if prop["name"] == "argus:domains":
+                    prop["value"] = ",".join(live_domains[:-1])
+    assert any("CBOM_AST_DOMAIN_DRIFT" in e for e in validate_cyclonedx_sbom(bad_domains))
 
     # CLI write + check round-trip to temp file
     out_tmp = tmp_path / "test_sbom.cdx.json"
@@ -391,14 +429,24 @@ def test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection(
     assert swa_cfg_path.stat().st_size <= 20_480
     swa_cfg = json.loads(swa_cfg_path.read_text(encoding="utf-8"))
     routes = {rt["route"] for rt in swa_cfg["routes"]}
-    assert {"/llms.txt", "/inspector", "/inspector/demo/md", "/inspector/demo"}.issubset(routes)
+    assert {
+        "/llms.txt",
+        "/assets/inspector.css",
+        "/assets/inspector.js",
+        "/demo/index.html",
+        "/demo/index.md",
+        "/inspector",
+        "/inspector/demo/md",
+        "/inspector/demo",
+    }.issubset(routes)
 
+    # Honest RFC 3986 verification: /inspector/demo resolves ../assets/* -> /assets/* (kills M155!)
     with _run_swa_emulator(swa_dist) as swa_url:
         rep_swa = verify_live_or_local_target(swa_url, mode="swa")
         assert rep_swa.passed, f"Clean SWA bundle failed verification: {rep_swa.failures}"
         assert "sri:sha384:css+js" in rep_swa.checks_passed
 
-    # 4. Deliberate Security Defect Falsifiers (kill M147, M148, M149, M150, M151)
+    # 4. Deliberate Security Defect Falsifiers (kill M147, M148, M149, M150, M151, M159)
     with _run_swa_emulator(swa_dist, drop_trusted_types=True) as bad_csp_url:
         r_csp = verify_live_or_local_target(bad_csp_url, mode="swa")
         assert not r_csp.passed and any("CSP_VIOLATION" in f for f in r_csp.failures)
@@ -406,6 +454,10 @@ def test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection(
     with _run_swa_emulator(swa_dist, drop_no_store=True) as bad_cache_url:
         r_cache = verify_live_or_local_target(bad_cache_url, mode="swa")
         assert not r_cache.passed and any("CACHE_CONTROL_NO_STORE_MISSING" in f for f in r_cache.failures)
+
+    with _run_swa_emulator(swa_dist, drop_hsts=True) as bad_hsts_url:
+        r_hsts = verify_live_or_local_target(bad_hsts_url, mode="swa")
+        assert not r_hsts.passed and any("HSTS_MISSING" in f for f in r_hsts.failures)
 
     with _run_swa_emulator(swa_dist, corrupt_js_asset=True) as bad_sri_url:
         r_sri = verify_live_or_local_target(bad_sri_url, mode="swa")
@@ -512,12 +564,282 @@ def test_pass2_red_team_finops_wheel_sri_wrong_token_and_slsa_workflow(tmp_path:
     sas_ps1.write_bytes(b"$sas = '" + sas_prefix + b"https%3A%2F%2Fdemo.blob.core.windows.net'\n")
     assert any("SECRET_LEAK_AZURE_SAS_TOKEN" in v for v in check_files_hygiene([sas_ps1]))
 
-    # EXPLOIT_L7_5: SLSA L3 release-and-deploy.yml pins Sigstore attestations + skip_app_build + least privilege
+    # EXPLOIT_L7_5: SLSA L3 release-and-deploy.yml pins Sigstore attestations + SCITT/PQC + skip_app_build + least privilege
     wf_text = (REPO_ROOT / ".github" / "workflows" / "release-and-deploy.yml").read_text(encoding="utf-8")
     assert "actions/attest-build-provenance@v4" in wf_text
     assert "actions/attest-sbom@v4" in wf_text
+    assert "--attest-release-dir dist --verify-release-dir dist" in wf_text
     assert "Azure/static-web-apps-deploy@v1" in wf_text
     assert "skip_app_build: true" in wf_text
     assert "id-token: write" in wf_text
     assert "attestations: write" in wf_text
+
+
+def _flip_b64_bit(b64_str: str) -> str:
+    raw = bytearray(base64.urlsafe_b64decode(b64_str.encode("ascii")))
+    raw[len(raw) // 2] ^= 0x01
+    return base64.urlsafe_b64encode(bytes(raw)).decode("ascii")
+
+
+def test_fips204_hybrid_ed25519_mldsa65_strong_non_separability_and_anti_downgrade() -> None:
+    """Prove NIST FIPS 204 Hybrid Ed25519 + ML-DSA-65 Strong Non-Separability, AND-combiner, and PBT (M156)."""
+    assert is_mldsa65_available(), "Native cryptography>=50 FIPS 204 ML-DSA-65 must be available in test runtime"
+    assert len(argus_verify.__all__) == 18
+    assert argus_verify.HybridEd25519MLDSA65Signer is HybridEd25519MLDSA65Signer
+
+    signer = HybridEd25519MLDSA65Signer.generate()
+    reloaded = HybridEd25519MLDSA65Signer.from_private_pems(
+        signer.ed25519_private_key_pem(),
+        signer.mldsa65_private_key_pem(),
+    )
+    assert reloaded.key_id == signer.key_id
+    assert compute_hybrid_key_id(signer.ed25519_public_key_pem(), signer.mldsa65_public_key_pem()) == signer.key_id
+
+    digest_hex = hashlib.sha256(b"argus-fips204-test-payload").hexdigest()
+    env = signer.sign_digest(RELEASE_PROVENANCE_SIG_DOMAIN, digest_hex)
+    assert env.algorithm == HYBRID_PQC_ALGORITHM
+    assert len(base64.urlsafe_b64decode(env.ed25519_signature_b64.encode("ascii"))) == 64
+    assert len(base64.urlsafe_b64decode(env.mldsa65_signature_b64.encode("ascii"))) == MLDSA65_SIGNATURE_BYTES
+
+    ok, err = verify_hybrid_ed25519_mldsa65_signature(
+        env,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+        expected_key_id=signer.key_id,
+    )
+    assert ok and err is None
+
+    # 1. Classical downgrade attack rejected
+    downgraded = env.to_dict()
+    downgraded["algorithm"] = "Ed25519"
+    ok_d, err_d = verify_hybrid_ed25519_mldsa65_signature(
+        downgraded,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+    )
+    assert not ok_d and err_d is not None and "downgrade" in err_d.lower()
+
+    # 2. Grafting a standalone classical Ed25519 signature into a hybrid envelope rejected (Strong Non-Separability)
+    grafted = env.to_dict()
+    grafted["ed25519_signature_b64"] = signer.ed25519_signer.sign_digest(RELEASE_PROVENANCE_SIG_DOMAIN, digest_hex)
+    ok_g, _ = verify_hybrid_ed25519_mldsa65_signature(
+        grafted,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+    )
+    assert not ok_g
+
+    # 3. 1-bit post-quantum ML-DSA-65 tamper MUST fail even when classical Ed25519 is 100% valid (kills M156!)
+    pq_tampered = env.to_dict()
+    pq_tampered["mldsa65_signature_b64"] = _flip_b64_bit(env.mldsa65_signature_b64)
+    ok_pq, err_pq = verify_hybrid_ed25519_mldsa65_signature(
+        pq_tampered,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+    )
+    assert not ok_pq and err_pq is not None and "ML-DSA-65" in err_pq
+
+    # 4. SPKI Key-Swap / DSKS attack + malformed inputs rejected fail-closed
+    other = HybridEd25519MLDSA65Signer.generate()
+    ok_swap, _ = verify_hybrid_ed25519_mldsa65_signature(
+        env,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=other.mldsa65_public_key_pem(),
+    )
+    assert not ok_swap
+    assert not verify_hybrid_ed25519_mldsa65_signature(
+        {"algorithm": HYBRID_PQC_ALGORITHM},
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+    )[0]
+    assert not verify_hybrid_ed25519_mldsa65_signature(
+        env,
+        b"argus.wrong.domain.v1",
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+    )[0]
+    assert not verify_hybrid_ed25519_mldsa65_signature(
+        env,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        "f" * 64,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+    )[0]
+    assert not verify_hybrid_ed25519_mldsa65_signature(
+        env,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=b"not-a-pem",
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+    )[0]
+    assert not verify_hybrid_ed25519_mldsa65_signature(
+        env,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+        expected_key_id="hybrid-ed25519-mldsa65:0000000000000000",
+    )[0]
+    bad_len = env.to_dict()
+    bad_len["mldsa65_signature_b64"] = base64.urlsafe_b64encode(b"short").decode("ascii")
+    assert not verify_hybrid_ed25519_mldsa65_signature(
+        bad_len,
+        RELEASE_PROVENANCE_SIG_DOMAIN,
+        digest_hex,
+        ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+        mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+    )[0]
+
+    # 5. Hypothesis Property-Based Strong Non-Separability Theorem over random digests & domains
+    @settings(max_examples=10, deadline=None)
+    @given(
+        raw_digest=st.binary(min_size=32, max_size=32),
+        dom_suffix=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=12),
+    )
+    def _pbt_sns(raw_digest: bytes, dom_suffix: str) -> None:
+        dhex = raw_digest.hex()
+        dom = f"argus.pbt.{dom_suffix}.v1".encode("ascii")
+        signed = signer.sign_digest(dom, dhex)
+        assert verify_hybrid_ed25519_mldsa65_signature(
+            signed,
+            dom,
+            dhex,
+            ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+            mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+        ) == (True, None)
+        bad_ed = signed.to_dict()
+        bad_ed["ed25519_signature_b64"] = _flip_b64_bit(signed.ed25519_signature_b64)
+        assert not verify_hybrid_ed25519_mldsa65_signature(
+            bad_ed,
+            dom,
+            dhex,
+            ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+            mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+        )[0]
+        bad_ml = signed.to_dict()
+        bad_ml["mldsa65_signature_b64"] = _flip_b64_bit(signed.mldsa65_signature_b64)
+        assert not verify_hybrid_ed25519_mldsa65_signature(
+            bad_ml,
+            dom,
+            dhex,
+            ed25519_public_key_pem=signer.ed25519_public_key_pem(),
+            mldsa65_public_key_pem=signer.mldsa65_public_key_pem(),
+        )[0]
+
+    _pbt_sns()
+
+
+def test_self_referential_rfc9943_scitt_and_pqc_release_provenance_and_ps51_dryrun(tmp_path: Path) -> None:
+    """Prove zero-warning PEP 639 wheel, self-referential RFC 9943 SCITT + FIPS 204 provenance (M157) & PS 5.1 DryRun."""
+    setuptools_mod = importlib.import_module("setuptools")
+    dep_warn_cls = getattr(setuptools_mod, "SetuptoolsDeprecationWarning", DeprecationWarning)
+
+    rel_dir = tmp_path / "release_dist"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", dep_warn_cls)
+        whl_path = build_reproducible_wheel(rel_dir, repo_root=REPO_ROOT, source_date_epoch=DEFAULT_SOURCE_DATE_EPOCH)
+    assert verify_wheel_sovereignty(whl_path) == []
+
+    # Seal & verify self-referential SLSA v1.0 + RFC 9943 SCITT (.scitt.cose) + FIPS 204 Hybrid PQC (.pqc.json)
+    hybrid = HybridEd25519MLDSA65Signer.generate()
+    log_signer = Ed25519Signer.generate()
+    summary = seal_release_provenance(
+        rel_dir,
+        repo_root=REPO_ROOT,
+        hybrid_signer=hybrid,
+        log_signer=log_signer,
+    )
+    assert summary["wheel"] == whl_path.name
+    assert (rel_dir / "argus-verify.release.scitt.cose").is_file()
+    assert (rel_dir / "argus-verify.release.pqc.json").is_file()
+
+    assert (
+        verify_release_provenance(
+            rel_dir,
+            repo_root=REPO_ROOT,
+            expected_ed25519_public_key_pem=hybrid.ed25519_public_key_pem(),
+            expected_mldsa65_public_key_pem=hybrid.mldsa65_public_key_pem(),
+            expected_log_public_key_pem=log_signer.public_key_pem(),
+        )
+        == []
+    )
+    assert sbom_cli_main(["--check", "--verify-release-dir", str(rel_dir)]) == 0
+
+    # Tamper 1 (kills M157): 1-bit flip in ML-DSA-65 signature inside .pqc.json MUST fail
+    pqc_path = rel_dir / "argus-verify.release.pqc.json"
+    orig_pqc_bytes = pqc_path.read_bytes()
+    pqc_obj = json.loads(orig_pqc_bytes.decode("utf-8"))
+    pqc_obj["hybrid_signature"]["mldsa65_signature_b64"] = _flip_b64_bit(
+        pqc_obj["hybrid_signature"]["mldsa65_signature_b64"]
+    )
+    pqc_path.write_bytes(json.dumps(pqc_obj, indent=2, sort_keys=True).encode("utf-8"))
+    errs_pqc = verify_release_provenance(rel_dir, repo_root=REPO_ROOT)
+    assert any("HYBRID_FIPS204_VERIFY_FAILED" in e for e in errs_pqc)
+    pqc_path.write_bytes(orig_pqc_bytes)
+
+    # Tamper 2: 1-byte flip in binary RFC 9943 SCITT COSE file MUST fail
+    scitt_path = rel_dir / "argus-verify.release.scitt.cose"
+    orig_scitt_bytes = scitt_path.read_bytes()
+    bad_scitt = bytearray(orig_scitt_bytes)
+    bad_scitt[-1] ^= 0xFF
+    scitt_path.write_bytes(bytes(bad_scitt))
+    errs_scitt = verify_release_provenance(rel_dir, repo_root=REPO_ROOT)
+    assert any("SCITT_RFC9943_VERIFY_FAILED" in e or "SCITT_COSE_DIGEST_MISMATCH" in e for e in errs_scitt)
+    scitt_path.write_bytes(orig_scitt_bytes)
+
+    # Tamper 3: wrong pinned post-quantum public key MUST fail
+    wrong_hybrid = HybridEd25519MLDSA65Signer.generate()
+    errs_pin = verify_release_provenance(
+        rel_dir,
+        repo_root=REPO_ROOT,
+        expected_mldsa65_public_key_pem=wrong_hybrid.mldsa65_public_key_pem(),
+    )
+    assert any("PINNED_MLDSA65_KEY_MISMATCH" in e for e in errs_pin)
+
+    # Tamper 4: appending 1 byte to wheel breaks SLSA subject digest binding
+    orig_whl_bytes = whl_path.read_bytes()
+    whl_path.write_bytes(orig_whl_bytes + b"\x00")
+    errs_whl = verify_release_provenance(rel_dir, repo_root=REPO_ROOT)
+    assert any("SLSA_SUBJECT_DIGEST_MISMATCH" in e for e in errs_whl)
+    whl_path.write_bytes(orig_whl_bytes)
+
+    # On Windows with PowerShell 5.1 & az CLI, verify deploy.ps1 -DryRun executes with 0 StrictMode crashes
+    if sys.platform == "win32":
+        ps51 = shutil.which("powershell.exe")
+        az_bin = shutil.which("az")
+        if ps51 and az_bin:
+            bicep_probe = subprocess.run([az_bin, "bicep", "version"], capture_output=True, text=True, check=False)
+            if bicep_probe.returncode == 0:
+                dry = subprocess.run(
+                    [
+                        ps51,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-File",
+                        str(REPO_ROOT / "infra" / "azure" / "deploy.ps1"),
+                        "-DryRun",
+                        "-ResourceGroup",
+                        "rg-argus-ps51-nonexistent-dryrun",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert dry.returncode == 0, f"deploy.ps1 -DryRun failed on PS 5.1: {dry.stdout}\n{dry.stderr}"
+                assert "VariableIsUndefined" not in dry.stderr
+
 

@@ -17,11 +17,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /src
 
-COPY pyproject.toml README.md LICENSE DESIGN.md ./
+COPY pyproject.toml README.md LICENSE COMMERCIAL-LICENSE.md DESIGN.md ./
 COPY argus_verify ./argus_verify
 COPY benchmarks ./benchmarks
 
-RUN pip install --no-cache-dir "setuptools>=70.1" \
+RUN pip install --no-cache-dir "setuptools>=77.0.3" \
     && pip wheel --no-build-isolation --no-deps --wheel-dir /wheels .
 
 # -----------------------------------------------------------------------------
@@ -59,7 +59,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=wheel-builder /wheels /wheels
-COPY LICENSE DESIGN.md ./
+COPY LICENSE COMMERCIAL-LICENSE.md DESIGN.md ./
 
 # Install deterministic wheel with FastAPI sidecar + optional Z3 SMT solver
 RUN WHEEL_FILE="$(find /wheels -maxdepth 1 -name 'argus_verify-*.whl' | head -n 1)" \
@@ -67,19 +67,24 @@ RUN WHEEL_FILE="$(find /wheels -maxdepth 1 -name 'argus_verify-*.whl' | head -n 
     && pip install --no-cache-dir --prefer-binary "${WHEEL_FILE}[sidecar,smt]" \
     && rm -rf /wheels
 
-# Build-time sovereignty gate: confirm Z3 QF_LIA, ASGI factory, UI assets + SHA-384 SRI,
-# and exclusion of benchmarks.harbor container tasks.
+# Build-time sovereignty gate: confirm Z3 QF_LIA, FIPS 204 ML-DSA-65 hybrid crypto, ASGI factory,
+# UI assets + SHA-384 SRI, and exclusion of benchmarks.harbor container tasks.
 RUN python -c "import importlib.util, z3; \
 s = z3.Solver(); x = z3.Int('x'); s.add(x > 0, x < 2); assert s.check() == z3.sat; \
 assert importlib.util.find_spec('benchmarks.harbor') is None; \
 assert importlib.util.find_spec('benchmarks.amlworld_benchmark') is not None; \
+from argus_verify.crypto import HybridEd25519MLDSA65Signer, is_mldsa65_available, verify_hybrid_ed25519_mldsa65_signature; \
+assert is_mldsa65_available(); \
+hs = HybridEd25519MLDSA65Signer.generate(); \
+env = hs.sign_digest(b'argus.release.provenance.v1', '0' * 64); \
+assert verify_hybrid_ed25519_mldsa65_signature(env, b'argus.release.provenance.v1', '0' * 64, ed25519_public_key_pem=hs.ed25519_public_key_pem(), mldsa65_public_key_pem=hs.mldsa65_public_key_pem()); \
 from argus_verify.server import create_sidecar_app; \
 from argus_verify.ui import compute_sri_sha384, load_inspector_asset_text; \
 css = load_inspector_asset_text('inspector.css'); js = load_inspector_asset_text('inspector.js'); \
 assert compute_sri_sha384(css).startswith('sha384-'); \
 assert compute_sri_sha384(js).startswith('sha384-'); \
 app = create_sidecar_app(); \
-print(f'ARGUS_SIDECAR_READY version={app.version} z3={z3.get_version_string()}')"
+print(f'ARGUS_SIDECAR_READY version={app.version} z3={z3.get_version_string()} fips204=ML-DSA-65')"
 
 # Drop privileges to unprivileged non-root uid/gid 1000:1000
 RUN groupadd --gid 1000 appuser \
@@ -94,5 +99,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import os, urllib.request; r = urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=4); assert r.status == 200"
 
 # Single Uvicorn worker fits comfortably inside Azure Container Apps Always Free 0.25 vCPU / 0.5 GiB
-# with bounded keep-alive, request recycling, and loopback-default proxy header trust.
-CMD ["sh", "-c", "exec python -m uvicorn --factory argus_verify.server:create_sidecar_app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --timeout-keep-alive 5 --limit-max-requests 10000 --proxy-headers --forwarded-allow-ips=\"${ARGUS_FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
+# with bounded keep-alive, request recycling, suppressed Server banner, and loopback-default proxy trust.
+CMD ["sh", "-c", "exec python -m uvicorn --factory argus_verify.server:create_sidecar_app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --no-server-header --timeout-keep-alive 5 --limit-max-requests 10000 --proxy-headers --forwarded-allow-ips=\"${ARGUS_FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
