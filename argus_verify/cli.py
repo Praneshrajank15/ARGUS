@@ -1019,9 +1019,15 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
     from benchmarks.amlworld_benchmark import run_benchmark_cli
 
+    seed_list = (
+        [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+        if getattr(args, "seeds", None)
+        else None
+    )
     return run_benchmark_cli(
         output_path=Path(args.output),
         seed=args.seed,
+        seeds=seed_list,
         cases_per_typology=args.cases_per_typology,
         amlworld_trans=Path(args.amlworld_trans) if args.amlworld_trans else None,
         amlworld_patterns=Path(args.amlworld_patterns) if args.amlworld_patterns else None,
@@ -1349,6 +1355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm = sub.add_parser("benchmark")
     p_bm.add_argument("--output", required=True)
     p_bm.add_argument("--seed", type=int, default=42)
+    p_bm.add_argument("--seeds", default=None)
     p_bm.add_argument("--cases-per-typology", type=int, default=4)
     p_bm.add_argument("--amlworld-trans", default=None)
     p_bm.add_argument("--amlworld-patterns", default=None)
@@ -1356,7 +1363,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--max-bg-txs", type=int, default=250)
     p_bm.add_argument("--ego-hops", type=int, default=2)
     p_bm.add_argument("--compare-smt-policy", action="store_true")
-    p_bm.add_argument("--live-provider", default=None, choices=("openai", "anthropic", "gemini"))
+    p_bm.add_argument("--live-provider", default=None, choices=("openai", "anthropic", "gemini", "ollama"))
     p_bm.add_argument("--live-model", default=None)
     p_bm.add_argument("--live-limit", type=int, default=10)
     p_bm.set_defaults(func=_cmd_benchmark)

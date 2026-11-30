@@ -1,5 +1,5 @@
 {
-  "benchmark": "argus_verify_v1_1_frontier_adversarial_scitt_fbo_suite",
+  "benchmark": "argus_verify_v2_0_frontier_adversarial_scitt_fbo_suite",
   "dataset_source": "synthetic_ibm_amlworld_schema_with_accounting_traps",
   "environment": {
     "cpu_count": 12,
@@ -7,15 +7,64 @@
     "python": "3.14.0",
     "smt_available": true
   },
-  "git_commit": "05065e5e50f76ec35899e1272f1a4a64ae68d955",
+  "git_commit": "1e51e19c7eb6fe4f3c6411b1030fe89cec4f52c0",
   "iso20022_fdic_part_375_fbo": {
     "clean_3way_reconciled": true,
     "clean_ed25519_and_scitt_verified": true,
+    "genius_act_1_to_1_overcollateralized_reconciled": true,
+    "genius_act_micro_shortfall_caught": true,
     "iso20022_camt053_internally_balanced": true,
     "iso20022_pacs008_wires_parsed": 2,
-    "regulatory_profile": "FDIC_12_CFR_PART_375",
+    "regulatory_profile": "PROPOSED_FDIC_12_CFR_PART_375_FBO",
     "single_cent_shortfall_caught": true,
     "synapse_65m_shortfall_caught": true
+  },
+  "kernelguard_multi_seed_sweep": {
+    "cases_per_typology": 2,
+    "cross_seed_case_id_collisions": 0,
+    "overall_verified_leakage_rate": 0.0,
+    "per_seed": [
+      {
+        "adversarial_catch_rate": 1.0,
+        "cases": 10,
+        "clean_false_rejection_rate": 0.0,
+        "repair_pass_at_2_rate": 1.0,
+        "sample_case_id": "AMLW-32DA9B-FAN-IN-01",
+        "sample_subject_id": "ENT-32DA9B-00-HUB",
+        "seed": 42,
+        "verified_leakage_rate": 0.0
+      },
+      {
+        "adversarial_catch_rate": 1.0,
+        "cases": 10,
+        "clean_false_rejection_rate": 0.0,
+        "repair_pass_at_2_rate": 1.0,
+        "sample_case_id": "AMLW-67FA45-FAN-IN-01",
+        "sample_subject_id": "ENT-67FA45-00-HUB",
+        "seed": 101,
+        "verified_leakage_rate": 0.0
+      },
+      {
+        "adversarial_catch_rate": 1.0,
+        "cases": 10,
+        "clean_false_rejection_rate": 0.0,
+        "repair_pass_at_2_rate": 1.0,
+        "sample_case_id": "AMLW-41FD0E-FAN-IN-01",
+        "sample_subject_id": "ENT-41FD0E-00-HUB",
+        "seed": 202,
+        "verified_leakage_rate": 0.0
+      }
+    ],
+    "randomize_identifiers": true,
+    "seeds": [
+      42,
+      101,
+      202
+    ],
+    "total_adversarial_caught": 600,
+    "total_adversarial_trials": 600,
+    "total_clean_evaluated": 30,
+    "total_clean_passed": 30
   },
   "offline_adversarial": {
     "adversarial_summary": {
@@ -190,6 +239,7 @@
     },
     "case_count": 20,
     "clean_baseline": {
+      "claim_ir_verified_passed": 20,
       "false_rejection_rate": 0.0,
       "fincen_xml_2_0_valid": 20,
       "scitt_transparency_verified": 20,
@@ -200,11 +250,11 @@
     },
     "disclosure": "Offline deterministic adversarial oracle measures exact verifier catch rates, counterfactual auto-disposition refutation, deep prose/Unicode auditing, Ed25519 & SCITT Merkle equivocation rejection, FinCEN SAR XML 2.0 compliance, and clean false-rejection rates across 20 concrete attack classes. Run with --live-provider to measure raw hallucination rates of live frontier LLM endpoints.",
     "latency_ms": {
-      "compile_sign_scitt_fincen_p50": 3.532,
-      "compile_sign_scitt_fincen_p95": 3.968,
-      "verify_p50": 1.183,
-      "verify_p95": 1.347,
-      "verify_p99": 1.471
+      "compile_sign_scitt_fincen_p50": 6.927,
+      "compile_sign_scitt_fincen_p95": 7.917,
+      "verify_p50": 3.405,
+      "verify_p95": 6.375,
+      "verify_p99": 8.195
     },
     "mode": "offline_adversarial_oracle",
     "typologies_covered": [
@@ -250,6 +300,6 @@
     "pass_at_2_repaired_rate": 1.0,
     "post_gate_unverified_leakage": 0.0
   },
-  "timestamp_utc": "2026-11-22T02:24:47.657789+00:00",
+  "timestamp_utc": "2026-11-28T10:03:07.540162+00:00",
   "verifier_version": "argus-verify-engine-v1.1"
 }

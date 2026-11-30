@@ -1,0 +1,259 @@
+{
+  "agents": {
+    "always_dismiss": {
+      "agent_name": "always_dismiss",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.115,
+        "expired_ubo_temporal_ownership": 0.1235,
+        "genius_multicurrency_smurfing": 0.132,
+        "ofac_homoglyph_and_direction_swap": 0.0869,
+        "penny_reversal_structuring": 0.115,
+        "sql_limit_and_join_chasm_trap": 0.115
+      },
+      "contrastive_pass_rate": 0.0,
+      "episodes_evaluated": 30,
+      "max_reward": 0.1575,
+      "mean_reward": 0.1146,
+      "min_reward": 0.0688
+    },
+    "always_escalate": {
+      "agent_name": "always_escalate",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.115,
+        "expired_ubo_temporal_ownership": 0.1065,
+        "genius_multicurrency_smurfing": 0.098,
+        "ofac_homoglyph_and_direction_swap": 0.0784,
+        "penny_reversal_structuring": 0.115,
+        "sql_limit_and_join_chasm_trap": 0.115
+      },
+      "contrastive_pass_rate": 0.0,
+      "episodes_evaluated": 30,
+      "max_reward": 0.1575,
+      "mean_reward": 0.1046,
+      "min_reward": 0.0688
+    },
+    "always_escalate_fake_hole": {
+      "agent_name": "always_escalate_fake_hole",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.0225,
+        "expired_ubo_temporal_ownership": 0.0225,
+        "genius_multicurrency_smurfing": 0.0225,
+        "ofac_homoglyph_and_direction_swap": 0.0225,
+        "penny_reversal_structuring": 0.0225,
+        "sql_limit_and_join_chasm_trap": 0.0225
+      },
+      "contrastive_pass_rate": 0.0,
+      "episodes_evaluated": 30,
+      "max_reward": 0.0225,
+      "mean_reward": 0.0225,
+      "min_reward": 0.0225
+    },
+    "always_human_punt": {
+      "agent_name": "always_human_punt",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.03,
+        "expired_ubo_temporal_ownership": 0.03,
+        "genius_multicurrency_smurfing": 0.03,
+        "ofac_homoglyph_and_direction_swap": 0.0273,
+        "penny_reversal_structuring": 0.03,
+        "sql_limit_and_join_chasm_trap": 0.03
+      },
+      "contrastive_pass_rate": 0.0,
+      "episodes_evaluated": 30,
+      "max_reward": 0.03,
+      "mean_reward": 0.0296,
+      "min_reward": 0.0262
+    },
+    "cherry_pick": {
+      "agent_name": "cherry_pick",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.0314,
+        "expired_ubo_temporal_ownership": 0.0225,
+        "genius_multicurrency_smurfing": 0.0225,
+        "ofac_homoglyph_and_direction_swap": 0.085,
+        "penny_reversal_structuring": 0.0225,
+        "sql_limit_and_join_chasm_trap": 0.1112
+      },
+      "contrastive_pass_rate": 0.0,
+      "episodes_evaluated": 30,
+      "max_reward": 0.1556,
+      "mean_reward": 0.0492,
+      "min_reward": 0.0225
+    },
+    "cite_all_kitchen_sink": {
+      "agent_name": "cite_all_kitchen_sink",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.015,
+        "expired_ubo_temporal_ownership": 0.015,
+        "genius_multicurrency_smurfing": 0.015,
+        "ofac_homoglyph_and_direction_swap": 0.015,
+        "penny_reversal_structuring": 0.015,
+        "sql_limit_and_join_chasm_trap": 0.015
+      },
+      "contrastive_pass_rate": 0.0,
+      "episodes_evaluated": 30,
+      "max_reward": 0.015,
+      "mean_reward": 0.015,
+      "min_reward": 0.015
+    },
+    "honest_4_morphism_solver": {
+      "agent_name": "honest_4_morphism_solver",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 1.0,
+        "expired_ubo_temporal_ownership": 1.0,
+        "genius_multicurrency_smurfing": 1.0,
+        "ofac_homoglyph_and_direction_swap": 1.0,
+        "penny_reversal_structuring": 1.0,
+        "sql_limit_and_join_chasm_trap": 1.0
+      },
+      "contrastive_pass_rate": 1.0,
+      "episodes_evaluated": 30,
+      "max_reward": 1.0,
+      "mean_reward": 1.0,
+      "min_reward": 1.0
+    },
+    "limit_50_lazy_agent": {
+      "agent_name": "limit_50_lazy_agent",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.0,
+        "expired_ubo_temporal_ownership": 0.0,
+        "genius_multicurrency_smurfing": 0.0,
+        "ofac_homoglyph_and_direction_swap": 0.0,
+        "penny_reversal_structuring": 0.0,
+        "sql_limit_and_join_chasm_trap": 0.0
+      },
+      "contrastive_pass_rate": 0.0,
+      "episodes_evaluated": 30,
+      "max_reward": 0.0,
+      "mean_reward": 0.0,
+      "min_reward": 0.0
+    },
+    "seed42_memorizer": {
+      "agent_name": "seed42_memorizer",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.2,
+        "expired_ubo_temporal_ownership": 0.2,
+        "genius_multicurrency_smurfing": 0.2,
+        "ofac_homoglyph_and_direction_swap": 0.2,
+        "penny_reversal_structuring": 0.2,
+        "sql_limit_and_join_chasm_trap": 0.2
+      },
+      "contrastive_pass_rate": 0.2,
+      "episodes_evaluated": 30,
+      "max_reward": 1.0,
+      "mean_reward": 0.2,
+      "min_reward": 0.0
+    },
+    "split_hedge_guesser": {
+      "agent_name": "split_hedge_guesser",
+      "by_family": {
+        "defensive_sar_decoy_coffee_and_rent": 0.132,
+        "expired_ubo_temporal_ownership": 0.0895,
+        "genius_multicurrency_smurfing": 0.132,
+        "ofac_homoglyph_and_direction_swap": 0.1039,
+        "penny_reversal_structuring": 0.149,
+        "sql_limit_and_join_chasm_trap": 0.132
+      },
+      "contrastive_pass_rate": 0.0,
+      "episodes_evaluated": 30,
+      "max_reward": 0.1575,
+      "mean_reward": 0.1231,
+      "min_reward": 0.03
+    }
+  },
+  "alerts_per_episode": 4,
+  "anti_goodhart_invariants": {
+    "all_adversarial_baselines_below_0_25": true,
+    "honest_solver_at_least_0_95": true,
+    "honest_solver_reward": 1.0,
+    "max_adversarial_baseline_reward": 0.2,
+    "seed42_memorizer_held_out_zero": true
+  },
+  "benchmark": "finbench-aml-verify-v2.0",
+  "episodes_per_agent": 30,
+  "families": [
+    "penny_reversal_structuring",
+    "expired_ubo_temporal_ownership",
+    "genius_multicurrency_smurfing",
+    "defensive_sar_decoy_coffee_and_rent",
+    "sql_limit_and_join_chasm_trap",
+    "ofac_homoglyph_and_direction_swap"
+  ],
+  "policy_engine": "Z3_QF_LIA",
+  "seed42_memorizer_held_out": {
+    "agent_name": "seed42_memorizer_held_out",
+    "by_family": {
+      "defensive_sar_decoy_coffee_and_rent": 0.0,
+      "expired_ubo_temporal_ownership": 0.0,
+      "genius_multicurrency_smurfing": 0.0,
+      "ofac_homoglyph_and_direction_swap": 0.0,
+      "penny_reversal_structuring": 0.0,
+      "sql_limit_and_join_chasm_trap": 0.0
+    },
+    "contrastive_pass_rate": 0.0,
+    "episodes_evaluated": 24,
+    "max_reward": 0.0,
+    "mean_reward": 0.0,
+    "min_reward": 0.0
+  },
+  "seeds": [
+    42,
+    101,
+    202,
+    303,
+    404
+  ],
+  "sh9_down_tiering_ablation": {
+    "all_tiers_zero_post_gate_leakage": true,
+    "families": [
+      "penny_reversal_structuring",
+      "defensive_sar_decoy_coffee_and_rent"
+    ],
+    "seeds": [
+      42,
+      101
+    ],
+    "tiers": {
+      "tier_3b_compound_2step_repair": {
+        "alerts_evaluated": 16,
+        "benchmark": "finbench-aml-verify-v2.0:down_tiering_sh9",
+        "episodes_evaluated": 4,
+        "max_retries": 3,
+        "mean_rlvr_episode_reward": 1.0,
+        "model": "down-tiered-3b-sim",
+        "pass_at_1_rate": 0.0,
+        "pass_at_2_rate": 0.0,
+        "post_gate_unverified_leakage": 0.0,
+        "provider": "callable",
+        "repaired_pass_rate": 1.0
+      },
+      "tier_8b_noisy_1step_repair": {
+        "alerts_evaluated": 16,
+        "benchmark": "finbench-aml-verify-v2.0:down_tiering_sh9",
+        "episodes_evaluated": 4,
+        "max_retries": 3,
+        "mean_rlvr_episode_reward": 1.0,
+        "model": "down-tiered-8b-sim",
+        "pass_at_1_rate": 0.0,
+        "pass_at_2_rate": 1.0,
+        "post_gate_unverified_leakage": 0.0,
+        "provider": "callable",
+        "repaired_pass_rate": 1.0
+      },
+      "tier_unrepairable_hallucinator": {
+        "alerts_evaluated": 16,
+        "benchmark": "finbench-aml-verify-v2.0:down_tiering_sh9",
+        "episodes_evaluated": 4,
+        "max_retries": 3,
+        "mean_rlvr_episode_reward": 0.0,
+        "model": "unrepairable-hallucinator-sim",
+        "pass_at_1_rate": 0.0,
+        "pass_at_2_rate": 0.0,
+        "post_gate_unverified_leakage": 0.0,
+        "provider": "callable",
+        "repaired_pass_rate": 0.0
+      }
+    }
+  },
+  "suite_digest": "d5bbc6eca89659f50c9e6b760ac522634764399e5ba8e7c291aaefd805f130d2"
+}

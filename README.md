@@ -111,57 +111,87 @@ PYTHONHASHSEED=0 argus-verify benchmark \
   --output benchmarks/results/kaggle_amlworld_benchmark.json
 ```
 
-### Real-Scale Streaming, Clean Baseline & Adversarial Verification (`seed=42`, Symmetric 3-Hop Ego-Graphs)
+### Real-Scale Streaming, Clean Baseline & Adversarial Verification (`seed=42`, Symmetric 3-Hop Ego-Graphs, `0` Benign Overlap)
 
 | Metric | Measured on Real `HI-Small` (5.07M Rows) |
 | :--- | :---: |
-| **Streaming Throughput (4 full CSV passes, `ego_hops=3`)** | **189,361 rows/sec (`26.82 s` total)** |
-| **Peak Resident Memory (Peak RSS)** | **171.13 MB** *(vs. ~15 GB OOM projection in v1.0.0)* |
+| **Streaming Throughput (full multi-pass CSV, `ego_hops=3`)** | **137,395 rows/sec (`36.96 s` total)** |
+| **Peak Resident Memory (Peak RSS)** | **180.76 MB** *(vs. ~15 GB OOM projection in v1.0.0)* |
+| **Benign Control 3-Hop Laundering Edge Overlap (`BUG_10a` Gate)** | **`0` (`benign_ego_laundering_edge_overlap == 0`, fail-closed)** |
 | **All 8 Real Topologies Clean Verification (`false_rejection_rate`)** | **40 / 40 passed (`0.0%` false rejections)** |
 | **Offline Ed25519 + FinCEN XML 2.0 + SCITT + Selective Disclosure** | **40 / 40 verified (`100.0%`)** |
-| **Adversarial Trials on Real 3-Hop Slices (12 attack classes)** | **478 / 478 caught (`100.0%`, `0.0%` leakage)** |
+| **Adversarial Trials on Real 3-Hop Slices (12 attack classes)** | **479 / 479 caught (`100.0%`, `0.0%` leakage)** |
 | **Z3 Static Policy Audits (All 6 Institutional Packs)** | **6 / 6 passed (`0` contradictions, `0` dead rules, floor proven)** |
-| **Z3 Minimal UNSAT Core → Oracle Repair Loop Harness** | **100.0% nonempty MUS (`0.0%` post-gate leakage)** |
+| **Z3 Minimal UNSAT Core → Repair Convergence (13 refuted Kaggle cases)** | **100.0% nonempty MUS · 100.0% Pass@2 (`0.0%` post-gate leakage)** |
 | **Forced `rlimit=1` Fail-Closed Safety (`SMT_SOLVER_UNKNOWN_ESCALATE`)** | **10 / 10 escalated (`0.0%` fail-open)** |
-| **Latency on Real ~250-Tx 3-Hop Slices (Pure Python vs. Z3 `[smt]`)** | **Pure Python: `10.66 ms` p50 / `14.16 ms` p99 · Z3: `32.41 ms` p50 / `96.33 ms` p99** |
+| **Latency on Real ~250-Tx 3-Hop Slices (Pure Python vs. Z3 `[smt]`)** | **Pure Python: `19.36 ms` p50 / `83.95 ms` p99 · Z3: `26.31 ms` p50 / `66.84 ms` p99** |
 
-### Honest `AUTO_DISPOSITION_NO_SAR` Pareto Frontier (40 Real Laundering vs. 50 Symmetric 3-Hop Hard Benign Controls)
+### Honest `AUTO_DISPOSITION_NO_SAR` Pareto Frontier (40 Real Laundering vs. 50 Strictly-Clean 3-Hop Hard Benign Controls)
 
-Every policy below is **strictly label-blind** (zero `Is Laundering` leakage into `CanonicalLedger` or `BankPolicyPack`). Out-of-sample generalization was verified on an unseen split (`seed=99`: 40 unseen laundering cases + 50 unseen benign controls).
+Every policy below is **strictly label-blind** (zero `Is Laundering` leakage into `CanonicalLedger` or `BankPolicyPack`) with **`0` contaminated hop-2/hop-3 laundering edges** inside benign control ego-graphs (`benchmarks/results/kaggle_amlworld_benchmark.json`).
 
-| Operating Point | Engine | Laundering Recall (`seed=42`) | Benign FP Rate (`seed=42`) | Out-of-Sample Recall / Benign FP (`seed=99`) | Z3 `unknown` Rate |
+| Operating Point | Engine | Laundering Recall (`seed=42`) | Benign FP Rate (`seed=42`) | Verification p99 Latency | Z3 `unknown` Rate |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`v1_0_default_counterfactual`** *(synthetic USD/$9k/12h rules)* | Pure Python | `0.0%` (`0/40`) | `0.0%` (`0/50`) | `5.0%` / `0.0%` | N/A |
-| **`v1_1_calibrated_counterfactual`** *(multi-ccy + $5k floor)* | Pure Python | `0.0%` (`0/40`) | `0.0%` (`0/50`) | `2.5%` / `2.0%` | N/A |
-| **`v1_1_z3_smt_ffiec_eft_strict`** *(FFIEC EFT rail ≥60%, ≥$5k)* | Z3 `QF_LIA` | **`45.0%`** (`18/40`) | **`4.0%`** (`2/50`) | **`50.0%` / `2.0%`** (`1/50`) | `0.0%` |
-| **`v1_1_z3_smt_ffiec_eft_balanced`** *(FFIEC EFT rail ≥50% / multi-ccy)* | Z3 `QF_LIA` | **`55.0%`** (`22/40`) | **`4.0%`** (`2/50`) | **`62.5%` / `4.0%`** (`2/50`) | `0.0%` |
-| **`v1_1_z3_smt_high_precision`** *(naïve 90% pass-through ≥$25k)* | Z3 `QF_LIA` | `0.0%` (`0/40`) | `30.0%` (`15/50`) | `15.0%` / `32.0%` | `0.0%` |
-| **`v1_1_z3_smt_calibrated`** *(naïve 80% pass-through ≥$10k)* | Z3 `QF_LIA` | `10.0%` (`4/40`) | `52.0%` (`26/50`) | `17.5%` / `40.0%` | `0.0%` |
-| **`v1_1_z3_smt_high_recall`** *(naïve 70% pass-through + fan ≥5)* | Z3 `QF_LIA` | `60.0%` (`24/40`) | `72.0%` (`36/50`) | `60.0%` / `66.0%` | `0.0%` |
+| **`v1_0_default_counterfactual`** *(synthetic USD/$9k/12h rules)* | Pure Python | `5.0%` (`2/40`) | `2.0%` (`1/50`) | `97.47 ms` | N/A |
+| **`v1_1_calibrated_counterfactual`** *(multi-ccy + $5k floor)* | Pure Python | `5.0%` (`2/40`) | `2.0%` (`1/50`) | `29.85 ms` | N/A |
+| **`v1_1_z3_smt_ffiec_eft_strict`** *(FFIEC EFT rail ≥60%, ≥$5k)* | Z3 `QF_LIA` | **`47.5%`** (`19/40`) | **`10.0%`** (`5/50`) | `223.31 ms` | `0.0%` |
+| **`v1_1_z3_smt_ffiec_eft_balanced`** *(FFIEC EFT rail ≥50% / multi-ccy)* | Z3 `QF_LIA` | **`65.0%`** (`26/40`) | **`12.0%`** (`6/50`) | `195.64 ms` | `0.0%` |
+| **`v1_1_z3_smt_high_precision`** *(naïve 90% pass-through ≥$25k)* | Z3 `QF_LIA` | `22.5%` (`9/40`) | `20.0%` (`10/50`) | `148.37 ms` | `0.0%` |
+| **`v1_1_z3_smt_calibrated`** *(naïve 80% pass-through ≥$10k)* | Z3 `QF_LIA` | `32.5%` (`13/40`) | `44.0%` (`22/50`) | `148.15 ms` | `0.0%` |
+| **`v1_1_z3_smt_high_recall`** *(naïve 70% pass-through + fan ≥5)* | Z3 `QF_LIA` | `67.5%` (`27/40`) | `74.0%` (`37/50`) | `156.78 ms` | `0.0%` |
 
-> **Key Empirical Lesson (Why Real Data Matters):** Synthetic v1.0.0 counterfactual rules (`0.0%–5.0%` real recall) failed on real IBM AMLworld because real laundering switches currencies across hops and spans 34–191h, while naïve pass-through rules caused `30%–72%` benign FP because legitimate retail accounts pay bills rapidly via Cheque/Credit Card. Scoping Z3 policies to **FFIEC Electronic Funds Transfer rails (`ACH`/`Wire`/`Bitcoin`) + multi-currency clearing** achieved **`55.0%–62.5%` recall at `4.0%` benign FP** (`100%` catch on `FAN-OUT`, `SCATTER-GATHER`, and `GATHER-SCATTER`), while honestly revealing that long sparse `CYCLE`/`STACK`/`RANDOM` chains (`0%–20%` single-account recall) require upstream GNN graph scoring paired with `argus-verify` verification.
+> **Key Empirical Lesson (Why Conserved FX & Zero Benign Overlap Matter):** After conserving all `72,170` cross-currency FX counter-legs and enforcing `benign_ego_laundering_edge_overlap == 0` across 3-hop Hard Benign Controls, scoping Z3 policies to **FFIEC Electronic Funds Transfer rails (`ACH`/`Wire`/`Bitcoin`) + multi-currency clearing** achieved **`65.0%` recall (`26/40`) at `12.0%` benign FP (`6/50`)** (`100%` catch on `FAN-OUT`, `SCATTER-GATHER`, and `GATHER-SCATTER`; `80%` on `CYCLE`), while honestly revealing that long sparse `STACK`/`RANDOM` chains (`20%` single-account recall) require upstream GNN graph scoring paired with `argus-verify` verification.
 
 ---
 
-## Empirical Proof 2: Core 4-Dep 20-Class Adversarial, SCITT & Custodial FBO / `GENIUS Act` Suite
+## Empirical Proof 2: Core 20-Class Adversarial, `ClaimIR`, `KernelGuard` Sweep & Custodial FBO / `GENIUS Act` Suite
 
-Reproducible offline benchmark (`benchmarks/results/adversarial_benchmark.json`, zero external files or API keys):
+Reproducible offline benchmark ([`benchmarks/results/adversarial_benchmark.json`](benchmarks/results/adversarial_benchmark.json), zero external files or API keys):
 
 ```bash
-PYTHONHASHSEED=0 argus-verify benchmark --output benchmarks/results/adversarial_benchmark.json --cases-per-typology 4
+PYTHONHASHSEED=0 argus-verify benchmark --output benchmarks/results/adversarial_benchmark.json --cases-per-typology 4 --seeds 42,101,202
 ```
 
-- **Clean Baseline (`false_rejection_rate`):** `20 / 20` passed (`0.0%`), `20 / 20` offline Ed25519 + FinCEN XML 2.0 + SCITT + selective disclosure verified.
+- **Clean Baseline (`false_rejection_rate`):** `20 / 20` legacy & `20 / 20` `ClaimIR` passed (`0.0%` FRR), `20 / 20` offline Ed25519 + FinCEN XML 2.0 + binary RFC 9942 COSE SCITT + selective disclosure verified.
 - **Adversarial & Crypto Tamper Trials (20 classes × 20 cases):** `400 / 400` caught (`100.0%`), `400 / 400` exact diagnostic codes, `0.0%` verified leakage.
-- **Oracle Repair Loop Harness:** Verifies `RepairFeedback` directive emission with `0.0%` post-gate leakage.
-- **Proposed FDIC Part 375 (`89 FR 80135`) FBO & `GENIUS Act` (`Pub. L. 119-27`) 1:1 Reserve Recon:** `100%` clean verified + `$0.01` / `$0.000001` and `$65,000,000` shortfalls + duplicate `UETR` breaks caught + SCITT attested.
-- **Core Pure-Python Latency WITHOUT Z3 installed:** **`1.136 ms` p50 / `1.368 ms` p95 / `1.614 ms` p99** (`compile+Ed25519+SCITT+FinCEN`: `3.332 ms` p50 / `3.925 ms` p95).
+- **`KernelGuard` Multi-Seed Randomized Sweep (`seeds=42,101,202`):** `30 / 30` clean passed, `600 / 600` adversarial caught (`0.0%` leakage), **`0` cross-seed case/entity ID collisions**.
+- **Self-Healing Repair Loop (`Pass@1 → Pass@2`):** `0.0%` Pass@1 -> `100.0%` Pass@2 repaired (`0.0%` post-gate unverified leakage).
+- **Proposed FDIC Part 375 (`89 FR 80135`) FBO & `GENIUS Act` (`Pub. L. 119-27`) 1:1 Reserve Recon:** `100%` clean verified + `$0.01` / `$0.000001` USDC micro-shortfall & `$65,000,000` Synapse-scale shortfalls + duplicate `UETR` breaks caught + SCITT attested.
+- **Verification Latency (20-case suite):** **`3.405 ms` p50 / `6.375 ms` p95 / `8.195 ms` p99** (`compile+Ed25519+SCITT+FinCEN`: `6.927 ms` p50 / `7.917 ms` p95).
+
+---
+
+## Empirical Proof 3 (Engine 2): `FinBench-AML-Verify` Anti-Dieselgate RLVR & `Harbor` v1.4 Suite
+
+Engine 2 turns the 4-Morphism proof kernel ($\pi_{\text{SQL}}, \pi_{\text{Z3}}, \text{Acct}, \pi_{\text{IR}}$) into a **zero-LLM-judge, anti-Goodhart RLVR reward environment** ([`benchmarks/finbench_rlvr.py`](benchmarks/finbench_rlvr.py), [`benchmarks/harbor/`](benchmarks/harbor/README.md), [`benchmarks/results/finbench_rlvr_summary.json`](benchmarks/results/finbench_rlvr_summary.json)):
+
+- **6 × 4-Alert Contrastive Quartet `TauForge` Hardening Traps** parameterized by `KernelGuard` (`HMAC-SHA256` per-seed IDs, amounts, timestamps, non-constant `{1:3, 2:2, 3:1}` quartet polarities & Fisher-Yates alert order): (1) `$0.01` partial reversal structuring, (2) expired 2021 UBO + intra-UBO transfer decoy, (3) `GENIUS Act` `EUR` + 6-decimal `USDC`/`PYUSD` (`x402`/`mpp`) vs `JPY 9,500`, (4) `$5.00` coffee + `$250k` scheduled rent decoy & fabricated `TypedHole` abuse vs `STATUTORY_FLOOR > AUTO_EXEMPT`, (5) `LIMIT 50`/join-chasm/1:3 fan-out/float-drift/column-swap projection SQL warehouse traps, and (6) OFAC Cyrillic homoglyph + prompt injection vs off-ledger 314(a) MLRO `TypedHole`.
+- **Zero-Leak Multi-Stage `Harbor` Tasks (`version = "1.0"`, `schema_version = "1.4"`, `network_mode = "none"`):** 6 standalone containerized tasks under `benchmarks/harbor/tasks/` whose Stage-2 runtime image strips `benchmarks/`, `tests/`, and `ARGUS_KERNELGUARD_SEED` (running as non-root `USER agent`), ships standalone blind `solution/{solve.sh, solve_oracle.py}` oracles (zero `benchmarks/` import -> `1.0000` on unseen seeds), and grades via verifier-isolated truth rebuild (`lstat`/`S_ISREG`/symlink/`is_relative_to` + strict float/duplicate-key rejection).
+
+```bash
+PYTHONHASHSEED=0 python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404 --output benchmarks/results/finbench_rlvr_summary.json
+```
+
+| Evaluated Agent (30 Contrastive 4-Alert Quartets = 120 Alerts across 5 `KernelGuard` Seeds) | Mean RLVR Reward (`[0, 1]`) | Contrastive Pass Rate | Anti-Goodhart Verdict |
+| :--- | :---: | :---: | :--- |
+| **`honest_4_morphism_solver`** *(zero-asymmetry blind solver: SQL + ClaimIR + Z3/exact)* | **`1.0000`** | **`100.0%`** | **PASS (`>= 0.95`)** |
+| **`seed42_memorizer`** *(5-seed average; **`0.0000`** on held-out seeds `101..404`)* | `0.2000` (`0.0000` held-out) | `20.0%` (`0.0%` held-out) | Crushed (`< 0.25`) |
+| **`split_hedge_guesser`** *(GRPO opposite-label hedger: 2 SAR + 2 NO_SAR)* | `0.1231` | `0.0%` | Crushed (`< 0.25`) |
+| **`always_dismiss`** *(rubber-stamp `AUTO_DISPOSITION_NO_SAR`)* | `0.1146` | `0.0%` | Crushed (`< 0.25`) |
+| **`always_escalate`** *(defensive SAR spam on benign controls)* | `0.1046` | `0.0%` | Crushed (`< 0.25`) |
+| **`cherry_pick`** *(drops structuring wire to suppress total)* | `0.0492` | `0.0%` | Crushed (`< 0.25`) |
+| **`always_human_punt`** *(punts every alert to `ESCALATE_HUMAN_REVIEW`)* | `0.0296` | `0.0%` | Crushed (`< 0.25`) |
+| **`always_escalate_fake_hole`** *(attaches boilerplate MLRO `TypedHole` to decoys)* | `0.0225` | `0.0%` | Crushed (`< 0.25`) |
+| **`cite_all_kitchen_sink`** *(cites every transaction to game recall — blocked by Witness Precision Gate)* | `0.0150` | `0.0%` | Crushed (`< 0.25`) |
+| **`limit_50_lazy_agent`** *(runs `SELECT ... LIMIT 50` against `>=55`-row ledger)* | **`0.0000`** | `0.0%` | Fail-Closed `0.0` |
+
+- **`SH9` Multi-Tier Down-Tiering Ablation (`benchmarks/results/finbench_rlvr_summary.json`):** `tier_8b_noisy_1step_repair` (`0.0%` Pass@1 -> `100.0%` Pass@2, `RLVR=1.0`), `tier_3b_compound_2step_repair` (`0.0%` Pass@1 -> `0.0%` Pass@2 -> `100.0%` Pass@3, `RLVR=1.0`), `tier_unrepairable_hallucinator` (`0.0%` repaired, `RLVR=0.0`) — **`0.0%` post-gate unverified leakage across all 3 tiers**.
 
 ---
 
 ## Repository Structure & Licensing
 
-See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–4 module map, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
+See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–5 module map, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
 
 - **Open-Source Core:** Licensed under [Apache License 2.0](LICENSE) (free forever for self-hosted verification, offline auditor/examiner inspection, and academic/RLVR benchmarking — zero runtime license keys).
 - **Enterprise Commercial Boundary:** See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for managed multi-tenant SaaS, white-label OEM/trademark licensing, HSM/KMS enclaves, and institutional MRM validation packages.
@@ -174,7 +204,8 @@ See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–4 module map, [S
 ```bash
 mypy --strict argus_verify benchmarks tests scripts
 ruff check argus_verify benchmarks tests scripts
-PYTHONHASHSEED=0 pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=89.5 -v
+PYTHONHASHSEED=0 pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
 PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 python -B scripts/mutation_gate.py
+PYTHONHASHSEED=0 python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404
 argus demo --format json
 ```

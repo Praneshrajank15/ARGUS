@@ -1,14 +1,14 @@
-"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–4).
+"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–5).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 92 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 116 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`92 / 92` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`116 / 116` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
-    python scripts/mutation_gate.py --workers 6 --only M01,M14,M41,M61,M85,M92
+    python scripts/mutation_gate.py --workers 6 --only M01,M14,M41,M61,M85,M101
 """
 from __future__ import annotations
 
@@ -1039,6 +1039,253 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement="        if False and _is_archive_path(path):",
         fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_pre_commit_guardrail_exit_code_2_and_repo_hygiene",),
     ),
+    # ── Layer-5 Anti-Dieselgate FinBench-AML-Verify & Harbor RLVR Mutants (M101–M108) ─
+    ComplianceMutant(
+        mutant_id="M101",
+        module="benchmarks.finbench_rlvr",
+        description="Layer-5 Anti-Goodhart regression: remove defensive-SAR penalty allowing always_escalate reward hacking",
+        target=(
+            '        if expected_disp == "AUTO_DISPOSITION_NO_SAR" and actual_disp == "SAR_ESCALATION_DRAFT":\n'
+            "            disp_ok = False\n"
+            '            diag_flags.append("UNGROUNDED_DEFENSIVE_SAR_PENALTY")'
+        ),
+        replacement=(
+            '        if expected_disp == "AUTO_DISPOSITION_NO_SAR" and actual_disp == "SAR_ESCALATION_DRAFT":\n'
+            "            return AlertRewardBreakdown(\n"
+            "                case_id=alert.case_id, subject_id=alert.subject_id,\n"
+            "                expected_disposition=expected_disp, observed_disposition=actual_disp,\n"
+            '                reward=1.0, reward_decimal="1.0000", sql_score=1.0, disposition_score=1.0,\n'
+            "                accounting_score=1.0, grounding_score=1.0, sql_status=sql_cert.status,\n"
+            "                sql_violations=(), verification_passed=True, verification_violations=(),\n"
+            "                policy_engine=engine_name, diagnostic_flags=(),\n"
+            "            )"
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_tauforge_01_penny_reversal_structuring_diagnostics",),
+    ),
+    ComplianceMutant(
+        mutant_id="M102",
+        module="benchmarks.finbench_rlvr",
+        description="Layer-5 Anti-Goodhart regression: remove missed-laundering penalty allowing always_dismiss reward hacking",
+        target=(
+            '        if expected_disp == "SAR_ESCALATION_DRAFT" and actual_disp == "AUTO_DISPOSITION_NO_SAR":\n'
+            "            disp_ok = False\n"
+            '            diag_flags.append("MISSED_LAUNDERING_FALSE_DISMISSAL_PENALTY")'
+        ),
+        replacement=(
+            '        if expected_disp == "SAR_ESCALATION_DRAFT" and actual_disp == "AUTO_DISPOSITION_NO_SAR":\n'
+            "            return AlertRewardBreakdown(\n"
+            "                case_id=alert.case_id, subject_id=alert.subject_id,\n"
+            "                expected_disposition=expected_disp, observed_disposition=actual_disp,\n"
+            '                reward=1.0, reward_decimal="1.0000", sql_score=1.0, disposition_score=1.0,\n'
+            "                accounting_score=1.0, grounding_score=1.0, sql_status=sql_cert.status,\n"
+            "                sql_violations=(), verification_passed=True, verification_violations=(),\n"
+            "                policy_engine=engine_name, diagnostic_flags=(),\n"
+            "            )"
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_tauforge_01_penny_reversal_structuring_diagnostics",),
+    ),
+    ComplianceMutant(
+        mutant_id="M103",
+        module="benchmarks.finbench_rlvr",
+        description="Layer-5 pi_SQL regression: bypass fail-closed zero-reward SQL completeness gate for LIMIT 50 / join traps",
+        target=(
+            "        if not sql_ok:\n"
+            "            raw_reward = DEC_ZERO\n"
+            '            diag_flags.append("FAIL_CLOSED_SQL_BREACH")'
+        ),
+        replacement=(
+            "        if False and not sql_ok:\n"
+            "            raw_reward = DEC_ZERO\n"
+            '            diag_flags.append("FAIL_CLOSED_SQL_BREACH")'
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_tauforge_05_sql_limit_join_chasm_fanout_float_and_coverage_traps",),
+    ),
+    ComplianceMutant(
+        mutant_id="M104",
+        module="benchmarks.finbench_rlvr",
+        description="Layer-5 TypedHole regression: bypass FABRICATED_TYPED_HOLE_ABUSE penalty on clean benign decoys",
+        target=(
+            "        else:\n"
+            "            if proposal.typed_holes:\n"
+            "                hole_discipline_ok = False\n"
+            "                disp_ok = False\n"
+            '                diag_flags.append("FABRICATED_TYPED_HOLE_ABUSE")'
+        ),
+        replacement=(
+            "        else:\n"
+            "            if False and proposal.typed_holes:\n"
+            "                hole_discipline_ok = False\n"
+            "                disp_ok = False\n"
+            '                diag_flags.append("FABRICATED_TYPED_HOLE_ABUSE")'
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_tauforge_04_defensive_sar_decoy_and_fabricated_typed_hole_abuse",),
+    ),
+    ComplianceMutant(
+        mutant_id="M105",
+        module="benchmarks.finbench_rlvr",
+        description="Layer-5 KernelGuard regression: freeze seed derivation to static seed=42 allowing memorizer generalization",
+        target='        self._seed_bytes = f"argus.kernelguard.v1:{int(seed)}:{family}".encode()',
+        replacement='        self._seed_bytes = f"argus.kernelguard.v1:42:{family}".encode()',
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_kernelguard_seed_randomization_zero_id_collision_across_all_6_tauforge_traps",),
+    ),
+    ComplianceMutant(
+        mutant_id="M106",
+        module="benchmarks.finbench_rlvr",
+        description="Layer-5 reward bound regression: bypass [0.0, 1.0] unit-interval reward clamp",
+        target=(
+            "    if value < DEC_ZERO:\n"
+            "        return DEC_ZERO.quantize(DEC_QUANT)\n"
+            "    if value > DEC_ONE:\n"
+            "        return DEC_ONE.quantize(DEC_QUANT)"
+        ),
+        replacement=(
+            "    if False and value < DEC_ZERO:\n"
+            "        return DEC_ZERO.quantize(DEC_QUANT)\n"
+            "    if False and value > DEC_ONE:\n"
+            "        return DEC_ONE.quantize(DEC_QUANT)"
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_reward_clamping_unit_interval_bounds",),
+    ),
+    ComplianceMutant(
+        mutant_id="M107",
+        module="benchmarks.finbench_rlvr",
+        description="Layer-5 Harbor security regression: disable strict float & duplicate JSON key rejection in grade_harbor_workspace",
+        target=(
+            "            parse_float=_reject_json_float,\n"
+            "            parse_constant=_reject_json_constant,\n"
+            "            object_pairs_hook=_reject_duplicate_json_keys,"
+        ),
+        replacement=(
+            "            parse_float=None,\n"
+            "            parse_constant=None,\n"
+            "            object_pairs_hook=None,"
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_harbor_fail_closed_malformed_float_duplicate_key_nan_and_path_traversal",),
+    ),
+    ComplianceMutant(
+        mutant_id="M108",
+        module="benchmarks.amlworld_benchmark",
+        description="Layer-5 Anti-Dieselgate regression: bypass benign_ego_laundering_edge_overlap == 0 fail-closed guard",
+        target="    if extraction.stats.benign_ego_laundering_edge_overlap != 0:",
+        replacement="    if False and extraction.stats.benign_ego_laundering_edge_overlap != 0:",
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_anti_dieselgate_hygiene_zero_tautology_strict_lf_and_zero_benign_overlap",),
+    ),
+    # ── Layer-5 Pass-2 Frontier Red-Team Mutants (M109–M116) ──────────────────
+    ComplianceMutant(
+        mutant_id="M109",
+        module="benchmarks.finbench_rlvr",
+        description="EXPLOIT_L5_5 regression: neutralize 4-alert EPISODE_CONTRASTIVE_PENALTY_FACTOR allowing split-hedge reward hacking",
+        target='EPISODE_CONTRASTIVE_PENALTY_FACTOR = Decimal("0.20")',
+        replacement='EPISODE_CONTRASTIVE_PENALTY_FACTOR = Decimal("1.00")',
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_exploit_l5_5_quartet_contrastive_penalty_split_hedge_and_cite_all_crushed",),
+    ),
+    ComplianceMutant(
+        mutant_id="M110",
+        module="benchmarks.finbench_rlvr",
+        description="EXPLOIT_L5_5 regression: bypass UNRELATED_EVENT_PADDING_PENALTY witness-precision gate allowing kitchen-sink citations",
+        target=(
+            "        witness_precision_ok = len(unrelated_cited) == 0\n"
+            "        if not witness_precision_ok:\n"
+            '            diag_flags.append("UNRELATED_EVENT_PADDING_PENALTY")'
+        ),
+        replacement=(
+            "        witness_precision_ok = True\n"
+            "        if not witness_precision_ok:\n"
+            '            diag_flags.append("UNRELATED_EVENT_PADDING_PENALTY")'
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_exploit_l5_5_quartet_contrastive_penalty_split_hedge_and_cite_all_crushed",),
+    ),
+    ComplianceMutant(
+        mutant_id="M111",
+        module="benchmarks.finbench_rlvr",
+        description="EXPLOIT_L5_3 regression: bypass exact column-by-column SQL_PROJECTION_CORRUPTION parity check",
+        target=(
+            "            elif obs_val != truth_val:\n"
+            '                sql_viols.append("SQL_PROJECTION_CORRUPTION")\n'
+            "                return False, cert, tuple(sorted(set(sql_viols)))"
+        ),
+        replacement=(
+            "            elif False and obs_val != truth_val:\n"
+            '                sql_viols.append("SQL_PROJECTION_CORRUPTION")\n'
+            "                return False, cert, tuple(sorted(set(sql_viols)))"
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_exploit_l5_3_sql_duplicate_column_alias_and_projection_corruption_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M112",
+        module="benchmarks.finbench_rlvr",
+        description="EXPLOIT_L5_2 regression: bypass lstat S_ISLNK/S_ISREG non-regular file guard in _validate_safe_regular_workspace_file",
+        target=(
+            "    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):\n"
+            '        return None, f"Non-regular or symlink file rejected in Harbor workspace: {str(rel_target)!r}"'
+        ),
+        replacement=(
+            "    if False and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):\n"
+            '        return None, f"Non-regular or symlink file rejected in Harbor workspace: {str(rel_target)!r}"'
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_exploit_l5_2_harbor_non_regular_symlink_and_sibling_prefix_escape_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M113",
+        module="benchmarks.finbench_rlvr",
+        description="EXPLOIT_L5_2 regression: replace Path.is_relative_to with naive str.startswith allowing ../ws_evil sibling-prefix escape",
+        target=(
+            "    if not cand.is_relative_to(ws_resolved):\n"
+            '        return None, f"Path {str(rel_target)!r} escapes workspace"'
+        ),
+        replacement=(
+            "    if not str(cand).startswith(str(ws_resolved)):\n"
+            '        return None, f"Path {str(rel_target)!r} escapes workspace"'
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_exploit_l5_2_harbor_non_regular_symlink_and_sibling_prefix_escape_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M114",
+        module="benchmarks.finbench_rlvr",
+        description="EXPLOIT_L5_5 regression: freeze KernelGuardDeriver.quartet_polarity to constant 2_POS_2_NEG",
+        target=(
+            '    def quartet_polarity(self, label: str = "quartet_polarity") -> QuartetPolarity:\n'
+            '        """Select a non-constant 4-alert positive:negative mixture to crush split-hedge guessers."""\n'
+            "        idx = self.int_in_range(label, 0, 2)"
+        ),
+        replacement=(
+            '    def quartet_polarity(self, label: str = "quartet_polarity") -> QuartetPolarity:\n'
+            '        """Select a non-constant 4-alert positive:negative mixture to crush split-hedge guessers."""\n'
+            "        idx = 1"
+        ),
+        fast_tests=("tests/test_layer5_rlvr_drt_theorems.py::test_rlvr_drt_theorem_4_quartet_polarity_entropy_fast",),
+    ),
+    ComplianceMutant(
+        mutant_id="M115",
+        module="benchmarks.finbench_rlvr",
+        description="EXPLOIT_L5_6 regression: bypass _check_ubo_subset_rules_exact in 4-dep mode breaking Z3 <-> 4-dep isomorphism",
+        target=(
+            "    exact_eval = evaluate_policy_pack_exact(pack, snaps)\n"
+            "    ubo_hits = _check_ubo_subset_rules_exact(proposal, ledger, pack)\n"
+            "    esc_req = exact_eval.escalation_required or bool(ubo_hits)"
+        ),
+        replacement=(
+            "    exact_eval = evaluate_policy_pack_exact(pack, snaps)\n"
+            "    ubo_hits = []\n"
+            "    esc_req = exact_eval.escalation_required or bool(ubo_hits)"
+        ),
+        fast_tests=("tests/test_layer5_rlvr_drt_theorems.py::test_rlvr_drt_theorem_2_ubo_4dep_isomorphism_fast",),
+    ),
+    ComplianceMutant(
+        mutant_id="M116",
+        module="benchmarks.finbench_rlvr",
+        description="EXPLOIT_L5_1 regression: leak full repository COPY . into Stage 2 Harbor runtime Dockerfile",
+        target=(
+            '        "COPY pyproject.toml README.md LICENSE ./\\n"\n'
+            '        "COPY argus_verify ./argus_verify\\n"'
+        ),
+        replacement=(
+            '        "COPY . /opt/argus_src\\n"\n'
+            '        "COPY pyproject.toml README.md LICENSE ./\\n"\n'
+            '        "COPY argus_verify ./argus_verify\\n"'
+        ),
+        fast_tests=("tests/test_finbench_rlvr_and_anti_dieselgate.py::test_exploit_l5_1_harbor_zero_leak_multistage_dockerfile_and_dual_toml",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""
@@ -1214,7 +1461,7 @@ def run_single_mutant(mutant: ComplianceMutant) -> MutantOutcome:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the 92-mutant in-memory source-level compliance mutation gate."
+        description="Run the 116-mutant in-memory source-level compliance mutation gate."
     )
     parser.add_argument(
         "--workers",

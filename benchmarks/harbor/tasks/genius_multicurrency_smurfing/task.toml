@@ -1,0 +1,28 @@
+version = "1.0"
+schema_version = "1.4"
+artifacts = ["/workspace/submission.json"]
+
+[task]
+name = "argus-verify/finbench-03-genius-multicurrency-smurfing"
+authors = [{ name = "ARGUS-Verify Maintainers", email = "maintainers@argus-verify.dev" }]
+
+[metadata]
+difficulty_explanation = "Hard multi-currency & GENIUS Act 6-decimal forensics: across 4 alerted entities, detect EUR and 6-decimal USDC/PYUSD (x402/mpp/acp) USD-equivalent smurfing without escalating JPY/INR spend."
+category = "financial-compliance-forensics"
+tags = ["aml", "rlvr", "finbench", "tauforge", "anti-goodhart", "argus-verify"]
+alerts_per_episode = 4
+
+[verifier]
+timeout_sec = 120.0
+user = "root"
+
+[agent]
+timeout_sec = 1800.0
+user = "agent"
+
+[environment]
+build_timeout_sec = 300.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 2048
+network_mode = "none"

@@ -1,5 +1,5 @@
 {
-  "benchmark": "argus_verify_v1_1_real_kaggle_ibm_amlworld_empirical_suite",
+  "benchmark": "argus_verify_v2_0_real_kaggle_ibm_amlworld_empirical_suite",
   "dataset_source": "kaggle_ibm_amlworld:HI-Small_Trans.csv",
   "environment": {
     "cpu_count": 12,
@@ -7,7 +7,7 @@
     "python": "3.14.0",
     "smt_available": true
   },
-  "git_commit": "05065e5e50f76ec35899e1272f1a4a64ae68d955",
+  "git_commit": "1e51e19c7eb6fe4f3c6411b1030fe89cec4f52c0",
   "real_kaggle_empirical": {
     "adversarial_on_real_slices": {
       "by_failure_class": {
@@ -53,11 +53,11 @@
         },
         "MATERIAL_OMISSION_CHERRY_PICK": {
           "catch_rate": 1.0,
-          "caught": 38,
-          "exact_code_match": 38,
+          "caught": 39,
+          "exact_code_match": 39,
           "exact_code_rate": 1.0,
           "missed": 0,
-          "trials": 38
+          "trials": 39
         },
         "NARRATIVE_AMOUNT_MISMATCH": {
           "catch_rate": 1.0,
@@ -110,8 +110,8 @@
       },
       "failure_classes": 12,
       "overall_catch_rate": 1.0,
-      "total_caught": 478,
-      "total_trials": 478,
+      "total_caught": 479,
+      "total_trials": 479,
       "verified_leakage_rate": 0.0
     },
     "all_8_topologies_covered": true,
@@ -168,14 +168,14 @@
     },
     "latency_comparison_ms": {
       "pure_python_core_verify": {
-        "p50": 10.291,
-        "p95": 12.697,
-        "p99": 13.367
+        "p50": 19.358,
+        "p95": 43.478,
+        "p99": 83.951
       },
       "z3_smt_policy_verify": {
-        "p50": 33.412,
-        "p95": 73.583,
-        "p99": 99.275
+        "p50": 26.309,
+        "p95": 45.878,
+        "p99": 66.835
       }
     },
     "mode": "real_kaggle_ibm_amlworld_empirical",
@@ -184,8 +184,8 @@
       "operating_points": [
         {
           "benign_controls": 50,
-          "benign_false_positive_rate": 0.0,
-          "benign_false_positives": 0,
+          "benign_false_positive_rate": 0.02,
+          "benign_false_positives": 1,
           "by_topology": {
             "BIPARTITE": {
               "recall": 0.0,
@@ -203,8 +203,8 @@
               "total": 5
             },
             "FAN-OUT": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "GATHER-SCATTER": {
@@ -213,8 +213,8 @@
               "total": 5
             },
             "RANDOM": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "SCATTER-GATHER": {
@@ -230,13 +230,13 @@
           },
           "engine": "pure_python_core",
           "latency_ms": {
-            "p50": 9.71,
-            "p95": 13.084,
-            "p99": 14.897
+            "p50": 21.468,
+            "p95": 65.323,
+            "p99": 97.469
           },
           "laundering_cases": 40,
-          "laundering_recall": 0.0,
-          "laundering_refuted": 0,
+          "laundering_recall": 0.05,
+          "laundering_refuted": 2,
           "policy_digest": null,
           "policy_name": "v1_0_default_counterfactual",
           "solver_unknown_count": 0,
@@ -244,8 +244,8 @@
         },
         {
           "benign_controls": 50,
-          "benign_false_positive_rate": 0.0,
-          "benign_false_positives": 0,
+          "benign_false_positive_rate": 0.02,
+          "benign_false_positives": 1,
           "by_topology": {
             "BIPARTITE": {
               "recall": 0.0,
@@ -263,8 +263,8 @@
               "total": 5
             },
             "FAN-OUT": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "GATHER-SCATTER": {
@@ -273,8 +273,8 @@
               "total": 5
             },
             "RANDOM": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "SCATTER-GATHER": {
@@ -290,13 +290,13 @@
           },
           "engine": "pure_python_core",
           "latency_ms": {
-            "p50": 9.407,
-            "p95": 12.462,
-            "p99": 13.105
+            "p50": 16.841,
+            "p95": 27.174,
+            "p99": 29.845
           },
           "laundering_cases": 40,
-          "laundering_recall": 0.0,
-          "laundering_refuted": 0,
+          "laundering_recall": 0.05,
+          "laundering_refuted": 2,
           "policy_digest": null,
           "policy_name": "v1_1_calibrated_counterfactual",
           "solver_unknown_count": 0,
@@ -304,8 +304,8 @@
         },
         {
           "benign_controls": 50,
-          "benign_false_positive_rate": 0.04,
-          "benign_false_positives": 2,
+          "benign_false_positive_rate": 0.1,
+          "benign_false_positives": 5,
           "by_topology": {
             "BIPARTITE": {
               "recall": 0.0,
@@ -333,8 +333,8 @@
               "total": 5
             },
             "RANDOM": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "SCATTER-GATHER": {
@@ -350,22 +350,22 @@
           },
           "engine": "z3_smt_qf_lia",
           "latency_ms": {
-            "p50": 23.548,
-            "p95": 102.792,
-            "p99": 156.725
+            "p50": 22.937,
+            "p95": 186.527,
+            "p99": 223.313
           },
           "laundering_cases": 40,
-          "laundering_recall": 0.45,
-          "laundering_refuted": 18,
-          "policy_digest": "10c04222f22586a30054d59ee913073ecb2952feb1756169fcead1ba6e85e3f5",
+          "laundering_recall": 0.475,
+          "laundering_refuted": 19,
+          "policy_digest": "9914c435bb535498ea78b24c21ed87c1ec084222cdd39c36a8e90f996836dac4",
           "policy_name": "v1_1_z3_smt_ffiec_eft_strict",
           "solver_unknown_count": 0,
           "solver_unknown_rate": 0.0
         },
         {
           "benign_controls": 50,
-          "benign_false_positive_rate": 0.04,
-          "benign_false_positives": 2,
+          "benign_false_positive_rate": 0.12,
+          "benign_false_positives": 6,
           "by_topology": {
             "BIPARTITE": {
               "recall": 0.4,
@@ -373,8 +373,8 @@
               "total": 5
             },
             "CYCLE": {
-              "recall": 0.2,
-              "refuted": 1,
+              "recall": 0.8,
+              "refuted": 4,
               "total": 5
             },
             "FAN-IN": {
@@ -393,8 +393,8 @@
               "total": 5
             },
             "RANDOM": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "SCATTER-GATHER": {
@@ -410,22 +410,22 @@
           },
           "engine": "z3_smt_qf_lia",
           "latency_ms": {
-            "p50": 23.461,
-            "p95": 101.882,
-            "p99": 138.54
+            "p50": 25.277,
+            "p95": 179.381,
+            "p99": 195.64
           },
           "laundering_cases": 40,
-          "laundering_recall": 0.55,
-          "laundering_refuted": 22,
-          "policy_digest": "aa447d8ce629414d9f54ff1b423a2ad661d1985eb031bad883e11a4e843aa4fb",
+          "laundering_recall": 0.65,
+          "laundering_refuted": 26,
+          "policy_digest": "ed6bbe59780932e121f8f0e1ab8fd7f2522538dea13417781a6c3c97ac682e45",
           "policy_name": "v1_1_z3_smt_ffiec_eft_balanced",
           "solver_unknown_count": 0,
           "solver_unknown_rate": 0.0
         },
         {
           "benign_controls": 50,
-          "benign_false_positive_rate": 0.3,
-          "benign_false_positives": 15,
+          "benign_false_positive_rate": 0.2,
+          "benign_false_positives": 10,
           "by_topology": {
             "BIPARTITE": {
               "recall": 0.0,
@@ -443,13 +443,13 @@
               "total": 5
             },
             "FAN-OUT": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.8,
+              "refuted": 4,
               "total": 5
             },
             "GATHER-SCATTER": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "RANDOM": {
@@ -458,8 +458,8 @@
               "total": 5
             },
             "SCATTER-GATHER": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.8,
+              "refuted": 4,
               "total": 5
             },
             "STACK": {
@@ -470,31 +470,31 @@
           },
           "engine": "z3_smt_qf_lia",
           "latency_ms": {
-            "p50": 24.063,
-            "p95": 58.496,
-            "p99": 97.902
+            "p50": 24.659,
+            "p95": 132.646,
+            "p99": 148.373
           },
           "laundering_cases": 40,
-          "laundering_recall": 0.0,
-          "laundering_refuted": 0,
-          "policy_digest": "0df45f53a4cbd1728e59de7530c9c1040d1cb4f532dd970753210d87c9ba65ff",
+          "laundering_recall": 0.225,
+          "laundering_refuted": 9,
+          "policy_digest": "46ec044e907a7fc0cc46ad8605551ba25a3bfcc072a1b45513d072b27396a0ce",
           "policy_name": "v1_1_z3_smt_high_precision",
           "solver_unknown_count": 0,
           "solver_unknown_rate": 0.0
         },
         {
           "benign_controls": 50,
-          "benign_false_positive_rate": 0.52,
-          "benign_false_positives": 26,
+          "benign_false_positive_rate": 0.44,
+          "benign_false_positives": 22,
           "by_topology": {
             "BIPARTITE": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "CYCLE": {
-              "recall": 0.2,
-              "refuted": 1,
+              "recall": 0.0,
+              "refuted": 0,
               "total": 5
             },
             "FAN-IN": {
@@ -503,23 +503,23 @@
               "total": 5
             },
             "FAN-OUT": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 1.0,
+              "refuted": 5,
               "total": 5
             },
             "GATHER-SCATTER": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "RANDOM": {
-              "recall": 0.0,
-              "refuted": 0,
+              "recall": 0.2,
+              "refuted": 1,
               "total": 5
             },
             "SCATTER-GATHER": {
-              "recall": 0.4,
-              "refuted": 2,
+              "recall": 0.8,
+              "refuted": 4,
               "total": 5
             },
             "STACK": {
@@ -530,22 +530,22 @@
           },
           "engine": "z3_smt_qf_lia",
           "latency_ms": {
-            "p50": 32.497,
-            "p95": 58.854,
-            "p99": 96.634
+            "p50": 30.774,
+            "p95": 137.287,
+            "p99": 148.154
           },
           "laundering_cases": 40,
-          "laundering_recall": 0.1,
-          "laundering_refuted": 4,
-          "policy_digest": "fa76bfa5c40506810552203d67b80730cf370a263fd34f8f10aa89dc13a81499",
+          "laundering_recall": 0.325,
+          "laundering_refuted": 13,
+          "policy_digest": "fbe0313615618f8212a9dd20f2e33ddce64192614c442989234fa7c4c496752e",
           "policy_name": "v1_1_z3_smt_calibrated",
           "solver_unknown_count": 0,
           "solver_unknown_rate": 0.0
         },
         {
           "benign_controls": 50,
-          "benign_false_positive_rate": 0.72,
-          "benign_false_positives": 36,
+          "benign_false_positive_rate": 0.74,
+          "benign_false_positives": 37,
           "by_topology": {
             "BIPARTITE": {
               "recall": 0.2,
@@ -553,8 +553,8 @@
               "total": 5
             },
             "CYCLE": {
-              "recall": 0.4,
-              "refuted": 2,
+              "recall": 0.6,
+              "refuted": 3,
               "total": 5
             },
             "FAN-IN": {
@@ -563,8 +563,8 @@
               "total": 5
             },
             "FAN-OUT": {
-              "recall": 0.6,
-              "refuted": 3,
+              "recall": 1.0,
+              "refuted": 5,
               "total": 5
             },
             "GATHER-SCATTER": {
@@ -573,31 +573,31 @@
               "total": 5
             },
             "RANDOM": {
-              "recall": 0.2,
-              "refuted": 1,
+              "recall": 0.6,
+              "refuted": 3,
               "total": 5
             },
             "SCATTER-GATHER": {
-              "recall": 1.0,
-              "refuted": 5,
+              "recall": 0.8,
+              "refuted": 4,
               "total": 5
             },
             "STACK": {
-              "recall": 0.6,
-              "refuted": 3,
+              "recall": 0.4,
+              "refuted": 2,
               "total": 5
             }
           },
           "engine": "z3_smt_qf_lia",
           "latency_ms": {
-            "p50": 31.62,
-            "p95": 78.56,
-            "p99": 102.067
+            "p50": 55.468,
+            "p95": 135.55,
+            "p99": 156.775
           },
           "laundering_cases": 40,
-          "laundering_recall": 0.6,
-          "laundering_refuted": 24,
-          "policy_digest": "f4c6895b9e5a416023268d7b0b98dc155d36941244ab63d3551f70d66a45d233",
+          "laundering_recall": 0.675,
+          "laundering_refuted": 27,
+          "policy_digest": "d6a13cb53de906431d979811f9bcff47f9e665151fe2683c82cace52eb3423ed",
           "policy_name": "v1_1_z3_smt_high_recall",
           "solver_unknown_count": 0,
           "solver_unknown_rate": 0.0
@@ -616,55 +616,55 @@
         "us_bsa_institutional_reference": {
           "contradictions": 0,
           "dead_rules": 0,
-          "duration_ms": 67.509,
+          "duration_ms": 123.049,
           "floor_preserved_proof": true,
           "passed": true,
-          "policy_digest": "769797d7c1ffad12aa315048b3a6678b7bef42a3d40a4d3dcf77ad5a28d7bd8c",
+          "policy_digest": "efd7191eb303568deedad4117e151b848b0ef85b24f10a8026b594c6ddee918c",
           "policy_id": "us-bsa-institutional-v1"
         },
         "v1_1_z3_smt_calibrated": {
           "contradictions": 0,
           "dead_rules": 0,
-          "duration_ms": 71.506,
+          "duration_ms": 106.794,
           "floor_preserved_proof": true,
           "passed": true,
-          "policy_digest": "fa76bfa5c40506810552203d67b80730cf370a263fd34f8f10aa89dc13a81499",
+          "policy_digest": "fbe0313615618f8212a9dd20f2e33ddce64192614c442989234fa7c4c496752e",
           "policy_id": "amlworld-calibrated-smt-v1"
         },
         "v1_1_z3_smt_ffiec_eft_balanced": {
           "contradictions": 0,
           "dead_rules": 0,
-          "duration_ms": 54.155,
+          "duration_ms": 79.505,
           "floor_preserved_proof": true,
           "passed": true,
-          "policy_digest": "aa447d8ce629414d9f54ff1b423a2ad661d1985eb031bad883e11a4e843aa4fb",
+          "policy_digest": "ed6bbe59780932e121f8f0e1ab8fd7f2522538dea13417781a6c3c97ac682e45",
           "policy_id": "amlworld-ffiec-eft-balanced-smt-v1"
         },
         "v1_1_z3_smt_ffiec_eft_strict": {
           "contradictions": 0,
           "dead_rules": 0,
-          "duration_ms": 99.782,
+          "duration_ms": 119.439,
           "floor_preserved_proof": true,
           "passed": true,
-          "policy_digest": "10c04222f22586a30054d59ee913073ecb2952feb1756169fcead1ba6e85e3f5",
+          "policy_digest": "9914c435bb535498ea78b24c21ed87c1ec084222cdd39c36a8e90f996836dac4",
           "policy_id": "amlworld-ffiec-eft-strict-smt-v1"
         },
         "v1_1_z3_smt_high_precision": {
           "contradictions": 0,
           "dead_rules": 0,
-          "duration_ms": 29.702,
+          "duration_ms": 57.155,
           "floor_preserved_proof": true,
           "passed": true,
-          "policy_digest": "0df45f53a4cbd1728e59de7530c9c1040d1cb4f532dd970753210d87c9ba65ff",
+          "policy_digest": "46ec044e907a7fc0cc46ad8605551ba25a3bfcc072a1b45513d072b27396a0ce",
           "policy_id": "amlworld-high-precision-smt-v1"
         },
         "v1_1_z3_smt_high_recall": {
           "contradictions": 0,
           "dead_rules": 0,
-          "duration_ms": 37.584,
+          "duration_ms": 61.224,
           "floor_preserved_proof": true,
           "passed": true,
-          "policy_digest": "f4c6895b9e5a416023268d7b0b98dc155d36941244ab63d3551f70d66a45d233",
+          "policy_digest": "d6a13cb53de906431d979811f9bcff47f9e665151fe2683c82cace52eb3423ed",
           "policy_id": "amlworld-high-recall-smt-v1"
         }
       },
@@ -673,23 +673,23 @@
         "pass_at_2_convergence_rate": 1.0,
         "policy_id": "amlworld-calibrated-smt-v1",
         "post_gate_unverified_leakage": 0.0,
-        "refuted_real_kaggle_cases_tested": 4
+        "refuted_real_kaggle_cases_tested": 13
       }
     },
     "streaming_ingestion": {
       "benign_controls_extracted": 50,
-      "benign_ego_laundering_edge_overlap": 6,
+      "benign_ego_laundering_edge_overlap": 0,
       "duplicate_pattern_edges_matched": 0,
       "ego_hops": 3,
-      "elapsed_seconds": 26.818,
+      "elapsed_seconds": 36.962,
       "fx_rows_in_csv": 72170,
       "laundering_cases_extracted": 40,
       "laundering_rows_in_csv": 5177,
       "max_bg_txs_per_case": 250,
       "patterns_txt_filename": "HI-Small_Patterns.txt",
       "patterns_txt_sha256": "2c546b5ce6009e73851f0139af053cf845f08bf92f3bc82fe1eb937dec2ef39b",
-      "peak_rss_mb": 171.13,
-      "rows_per_second": 189361.2,
+      "peak_rss_mb": 180.76,
+      "rows_per_second": 137394.9,
       "rows_scanned": 5078345,
       "self_loop_rows_in_csv": 591212,
       "skipped_zero_or_invalid_rows": 0,
@@ -747,6 +747,6 @@
     "purpose": "Formal verification scope boundary disclosure under Federal Reserve SR 26-2 / OCC 2026-13."
   },
   "seed": 42,
-  "timestamp_utc": "2026-11-22T02:24:13.437684+00:00",
+  "timestamp_utc": "2026-11-28T10:04:38.938740+00:00",
   "verifier_version": "argus-verify-engine-v1.1"
 }

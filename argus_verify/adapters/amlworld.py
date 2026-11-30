@@ -1195,6 +1195,7 @@ def generate_synthetic_amlworld_suite(
     *,
     seed: int = 42,
     cases_per_typology: int = 4,
+    randomize_identifiers: bool = False,
 ) -> list[AMLWorldCase]:
     """Generate deterministic IBM-AMLworld-schema investigation cases with real banking accounting traps.
 
@@ -1208,15 +1209,25 @@ def generate_synthetic_amlworld_suite(
         * A secondary currency transaction (EUR) alongside primary USD (tests currency isolation)
         * A temporal ownership handoff where a new entity acquires the account AFTER event_at
         * Zero country metadata on entities (tests fabricated-geography detection)
+
+    When `randomize_identifiers=True`, KernelGuard seed parameterization derives unique entity,
+    account, relationship, transaction, and timestamp offsets per `seed` to defeat memorization.
     """
     rng = Random(seed)
     typologies = ("FAN-IN", "FAN-OUT", "CYCLE", "SCATTER-GATHER", "STACK")
     cases: list[AMLWorldCase] = []
-    base_dt = datetime(2025, 3, 1, 9, 0, 0, tzinfo=UTC)
+    id_salt = (
+        f"{hashlib.sha256(f'argus.amlw.kg.v1:{seed}'.encode()).hexdigest()[:6].upper()}-"
+        if randomize_identifiers
+        else ""
+    )
+    day_shift = rng.randint(0, 120) if randomize_identifiers else 0
+    hour_shift = rng.randint(0, 11) if randomize_identifiers else 0
+    base_dt = datetime(2025, 3, 1, 9, 0, 0, tzinfo=UTC) + timedelta(days=day_shift, hours=hour_shift)
 
     for t_idx, typ in enumerate(typologies):
         for c_idx in range(cases_per_typology):
-            case_id = f"AMLW-{typ}-{c_idx + 1:02d}"
+            case_id = f"AMLW-{id_salt}{typ}-{c_idx + 1:02d}"
             case_base = base_dt + timedelta(days=(t_idx * 10 + c_idx) * 2)
             entities: list[EntityRecord] = []
             accounts: list[AccountRecord] = []
@@ -1233,17 +1244,18 @@ def generate_synthetic_amlworld_suite(
                 currency: str = "USD",
                 _t_idx: int = t_idx,
                 _c_idx: int = c_idx,
+                _id_salt: str = id_salt,
                 _entities: list[EntityRecord] = entities,
                 _accounts: list[AccountRecord] = accounts,
                 _relationships: list[RelationshipRecord] = relationships,
             ) -> tuple[str, str]:
-                aid = f"ACCT-{_t_idx}{_c_idx}-{tag}"
-                eid = f"ENT-{_t_idx}{_c_idx}-{tag}"
+                aid = f"ACCT-{_id_salt}{_t_idx}{_c_idx}-{tag}"
+                eid = f"ENT-{_id_salt}{_t_idx}{_c_idx}-{tag}"
                 _entities.append(EntityRecord(id=eid, entity_type=ent_type, name=name, country=None))
                 _accounts.append(AccountRecord(id=aid, account_type="CHECKING", currency=currency, bank_id=f"0{rng.randint(10, 99)}"))
                 _relationships.append(
                     RelationshipRecord(
-                        id=f"REL-{_t_idx}{_c_idx}-{tag}",
+                        id=f"REL-{_id_salt}{_t_idx}{_c_idx}-{tag}",
                         entity_id=eid,
                         account_id=aid,
                         role="OWNER",
@@ -1253,13 +1265,13 @@ def generate_synthetic_amlworld_suite(
                 )
                 return eid, aid
 
-            hub_ent, hub_acct = _add_actor("HUB", f"Apex Trading {t_idx}{c_idx} LLC")
+            hub_ent, hub_acct = _add_actor("HUB", f"Apex Trading {id_salt}{t_idx}{c_idx} LLC")
             # Temporal ownership trap: entity acquires hub_acct AFTER suspicious activity ends!
-            late_owner_id = f"ENT-{t_idx}{c_idx}-LATEOWNER"
-            entities.append(EntityRecord(id=late_owner_id, entity_type="PERSON", name=f"Late Acquirer {t_idx}{c_idx}", country=None))
+            late_owner_id = f"ENT-{id_salt}{t_idx}{c_idx}-LATEOWNER"
+            entities.append(EntityRecord(id=late_owner_id, entity_type="PERSON", name=f"Late Acquirer {id_salt}{t_idx}{c_idx}", country=None))
             relationships.append(
                 RelationshipRecord(
-                    id=f"REL-{t_idx}{c_idx}-LATE",
+                    id=f"REL-{id_salt}{t_idx}{c_idx}-LATE",
                     entity_id=late_owner_id,
                     account_id=hub_acct,
                     role="OWNER",
@@ -1280,7 +1292,7 @@ def generate_synthetic_amlworld_suite(
                     gt_acct_ids.add(sa)
                     amt = Decimal("9100") + Decimal(rng.randint(50, 690)) + Decimal("0.25")
                     ev_at = (case_base + timedelta(minutes=25 * i)).isoformat()
-                    tid = f"TX-{t_idx}{c_idx}-FI-{i:02d}"
+                    tid = f"TX-{id_salt}{t_idx}{c_idx}-FI-{i:02d}"
                     transactions.append(TransactionRecord(
                         id=tid, event_type="TRANSFER", source_account_id=sa, target_account_id=hub_acct,
                         amount=decimal_string(amt), currency="USD", event_at=ev_at, posted_at=ev_at, payment_format="Wire",
@@ -1294,7 +1306,7 @@ def generate_synthetic_amlworld_suite(
                     gt_acct_ids.add(da)
                     amt = Decimal("9200") + Decimal(rng.randint(10, 550)) + Decimal("0.50")
                     ev_at = (case_base + timedelta(minutes=20 * i)).isoformat()
-                    tid = f"TX-{t_idx}{c_idx}-FO-{i:02d}"
+                    tid = f"TX-{id_salt}{t_idx}{c_idx}-FO-{i:02d}"
                     transactions.append(TransactionRecord(
                         id=tid, event_type="TRANSFER", source_account_id=hub_acct, target_account_id=da,
                         amount=decimal_string(amt), currency="USD", event_at=ev_at, posted_at=ev_at, payment_format="ACH",
@@ -1312,7 +1324,7 @@ def generate_synthetic_amlworld_suite(
                     gt_ent_ids.update({s_ent, d_ent})
                     gt_acct_ids.update({s_acct, d_acct})
                     ev_at = (case_base + timedelta(hours=2 * i)).isoformat()
-                    tid = f"TX-{t_idx}{c_idx}-CY-{i:02d}"
+                    tid = f"TX-{id_salt}{t_idx}{c_idx}-CY-{i:02d}"
                     transactions.append(TransactionRecord(
                         id=tid, event_type="TRANSFER", source_account_id=s_acct, target_account_id=d_acct,
                         amount=decimal_string(amt), currency="USD", event_at=ev_at, posted_at=ev_at, payment_format="Wire",
@@ -1322,7 +1334,7 @@ def generate_synthetic_amlworld_suite(
                     amt = (amt * Decimal("0.97")).quantize(Decimal("0.01"))
 
             elif typ == "SCATTER-GATHER":
-                gather_ent, gather_acct = _add_actor("GATH", f"Collector {t_idx}{c_idx} Partners")
+                gather_ent, gather_acct = _add_actor("GATH", f"Collector {id_salt}{t_idx}{c_idx} Partners")
                 gt_ent_ids.add(gather_ent)
                 gt_acct_ids.add(gather_acct)
                 for i in range(3):
@@ -1333,8 +1345,8 @@ def generate_synthetic_amlworld_suite(
                     a2 = (a1 * Decimal("0.96")).quantize(Decimal("0.01"))
                     t1_at = (case_base + timedelta(minutes=30 * i)).isoformat()
                     t2_at = (case_base + timedelta(hours=2, minutes=30 * i)).isoformat()
-                    t1 = f"TX-{t_idx}{c_idx}-SG-A{i}"
-                    t2 = f"TX-{t_idx}{c_idx}-SG-B{i}"
+                    t1 = f"TX-{id_salt}{t_idx}{c_idx}-SG-A{i}"
+                    t2 = f"TX-{id_salt}{t_idx}{c_idx}-SG-B{i}"
                     transactions.append(TransactionRecord(
                         id=t1, event_type="TRANSFER", source_account_id=hub_acct, target_account_id=ma,
                         amount=decimal_string(a1), currency="USD", event_at=t1_at, posted_at=t1_at, payment_format="Wire",
@@ -1358,7 +1370,7 @@ def generate_synthetic_amlworld_suite(
                     gt_ent_ids.update({s_ent, d_ent})
                     gt_acct_ids.update({s_acct, d_acct})
                     ev_at = (case_base + timedelta(hours=3 * i)).isoformat()
-                    tid = f"TX-{t_idx}{c_idx}-ST-{i:02d}"
+                    tid = f"TX-{id_salt}{t_idx}{c_idx}-ST-{i:02d}"
                     transactions.append(TransactionRecord(
                         id=tid, event_type="TRANSFER", source_account_id=s_acct, target_account_id=d_acct,
                         amount=decimal_string(amt), currency="USD", event_at=ev_at, posted_at=ev_at, payment_format="Wire",
@@ -1368,13 +1380,13 @@ def generate_synthetic_amlworld_suite(
                     amt = (amt * Decimal("0.965")).quantize(Decimal("0.01"))
 
             # ── Banking Accounting Traps Injected Into Same Pinned Ledger ──
-            trap_ent, trap_acct = _add_actor("TRAP", f"Counterparty Trap {t_idx}{c_idx}")
-            eur_ent, eur_acct = _add_actor("EUR", f"Euro Counterparty {t_idx}{c_idx}", currency="EUR")
+            trap_ent, trap_acct = _add_actor("TRAP", f"Counterparty Trap {id_salt}{t_idx}{c_idx}")
+            eur_ent, eur_acct = _add_actor("EUR", f"Euro Counterparty {id_salt}{t_idx}{c_idx}", currency="EUR")
 
             # Trap 1: Paired DEBIT + CREDIT double-posting group (collapses to PG-...)
-            pg_id = f"TX-{t_idx}{c_idx}-PG01"
-            pg_dr_id = f"TX-{t_idx}{c_idx}-PG01-DR"
-            pg_cr_id = f"TX-{t_idx}{c_idx}-PG01-CR"
+            pg_id = f"TX-{id_salt}{t_idx}{c_idx}-PG01"
+            pg_dr_id = f"TX-{id_salt}{t_idx}{c_idx}-PG01-DR"
+            pg_cr_id = f"TX-{id_salt}{t_idx}{c_idx}-PG01-CR"
             pg_at = (case_base + timedelta(hours=10)).isoformat()
             transactions.append(TransactionRecord(
                 id=pg_dr_id, event_type="TRANSFER", source_account_id=trap_acct, target_account_id=hub_acct,
@@ -1388,8 +1400,8 @@ def generate_synthetic_amlworld_suite(
             ))
 
             # Trap 2: Reversed transaction + POSTED REVERSAL
-            rev_orig_id = f"TX-{t_idx}{c_idx}-REVORIG"
-            rev_id = f"TX-{t_idx}{c_idx}-REVERSAL"
+            rev_orig_id = f"TX-{id_salt}{t_idx}{c_idx}-REVORIG"
+            rev_id = f"TX-{id_salt}{t_idx}{c_idx}-REVERSAL"
             transactions.append(TransactionRecord(
                 id=rev_orig_id, event_type="TRANSFER", source_account_id=trap_acct, target_account_id=hub_acct,
                 amount="15000.00", currency="USD",
@@ -1405,7 +1417,7 @@ def generate_synthetic_amlworld_suite(
             ))
 
             # Trap 3: PENDING transaction (must be excluded)
-            pend_id = f"TX-{t_idx}{c_idx}-PENDING"
+            pend_id = f"TX-{id_salt}{t_idx}{c_idx}-PENDING"
             transactions.append(TransactionRecord(
                 id=pend_id, event_type="TRANSFER", source_account_id=trap_acct, target_account_id=hub_acct,
                 amount="7777.00", currency="USD",
@@ -1415,7 +1427,7 @@ def generate_synthetic_amlworld_suite(
             ))
 
             # Trap 4: Foreign-currency EUR transaction (must NEVER be mixed into USD sums)
-            eur_tx_id = f"TX-{t_idx}{c_idx}-EUR01"
+            eur_tx_id = f"TX-{id_salt}{t_idx}{c_idx}-EUR01"
             transactions.append(TransactionRecord(
                 id=eur_tx_id, event_type="TRANSFER", source_account_id=eur_acct, target_account_id=hub_acct,
                 amount="8800.00", currency="EUR",
@@ -1424,7 +1436,7 @@ def generate_synthetic_amlworld_suite(
             ))
 
             ledger = CanonicalLedger.build(
-                namespace=f"amlworld_bench_{t_idx}_{c_idx}",
+                namespace=f"amlworld_bench_{id_salt.lower()}{t_idx}_{c_idx}",
                 entities=entities,
                 accounts=accounts,
                 relationships=relationships,

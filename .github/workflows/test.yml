@@ -33,6 +33,10 @@ jobs:
         run: pytest tests/ -v
       - name: Run zero-key 4-Morphism argus demo (pure-Python core)
         run: argus demo --format json
+      - name: Run FinBench-AML-Verify anti-Goodhart RLVR suite (pure-Python core)
+        env:
+          PYTHONHASHSEED: "0"
+        run: python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404 --force-core-4dep
       - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark (pure-Python core)
         env:
           PYTHONHASHSEED: "0"
@@ -62,13 +66,17 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
-      - name: Run 100-mutant source-level compliance mutation gate (100% kill required)
+      - name: Run 116-mutant source-level compliance mutation gate (100% kill required)
         env:
           PYTHONHASHSEED: "0"
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B scripts/mutation_gate.py
       - name: Run zero-key 4-Morphism argus demo (Z3 SMT)
         run: argus demo --format json
+      - name: Run FinBench-AML-Verify anti-Goodhart RLVR suite (Z3 SMT)
+        env:
+          PYTHONHASHSEED: "0"
+        run: python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404
       - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark
         env:
           PYTHONHASHSEED: "0"

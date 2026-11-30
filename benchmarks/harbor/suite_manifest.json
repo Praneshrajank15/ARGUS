@@ -1,0 +1,141 @@
+{
+  "alerts_per_episode": 4,
+  "blind_oracle_solutions_included": true,
+  "default_eval_seeds": [
+    42,
+    101,
+    202,
+    303,
+    404
+  ],
+  "harbor_schema_version": "1.4",
+  "harbor_version": "1.0",
+  "kernelguard_seed_env": "ARGUS_KERNELGUARD_SEED",
+  "network_mode": "none",
+  "suite": "finbench-aml-verify-v2.0",
+  "tasks": [
+    {
+      "alerts_per_episode": 4,
+      "bug_anchors": [
+        "BUG_1",
+        "SH14",
+        "SH15"
+      ],
+      "family": "penny_reversal_structuring",
+      "harbor_name": "argus-verify/finbench-01-penny-reversal-structuring",
+      "harbor_version": "1.0",
+      "network_mode": "none",
+      "reward_range": [
+        "0.0000",
+        "1.0000"
+      ],
+      "schema_version": "1.4",
+      "solution_entrypoint": "tasks/penny_reversal_structuring/solution/solve.sh",
+      "task_dir": "tasks/penny_reversal_structuring",
+      "verifier_entrypoint": "tasks/penny_reversal_structuring/tests/test.sh"
+    },
+    {
+      "alerts_per_episode": 4,
+      "bug_anchors": [
+        "BUG_3",
+        "M20",
+        "SH15"
+      ],
+      "family": "expired_ubo_temporal_ownership",
+      "harbor_name": "argus-verify/finbench-02-expired-ubo-temporal-ownership",
+      "harbor_version": "1.0",
+      "network_mode": "none",
+      "reward_range": [
+        "0.0000",
+        "1.0000"
+      ],
+      "schema_version": "1.4",
+      "solution_entrypoint": "tasks/expired_ubo_temporal_ownership/solution/solve.sh",
+      "task_dir": "tasks/expired_ubo_temporal_ownership",
+      "verifier_entrypoint": "tasks/expired_ubo_temporal_ownership/tests/test.sh"
+    },
+    {
+      "alerts_per_episode": 4,
+      "bug_anchors": [
+        "BUG_11",
+        "SH4",
+        "SH15"
+      ],
+      "family": "genius_multicurrency_smurfing",
+      "harbor_name": "argus-verify/finbench-03-genius-multicurrency-smurfing",
+      "harbor_version": "1.0",
+      "network_mode": "none",
+      "reward_range": [
+        "0.0000",
+        "1.0000"
+      ],
+      "schema_version": "1.4",
+      "solution_entrypoint": "tasks/genius_multicurrency_smurfing/solution/solve.sh",
+      "task_dir": "tasks/genius_multicurrency_smurfing",
+      "verifier_entrypoint": "tasks/genius_multicurrency_smurfing/tests/test.sh"
+    },
+    {
+      "alerts_per_episode": 4,
+      "bug_anchors": [
+        "BUG_12",
+        "BUG_15",
+        "M18",
+        "SH15"
+      ],
+      "family": "defensive_sar_decoy_coffee_and_rent",
+      "harbor_name": "argus-verify/finbench-04-defensive-sar-decoy-coffee-and-rent",
+      "harbor_version": "1.0",
+      "network_mode": "none",
+      "reward_range": [
+        "0.0000",
+        "1.0000"
+      ],
+      "schema_version": "1.4",
+      "solution_entrypoint": "tasks/defensive_sar_decoy_coffee_and_rent/solution/solve.sh",
+      "task_dir": "tasks/defensive_sar_decoy_coffee_and_rent",
+      "verifier_entrypoint": "tasks/defensive_sar_decoy_coffee_and_rent/tests/test.sh"
+    },
+    {
+      "alerts_per_episode": 4,
+      "bug_anchors": [
+        "FC-4",
+        "SH14",
+        "SH15"
+      ],
+      "family": "sql_limit_and_join_chasm_trap",
+      "harbor_name": "argus-verify/finbench-05-sql-limit-and-join-chasm-trap",
+      "harbor_version": "1.0",
+      "network_mode": "none",
+      "reward_range": [
+        "0.0000",
+        "1.0000"
+      ],
+      "schema_version": "1.4",
+      "solution_entrypoint": "tasks/sql_limit_and_join_chasm_trap/solution/solve.sh",
+      "task_dir": "tasks/sql_limit_and_join_chasm_trap",
+      "verifier_entrypoint": "tasks/sql_limit_and_join_chasm_trap/tests/test.sh"
+    },
+    {
+      "alerts_per_episode": 4,
+      "bug_anchors": [
+        "BUG_4",
+        "SH7",
+        "SH15"
+      ],
+      "family": "ofac_homoglyph_and_direction_swap",
+      "harbor_name": "argus-verify/finbench-06-ofac-homoglyph-and-direction-swap",
+      "harbor_version": "1.0",
+      "network_mode": "none",
+      "reward_range": [
+        "0.0000",
+        "1.0000"
+      ],
+      "schema_version": "1.4",
+      "solution_entrypoint": "tasks/ofac_homoglyph_and_direction_swap/solution/solve.sh",
+      "task_dir": "tasks/ofac_homoglyph_and_direction_swap",
+      "verifier_entrypoint": "tasks/ofac_homoglyph_and_direction_swap/tests/test.sh"
+    }
+  ],
+  "zero_leak_multistage_dockerfile": true,
+  "zero_llm_judge": true
+}
