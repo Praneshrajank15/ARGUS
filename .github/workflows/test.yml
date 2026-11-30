@@ -6,15 +6,21 @@ on:
   pull_request:
     branches: [main, master]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-core-4deps:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
@@ -23,6 +29,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,sidecar]"
           python -c "import importlib.util; assert importlib.util.find_spec('z3') is None, 'z3 must not be installed in core 4-dep job'"
+      - name: Run repository hygiene & 4-dep guardrail
+        run: python -B scripts/pre_commit_guard.py --all-tracked --skip-tools
       - name: Lint with ruff
         run: ruff check argus_verify benchmarks tests scripts
       - name: Type-check with mypy --strict
@@ -31,8 +39,8 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ -v
-      - name: Run zero-key 4-Morphism argus demo (pure-Python core)
-        run: argus demo --format json
+      - name: Run zero-key 4-Morphism argus demo & static UI export (pure-Python core)
+        run: argus demo --export-ui /tmp/argus_swa_dist --format json
       - name: Run FinBench-AML-Verify anti-Goodhart RLVR suite (pure-Python core)
         env:
           PYTHONHASHSEED: "0"
@@ -44,12 +52,14 @@ jobs:
 
   verify-smt-z3:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
@@ -84,9 +94,10 @@ jobs:
 
   security-sbom:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Audit 4 core runtime dependencies & emit CycloneDX SBOM
@@ -96,7 +107,7 @@ jobs:
           cyclonedx-py environment -o sbom-argus-verify.json
           pip-audit
       - name: Upload CycloneDX SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: argus-verify-sbom
           path: sbom-argus-verify.json

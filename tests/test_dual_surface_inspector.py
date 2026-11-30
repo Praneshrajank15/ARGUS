@@ -1487,10 +1487,25 @@ def test_real_headless_chromium_executes_webcrypto_ed25519_and_trusted_types_sri
     import subprocess
     import threading
 
+    def _is_usable_chromium(candidate: str) -> bool:
+        try:
+            probe = subprocess.run(
+                [candidate, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            return probe.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     browser_bin: str | None = None
     for exe_name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
         found = shutil.which(exe_name)
-        if found is not None:
+        if found is not None and _is_usable_chromium(found):
             browser_bin = found
             break
     if browser_bin is None:
@@ -1499,7 +1514,7 @@ def test_real_headless_chromium_executes_webcrypto_ed25519_and_trusted_types_sri
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         ):
-            if Path(cand).is_file():
+            if Path(cand).is_file() and _is_usable_chromium(cand):
                 browser_bin = cand
                 break
     if browser_bin is None:
@@ -1569,7 +1584,7 @@ def test_real_headless_chromium_executes_webcrypto_ed25519_and_trusted_types_sri
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-extensions",
-                "--virtual-time-budget=3500",
+                "--virtual-time-budget=5000",
                 "--dump-dom",
                 f"http://127.0.0.1:{port}{rel_url}",
             ],

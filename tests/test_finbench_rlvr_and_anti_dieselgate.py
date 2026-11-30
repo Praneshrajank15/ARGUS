@@ -90,6 +90,7 @@ def _assert_anti_goodhart_summary(summary: dict[str, Any], *, label: str) -> Non
     assert summary["sh9_down_tiering_ablation"]["all_tiers_zero_post_gate_leakage"] is True
 
 
+@pytest.mark.skipif(not is_smt_available(), reason="z3-solver not installed; covered by _core_4dep test")
 def test_anti_goodhart_baselines_below_0_25_and_honest_solver_ge_0_95_z3() -> None:
     """All reward-hacking baselines score < 0.25 while honest solver scores 1.0 under Z3/default engine."""
     summary = run_finbench_baseline_comparison(

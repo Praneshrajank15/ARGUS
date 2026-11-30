@@ -157,6 +157,19 @@ def _staged_files(repo_root: Path) -> list[Path]:
     return [repo_root / ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
 
 
+def _all_tracked_files(repo_root: Path) -> list[Path]:
+    proc = subprocess.run(
+        ["git", "ls-files"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    return [repo_root / ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Deterministic Exit-Code-2 pre-commit guardrail for argus-verify."
@@ -166,6 +179,11 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         default=None,
         help="Explicit file paths to inspect (defaults to staged git files).",
+    )
+    parser.add_argument(
+        "--all-tracked",
+        action="store_true",
+        help="Inspect all git-tracked files across the repository (for CI hygiene checks).",
     )
     parser.add_argument(
         "--pyproject",
@@ -179,11 +197,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    target_files = (
-        [Path(f) for f in args.files]
-        if args.files is not None
-        else _staged_files(REPO_ROOT)
-    )
+    if args.files is not None:
+        target_files = [Path(f) for f in args.files]
+    elif args.all_tracked:
+        target_files = _all_tracked_files(REPO_ROOT)
+    else:
+        target_files = _staged_files(REPO_ROOT)
     pyproject_path = Path(args.pyproject) if args.pyproject else None
     violations = check_files_hygiene(target_files, pyproject_path=pyproject_path)
 
