@@ -68,6 +68,9 @@ param budgetAlertEmails array = []
 @description('First day of current UTC month in ISO-8601 format for Microsoft.Consumption/budgets.')
 param budgetStartDate string = '${utcNow('yyyy-MM')}-01T00:00:00Z'
 
+@description('Deploy the Container App sidecar (set false to pre-provision SWA + Environment + Budget before attaching a private GHCR pull token).')
+param deployContainerApp bool = true
+
 @description('Opt-in only (Azure permits strictly 1 enableFreeTier Cosmos DB account per subscription).')
 param enableCosmosFreeTier bool = false
 
@@ -189,7 +192,7 @@ resource containerAppEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
 }
 
 // 3. Azure Container App — Single Revision, Scale-to-Zero (minReplicas: 0, maxReplicas: 1)
-resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
+resource containerApp 'Microsoft.App/containerApps@2024-03-01' = if (deployContainerApp) {
   name: appName
   location: location
   properties: {
@@ -333,14 +336,14 @@ resource cosmosAccount 'Microsoft.DocumentDB/databaseAccounts@2024-05-15' = if (
   }
 }
 
-@description('Deployed Azure Container App name.')
-output containerAppName string = containerApp.name
+@description('Deployed Azure Container App name (empty when deployContainerApp is false).')
+output containerAppName string = deployContainerApp ? containerApp.name : ''
 
-@description('Deployed Azure Container App FQDN.')
-output sidecarFqdn string = containerApp.properties.configuration.ingress.fqdn
+@description('Deployed Azure Container App FQDN (empty when deployContainerApp is false).')
+output sidecarFqdn string = deployContainerApp ? (containerApp.?properties.configuration.ingress.fqdn ?? '') : ''
 
-@description('Deployed Azure Container App HTTPS URL.')
-output sidecarHttpsUrl string = 'https://${containerApp.properties.configuration.ingress.fqdn}'
+@description('Deployed Azure Container App HTTPS URL (empty when deployContainerApp is false).')
+output sidecarHttpsUrl string = deployContainerApp ? 'https://${containerApp.?properties.configuration.ingress.fqdn ?? ''}' : ''
 
 @description('Deployed Azure Static Web App name.')
 output staticWebAppName string = staticWebApp.name
