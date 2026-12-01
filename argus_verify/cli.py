@@ -764,10 +764,52 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
 
-    from .bundle import add_approval_to_bundle_zip
+    from .bundle import add_approval_to_bundle_zip, resolve_typed_holes_and_reseal
     from .crypto import Ed25519Signer
 
     signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
+    raw_resolutions: list[str] = list(getattr(args, "resolve_hole", None) or [])
+    if raw_resolutions:
+        if not getattr(args, "compiler_key", None):
+            print(
+                "--compiler-key is required when resolving TypedHoles with --resolve-hole",
+                file=sys.stderr,
+            )
+            return 2
+        hole_resolutions: dict[str, str] = {}
+        for item in raw_resolutions:
+            if "=" not in item:
+                print(
+                    f"Invalid --resolve-hole value {item!r}; expected HOLE_ID=RATIONALE",
+                    file=sys.stderr,
+                )
+                return 2
+            hid, rationale = item.split("=", 1)
+            hole_resolutions[hid.strip()] = rationale.strip()
+        compiler_signer = Ed25519Signer.from_private_pem(Path(args.compiler_key).read_bytes())
+        resealed, approval = resolve_typed_holes_and_reseal(
+            Path(args.bundle),
+            Path(args.out),
+            hole_resolutions=hole_resolutions,
+            reviewer_id=args.reviewer_id,
+            reviewer_signer=signer,
+            compiler_signer=compiler_signer,
+            review_note=args.note or "",
+        )
+        print(json.dumps({
+            "status": "HOLES_RESOLVED_AND_APPROVED",
+            "bundle_path": str(args.out),
+            "bundle_id": resealed.bundle_id,
+            "revision_number": (resealed.manifest.get("case") or {}).get("revision_number"),
+            "parent_bundle_digest": (resealed.manifest.get("case") or {}).get("parent_bundle_digest"),
+            "fincen_xml_included": resealed.fincen_xml_bytes is not None,
+            "decision": approval.envelope["decision"],
+            "reviewer_id": approval.envelope["reviewer_id"],
+            "reviewer_key_id": signer.key_id,
+            "envelope_digest": approval.envelope_digest,
+        }, indent=2, sort_keys=True))
+        return 0
+
     approval = add_approval_to_bundle_zip(
         Path(args.bundle),
         Path(args.out),
@@ -1301,6 +1343,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--out", required=True)
     p_app.add_argument("--decision", default="APPROVED", choices=("APPROVED", "CHANGES_REQUESTED"))
     p_app.add_argument("--note", default="")
+    p_app.add_argument("--resolve-hole", action="append", default=None)
+    p_app.add_argument("--compiler-key", default=None)
     p_app.set_defaults(func=_cmd_approve)
 
     p_vb = sub.add_parser("verify-bundle")

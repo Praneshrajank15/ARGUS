@@ -524,6 +524,7 @@ class WebCryptoEnvelopeVM:
     def to_dict(self) -> dict[str, Any]:
         return {
             "protocol_prefix": "argus.ed25519.v1",
+            "hybrid_protocol_prefix": "argus.hybrid.ed25519_mldsa65.v1",
             "expected_payload_digest": self.expected_payload_digest,
             "compiler_public_key_pem": self.compiler_public_key_pem,
             "compiler_signature": dict(self.compiler_signature) if self.compiler_signature else None,
@@ -659,6 +660,20 @@ def _as_list(val: Any) -> list[Any]:
 def _extract_public_sig_dict(raw: Any) -> dict[str, str] | None:
     if not isinstance(raw, Mapping):
         return None
+    alg = raw.get("algorithm")
+    if alg == "Hybrid-Ed25519-ML-DSA-65":
+        h_keys = (
+            "algorithm",
+            "key_id",
+            "domain",
+            "signed_digest",
+            "ed25519_key_id",
+            "ed25519_signature_b64",
+            "mldsa65_signature_b64",
+        )
+        if not all(isinstance(raw.get(k), str) and raw.get(k) for k in h_keys):
+            return None
+        return {k: str(raw[k]) for k in h_keys}
     keys = ("algorithm", "key_id", "domain", "signed_digest", "signature_b64")
     if not all(isinstance(raw.get(k), str) and raw.get(k) for k in keys):
         return None

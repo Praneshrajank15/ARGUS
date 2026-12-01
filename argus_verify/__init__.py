@@ -127,6 +127,9 @@ if TYPE_CHECKING:
         read_hardened_bundle_zip as read_hardened_bundle_zip,
     )
     from .bundle import (
+        resolve_typed_holes_and_reseal as resolve_typed_holes_and_reseal,
+    )
+    from .bundle import (
         sign_approval_envelope as sign_approval_envelope,
     )
     from .bundle import (
@@ -328,6 +331,9 @@ if TYPE_CHECKING:
         RELEASE_PROVENANCE_SIG_DOMAIN as RELEASE_PROVENANCE_SIG_DOMAIN,
     )
     from .crypto import (
+        AnySigner as AnySigner,
+    )
+    from .crypto import (
         CryptoError as CryptoError,
     )
     from .crypto import (
@@ -353,6 +359,15 @@ if TYPE_CHECKING:
     )
     from .crypto import (
         is_mldsa65_available as is_mldsa65_available,
+    )
+    from .crypto import (
+        parse_public_key_pem_bundle as parse_public_key_pem_bundle,
+    )
+    from .crypto import (
+        serialize_signature_envelope as serialize_signature_envelope,
+    )
+    from .crypto import (
+        verify_any_signature_envelope as verify_any_signature_envelope,
     )
     from .crypto import (
         verify_ed25519_raw_bytes as verify_ed25519_raw_bytes,
@@ -1298,6 +1313,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "compile_signed_bundle",
         "compute_bundle_payload_digest",
         "read_hardened_bundle_zip",
+        "resolve_typed_holes_and_reseal",
         "sign_approval_envelope",
         "verify_bundle_files",
         "verify_bundle_zip",
@@ -1375,6 +1391,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "MLDSA65_SIGNATURE_BYTES",
         "RECEIPT_SIG_DOMAIN",
         "RELEASE_PROVENANCE_SIG_DOMAIN",
+        "AnySigner",
         "CryptoError",
         "Ed25519Signer",
         "HybridEd25519MLDSA65Signer",
@@ -1384,6 +1401,9 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "compute_hybrid_key_id",
         "compute_key_id",
         "is_mldsa65_available",
+        "parse_public_key_pem_bundle",
+        "serialize_signature_envelope",
+        "verify_any_signature_envelope",
         "verify_ed25519_raw_bytes",
         "verify_ed25519_signature",
         "verify_hybrid_ed25519_mldsa65_signature",

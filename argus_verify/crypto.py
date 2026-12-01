@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import importlib
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -423,6 +424,10 @@ class HybridEd25519MLDSA65Signer:
     def mldsa65_public_key_pem(self) -> bytes:
         return self._mldsa65_public_pem
 
+    def public_key_pem(self) -> bytes:
+        """Return concatenated Ed25519 + ML-DSA-65 SPKI PEM bundle for unified offline verification."""
+        return self._ed25519_public_pem + self._mldsa65_public_pem
+
     def ed25519_private_key_pem(self, *, password: bytes | None = None) -> bytes:
         return self._ed25519_signer.private_key_pem(password=password)
 
@@ -533,3 +538,150 @@ def verify_hybrid_ed25519_mldsa65_signature(
         return False, "Hybrid ML-DSA-65 post-quantum signature verification failed"
 
     return True, None
+
+
+AnySigner = Signer | HybridEd25519MLDSA65Signer
+
+_PEM_PUBLIC_BLOCK_RE = re.compile(
+    rb"-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+?-----END PUBLIC KEY-----\r?\n?"
+)
+
+
+def parse_public_key_pem_bundle(public_key_pem: bytes) -> tuple[bytes, bytes | None]:
+    """Parse a classical Ed25519 PEM or combined Ed25519 + FIPS 204 ML-DSA-65 SPKI PEM bundle."""
+    if not isinstance(public_key_pem, (bytes, bytearray)) or not public_key_pem.strip():
+        raise CryptoError("Public key PEM must be non-empty bytes")
+    raw = bytes(public_key_pem)
+    if b"PRIVATE KEY" in raw:
+        raise CryptoError("Private key PEM material is forbidden where a public key PEM is expected")
+
+    matches = list(_PEM_PUBLIC_BLOCK_RE.finditer(raw))
+    if not matches or len(matches) > 2:
+        raise CryptoError(f"Expected 1 or 2 PUBLIC KEY PEM blocks, found {len(matches)}")
+
+    # Ensure zero non-whitespace garbage outside the matched PEM blocks
+    pos = 0
+    blocks: list[bytes] = []
+    for m in matches:
+        if raw[pos : m.start()].strip():
+            raise CryptoError("Unexpected trailing or interleaved content in public key PEM bundle")
+        block = m.group(0)
+        if not block.endswith(b"\n"):
+            block += b"\n"
+        blocks.append(block)
+        pos = m.end()
+    if raw[pos:].strip():
+        raise CryptoError("Unexpected trailing content after public key PEM bundle")
+
+    ed_pem: bytes | None = None
+    ml_pem: bytes | None = None
+    ml_types = _load_mldsa65_types()
+    ml_pub_cls = ml_types[1] if ml_types is not None else None
+
+    for block in blocks:
+        try:
+            pub = serialization.load_pem_public_key(block)
+        except Exception as exc:
+            raise CryptoError(f"Invalid public key PEM block: {type(exc).__name__}") from exc
+        if isinstance(pub, Ed25519PublicKey):
+            if ed_pem is not None:
+                raise CryptoError("Duplicate Ed25519 public key block in PEM bundle")
+            ed_pem = block
+        elif ml_pub_cls is not None and isinstance(pub, ml_pub_cls):
+            if ml_pem is not None:
+                raise CryptoError("Duplicate ML-DSA-65 public key block in PEM bundle")
+            ml_pem = block
+        else:
+            raise CryptoError(
+                f"Unsupported public key type '{type(pub).__name__}' (expected Ed25519 or ML-DSA-65)"
+            )
+
+    if ed_pem is None:
+        raise CryptoError("Public key PEM bundle must include an Ed25519 public key")
+    return ed_pem, ml_pem
+
+
+def serialize_signature_envelope(
+    signer: AnySigner,
+    domain: bytes,
+    digest_hex: str,
+) -> dict[str, str]:
+    """Sign `digest_hex` under `domain` and return a canonical JSON-safe signature dict.
+
+    Supports both classical RFC 8032 `Ed25519` (`Signer` protocol) and Strongly Non-Separable
+    Hybrid `Ed25519 + ML-DSA-65` (`HybridEd25519MLDSA65Signer`).
+    """
+    if isinstance(signer, HybridEd25519MLDSA65Signer):
+        return signer.sign_digest(domain, digest_hex).to_dict()
+    sig_val = signer.sign_digest(domain, digest_hex)
+    if not isinstance(sig_val, str):
+        raise CryptoError(
+            f"Unsupported signature return type from signer {type(signer).__name__}: {type(sig_val).__name__}"
+        )
+    return {
+        "algorithm": signer.algorithm,
+        "key_id": signer.key_id,
+        "domain": domain.decode("ascii"),
+        "signed_digest": digest_hex,
+        "signature_b64": sig_val,
+    }
+
+
+def verify_any_signature_envelope(
+    public_key_pem: bytes,
+    domain: bytes,
+    digest_hex: str,
+    signature_obj: Mapping[str, Any],
+    *,
+    mldsa65_public_key_pem: bytes | None = None,
+) -> tuple[bool, str | None]:
+    """Verify either a classical Ed25519 or Hybrid Ed25519 + ML-DSA-65 signature envelope (fail-closed)."""
+    if not isinstance(signature_obj, Mapping):
+        return False, "Signature envelope must be a JSON object"
+    try:
+        ed_pem, bundled_ml_pem = parse_public_key_pem_bundle(public_key_pem)
+    except CryptoError as exc:
+        return False, str(exc)
+
+    eff_ml_pem = mldsa65_public_key_pem or bundled_ml_pem
+    alg = str(signature_obj.get("algorithm") or "")
+
+    # Strict anti-downgrade guard: hybrid public key MUST NOT accept classical-only signature
+    if eff_ml_pem is not None and alg != HYBRID_PQC_ALGORITHM:
+        return (
+            False,
+            f"Algorithm downgrade rejected: hybrid public key requires '{HYBRID_PQC_ALGORITHM}', got {alg!r}",
+        )
+
+    if alg == HYBRID_PQC_ALGORITHM:
+        if eff_ml_pem is None:
+            return False, "Hybrid Ed25519 + ML-DSA-65 signature requires ML-DSA-65 public key PEM"
+        raw_kid = signature_obj.get("key_id")
+        return verify_hybrid_ed25519_mldsa65_signature(
+            signature_obj,
+            domain,
+            digest_hex,
+            ed25519_public_key_pem=ed_pem,
+            mldsa65_public_key_pem=eff_ml_pem,
+            expected_key_id=str(raw_kid) if isinstance(raw_kid, str) and raw_kid else None,
+        )
+
+    if alg == "Ed25519":
+        try:
+            domain_str = domain.decode("ascii")
+        except UnicodeDecodeError:
+            return False, "Signing domain must be valid ASCII"
+        if signature_obj.get("domain") is not None and signature_obj.get("domain") != domain_str:
+            return False, f"Domain mismatch: signature claims {signature_obj.get('domain')!r}, expected {domain_str!r}"
+        if signature_obj.get("signed_digest") != digest_hex:
+            return False, "signed_digest mismatch"
+        raw_kid = signature_obj.get("key_id")
+        return verify_ed25519_signature(
+            ed_pem,
+            domain,
+            digest_hex,
+            str(signature_obj.get("signature_b64", "")),
+            expected_key_id=str(raw_kid) if isinstance(raw_kid, str) and raw_kid else None,
+        )
+
+    return False, f"Unsupported signature algorithm: {alg!r}"
