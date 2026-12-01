@@ -954,14 +954,17 @@ def verify_investigation(
                                 cleared_reversal_tx_ids.add(tid)
 
         allowed_geo_codes: set[str] = set()
+        pinned_geo_exempt_names: list[str] = []
         if pol.strict_geography_audit:
             cited_entity_set = set(proposal.cited_entity_ids)
             if proposal.subject_id in ledger.entities:
                 cited_entity_set.add(proposal.subject_id)
+            cited_acct_geo_set = set(proposal.cited_account_ids)
             for tx in eligible_cited_txs:
                 ev_dt = parse_utc_timestamp(tx.event_at)
                 for aid in (tx.source_account_id, tx.target_account_id):
                     if aid:
+                        cited_acct_geo_set.add(aid)
                         cited_entity_set.update(ledger.owners_at(aid, ev_dt))
             source_countries: set[str] = {
                 c
@@ -969,6 +972,20 @@ def verify_investigation(
                 if eid in ledger.entities and (c := ledger.entities[eid].country) is not None
             }
             allowed_geo_codes = _normalize_country_codes(source_countries)
+            exempt_name_set: set[str] = set()
+            for eid in cited_entity_set:
+                ent_obj = ledger.entities.get(eid)
+                if ent_obj and ent_obj.name:
+                    nm = strip_invisible_and_normalize_for_audit(ent_obj.name).strip()
+                    if len(nm) >= 3:
+                        exempt_name_set.add(nm)
+            for aid in cited_acct_geo_set:
+                acct_obj = ledger.accounts.get(aid)
+                if acct_obj and acct_obj.institution_name:
+                    inst_nm = strip_invisible_and_normalize_for_audit(acct_obj.institution_name).strip()
+                    if len(inst_nm) >= 3:
+                        exempt_name_set.add(inst_nm)
+            pinned_geo_exempt_names = sorted(exempt_name_set, key=len, reverse=True)
 
         tx_id_patterns = [
             re.compile(rf"(?<![A-Za-z0-9_-])({re.escape(prefix)}[A-Za-z0-9_-]+)\b")
@@ -1194,7 +1211,11 @@ def verify_investigation(
 
             # 4h. Fabricated geography / jurisdiction check (incl. OFAC/FATF)
             if pol.strict_geography_audit:
-                sec_lower = norm_block.lower()
+                geo_scan_block = norm_block
+                for exempt_nm in pinned_geo_exempt_names:
+                    if exempt_nm in geo_scan_block:
+                        geo_scan_block = geo_scan_block.replace(exempt_nm, " " * len(exempt_nm))
+                sec_lower = geo_scan_block.lower()
                 for geo_code, (long_pat, short_where_pat, short_other_pat) in _COMPILED_GEO_PATTERNS.items():
                     if geo_code in allowed_geo_codes:
                         continue
@@ -1202,7 +1223,7 @@ def verify_investigation(
                     if m is None:
                         s_pat = short_where_pat if is_where_section else short_other_pat
                         if s_pat is not None:
-                            m = s_pat.search(norm_block)
+                            m = s_pat.search(geo_scan_block)
                     if m is not None:
                         violations.append(Violation(
                             code="NARRATIVE_FABRICATED_GEOGRAPHY",

@@ -1911,10 +1911,11 @@ def test_adversarial_h5_p0_m2_m3_prose_side_doors_count_boundaries_and_fx_rate_g
     assert extract_spelled_amounts("WHAT", "Two USD transfers total 19000.25.") == []
     assert extract_spelled_amounts("WHAT", "Wired two million dollars to offshore shell.")[0][:2] == ("USD", Decimal("2000000"))
 
-    # H5: fabricated geography / hallucinated TX / prompt injection in claim.statement & hole.statutory_basis rejected
+    # H5: fabricated geography / hallucinated TX / prompt injection in claim.statement & hole.statutory_basis rejected,
+    # while a verified pinned US entity whose legal name contains an ISO-2 token ("Parity Corp MX LLC") does not false-positive
     led = CanonicalLedger.build(
         namespace="adv_h5",
-        entities=[{"id": "E1", "entity_type": "PERSON", "name": "Alice", "country": "US"}, {"id": "E2", "entity_type": "BUSINESS", "name": "Beta", "country": "US"}],
+        entities=[{"id": "E1", "entity_type": "BUSINESS", "name": "Parity Corp MX LLC", "country": "US"}, {"id": "E2", "entity_type": "BUSINESS", "name": "Beta", "country": "US"}],
         accounts=[{"id": "A1", "account_type": "CHECKING", "currency": "USD"}, {"id": "A2", "account_type": "CHECKING", "currency": "USD"}],
         relationships=[
             {"id": "R1", "entity_id": "E1", "account_id": "A1", "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
@@ -1924,6 +1925,21 @@ def test_adversarial_h5_p0_m2_m3_prose_side_doors_count_boundaries_and_fx_rate_g
             {"id": "TX-1", "event_type": "TRANSFER", "source_account_id": "A1", "target_account_id": "A2", "amount": "3200.00", "currency": "USD", "event_at": "2026-06-15T10:00:00Z", "posted_at": "2026-06-15T10:00:00Z"},
         ],
     )
+    clean_mx_name_prop = ProposedInvestigation(
+        case_id="CASE-H5-CLEAN-MX",
+        subject_id="E1",
+        disposition="ESCALATE_HUMAN_REVIEW",
+        classification="PRE_SAR_INVESTIGATION",
+        cited_event_ids=["TX-1"],
+        cited_entity_ids=["E1", "E2"],
+        cited_account_ids=["A1", "A2"],
+        factual_claims=[
+            SumByCurrencyClaim(claim_id="C1", statement="Sum USD for Parity Corp MX LLC", currency="USD", cited_event_ids=["TX-1"], claimed_total="3200.00", claimed_count=1),
+        ],
+        sections=NarrativeSections(who="E1 (Parity Corp MX LLC) A1 sent TX-1 to E2 A2.", what="1 transfer totaling 3200 USD.", where="US.", when="2026-06-15.", why="Escalated review.", how="Wire."),
+        contributors=["analyst-1"],
+    )
+    assert verify_investigation(clean_mx_name_prop, led).passed is True
     poison_hole = TypedHole(
         hole_id="HOLE-H5",
         hole_kind="OFF_LEDGER_EVIDENCE",
