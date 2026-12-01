@@ -90,7 +90,6 @@ from argus_verify.llm_adapter import (
 from argus_verify.policy import (
     BankPolicyPack,
     evaluate_policy_pack_exact,
-    evaluate_ubo_subset_rule_exact,
     extract_subject_policy_metrics,
     resolve_ubo_cluster_accounts,
     us_bsa_institutional_policy_pack,
@@ -607,27 +606,6 @@ class EpisodeRewardBreakdown:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _check_ubo_subset_rules_exact(
-    proposal: ProposedInvestigation,
-    ledger: CanonicalLedger,
-    pack: BankPolicyPack,
-) -> list[str]:
-    """Delegate directly to canonical kernel `evaluate_ubo_subset_rule_exact` (zero shadow logic)."""
-    triggered: list[str] = []
-    for u_rule in pack.ubo_subset_rules:
-        if not u_rule.enabled:
-            continue
-        status, _witness, _detail = evaluate_ubo_subset_rule_exact(
-            u_rule,
-            proposal.subject_id,
-            ledger,
-            fx_rates_to_usd=pack.fx_rates_to_usd,
-        )
-        if status == "WITNESS_FOUND":
-            triggered.append(u_rule.rule_id)
-    return sorted(triggered)
-
-
 def _verify_proposal_dual_mode(
     proposal: ProposedInvestigation,
     ledger: CanonicalLedger,
@@ -649,11 +627,10 @@ def _verify_proposal_dual_mode(
         codes = sorted({v.code for v in res.violations})
         snaps = extract_subject_policy_metrics(proposal, ledger, pack)
         exact_eval = evaluate_policy_pack_exact(pack, snaps)
-        ubo_hits = _check_ubo_subset_rules_exact(proposal, ledger, pack)
-        esc_req = exact_eval.escalation_required or bool(ubo_hits) or bool(res.smt_triggered_rule_ids)
+        esc_req = exact_eval.escalation_required or bool(res.smt_triggered_rule_ids)
         return res, codes, "Z3_QF_LIA", esc_req
 
-    # Strict 4-dep pure-Python path (zero z3 import)
+    # Strict 4-dep pure-Python path (zero z3 import; native UBOSubsetRule lattice in evaluate_policy_pack_exact)
     res = verify_investigation(
         proposal,
         ledger,
@@ -662,8 +639,7 @@ def _verify_proposal_dual_mode(
     codes_set = {v.code for v in res.violations}
     snaps = extract_subject_policy_metrics(proposal, ledger, pack)
     exact_eval = evaluate_policy_pack_exact(pack, snaps)
-    ubo_hits = _check_ubo_subset_rules_exact(proposal, ledger, pack)
-    esc_req = exact_eval.escalation_required or bool(ubo_hits)
+    esc_req = exact_eval.escalation_required
     has_qualitative_hole = any(h.qualifies_for_qualitative_sar_override for h in proposal.typed_holes)
     if proposal.disposition == "AUTO_DISPOSITION_NO_SAR" and esc_req:
         codes_set.add("SMT_POLICY_VIOLATION")

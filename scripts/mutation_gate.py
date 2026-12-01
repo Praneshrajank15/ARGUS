@@ -1256,16 +1256,14 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ComplianceMutant(
         mutant_id="M115",
         module="benchmarks.finbench_rlvr",
-        description="EXPLOIT_L5_6 regression: bypass _check_ubo_subset_rules_exact in 4-dep mode breaking Z3 <-> 4-dep isomorphism",
+        description="EXPLOIT_L5_6 regression: drop UBO subset escalation in 4-dep mode breaking Z3 <-> 4-dep isomorphism",
         target=(
             "    exact_eval = evaluate_policy_pack_exact(pack, snaps)\n"
-            "    ubo_hits = _check_ubo_subset_rules_exact(proposal, ledger, pack)\n"
-            "    esc_req = exact_eval.escalation_required or bool(ubo_hits)"
+            "    esc_req = exact_eval.escalation_required"
         ),
         replacement=(
             "    exact_eval = evaluate_policy_pack_exact(pack, snaps)\n"
-            "    ubo_hits = []\n"
-            "    esc_req = exact_eval.escalation_required or bool(ubo_hits)"
+            '    esc_req = any(bool(v) for k, v in exact_eval.by_currency.items() if k != "UBO")'
         ),
         fast_tests=("tests/test_layer5_rlvr_drt_theorems.py::test_rlvr_drt_theorem_2_ubo_4dep_isomorphism_fast",),
     ),
