@@ -20,7 +20,6 @@ import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +49,7 @@ from .crypto import (
 from .fincen_xml import (
     FilingInstitutionConfig,
     compile_fincen_sar_xml,
+    compute_fincen_usd_total,
     validate_fincen_sar_xml,
 )
 from .ledger import (
@@ -317,16 +317,26 @@ def compile_signed_bundle(
     fincen_xml_hash: str | None = None
     fincen_recon: dict[str, Any] | None = None
     if emit_xml:
+        fincen_fx_rates = (
+            policy.bank_policy_pack.fx_rates_to_usd
+            if (policy is not None and policy.bank_policy_pack is not None)
+            else None
+        )
         fc = compile_fincen_sar_xml(
             proposal,
             ledger,
             narrative_text,
             ver.computed_totals_by_currency,
             institution=institution,
+            fx_rates_to_usd=fincen_fx_rates,
+        )
+        expected_usd, _, _ = compute_fincen_usd_total(
+            ver.computed_totals_by_currency,
+            fx_rates_to_usd=fincen_fx_rates,
         )
         fc_val = validate_fincen_sar_xml(
             fc.xml_bytes,
-            expected_exact_usd_total=Decimal(ver.computed_totals_by_currency.get("USD", "0")),
+            expected_exact_usd_total=expected_usd,
         )
         if not fc_val.valid:
             raise BundleError(f"Compiled FinCEN SAR XML failed schema validation: {fc_val.errors}")
@@ -1812,7 +1822,9 @@ def verify_bundle_files(
     fincen_status = "NOT_INCLUDED"
     if fincen_xml_bytes is not None:
         totals = (manifest.get("verification") or {}).get("computed_totals_by_currency") or {}
-        expected_usd = Decimal(totals.get("USD", "0"))
+        fincen_pack = policy_pack if policy_pack is not None else embedded_policy_pack
+        eff_pack_fx = fincen_pack.fx_rates_to_usd if fincen_pack is not None else None
+        expected_usd, _, _ = compute_fincen_usd_total(totals, fx_rates_to_usd=eff_pack_fx)
         fc_val = validate_fincen_sar_xml(fincen_xml_bytes, expected_exact_usd_total=expected_usd)
         if fc_val.valid:
             fincen_status = "VERIFIED"

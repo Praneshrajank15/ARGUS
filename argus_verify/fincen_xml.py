@@ -16,12 +16,14 @@ Implements FinCEN BSA E-Filing XML Schema 2.0 conventions:
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
 
-from .canonical import decimal_string, parse_utc_timestamp
+from .canonical import decimal_string, exact_sum, parse_utc_timestamp
+from .completeness import convert_amount_to_usd_exact
 from .ledger import CanonicalLedger
 from .proposer import ProposedInvestigation
 
@@ -78,9 +80,11 @@ class FinCENCompilationResult:
     rounding_delta_usd: str
     narrative_block_count: int
     classifications: list[dict[str, str]]
+    fx_conversions: dict[str, dict[str, str]] = field(default_factory=dict)
+    unconverted_currencies: list[str] = field(default_factory=list)
 
     def reconciliation_metadata(self) -> dict[str, Any]:
-        return {
+        meta: dict[str, Any] = {
             "exact_usd_total": self.exact_usd_total,
             "fincen_whole_dollar_usd": self.fincen_whole_dollar_usd,
             "rounding_delta_usd": self.rounding_delta_usd,
@@ -88,6 +92,59 @@ class FinCENCompilationResult:
             "narrative_block_count": self.narrative_block_count,
             "classifications": self.classifications,
         }
+        if self.fx_conversions:
+            meta["fx_conversions"] = {k: dict(v) for k, v in sorted(self.fx_conversions.items())}
+        if self.unconverted_currencies:
+            meta["unconverted_currencies"] = list(self.unconverted_currencies)
+        return meta
+
+
+def compute_fincen_usd_total(
+    computed_totals_by_currency: Mapping[str, str],
+    *,
+    fx_rates_to_usd: Mapping[str, str | Decimal] | None = None,
+) -> tuple[Decimal, dict[str, dict[str, str]], list[str]]:
+    """Compute exact USD suspicious total for FinCEN SAR XML 2.0 from verified per-currency totals.
+
+    When `fx_rates_to_usd` is `None`, only native `"USD"` totals are counted (never inventing FX rates).
+    When `fx_rates_to_usd` is supplied (e.g., pinned by `BankPolicyPack.fx_rates_to_usd`), converts
+    known foreign/convertible-virtual currencies (such as `USDC`, `PYUSD`, `EUR`, `GBP`, `BTC`) to
+    exact USD per FinCEN BSA E-Filing foreign-currency rules, recording conversion provenance.
+    """
+    parts: list[Decimal] = []
+    fx_conversions: dict[str, dict[str, str]] = {}
+    unconverted: list[str] = []
+
+    norm_rates: dict[str, str] | None = None
+    if fx_rates_to_usd is not None:
+        norm_rates = {
+            str(k).strip().upper(): (decimal_string(v) if isinstance(v, Decimal) else str(v).strip())
+            for k, v in fx_rates_to_usd.items()
+        }
+
+    for raw_cur in sorted(computed_totals_by_currency):
+        cur = str(raw_cur).strip().upper()
+        amt = Decimal(str(computed_totals_by_currency[raw_cur]))
+        if amt <= 0:
+            continue
+        if cur == "USD":
+            parts.append(amt)
+            continue
+        if norm_rates is None:
+            unconverted.append(cur)
+            continue
+        usd_eq = convert_amount_to_usd_exact(amt, cur, norm_rates)
+        if usd_eq is None:
+            unconverted.append(cur)
+            continue
+        parts.append(usd_eq)
+        fx_conversions[cur] = {
+            "source_amount": decimal_string(amt),
+            "rate_to_usd": norm_rates[cur],
+            "usd_equivalent": decimal_string(usd_eq),
+        }
+
+    return exact_sum(parts), fx_conversions, sorted(set(unconverted))
 
 
 @dataclass(frozen=True)
@@ -140,13 +197,17 @@ def compile_fincen_sar_xml(
     computed_totals_by_currency: dict[str, str],
     *,
     institution: FilingInstitutionConfig | None = None,
+    fx_rates_to_usd: Mapping[str, str | Decimal] | None = None,
 ) -> FinCENCompilationResult:
     """Compile a verified investigation into a FinCEN SAR XML Schema 2.0 EFilingBatchXML draft."""
     inst = institution or FilingInstitutionConfig()
     ET.register_namespace("fc2", FINCEN_NS)
     ET.register_namespace("xsi", XSI_NS)
 
-    exact_usd = Decimal(computed_totals_by_currency.get("USD", "0"))
+    exact_usd, fx_conversions, unconverted_currencies = compute_fincen_usd_total(
+        computed_totals_by_currency,
+        fx_rates_to_usd=fx_rates_to_usd,
+    )
     rounded_usd = fincen_whole_dollar_ceiling(exact_usd)
     rounding_delta = rounded_usd - exact_usd
 
@@ -318,6 +379,8 @@ def compile_fincen_sar_xml(
         rounding_delta_usd=decimal_string(rounding_delta),
         narrative_block_count=len(narrative_chunks),
         classifications=class_meta,
+        fx_conversions=fx_conversions,
+        unconverted_currencies=unconverted_currencies,
     )
 
 

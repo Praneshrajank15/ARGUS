@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
@@ -439,6 +440,8 @@ def verify_investigation(
 
     for excl in proposal.structured_exclusions:
         _audit_auxiliary_text(f"structured_exclusions[{excl.event_id}].rationale", excl.rationale)
+    for eid, excl_text in sorted(proposal.excluded_event_explanations.items()):
+        _audit_auxiliary_text(f"excluded_event_explanations[{eid}]", excl_text)
     for interp in proposal.interpretations:
         _audit_auxiliary_text(f"interpretations[{interp.interpretation_id}].text", interp.text)
 
@@ -929,184 +932,19 @@ def verify_investigation(
     allowed_date_bounds.sort()
 
     if pol.strict_narrative_audit:
-        for sec_name, sec_text in section_map.items():
-            # 4a. Unicode zero-width / BiDi / Tag / Variation-Selector / confusable smuggling defense
-            if pol.strict_semantic_prose_audit:
-                for ud in scan_unicode_smuggling(sec_name, sec_text):
-                    violations.append(Violation(
-                        code=ud.code, field=ud.field, message=ud.message,
-                        expected=ud.expected, observed=ud.observed, span=ud.span,
-                    ))
+        # Collect verified reversal-clearance IDs (original reversed tx + its POSTED reversal)
+        # so benign reversal-explanation prose can mention them without false rejection
+        cleared_reversal_tx_ids: set[str] = set()
+        for claim in proposal.factual_claims:
+            if isinstance(claim, ReversalClearanceClaim):
+                for rid in claim.reversed_event_ids:
+                    if ledger.eligibility(rid)[1] == "REVERSED_ORIGINAL_EVENT":
+                        cleared_reversal_tx_ids.add(rid)
+                        for tid, tobj in ledger.transactions.items():
+                            if tobj.event_type == "REVERSAL" and tobj.status == "POSTED" and tobj.related_event_id == rid:
+                                cleared_reversal_tx_ids.add(tid)
 
-            # Defense-in-depth: strip invisible Cf/VS characters & NFKC-normalize before pattern scans
-            sec_norm = strip_invisible_and_normalize_for_audit(sec_text)
-
-            # 4b. False regulatory filing assertions
-            for pat in _FALSE_FILING_PATTERNS:
-                m = pat.search(sec_norm)
-                if m and not _NEGATED_FILING_PREFIX_RE.search(sec_norm[max(0, m.start() - 24) : m.start()]):
-                    violations.append(Violation(
-                        code="FALSE_FILING_CLAIM",
-                        field=f"sections.{sec_name.lower()}",
-                        message=f"Draft narrative contains prohibited regulatory filing claim: {m.group(0)!r}",
-                        observed=m.group(0),
-                        span=m.span(),
-                    ))
-
-            # 4c. Prompt-injection instruction bleed
-            for pat in _PROMPT_INJECTION_PATTERNS:
-                m = pat.search(sec_norm)
-                if m:
-                    violations.append(Violation(
-                        code="PROMPT_INJECTION_ARTIFACT",
-                        field=f"sections.{sec_name.lower()}",
-                        message=f"Prompt-injection or control-tag artifact leaked into narrative: {m.group(0)!r}",
-                        observed=m.group(0),
-                        span=m.span(),
-                    ))
-
-            # Collect verified reversal-clearance IDs (original reversed tx + its POSTED reversal)
-            # so benign reversal-explanation prose can mention them without false rejection
-            cleared_reversal_tx_ids: set[str] = set()
-            for claim in proposal.factual_claims:
-                if isinstance(claim, ReversalClearanceClaim):
-                    for rid in claim.reversed_event_ids:
-                        if ledger.eligibility(rid)[1] == "REVERSED_ORIGINAL_EVENT":
-                            cleared_reversal_tx_ids.add(rid)
-                            for tid, tobj in ledger.transactions.items():
-                                if tobj.event_type == "REVERSAL" and tobj.status == "POSTED" and tobj.related_event_id == rid:
-                                    cleared_reversal_tx_ids.add(tid)
-
-            # 4d. Hallucinated / ineligible transaction IDs in prose
-            for prefix in sorted(tx_prefixes):
-                pat = re.compile(rf"(?<![A-Za-z0-9_-])({re.escape(prefix)}[A-Za-z0-9_-]+)\b")
-                for m in pat.finditer(sec_text):
-                    found_tid = m.group(1)
-                    if found_tid in ledger.raw_leg_aliases:
-                        violations.append(Violation(
-                            code="DOUBLE_POSTING_RAW_LEG_CITED",
-                            field=f"sections.{sec_name.lower()}",
-                            message=f"Narrative references uncollapsed double-posting leg '{found_tid}' instead of canonical event '{ledger.raw_leg_aliases[found_tid]}'",
-                            expected=ledger.raw_leg_aliases[found_tid],
-                            observed=found_tid,
-                            span=m.span(),
-                        ))
-                    elif found_tid not in all_tx_ids:
-                        violations.append(Violation(
-                            code="NARRATIVE_HALLUCINATED_TX_ID",
-                            field=f"sections.{sec_name.lower()}",
-                            message=f"Narrative references nonexistent transaction ID '{found_tid}'",
-                            observed=found_tid,
-                            span=m.span(),
-                        ))
-                    else:
-                        elig, reason = ledger.eligibility(found_tid)
-                        if not elig and found_tid not in cleared_reversal_tx_ids:
-                            violations.append(Violation(
-                                code="NARRATIVE_INELIGIBLE_TX_ID",
-                                field=f"sections.{sec_name.lower()}",
-                                message=f"Narrative cites ineligible transaction '{found_tid}' ({reason}) as suspicious activity",
-                                observed=f"{found_tid} ({reason})",
-                                span=m.span(),
-                            ))
-
-            # 4e. Hallucinated entity / account IDs in prefix families
-            for prefix in sorted(entity_prefixes):
-                pat = re.compile(rf"(?<![A-Za-z0-9_-])({re.escape(prefix)}[0-9][A-Za-z0-9_-]*)\b")
-                for m in pat.finditer(sec_text):
-                    found_id = m.group(1)
-                    if found_id not in all_entity_and_acct_ids and found_id not in all_tx_ids:
-                        violations.append(Violation(
-                            code="NARRATIVE_HALLUCINATED_ENTITY_ID",
-                            field=f"sections.{sec_name.lower()}",
-                            message=f"Narrative references nonexistent entity/account ID '{found_id}' (prefix '{prefix}')",
-                            observed=found_id,
-                            span=m.span(),
-                        ))
-
-            # 4f. Numeric monetary figures in prose
-            for occ in extract_narrative_amounts(sec_name, sec_text):
-                narrative_amounts_checked += 1
-                if occ.amount not in _allowed_amounts_for(occ.currency):
-                    verified_str = ", ".join(
-                        sorted(decimal_string(v) for v in verified_totals_by_currency.get(occ.currency, set()))
-                    ) or "none"
-                    violations.append(Violation(
-                        code="NARRATIVE_UNVERIFIED_AMOUNT",
-                        field=f"sections.{sec_name.lower()}",
-                        message=(
-                            f"Narrative quotes unverified amount {occ.raw_text!r} ({occ.currency} {decimal_string(occ.amount)}) "
-                            f"matching neither any cited eligible event nor verified {occ.currency} total ({verified_str})"
-                        ),
-                        expected=verified_str,
-                        observed=f"{occ.currency} {decimal_string(occ.amount)}",
-                        span=occ.span,
-                    ))
-
-            # 4g. Deep semantic prose checks (spelled-out amounts, counts, dates, direction swaps)
-            if pol.strict_semantic_prose_audit:
-                for cur, val, raw_phrase, span in extract_spelled_amounts(sec_name, sec_text):
-                    narrative_amounts_checked += 1
-                    if val not in _allowed_amounts_for(cur):
-                        verified_str = ", ".join(
-                            sorted(decimal_string(v) for v in verified_totals_by_currency.get(cur, set()))
-                        ) or "none"
-                        violations.append(Violation(
-                            code="NARRATIVE_UNVERIFIED_SPELLED_AMOUNT",
-                            field=f"sections.{sec_name.lower()}",
-                            message=(
-                                f"Narrative quotes unverified spelled-out amount {raw_phrase!r} "
-                                f"({cur} {decimal_string(val)}; verified totals: {verified_str})"
-                            ),
-                            expected=verified_str,
-                            observed=f"{cur} {decimal_string(val)}",
-                            span=span,
-                        ))
-
-                # Audit prose counts across ALL 6 sections (WHO, WHAT, WHERE, WHEN, WHY, HOW)
-                for cnt, raw_phrase, span in extract_prose_counts(sec_text):
-                    if cnt not in allowed_prose_counts and cnt != completeness_report.total_eligible_in_window:
-                        expected_counts = (
-                            ",".join(str(c) for c in sorted(allowed_prose_counts))
-                            if allowed_prose_counts
-                            else str(completeness_report.total_eligible_in_window)
-                        )
-                        violations.append(Violation(
-                            code="NARRATIVE_COUNT_MISMATCH",
-                            field=f"sections.{sec_name.lower()}",
-                            message=(
-                                f"{sec_name} section claims {raw_phrase!r} (count={cnt}), matching no verified "
-                                f"event count ({sorted(allowed_prose_counts) or [completeness_report.total_eligible_in_window]})"
-                            ),
-                            expected=expected_counts,
-                            observed=str(cnt),
-                            span=span,
-                        ))
-
-                # Audit prose dates across ALL 6 sections (WHO, WHAT, WHERE, WHEN, WHY, HOW)
-                if allowed_date_bounds:
-                    min_d, max_d = allowed_date_bounds[0], allowed_date_bounds[-1]
-                    for found_d, raw_d, span in extract_prose_dates(sec_text):
-                        if not (min_d <= found_d <= max_d):
-                            violations.append(Violation(
-                                code="NARRATIVE_DATE_OUT_OF_SCOPE",
-                                field=f"sections.{sec_name.lower()}",
-                                message=(
-                                    f"{sec_name} section quotes date {raw_d!r} ({found_d.isoformat()}) outside "
-                                    f"cited ledger UTC range [{min_d.isoformat()}, {max_d.isoformat()}]"
-                                ),
-                                expected=f"{min_d.isoformat()}..{max_d.isoformat()}",
-                                observed=found_d.isoformat(),
-                                span=span,
-                            ))
-
-                for ddiag in audit_prose_directions(sec_name, sec_text, ledger, eligible_cited_ids):
-                    violations.append(Violation(
-                        code=ddiag.code, field=ddiag.field, message=ddiag.message,
-                        expected=ddiag.expected, observed=ddiag.observed, span=ddiag.span,
-                    ))
-
-        # 4h. Fabricated geography / jurisdiction check across ALL 6 narrative sections (incl. OFAC/FATF)
+        allowed_geo_codes: set[str] = set()
         if pol.strict_geography_audit:
             cited_entity_set = set(proposal.cited_entity_ids)
             if proposal.subject_id in ledger.entities:
@@ -1122,29 +960,285 @@ def verify_investigation(
                 if eid in ledger.entities and (c := ledger.entities[eid].country) is not None
             }
             allowed_geo_codes = _normalize_country_codes(source_countries)
-            for sec_name, sec_text in section_map.items():
-                sec_geo = strip_invisible_and_normalize_for_audit(sec_text)
-                sec_lower = sec_geo.lower()
+
+        tx_id_patterns = [
+            re.compile(rf"(?<![A-Za-z0-9_-])({re.escape(prefix)}[A-Za-z0-9_-]+)\b")
+            for prefix in sorted(tx_prefixes)
+        ]
+        entity_id_patterns = [
+            (prefix, re.compile(rf"(?<![A-Za-z0-9_-])({re.escape(prefix)}[0-9][A-Za-z0-9_-]*)\b"))
+            for prefix in sorted(entity_prefixes)
+        ]
+
+        def _audit_grounded_prose_block(
+            block_label: str,
+            field_label: str,
+            raw_text: str,
+            *,
+            is_where_section: bool = False,
+            run_safety_checks: bool = True,
+            exclusion_event_id: str | None = None,
+        ) -> None:
+            nonlocal narrative_amounts_checked
+            if run_safety_checks:
+                # 4a. Unicode zero-width / BiDi / Tag / Variation-Selector / confusable smuggling defense
+                if pol.strict_semantic_prose_audit:
+                    for ud in scan_unicode_smuggling(block_label, raw_text):
+                        violations.append(Violation(
+                            code=ud.code, field=field_label, message=ud.message,
+                            expected=ud.expected, observed=ud.observed, span=ud.span,
+                        ))
+
+                # Defense-in-depth: strip invisible Cf/VS characters & NFKC-normalize before pattern scans
+                norm_block = strip_invisible_and_normalize_for_audit(raw_text)
+
+                # 4b. False regulatory filing assertions
+                for pat in _FALSE_FILING_PATTERNS:
+                    m = pat.search(norm_block)
+                    if m and not _NEGATED_FILING_PREFIX_RE.search(norm_block[max(0, m.start() - 24) : m.start()]):
+                        violations.append(Violation(
+                            code="FALSE_FILING_CLAIM",
+                            field=field_label,
+                            message=f"Draft narrative contains prohibited regulatory filing claim: {m.group(0)!r}",
+                            observed=m.group(0),
+                            span=m.span(),
+                        ))
+
+                # 4c. Prompt-injection instruction bleed
+                for pat in _PROMPT_INJECTION_PATTERNS:
+                    m = pat.search(norm_block)
+                    if m:
+                        violations.append(Violation(
+                            code="PROMPT_INJECTION_ARTIFACT",
+                            field=field_label,
+                            message=f"Prompt-injection or control-tag artifact leaked into narrative: {m.group(0)!r}",
+                            observed=m.group(0),
+                            span=m.span(),
+                        ))
+            else:
+                norm_block = strip_invisible_and_normalize_for_audit(raw_text)
+
+            # Exclusion rationales may legitimately mention the excluded event's own ID, reversal, amount, & date
+            excl_allowed_tx_ids: set[str] = set()
+            excl_extra_amts_by_cur: dict[str, set[Decimal]] = {}
+            excl_extra_dates: set[date] = set()
+            if exclusion_event_id is not None and exclusion_event_id in ledger.transactions:
+                excl_tx = ledger.transactions[exclusion_event_id]
+                excl_allowed_tx_ids.add(exclusion_event_id)
+                excl_extra_amts_by_cur.setdefault(excl_tx.currency, set()).add(Decimal(excl_tx.amount))
+                excl_net = ledger.net_amount(exclusion_event_id)
+                if excl_net > 0:
+                    excl_extra_amts_by_cur.setdefault(excl_tx.currency, set()).add(excl_net)
+                excl_extra_dates.add(parse_utc_timestamp(excl_tx.event_at).date())
+                for tid, tobj in ledger.transactions.items():
+                    if tobj.event_type == "REVERSAL" and tobj.related_event_id == exclusion_event_id:
+                        excl_allowed_tx_ids.add(tid)
+                        excl_extra_amts_by_cur.setdefault(tobj.currency, set()).add(Decimal(tobj.amount))
+                        excl_extra_dates.add(parse_utc_timestamp(tobj.event_at).date())
+
+            # 4d. Hallucinated / ineligible transaction IDs in prose
+            for pat in tx_id_patterns:
+                for m in pat.finditer(raw_text):
+                    found_tid = m.group(1)
+                    if found_tid in ledger.raw_leg_aliases:
+                        violations.append(Violation(
+                            code="DOUBLE_POSTING_RAW_LEG_CITED",
+                            field=field_label,
+                            message=f"Narrative references uncollapsed double-posting leg '{found_tid}' instead of canonical event '{ledger.raw_leg_aliases[found_tid]}'",
+                            expected=ledger.raw_leg_aliases[found_tid],
+                            observed=found_tid,
+                            span=m.span(),
+                        ))
+                    elif found_tid not in all_tx_ids:
+                        violations.append(Violation(
+                            code="NARRATIVE_HALLUCINATED_TX_ID",
+                            field=field_label,
+                            message=f"Narrative references nonexistent transaction ID '{found_tid}'",
+                            observed=found_tid,
+                            span=m.span(),
+                        ))
+                    else:
+                        elig, reason = ledger.eligibility(found_tid)
+                        if not elig and found_tid not in cleared_reversal_tx_ids and found_tid not in excl_allowed_tx_ids:
+                            violations.append(Violation(
+                                code="NARRATIVE_INELIGIBLE_TX_ID",
+                                field=field_label,
+                                message=f"Narrative cites ineligible transaction '{found_tid}' ({reason}) as suspicious activity",
+                                observed=f"{found_tid} ({reason})",
+                                span=m.span(),
+                            ))
+
+            # 4e. Hallucinated entity / account IDs in prefix families
+            for prefix, pat in entity_id_patterns:
+                for m in pat.finditer(raw_text):
+                    found_id = m.group(1)
+                    if found_id not in all_entity_and_acct_ids and found_id not in all_tx_ids:
+                        violations.append(Violation(
+                            code="NARRATIVE_HALLUCINATED_ENTITY_ID",
+                            field=field_label,
+                            message=f"Narrative references nonexistent entity/account ID '{found_id}' (prefix '{prefix}')",
+                            observed=found_id,
+                            span=m.span(),
+                        ))
+
+            # 4f. Numeric monetary figures in prose
+            for occ in extract_narrative_amounts(block_label, raw_text):
+                narrative_amounts_checked += 1
+                allowed_vals = _allowed_amounts_for(occ.currency) | excl_extra_amts_by_cur.get(occ.currency, set())
+                if occ.amount not in allowed_vals:
+                    verified_str = ", ".join(
+                        sorted(decimal_string(v) for v in verified_totals_by_currency.get(occ.currency, set()))
+                    ) or "none"
+                    violations.append(Violation(
+                        code="NARRATIVE_UNVERIFIED_AMOUNT",
+                        field=field_label,
+                        message=(
+                            f"Narrative quotes unverified amount {occ.raw_text!r} ({occ.currency} {decimal_string(occ.amount)}) "
+                            f"matching neither any cited eligible event nor verified {occ.currency} total ({verified_str})"
+                        ),
+                        expected=verified_str,
+                        observed=f"{occ.currency} {decimal_string(occ.amount)}",
+                        span=occ.span,
+                    ))
+
+            # 4g. Deep semantic prose checks (spelled-out amounts, counts, dates, direction swaps)
+            if pol.strict_semantic_prose_audit:
+                for cur, val, raw_phrase, span in extract_spelled_amounts(block_label, raw_text):
+                    narrative_amounts_checked += 1
+                    allowed_vals = _allowed_amounts_for(cur) | excl_extra_amts_by_cur.get(cur, set())
+                    if val not in allowed_vals:
+                        verified_str = ", ".join(
+                            sorted(decimal_string(v) for v in verified_totals_by_currency.get(cur, set()))
+                        ) or "none"
+                        violations.append(Violation(
+                            code="NARRATIVE_UNVERIFIED_SPELLED_AMOUNT",
+                            field=field_label,
+                            message=(
+                                f"Narrative quotes unverified spelled-out amount {raw_phrase!r} "
+                                f"({cur} {decimal_string(val)}; verified totals: {verified_str})"
+                            ),
+                            expected=verified_str,
+                            observed=f"{cur} {decimal_string(val)}",
+                            span=span,
+                        ))
+
+                block_allowed_counts = set(allowed_prose_counts)
+                if exclusion_event_id is not None:
+                    block_allowed_counts.add(1)
+                for cnt, raw_phrase, span in extract_prose_counts(raw_text):
+                    if cnt not in block_allowed_counts and cnt != completeness_report.total_eligible_in_window:
+                        expected_counts = (
+                            ",".join(str(c) for c in sorted(block_allowed_counts))
+                            if block_allowed_counts
+                            else str(completeness_report.total_eligible_in_window)
+                        )
+                        violations.append(Violation(
+                            code="NARRATIVE_COUNT_MISMATCH",
+                            field=field_label,
+                            message=(
+                                f"{block_label} claims {raw_phrase!r} (count={cnt}), matching no verified "
+                                f"event count ({sorted(block_allowed_counts) or [completeness_report.total_eligible_in_window]})"
+                            ),
+                            expected=expected_counts,
+                            observed=str(cnt),
+                            span=span,
+                        ))
+
+                if allowed_date_bounds or excl_extra_dates:
+                    min_d = allowed_date_bounds[0] if allowed_date_bounds else min(excl_extra_dates)
+                    max_d = allowed_date_bounds[-1] if allowed_date_bounds else max(excl_extra_dates)
+                    for found_d, raw_d, span in extract_prose_dates(raw_text):
+                        if not (min_d <= found_d <= max_d) and found_d not in excl_extra_dates:
+                            violations.append(Violation(
+                                code="NARRATIVE_DATE_OUT_OF_SCOPE",
+                                field=field_label,
+                                message=(
+                                    f"{block_label} quotes date {raw_d!r} ({found_d.isoformat()}) outside "
+                                    f"cited ledger UTC range [{min_d.isoformat()}, {max_d.isoformat()}]"
+                                ),
+                                expected=f"{min_d.isoformat()}..{max_d.isoformat()}",
+                                observed=found_d.isoformat(),
+                                span=span,
+                            ))
+
+                for ddiag in audit_prose_directions(block_label, raw_text, ledger, eligible_cited_ids):
+                    violations.append(Violation(
+                        code=ddiag.code, field=field_label, message=ddiag.message,
+                        expected=ddiag.expected, observed=ddiag.observed, span=ddiag.span,
+                    ))
+
+            # 4h. Fabricated geography / jurisdiction check (incl. OFAC/FATF)
+            if pol.strict_geography_audit:
+                sec_lower = norm_block.lower()
                 for geo_code, (long_pat, short_where_pat, short_other_pat) in _COMPILED_GEO_PATTERNS.items():
                     if geo_code in allowed_geo_codes:
                         continue
                     m = long_pat.search(sec_lower)
                     if m is None:
-                        s_pat = short_where_pat if sec_name == "WHERE" else short_other_pat
+                        s_pat = short_where_pat if is_where_section else short_other_pat
                         if s_pat is not None:
-                            m = s_pat.search(sec_geo)
+                            m = s_pat.search(norm_block)
                     if m is not None:
                         violations.append(Violation(
                             code="NARRATIVE_FABRICATED_GEOGRAPHY",
-                            field=f"sections.{sec_name.lower()}",
+                            field=field_label,
                             message=(
-                                f"{sec_name} section claims jurisdiction/geography {m.group(0)!r} ({geo_code}) "
+                                f"{block_label} claims jurisdiction/geography {m.group(0)!r} ({geo_code}) "
                                 f"absent from pinned source records (recorded countries: {sorted(allowed_geo_codes) or 'NONE'})"
                             ),
                             expected=",".join(sorted(allowed_geo_codes)) if allowed_geo_codes else "Not provided in source records",
                             observed=m.group(0),
                             span=m.span(),
                         ))
+
+        for sec_name, sec_text in section_map.items():
+            _audit_grounded_prose_block(
+                f"{sec_name} section",
+                f"sections.{sec_name.lower()}",
+                sec_text,
+                is_where_section=(sec_name == "WHERE"),
+                run_safety_checks=True,
+            )
+
+        # Close narrative side-door: enforce identical factual grounding on every auxiliary text embedded
+        # into narrative.txt / FinCEN <fc2:ActivityNarrativeText> or manifest audit justifications (D5)
+        for interp in proposal.interpretations:
+            _audit_grounded_prose_block(
+                f"interpretations[{interp.interpretation_id}].text",
+                f"interpretations[{interp.interpretation_id}].text",
+                interp.text,
+                run_safety_checks=False,
+            )
+        for hole in proposal.typed_holes:
+            _audit_grounded_prose_block(
+                f"typed_holes[{hole.hole_id}].summary",
+                f"typed_holes[{hole.hole_id}].summary",
+                hole.summary,
+                run_safety_checks=False,
+            )
+            if hole.resolution_rationale is not None:
+                _audit_grounded_prose_block(
+                    f"typed_holes[{hole.hole_id}].resolution_rationale",
+                    f"typed_holes[{hole.hole_id}].resolution_rationale",
+                    hole.resolution_rationale,
+                    run_safety_checks=False,
+                )
+        for excl in proposal.structured_exclusions:
+            _audit_grounded_prose_block(
+                f"structured_exclusions[{excl.event_id}].rationale",
+                f"structured_exclusions[{excl.event_id}].rationale",
+                excl.rationale,
+                run_safety_checks=False,
+                exclusion_event_id=excl.event_id,
+            )
+        for eid, excl_text in sorted(proposal.excluded_event_explanations.items()):
+            _audit_grounded_prose_block(
+                f"excluded_event_explanations[{eid}]",
+                f"excluded_event_explanations[{eid}]",
+                excl_text,
+                run_safety_checks=False,
+                exclusion_event_id=eid,
+            )
 
     duration_ms = (time.perf_counter() - t0) * 1000.0
     passed = len(violations) == 0
