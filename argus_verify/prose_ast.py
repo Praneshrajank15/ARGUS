@@ -316,6 +316,7 @@ _COUNT_EXCLUDE_SPAN_RE = re.compile(
     r"[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?"
     r"|(?:US\$|R\$|[$€£₹₽₪]|(?:\b(?:PYUSD|USDC|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\s+))"
     r"[0-9]+(?:\.[0-9]+)?"
+    r"|\b(?:ISO|RFC|CFR|USC|U\.S\.C\.|FIPS|NIST|Section|Sec\.|Part|Rule|Form|FinCEN|FFIEC|BSA|SR|FIL|OCC|FDIC)\s+[0-9]+(?:\.[0-9]+)?\b"
     r"|\b[0-9]+\.[0-9]+\b"
     r"|\b[A-Za-z][A-Za-z0-9_]*-[0-9]+\b",
     re.IGNORECASE,

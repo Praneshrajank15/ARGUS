@@ -1904,8 +1904,9 @@ def test_adversarial_h5_p0_m2_m3_prose_side_doors_count_boundaries_and_fx_rate_g
     """Closes H5 (claim.statement & hole.statutory_basis side-doors), P0 ($3,200 payment / Two USD transfers), M2, M3."""
     from argus_verify.prose_ast import extract_prose_counts, extract_spelled_amounts
 
-    # P0: monetary amounts and ISO-qualified event counts do not false-positive
+    # P0: monetary amounts, standard numbers (ISO 20022), and ISO-qualified event counts do not false-positive
     assert extract_prose_counts("Subpoena nexus for $3,200 payment and TX-200 wire.") == []
+    assert [c[0] for c in extract_prose_counts("Two ISO 20022 wires total 30001 USD.")] == []
     assert [c[0] for c in extract_prose_counts("Sent 200 payments totaling $3,200.")] == [200]
     assert extract_spelled_amounts("WHAT", "Two USD transfers total 19000.25.") == []
     assert extract_spelled_amounts("WHAT", "Wired two million dollars to offshore shell.")[0][:2] == ("USD", Decimal("2000000"))
