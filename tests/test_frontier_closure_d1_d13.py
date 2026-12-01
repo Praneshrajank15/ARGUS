@@ -222,6 +222,41 @@ def test_d8_fx_partial_reversal_conservation_and_mixed_rejection() -> None:
             ],
         )
 
+    # 1b. Cancelling opposing pair (cumulative 5000 EUR / 5400 USD looks proportional, individual legs distorted)
+    with pytest.raises(LedgerIntegrityError, match="disproportionate"):
+        CanonicalLedger.build(
+            **base_kwargs,
+            transactions=[
+                fx_orig,
+                {
+                    "id": "REV-LOW",
+                    "event_type": "REVERSAL",
+                    "source_account_id": "A2",
+                    "target_account_id": "A1",
+                    "amount": "2500.00",
+                    "currency": "EUR",
+                    "fx_counter_amount": "100.00",
+                    "fx_counter_currency": "USD",
+                    "related_event_id": "FX-1",
+                    "event_at": "2026-06-15T10:00:00Z",
+                    "posted_at": "2026-06-15T10:00:00Z",
+                },
+                {
+                    "id": "REV-HIGH",
+                    "event_type": "REVERSAL",
+                    "source_account_id": "A2",
+                    "target_account_id": "A1",
+                    "amount": "2500.00",
+                    "currency": "EUR",
+                    "fx_counter_amount": "5300.00",
+                    "fx_counter_currency": "USD",
+                    "related_event_id": "FX-1",
+                    "event_at": "2026-06-15T10:05:00Z",
+                    "posted_at": "2026-06-15T10:05:00Z",
+                },
+            ],
+        )
+
     # 2. Mixed explicit and omitted fx_counter_amount reversals on the same FX target MUST fail
     with pytest.raises(LedgerIntegrityError, match="Mixed explicit and omitted"):
         CanonicalLedger.build(
