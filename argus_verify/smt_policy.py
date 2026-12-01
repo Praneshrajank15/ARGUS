@@ -1231,7 +1231,7 @@ def check_policy_regression_smt(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _solve_ubo_subset_rule(
+def _solve_ubo_subset_rule_by_currency(
     z3: Any,
     rule: UBOSubsetRule,
     subject_id: str,
@@ -1239,12 +1239,12 @@ def _solve_ubo_subset_rule(
     cfg: SMTConfig,
     *,
     fx_rates_to_usd: dict[str, str] | None = None,
-) -> tuple[str, list[str], str | None]:
-    """Solve 0-1 QF_LIA subset witness search for external-boundary UBO flows.
+) -> tuple[str, dict[str, tuple[list[str], str]], str | None]:
+    """Solve 0-1 QF_LIA subset witness search across all matching currency buckets.
 
     Consumes canonical point-in-time candidates from `policy.extract_ubo_subset_candidates` so
     simultaneous intra-UBO self-transfers are excluded while outflows to formerly-owned sold
-    accounts remain visible, guaranteeing exact isomorphism with 4-dep pure-Python evaluation.
+    accounts remain visible, guaranteeing exact per-currency isomorphism with 4-dep evaluation.
     """
     min_total_dec = Decimal(rule.min_subset_total)
     min_total_scaled = _decimal_to_scaled_int(min_total_dec)
@@ -1254,6 +1254,8 @@ def _solve_ubo_subset_rule(
         ledger,
         fx_rates_to_usd=fx_rates_to_usd,
     )
+    matched_by_cur: dict[str, tuple[list[str], str]] = {}
+    unknown_detail: str | None = None
 
     for cur in sorted(by_bucket):
         all_cands = by_bucket[cur]
@@ -1263,6 +1265,10 @@ def _solve_ubo_subset_rule(
         if exact_sum(item[1] for item in all_cands) < min_total_dec:
             continue
         if rule.min_distinct_accounts > 1 and len({item[2] for item in all_cands}) < rule.min_distinct_accounts:
+            continue
+        if rule.max_subset_count is not None and rule.max_subset_count < max(
+            rule.min_subset_count, rule.min_distinct_accounts
+        ):
             continue
 
         truncated = len(all_cands) > cfg.max_subset_candidates
@@ -1308,15 +1314,12 @@ def _solve_ubo_subset_rule(
         if rule.min_distinct_accounts > 1:
             if len(acct_to_indices) < rule.min_distinct_accounts:
                 if truncated:
-                    return (
-                        "UNKNOWN_FAIL_CLOSED",
-                        [],
-                        (
-                            f"UBOSubsetRule '{rule.rule_id}' candidate count ({len(all_cands)}) exceeded "
-                            f"max_subset_candidates ({cfg.max_subset_candidates}) and truncated subset lacked "
-                            f"distinct account coverage; failing closed"
-                        ),
+                    unknown_detail = (
+                        f"UBOSubsetRule '{rule.rule_id}' candidate count ({len(all_cands)}) exceeded "
+                        f"max_subset_candidates ({cfg.max_subset_candidates}) and truncated subset lacked "
+                        f"distinct account coverage; failing closed"
                     )
+                    continue
                 continue
             u_vars: list[Any] = []
             for aid in sorted(acct_to_indices):
@@ -1350,31 +1353,55 @@ def _solve_ubo_subset_rule(
             ):
                 return (
                     "UNKNOWN_FAIL_CLOSED",
-                    [],
+                    matched_by_cur,
                     f"Witness post-check failed for UBOSubsetRule '{rule.rule_id}'",
                 )
             witness_ids = sorted(item[0].id for item in witness_items)
-            return (
-                "WITNESS_FOUND",
+            matched_by_cur[cur] = (
                 witness_ids,
                 f"{cur} {decimal_string(exact_tot)} across {len(witness_ids)} external UBO events",
             )
-        if res == z3.unknown:
-            return (
-                "UNKNOWN_FAIL_CLOSED",
-                [],
-                f"Z3 returned unknown on UBOSubsetRule '{rule.rule_id}' ({cur}): {solver.reason_unknown()}",
+        elif res == z3.unknown:
+            unknown_detail = (
+                f"Z3 returned unknown on UBOSubsetRule '{rule.rule_id}' ({cur}): {solver.reason_unknown()}"
             )
-        if res == z3.unsat and truncated:
-            return (
-                "UNKNOWN_FAIL_CLOSED",
-                [],
-                (
-                    f"UBOSubsetRule '{rule.rule_id}' candidate count ({len(all_cands)}) exceeded "
-                    f"max_subset_candidates ({cfg.max_subset_candidates}) without witness; failing closed"
-                ),
+        elif res == z3.unsat and truncated:
+            unknown_detail = (
+                f"UBOSubsetRule '{rule.rule_id}' candidate count ({len(all_cands)}) exceeded "
+                f"max_subset_candidates ({cfg.max_subset_candidates}) without witness; failing closed"
             )
 
+    if matched_by_cur:
+        return "WITNESS_FOUND", matched_by_cur, unknown_detail
+    if unknown_detail is not None:
+        return "UNKNOWN_FAIL_CLOSED", {}, unknown_detail
+    return "NO_WITNESS", {}, None
+
+
+def _solve_ubo_subset_rule(
+    z3: Any,
+    rule: UBOSubsetRule,
+    subject_id: str,
+    ledger: CanonicalLedger,
+    cfg: SMTConfig,
+    *,
+    fx_rates_to_usd: dict[str, str] | None = None,
+) -> tuple[str, list[str], str | None]:
+    """Solve 0-1 QF_LIA subset witness search returning `(status, witness_ids, detail)`."""
+    ust, matched_by_cur, unknown_detail = _solve_ubo_subset_rule_by_currency(
+        z3,
+        rule,
+        subject_id,
+        ledger,
+        cfg,
+        fx_rates_to_usd=fx_rates_to_usd,
+    )
+    if ust == "WITNESS_FOUND" and matched_by_cur:
+        first_cur = sorted(matched_by_cur)[0]
+        w_ids, detail = matched_by_cur[first_cur]
+        return "WITNESS_FOUND", w_ids, detail
+    if ust == "UNKNOWN_FAIL_CLOSED":
+        return "UNKNOWN_FAIL_CLOSED", [], unknown_detail
     return "NO_WITNESS", [], None
 
 
@@ -1811,6 +1838,7 @@ def verify_proposal_with_policy_smt(
 
     all_triggered: set[str] = set()
     all_exempted: set[str] = set()
+    exempt_by_cur: dict[str, set[str]] = {}
     all_mus: list[str] = []
     all_witness_ids: set[str] = set()
     all_violations: list[SMTViolationSpec] = []
@@ -1826,6 +1854,7 @@ def verify_proposal_with_policy_smt(
         )
         all_triggered.update(trig)
         all_exempted.update(ex_ids)
+        exempt_by_cur[cur] = set(ex_ids)
         for item in mus:
             if item not in all_mus:
                 all_mus.append(item)
@@ -1835,20 +1864,34 @@ def verify_proposal_with_policy_smt(
         elif st == "UNSAT":
             saw_unsat = True
 
-    # Bounded 0-1 UBO subset witness search across BOTH NO_SAR (refutation) and SAR_ESCALATION_DRAFT (grounding)
-    if pack.ubo_subset_rules and proposal.disposition in ("AUTO_DISPOSITION_NO_SAR", "SAR_ESCALATION_DRAFT"):
+    def _ubo_scope_cur(bucket_cur: str) -> str:
+        if bucket_cur in exempt_by_cur:
+            return bucket_cur
+        if bucket_cur == "USD_EQUIV" and "USD" in exempt_by_cur:
+            return "USD"
+        return bucket_cur
+
+    # Bounded 0-1 UBO subset witness search scoped strictly per currency bucket across all dispositions
+    if pack.ubo_subset_rules:
         for urule in pack.ubo_subset_rules:
             if not urule.enabled:
                 continue
-            ust, w_ids, detail = _solve_ubo_subset_rule(
+            ust, matched_by_cur, unknown_detail = _solve_ubo_subset_rule_by_currency(
                 z3, urule, proposal.subject_id, ledger, cfg, fx_rates_to_usd=pack.fx_rates_to_usd
             )
-            if ust == "WITNESS_FOUND":
-                # 3-tier lattice: AUTO_EXEMPT overrides MANDATORY_ESCALATE UBO rules, never STATUTORY_FLOOR
-                if urule.effect == "MANDATORY_ESCALATE" and all_exempted:
+            if ust == "WITNESS_FOUND" and matched_by_cur:
+                # 3-tier lattice: AUTO_EXEMPT overrides MANDATORY_ESCALATE ONLY within the same currency scope
+                effective_buckets = [
+                    (m_cur, w_ids, det)
+                    for m_cur, (w_ids, det) in sorted(matched_by_cur.items())
+                    if urule.effect == "STATUTORY_FLOOR" or not exempt_by_cur.get(_ubo_scope_cur(m_cur))
+                ]
+                if not effective_buckets:
                     continue
+                _eff_cur, w_ids, detail = effective_buckets[0]
                 all_triggered.add(urule.rule_id)
-                all_witness_ids.update(w_ids)
+                for _mc, b_wids, _bd in effective_buckets:
+                    all_witness_ids.update(b_wids)
                 if proposal.disposition == "AUTO_DISPOSITION_NO_SAR":
                     saw_witness = True
                     core_tag = f"ubo_subset:{urule.rule_id}"
@@ -1875,7 +1918,7 @@ def verify_proposal_with_policy_smt(
                     SMTViolationSpec(
                         code="SMT_SOLVER_UNKNOWN_ESCALATE",
                         field="disposition",
-                        message=f"Fail-closed: {detail}",
+                        message=f"Fail-closed: {unknown_detail}",
                         expected="ESCALATE_HUMAN_REVIEW",
                         observed="z3.unknown_or_truncated",
                         rule_ids=[urule.rule_id],

@@ -770,6 +770,12 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
     raw_resolutions: list[str] = list(getattr(args, "resolve_hole", None) or [])
     if raw_resolutions:
+        if args.decision != "APPROVED":
+            print(
+                f"--resolve-hole requires --decision APPROVED (got {args.decision!r})",
+                file=sys.stderr,
+            )
+            return 2
         if not getattr(args, "compiler_key", None):
             print(
                 "--compiler-key is required when resolving TypedHoles with --resolve-hole",

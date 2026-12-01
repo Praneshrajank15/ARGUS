@@ -826,7 +826,7 @@ def resolve_ubo_cluster_accounts(
         resolve_subject_accounts(subject_id, ledger, window_start=w_start, window_end=w_end)
     )
     active_rels = (
-        ledger.active_relationships_in_window(w_start, w_end)
+        ledger.active_relationships_in_window(w_start, w_end, inclusive_end=True)
         if (w_start is not None and w_end is not None)
         else list(ledger.relationships)
     )
@@ -928,14 +928,14 @@ def extract_ubo_subset_candidates(
     return by_bucket
 
 
-def evaluate_ubo_subset_rule_exact(
+def evaluate_ubo_subset_rule_exact_by_currency(
     rule: UBOSubsetRule,
     subject_id: str,
     ledger: CanonicalLedger,
     *,
     fx_rates_to_usd: Mapping[str, str] | None = None,
-) -> tuple[str, list[str], str | None]:
-    """Exact pure-Python O(N^2 log N) matroid/greedy witness solver isomorphic to Z3 0-1 QF_LIA.
+) -> dict[str, tuple[list[str], str]]:
+    """Exact pure-Python O(N^2 log N) matroid/greedy witness solver returning matches per currency bucket.
 
     Because all eligible amounts are strictly positive and only a lower bound (`min_subset_total`)
     is required, a valid subset in window `W` exists iff the maximum-sum subset of size `max_k`
@@ -950,6 +950,7 @@ def evaluate_ubo_subset_rule_exact(
     min_total_dec = Decimal(rule.min_subset_total)
     win_delta = timedelta(seconds=rule.window_seconds)
     req_accts = rule.min_distinct_accounts
+    matched_by_cur: dict[str, tuple[list[str], str]] = {}
 
     for cur in sorted(by_bucket):
         all_cands = by_bucket[cur]
@@ -1009,12 +1010,33 @@ def evaluate_ubo_subset_rule_exact(
             tot = exact_sum(item[2] for item in chosen)
             if len(chosen) >= rule.min_subset_count and tot >= min_total_dec:
                 witness_ids = sorted(item[1].id for item in chosen)
-                return (
-                    "WITNESS_FOUND",
+                matched_by_cur[cur] = (
                     witness_ids,
                     f"{cur} {decimal_string(tot)} across {len(witness_ids)} external UBO events",
                 )
+                break
 
+    return matched_by_cur
+
+
+def evaluate_ubo_subset_rule_exact(
+    rule: UBOSubsetRule,
+    subject_id: str,
+    ledger: CanonicalLedger,
+    *,
+    fx_rates_to_usd: Mapping[str, str] | None = None,
+) -> tuple[str, list[str], str | None]:
+    """Exact pure-Python O(N^2 log N) matroid/greedy witness solver isomorphic to Z3 0-1 QF_LIA."""
+    matched = evaluate_ubo_subset_rule_exact_by_currency(
+        rule,
+        subject_id,
+        ledger,
+        fx_rates_to_usd=fx_rates_to_usd,
+    )
+    if matched:
+        first_cur = sorted(matched)[0]
+        w_ids, detail = matched[first_cur]
+        return "WITNESS_FOUND", w_ids, detail
     return "NO_WITNESS", [], None
 
 
@@ -1382,6 +1404,7 @@ def extract_subject_policy_metrics(
         structuring_max_amount=Decimal(pack.structuring_max_amount),
         structuring_window_seconds=pack.structuring_window_seconds,
         layering_min_hops=pack.layering_min_hops,
+        layering_max_depth=max(5, pack.layering_min_hops),
         layering_max_hop_delay_seconds=pack.layering_max_hop_delay_seconds,
         layering_decay_max=Decimal(pack.layering_decay_max),
         layering_min_amount=Decimal(pack.layering_min_amount),
@@ -1416,23 +1439,28 @@ def extract_subject_policy_metrics(
         "reconciled_ledger": ledger.reconciliation.get("status") == "RECONCILED",
     }
 
-    # Exact pure-Python UBOSubsetRule witness evaluation (isomorphic to Z3 0-1 QF_LIA)
-    ubo_triggered_ids: list[str] = []
-    ubo_witness_ids: set[str] = set()
+    # Exact pure-Python UBOSubsetRule witness evaluation scoped strictly per currency bucket
+    emit_usd_equiv = bool(has_non_usd and (subj_usd_equiv or ubo_usd_equiv))
+    ubo_triggered_by_cur: dict[str, list[str]] = {}
+    ubo_witness_by_cur: dict[str, set[str]] = {}
     for urule in pack.ubo_subset_rules:
         if not urule.enabled:
             continue
-        ust, w_ids, _ = evaluate_ubo_subset_rule_exact(
+        matched_map = evaluate_ubo_subset_rule_exact_by_currency(
             urule,
             proposal.subject_id,
             ledger,
             fx_rates_to_usd=pack.fx_rates_to_usd,
         )
-        if ust == "WITNESS_FOUND":
-            ubo_triggered_ids.append(urule.rule_id)
-            ubo_witness_ids.update(w_ids)
-    ubo_triggered_tuple = tuple(sorted(set(ubo_triggered_ids)))
-    ubo_witness_tuple = tuple(sorted(ubo_witness_ids))
+        for m_cur, (w_ids, _detail) in matched_map.items():
+            if m_cur == "USD_EQUIV" and not emit_usd_equiv:
+                target_cur = "USD" if "USD" in active_currencies else active_currencies[0]
+            elif m_cur in active_currencies or (m_cur == "USD_EQUIV" and emit_usd_equiv):
+                target_cur = m_cur
+            else:
+                target_cur = "USD_EQUIV" if emit_usd_equiv else active_currencies[0]
+            ubo_triggered_by_cur.setdefault(target_cur, []).append(urule.rule_id)
+            ubo_witness_by_cur.setdefault(target_cur, set()).update(w_ids)
 
     subject_distinct_currencies = len(subj_txs_by_cur)
     snapshots: dict[str, SubjectMetricSnapshot] = {}
@@ -1483,12 +1511,12 @@ def extract_subject_policy_metrics(
             pack=pack,
             base_attributes=base_attributes,
             is_subject_acct_at=_acct_active_for_subject,
-            ubo_triggered_rule_ids=ubo_triggered_tuple,
-            ubo_witness_event_ids=ubo_witness_tuple,
+            ubo_triggered_rule_ids=tuple(sorted(set(ubo_triggered_by_cur.get(cur, ())))),
+            ubo_witness_event_ids=tuple(sorted(ubo_witness_by_cur.get(cur, set()))),
         )
 
     # Emit exact USD_EQUIV projection whenever non-USD activity exists directly or on reachable layering hops
-    if has_non_usd and (subj_usd_equiv or ubo_usd_equiv):
+    if emit_usd_equiv:
         layer_usd_res = _find_layering_counterexample_with_status(
             subject_accts, ledger, cf_pol, use_usd_equiv=True, subject_id=proposal.subject_id
         )
@@ -1548,8 +1576,8 @@ def extract_subject_policy_metrics(
             pack=pack,
             base_attributes=base_attributes,
             is_subject_acct_at=_acct_active_for_subject,
-            ubo_triggered_rule_ids=ubo_triggered_tuple,
-            ubo_witness_event_ids=ubo_witness_tuple,
+            ubo_triggered_rule_ids=tuple(sorted(set(ubo_triggered_by_cur.get("USD_EQUIV", ())))),
+            ubo_witness_event_ids=tuple(sorted(ubo_witness_by_cur.get("USD_EQUIV", set()))),
         )
 
     return snapshots
@@ -1657,6 +1685,9 @@ def evaluate_policy_pack_exact(
     all_effective: set[str] = set()
     by_currency: dict[str, list[str]] = {}
 
+    ubo_by_id = {ur.rule_id: ur for ur in pack.ubo_subset_rules if ur.enabled}
+    exempt_by_cur: dict[str, set[str]] = {}
+
     for cur in sorted(snapshots):
         snap = snapshots[cur]
         applicable = _rules_for_currency_scope_exact(pack, cur)
@@ -1671,6 +1702,7 @@ def evaluate_policy_pack_exact(
                     cur_exempt.append(rule.rule_id)
                 else:
                     cur_mand.append(rule.rule_id)
+        exempt_by_cur[cur] = set(cur_exempt)
         cur_eff = sorted(set(cur_floor) | (set() if cur_exempt else set(cur_mand)))
         by_currency[cur] = cur_eff
         all_floor.update(cur_floor)
@@ -1678,24 +1710,25 @@ def evaluate_policy_pack_exact(
         all_exempt.update(cur_exempt)
         all_effective.update(cur_eff)
 
-    ubo_by_id = {ur.rule_id: ur for ur in pack.ubo_subset_rules if ur.enabled}
-    triggered_ubo_ids = sorted(
-        {rid for snap in snapshots.values() for rid in snap.ubo_triggered_rule_ids if rid in ubo_by_id}
-    )
     ubo_effective: list[str] = []
-    for rid in triggered_ubo_ids:
-        ur = ubo_by_id[rid]
-        if ur.effect == "STATUTORY_FLOOR":
-            all_floor.add(rid)
-            all_effective.add(rid)
-            ubo_effective.append(rid)
-        else:
-            all_mand.add(rid)
-            if not all_exempt:
+    for cur in sorted(snapshots):
+        snap = snapshots[cur]
+        cur_exempt_set = exempt_by_cur.get(cur, set())
+        for rid in snap.ubo_triggered_rule_ids:
+            ur = ubo_by_id.get(rid)
+            if ur is None:
+                continue
+            if ur.effect == "STATUTORY_FLOOR":
+                all_floor.add(rid)
                 all_effective.add(rid)
                 ubo_effective.append(rid)
+            else:
+                all_mand.add(rid)
+                if not cur_exempt_set:
+                    all_effective.add(rid)
+                    ubo_effective.append(rid)
     if ubo_effective:
-        by_currency["UBO"] = sorted(ubo_effective)
+        by_currency["UBO"] = sorted(set(ubo_effective))
 
     return ExactPolicyEvalSummary(
         escalation_required=bool(all_effective),

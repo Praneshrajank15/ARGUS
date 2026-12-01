@@ -18,7 +18,7 @@ import json
 import struct
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,7 @@ from .ledger import (
     AccountRecord,
     CanonicalLedger,
     EntityRecord,
+    RecordProvenance,
     RelationshipRecord,
     SourceFileMeta,
     TransactionRecord,
@@ -159,6 +160,7 @@ class CompiledBundle:
     policy_pack_bytes: bytes | None = None
     scitt_cose_bytes: bytes | None = None
     scitt_statement_bytes: bytes | None = None
+    _compiler_spki_components: frozenset[bytes] = field(default_factory=frozenset, repr=False)
 
 
 @dataclass(frozen=True)
@@ -654,7 +656,20 @@ def compile_signed_bundle(
         policy_pack_bytes=policy_pack_bytes,
         scitt_cose_bytes=scitt_cose_bytes,
         scitt_statement_bytes=scitt_statement_bytes,
+        _compiler_spki_components=_pem_spki_components(compiler_signer.public_key_pem()),
     )
+
+
+def _pem_spki_components(public_key_pem: bytes) -> frozenset[bytes]:
+    """Return normalized PEM component blocks (Ed25519 SPKI and optional ML-DSA-65 SPKI)."""
+    try:
+        ed_pem, ml_pem = parse_public_key_pem_bundle(public_key_pem)
+    except Exception:
+        return frozenset()
+    parts = {ed_pem.strip()}
+    if ml_pem is not None:
+        parts.add(ml_pem.strip())
+    return frozenset(parts)
 
 
 def _signer_key_ids(signer: AnySigner) -> set[str]:
@@ -691,15 +706,21 @@ def sign_approval_envelope(
         raise BundleError("Review decision must be APPROVED or CHANGES_REQUESTED")
     if not reviewer_id or not reviewer_id.strip():
         raise BundleError("reviewer_id is required")
+    norm_reviewer_id = reviewer_id.strip()
 
-    contributors = set((bundle.manifest.get("case") or {}).get("material_contributors") or [])
-    if reviewer_id in contributors:
+    raw_contributors = (bundle.manifest.get("case") or {}).get("material_contributors") or []
+    contributors = {str(c).strip() for c in raw_contributors if isinstance(c, str) and c.strip()}
+    if norm_reviewer_id in contributors:
         raise ReviewerIndependenceError(
-            f"Independent review denied: reviewer '{reviewer_id}' is listed in material_contributors"
+            f"Independent review denied: reviewer '{norm_reviewer_id}' is listed in material_contributors"
         )
 
     compiler_kids = _sig_dict_key_ids(bundle.signatures.get("compiler_signature"))
-    if require_distinct_signing_key and (compiler_kids & _signer_key_ids(reviewer_signer)):
+    rev_spki = _pem_spki_components(reviewer_signer.public_key_pem())
+    if require_distinct_signing_key and (
+        (compiler_kids & _signer_key_ids(reviewer_signer))
+        or (bundle._compiler_spki_components & rev_spki)
+    ):
         raise ReviewerIndependenceError(
             "Independent review denied: reviewer signing key must be distinct from compiler signing key"
         )
@@ -722,7 +743,7 @@ def sign_approval_envelope(
         "policy_digest": bundle.policy_digest,
         "field_merkle_root": bundle.field_merkle_root,
         "decision": decision,
-        "reviewer_id": reviewer_id,
+        "reviewer_id": norm_reviewer_id,
         "reviewed_at_utc": reviewed_at,
         "material_contributors": sorted(contributors),
         "review_note": review_note,
@@ -1208,6 +1229,7 @@ def resolve_typed_holes_and_reseal(
     """
     if not reviewer_id or not reviewer_id.strip():
         raise BundleError("reviewer_id is required to resolve TypedHoles")
+    norm_reviewer_id = reviewer_id.strip()
     if not hole_resolutions:
         raise BundleError("hole_resolutions must supply at least one {hole_id: rationale} entry")
 
@@ -1230,6 +1252,7 @@ def resolve_typed_holes_and_reseal(
         policy_pack=policy_pack,
         require_approval=False,
         require_scitt=False,
+        require_embedded_policy_file=True,
     )
     blocking_errors = [
         err for err in prior_audit.errors if not err.startswith(_UNRESOLVED_HOLE_GATE_PREFIX)
@@ -1242,13 +1265,21 @@ def resolve_typed_holes_and_reseal(
     manifest = json.loads(members["manifest.json"].decode("utf-8"))
     signatures = json.loads(members["signatures.json"].decode("utf-8"))
     case_meta = manifest.get("case") or {}
-    contributors = set(case_meta.get("material_contributors") or [])
-    if reviewer_id in contributors:
+    contributors = {
+        str(c).strip()
+        for c in (case_meta.get("material_contributors") or [])
+        if isinstance(c, str) and c.strip()
+    }
+    if norm_reviewer_id in contributors:
         raise ReviewerIndependenceError(
-            f"Independent MLRO hole resolution denied: reviewer '{reviewer_id}' is listed in material_contributors"
+            f"Independent MLRO hole resolution denied: reviewer '{norm_reviewer_id}' is listed in material_contributors"
         )
     forbidden_kids = _sig_dict_key_ids(signatures.get("compiler_signature")) | _signer_key_ids(compiler_signer)
-    if require_distinct_signing_key and (forbidden_kids & _signer_key_ids(reviewer_signer)):
+    comp_spki = _pem_spki_components(eff_comp_pub) | _pem_spki_components(compiler_signer.public_key_pem())
+    rev_spki = _pem_spki_components(reviewer_signer.public_key_pem())
+    if require_distinct_signing_key and (
+        (forbidden_kids & _signer_key_ids(reviewer_signer)) or (comp_spki & rev_spki)
+    ):
         raise ReviewerIndependenceError(
             "Independent MLRO hole resolution denied: reviewer signing key must be distinct from compiler signing key"
         )
@@ -1266,7 +1297,7 @@ def resolve_typed_holes_and_reseal(
             if hole.is_resolved:
                 raise BundleError(f"TypedHole '{hole.hole_id}' is already resolved by '{hole.resolved_by}'")
             rationale = str(hole_resolutions[hole.hole_id]).strip()
-            updated_holes.append(hole.resolve(approver_id=reviewer_id, rationale=rationale))
+            updated_holes.append(hole.resolve(approver_id=norm_reviewer_id, rationale=rationale))
         else:
             updated_holes.append(hole)
 
@@ -1280,13 +1311,26 @@ def resolve_typed_holes_and_reseal(
     snap = ledger_hdr.get("snapshot") if isinstance(ledger_hdr, dict) else None
     if not isinstance(snap, dict) or "transactions" not in snap:
         raise BundleError("Source bundle manifest does not contain an embedded full ledger snapshot")
+    reconstructed_prov: dict[tuple[str, str], RecordProvenance] = {}
+    for rec in manifest.get("cited_records") or []:
+        if isinstance(rec, Mapping) and isinstance(rec.get("kind"), str) and isinstance(rec.get("external_id"), str):
+            reconstructed_prov[(rec["kind"], rec["external_id"])] = RecordProvenance(
+                source_file_id=str(rec.get("source_file_id") or f"inline-{rec['kind']}"),
+                row_number=int(rec.get("row_number") or 0),
+                record_digest=str(rec.get("digest") or ""),
+            )
+    source_files_meta = [
+        SourceFileMeta(**sf)
+        for sf in (snap.get("source_files") or manifest.get("source_files") or [])
+    ]
     embedded_ledger = CanonicalLedger.build(
         namespace=str(ledger_hdr.get("namespace", "embedded")),
         entities=snap.get("entities") or [],
         accounts=snap.get("accounts") or [],
         relationships=snap.get("relationships") or [],
         transactions=snap.get("transactions") or [],
-        source_files=[SourceFileMeta(**sf) for sf in (snap.get("source_files") or [])],
+        source_files=source_files_meta,
+        provenance=reconstructed_prov or None,
         validate_references=False,
     )
     embedded_ledger.reconciliation = ledger_hdr.get("reconciliation") or embedded_ledger.reconciliation
@@ -1296,6 +1340,18 @@ def resolve_typed_holes_and_reseal(
     eff_pack = policy_pack
     if eff_pack is None and members.get("policy_pack.json") is not None:
         eff_pack = BankPolicyPack.model_validate(json.loads(members["policy_pack.json"].decode("utf-8")))
+    manifest_pol = manifest.get("policy")
+    if isinstance(manifest_pol, Mapping):
+        if eff_pack is None:
+            raise BundleError(
+                "Policy-pack stripping denied: source bundle pins a BankPolicyPack but policy_pack.json is missing"
+            )
+        pinned_p_digest = manifest_pol.get("policy_digest")
+        if pinned_p_digest and eff_pack.policy_digest() != pinned_p_digest:
+            raise BundleError(
+                f"BankPolicyPack digest mismatch during TypedHole re-sealing "
+                f"({eff_pack.policy_digest()} != {pinned_p_digest})"
+            )
     cutoff_utc = ledger_hdr.get("knowledge_cutoff_utc") if isinstance(ledger_hdr, dict) else None
     ver_policy = (
         VerificationPolicy(
@@ -1389,6 +1445,7 @@ def verify_bundle_files(
     require_approval: bool = False,
     require_scitt: bool = False,
     require_embedded_policy_file: bool = False,
+    expected_knowledge_cutoff_utc: str | None = None,
 ) -> OfflineAuditReport:
     """Offline auditor verifier: checks Ed25519 signatures, SCITT inclusion, RFC-8785, claims, FinCEN XML & CSVs."""
     errors: list[str] = []
@@ -1496,15 +1553,18 @@ def verify_bundle_files(
             recomputed_rcpt_digest = canonical_digest(rcpt_body, domain=RECEIPT_DIGEST_DOMAIN)
             if _rcpt_check.get("receipt_digest") != recomputed_rcpt_digest:
                 errors.append("audit_receipt.json receipt_digest does not match canonical receipt body")
-            elif compiler_public_key_pem is not None and isinstance(rcpt_sig, dict):
-                ok_rcpt, rcpt_err = verify_any_signature_envelope(
-                    compiler_public_key_pem,
-                    RECEIPT_SIG_DOMAIN,
-                    recomputed_rcpt_digest,
-                    rcpt_sig,
-                )
-                if not ok_rcpt or rcpt_sig.get("signed_digest") != recomputed_rcpt_digest:
-                    errors.append(f"audit_receipt.json signature invalid: {rcpt_err or 'signed_digest mismatch'}")
+            elif compiler_public_key_pem is not None:
+                if not isinstance(rcpt_sig, dict):
+                    errors.append("audit_receipt.json missing required receipt_signature")
+                else:
+                    ok_rcpt, rcpt_err = verify_any_signature_envelope(
+                        compiler_public_key_pem,
+                        RECEIPT_SIG_DOMAIN,
+                        recomputed_rcpt_digest,
+                        rcpt_sig,
+                    )
+                    if not ok_rcpt or rcpt_sig.get("signed_digest") != recomputed_rcpt_digest:
+                        errors.append(f"audit_receipt.json signature invalid: {rcpt_err or 'signed_digest mismatch'}")
         except Exception as exc:
             errors.append(f"Malformed audit_receipt.json: {exc}")
 
@@ -1716,7 +1776,12 @@ def verify_bundle_files(
 
     # 3. Independent Reviewer signature (mandatory whenever unresolved MLRO TypedHoles exist)
     case_meta_hdr = manifest.get("case") or {}
-    unresolved_hole_count = int(case_meta_hdr.get("unresolved_typed_hole_count") or 0)
+    raw_hole_cnt = case_meta_hdr.get("unresolved_typed_hole_count")
+    if raw_hole_cnt is not None and (isinstance(raw_hole_cnt, bool) or not isinstance(raw_hole_cnt, int) or raw_hole_cnt < 0):
+        errors.append(f"Manifest unresolved_typed_hole_count must be a non-negative integer, got {raw_hole_cnt!r}")
+        unresolved_hole_count = 1
+    else:
+        unresolved_hole_count = int(raw_hole_cnt or 0)
     if unresolved_hole_count == 0:
         unresolved_hole_count = sum(
             1 for h in (case_meta_hdr.get("typed_holes") or [])
@@ -1739,20 +1804,36 @@ def verify_bundle_files(
             approval_doc = json.loads(approval_bytes.decode("utf-8"))
             envelope = approval_doc["envelope"]
             env_sig = approval_doc["signature"]
+            approval_failed = False
             recomputed_env_digest = domain_sha256(APPROVAL_DIGEST_DOMAIN, canonical_json(envelope))
             if approval_doc.get("envelope_digest") != recomputed_env_digest:
+                approval_failed = True
                 errors.append("Approval envelope_digest does not match canonical envelope bytes")
             if envelope.get("payload_digest") != computed_payload_digest:
+                approval_failed = True
                 errors.append("Approval envelope payload_digest does not match bundle payload_digest")
             if envelope.get("decision") != "APPROVED":
+                approval_failed = True
                 errors.append(f"Approval decision is {envelope.get('decision')!r}, not APPROVED")
-            reviewer_id = envelope.get("reviewer_id")
-            all_contribs = set((manifest.get("case") or {}).get("material_contributors") or []) | set(
-                envelope.get("material_contributors") or []
-            )
-            if not reviewer_id or reviewer_id in all_contribs:
+            raw_rev_id = envelope.get("reviewer_id")
+            norm_rev_id = raw_rev_id.strip() if isinstance(raw_rev_id, str) else ""
+            all_contribs = {
+                str(c).strip()
+                for c in (
+                    list((manifest.get("case") or {}).get("material_contributors") or [])
+                    + list(envelope.get("material_contributors") or [])
+                )
+                if isinstance(c, str) and c.strip()
+            }
+            if not norm_rev_id or norm_rev_id in all_contribs:
+                approval_failed = True
                 errors.append("Reviewer independence violated: reviewer is listed as a material contributor")
-            if _sig_dict_key_ids(env_sig) & _sig_dict_key_ids(compiler_sig):
+            same_key_reuse = bool(_sig_dict_key_ids(env_sig) & _sig_dict_key_ids(compiler_sig))
+            if compiler_public_key_pem is not None and reviewer_public_key_pem is not None:
+                if _pem_spki_components(compiler_public_key_pem) & _pem_spki_components(reviewer_public_key_pem):
+                    same_key_reuse = True
+            if same_key_reuse:
+                approval_failed = True
                 errors.append("Reviewer signing key cannot match compiler signing key")
 
             if reviewer_public_key_pem is None:
@@ -1766,11 +1847,7 @@ def verify_bundle_files(
                     env_sig,
                 )
                 if ok_r and env_sig.get("signed_digest") == recomputed_env_digest:
-                    reviewer_sig_status = (
-                        "VERIFIED"
-                        if not any("Reviewer independence" in e or "Approval" in e for e in errors)
-                        else "FAILED"
-                    )
+                    reviewer_sig_status = "FAILED" if approval_failed else "VERIFIED"
                 else:
                     reviewer_sig_status = "FAILED"
                     errors.append(f"Reviewer signature invalid: {r_err or 'signed_digest mismatch'}")
@@ -1875,6 +1952,7 @@ def verify_bundle_files(
     # 5. Embedded full ledger snapshot & deterministic claim/policy re-verification
     claim_status = "FAILED"
     claims_checked = 0
+    rechecked_totals: dict[str, str] | None = None
     try:
         ledger_hdr = manifest.get("ledger") or {}
         snap = ledger_hdr.get("snapshot") if isinstance(ledger_hdr, dict) else None
@@ -1955,6 +2033,7 @@ def verify_bundle_files(
                 tx.id
                 for tx in embedded_ledger.transactions.values()
                 if parse_utc_timestamp(tx.posted_at) > cutoff_dt
+                or parse_utc_timestamp(tx.event_at) > cutoff_dt
             )
             if leaked_txs:
                 errors.append(
@@ -1972,6 +2051,28 @@ def verify_bundle_files(
                     f"Bi-temporal knowledge_cutoff_utc ({manifest_cutoff_utc}) violated: "
                     f"embedded snapshot leaks post-cutoff relationship(s) {leaked_rels[:5]}"
                 )
+            emb_sql_proof = embedded_ledger.reconciliation.get("sql_proof")
+            if isinstance(emb_sql_proof, Mapping):
+                sp_latest = emb_sql_proof.get("latest_event_at_utc")
+                if isinstance(sp_latest, str) and parse_utc_timestamp(sp_latest) > cutoff_dt:
+                    errors.append(
+                        f"Bi-temporal knowledge_cutoff_utc ({manifest_cutoff_utc}) violated: "
+                        f"embedded sql_proof latest_event_at_utc ({sp_latest}) exceeds cutoff"
+                    )
+                sp_rows = emb_sql_proof.get("returned_row_count")
+                max_visible_rows = len(embedded_ledger.transactions) + len(embedded_ledger.raw_leg_aliases)
+                if isinstance(sp_rows, int) and not isinstance(sp_rows, bool) and sp_rows > max_visible_rows:
+                    errors.append(
+                        f"Bi-temporal knowledge_cutoff_utc ({manifest_cutoff_utc}) violated: "
+                        f"embedded sql_proof returned_row_count ({sp_rows}) exceeds snapshot row count ({max_visible_rows})"
+                    )
+        if expected_knowledge_cutoff_utc is not None:
+            exp_cutoff_iso = parse_utc_timestamp(expected_knowledge_cutoff_utc).isoformat()
+            if manifest_cutoff_utc != exp_cutoff_iso:
+                errors.append(
+                    f"Manifest knowledge_cutoff_utc ({manifest_cutoff_utc!r}) does not match "
+                    f"expected_knowledge_cutoff_utc ({exp_cutoff_iso!r})"
+                )
 
         effective_policy_pack = policy_pack or embedded_policy_pack
         use_smt_recheck = effective_policy_pack is not None and (policy_pack is not None or is_smt_available())
@@ -1986,6 +2087,7 @@ def verify_bundle_files(
         )
         recheck = verify_investigation(proposal, embedded_ledger, policy=recheck_policy)
         claims_checked = recheck.claims_checked
+        rechecked_totals = dict(recheck.computed_totals_by_currency) if recheck.passed else None
         if recheck.passed:
             if effective_policy_pack is not None and not use_smt_recheck:
                 # 4-dep pure-Python fallback (no z3 installed): evaluate Cedar-DRT-proven exact lattice
@@ -2024,9 +2126,17 @@ def verify_bundle_files(
     fincen_status = "NOT_INCLUDED"
     if fincen_xml_bytes is not None:
         totals = (manifest.get("verification") or {}).get("computed_totals_by_currency") or {}
+        if rechecked_totals is not None and totals != rechecked_totals:
+            errors.append(
+                f"Manifest verification.computed_totals_by_currency ({totals}) "
+                f"diverges from live recomputed totals ({rechecked_totals})"
+            )
         fincen_pack = policy_pack if policy_pack is not None else embedded_policy_pack
         eff_pack_fx = fincen_pack.fx_rates_to_usd if fincen_pack is not None else None
-        expected_usd, _, _ = compute_fincen_usd_total(totals, fx_rates_to_usd=eff_pack_fx)
+        expected_usd, _, _ = compute_fincen_usd_total(
+            rechecked_totals if rechecked_totals is not None else totals,
+            fx_rates_to_usd=eff_pack_fx,
+        )
         fc_val = validate_fincen_sar_xml(fincen_xml_bytes, expected_exact_usd_total=expected_usd)
         if fc_val.valid:
             fincen_status = "VERIFIED"
@@ -2164,6 +2274,7 @@ def verify_bundle_zip(
     require_approval: bool = False,
     require_scitt: bool = False,
     strict_raise: bool = False,
+    expected_knowledge_cutoff_utc: str | None = None,
 ) -> OfflineAuditReport:
     """Verify an exported .zip Evidence Bundle offline with ZIP-bomb, allowlist, & embedded policy hardening."""
     try:
@@ -2239,4 +2350,5 @@ def verify_bundle_zip(
         require_approval=require_approval,
         require_scitt=require_scitt,
         require_embedded_policy_file=True,
+        expected_knowledge_cutoff_utc=expected_knowledge_cutoff_utc,
     )

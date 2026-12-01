@@ -64,7 +64,12 @@ def convert_amount_to_usd_exact(
     rate_str = rates.get(cur)
     if rate_str is None:
         return None
-    rate = Decimal(rate_str)
+    try:
+        rate = Decimal(str(rate_str).strip())
+    except Exception:
+        return None
+    if not rate.is_finite() or rate <= 0:
+        return None
     with localcontext() as ctx:
         ctx.prec = 64
         scaled = (amount * rate).quantize(_USD_QUANT, rounding=ROUND_HALF_EVEN)
@@ -202,7 +207,7 @@ def resolve_subject_accounts(
             w_start, w_end = inferred
 
     if w_start is not None and w_end is not None:
-        active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id)
+        active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id, inclusive_end=True)
         for rel in active_rels:
             if rel.account_id in ledger.accounts:
                 accts.add(rel.account_id)
@@ -531,8 +536,6 @@ def _find_layering_counterexample_with_status(
         if not elig:
             continue
         tx = ledger.transactions[tx_id]
-        if currency_filter is not None and tx.currency != currency_filter:
-            continue
         if tx.event_type in ("TRANSFER", "FX_CONVERSION") and tx.source_account_id and tx.target_account_id:
             outgoing.setdefault(tx.source_account_id, []).append(tx)
 
@@ -576,6 +579,8 @@ def _find_layering_counterexample_with_status(
             for nxt in reversed(outgoing.get(curr, ())):
                 dst = nxt.target_account_id
                 if dst is None or (dst in visited and not (dst == start and len(path) + 1 >= pol.layering_min_hops)):
+                    continue
+                if prev is None and currency_filter is not None and nxt.currency != currency_filter:
                     continue
                 if prev is None and subject_id is not None:
                     if not _subject_owns_account_at(
@@ -640,8 +645,6 @@ def _find_scatter_gather_counterexample(
         if not elig:
             continue
         tx = ledger.transactions[tx_id]
-        if currency_filter is not None and tx.currency != currency_filter:
-            continue
         if tx.event_type in ("TRANSFER", "FX_CONVERSION") and tx.source_account_id and tx.target_account_id:
             outgoing.setdefault(tx.source_account_id, []).append(tx)
 
@@ -669,6 +672,8 @@ def _find_scatter_gather_counterexample(
     for start in start_accounts:
         convergences: dict[tuple[str, str], dict[str, tuple[TransactionRecord, TransactionRecord]]] = {}
         for tx1 in outgoing.get(start, ()):
+            if currency_filter is not None and tx1.currency != currency_filter:
+                continue
             mid = tx1.target_account_id
             if not mid or mid == start:
                 continue

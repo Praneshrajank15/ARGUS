@@ -26,17 +26,55 @@
     return out;
   }
 
+  var CLASSICAL_PROTOCOL_PREFIX = "argus.ed25519.v1";
+  var HYBRID_PROTOCOL_PREFIX = "argus.hybrid.ed25519_mldsa65.v1";
+  var ED25519_SPKI_PREFIX = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+  var MLDSA65_SPKI_PREFIX = [
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48,
+    0x01, 0x65, 0x03, 0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+  ];
+  var HEX64_RE = /^[0-9a-f]{64}$/;
+
+  function bytesHasPrefix(bytes, prefix) {
+    if (!bytes || bytes.length < prefix.length) {
+      return false;
+    }
+    for (var i = 0; i < prefix.length; i++) {
+      if (bytes[i] !== prefix[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function bytesEqual(a, b) {
+    if (!a || !b || a.length !== b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function parsePemBlocksToDerBytes(pemText) {
     if (typeof pemText !== "string") {
-      return [];
+      return null;
     }
     var re = /-----BEGIN PUBLIC KEY-----\s*([\s\S]*?)\s*-----END PUBLIC KEY-----/g;
     var blocks = [];
     var match;
+    var lastIdx = 0;
     while ((match = re.exec(pemText)) !== null) {
+      if (pemText.slice(lastIdx, match.index).trim() !== "") {
+        return null;
+      }
+      lastIdx = re.lastIndex;
       var cleaned = match[1].replace(/\s+/g, "");
       if (!cleaned) {
-        return [];
+        return null;
       }
       var bin = window.atob(cleaned);
       var out = new Uint8Array(bin.length);
@@ -45,7 +83,38 @@
       }
       blocks.push(out);
     }
+    if (pemText.slice(lastIdx).trim() !== "") {
+      return null;
+    }
     return blocks;
+  }
+
+  function splitSpkiBundle(pemText) {
+    var blocks = parsePemBlocksToDerBytes(pemText);
+    if (!blocks || !blocks.length || blocks.length > 2) {
+      return null;
+    }
+    var edSpki = null;
+    var mlSpki = null;
+    for (var b = 0; b < blocks.length; b++) {
+      if (blocks[b].length === 44 && bytesHasPrefix(blocks[b], ED25519_SPKI_PREFIX)) {
+        if (edSpki !== null) {
+          return null;
+        }
+        edSpki = blocks[b];
+      } else if (blocks[b].length === 1974 && bytesHasPrefix(blocks[b], MLDSA65_SPKI_PREFIX)) {
+        if (mlSpki !== null) {
+          return null;
+        }
+        mlSpki = blocks[b];
+      } else {
+        return null;
+      }
+    }
+    if (!edSpki) {
+      return null;
+    }
+    return { edSpki: edSpki, mlSpki: mlSpki };
   }
 
   function base64UrlToBytes(b64u) {
@@ -88,26 +157,19 @@
     return st === "VERIFIED" || st === "HYBRID_ED25519_VERIFIED_MLDSA65_SERVER_AUDITED";
   }
 
-  async function verifyArgusEd25519Signature(pemText, sigObj, protocolPrefix, hybridPrefix) {
+  async function verifyArgusEd25519Signature(pemText, sigObj, expectedDomain) {
     var enc = new TextEncoder();
-    var blocks = parsePemBlocksToDerBytes(pemText);
-    if (!blocks.length || blocks.length > 2) {
+    var parsed = splitSpkiBundle(pemText);
+    if (!parsed) {
       return { ok: false, reason: "INVALID_SPKI_LENGTH" };
     }
-    var edSpki = null;
-    var mlSpki = null;
-    for (var b = 0; b < blocks.length; b++) {
-      if (blocks[b].length === 44) {
-        edSpki = blocks[b];
-      } else if (blocks[b].length > 44) {
-        mlSpki = blocks[b];
-      }
-    }
-    if (!edSpki) {
-      return { ok: false, reason: "INVALID_SPKI_LENGTH" };
-    }
-    if (typeof sigObj.signed_digest !== "string" || sigObj.signed_digest.length !== 64) {
+    var edSpki = parsed.edSpki;
+    var mlSpki = parsed.mlSpki;
+    if (typeof sigObj.signed_digest !== "string" || !HEX64_RE.test(sigObj.signed_digest)) {
       return { ok: false, reason: "INVALID_SIGNED_DIGEST" };
+    }
+    if (typeof sigObj.domain !== "string" || sigObj.domain !== expectedDomain) {
+      return { ok: false, reason: "DOMAIN_MISMATCH" };
     }
 
     // Strict anti-downgrade guard: hybrid PEM bundle cannot accept classical-only signature
@@ -134,8 +196,7 @@
       if (sigObj.ed25519_key_id !== expectedEdKeyId) {
         return { ok: false, reason: "KEY_ID_MISMATCH" };
       }
-      var hPrefix = typeof hybridPrefix === "string" ? hybridPrefix : "argus.hybrid.ed25519_mldsa65.v1";
-      var hKidInput = concatWithNul([enc.encode(hPrefix), edSpki, mlSpki]);
+      var hKidInput = concatWithNul([enc.encode(HYBRID_PROTOCOL_PREFIX), edSpki, mlSpki]);
       var hKidBuf = await window.crypto.subtle.digest("SHA-256", hKidInput);
       var expectedHybridKid = "hybrid-ed25519-mldsa65:" + bytesToHex(new Uint8Array(hKidBuf)).slice(0, 16);
       if (sigObj.key_id !== expectedHybridKid) {
@@ -150,8 +211,8 @@
         return { ok: false, reason: "INVALID_MLDSA65_SIGNATURE_LENGTH" };
       }
       var snsInput = concatWithNul([
-        enc.encode(hPrefix),
-        enc.encode(sigObj.domain),
+        enc.encode(HYBRID_PROTOCOL_PREFIX),
+        enc.encode(expectedDomain),
         edSpki,
         mlSpki,
         enc.encode(sigObj.signed_digest),
@@ -169,6 +230,9 @@
         : { ok: false, reason: "INVALID_HYBRID_ED25519_SIG" };
     }
 
+    if (sigObj.algorithm !== "Ed25519") {
+      return { ok: false, reason: "UNSUPPORTED_ALGORITHM" };
+    }
     if (sigObj.key_id !== expectedEdKeyId) {
       return { ok: false, reason: "KEY_ID_MISMATCH" };
     }
@@ -180,8 +244,8 @@
     // Exact match to argus_verify.crypto._signing_input:
     // domain_sha256("argus.ed25519.v1", domain, digest_hex).encode("ascii")
     var domainInput = concatWithNul([
-      enc.encode(protocolPrefix),
-      enc.encode(sigObj.domain),
+      enc.encode(CLASSICAL_PROTOCOL_PREFIX),
+      enc.encode(expectedDomain),
       enc.encode(sigObj.signed_digest),
     ]);
     var domainDigestBuf = await window.crypto.subtle.digest("SHA-256", domainInput);
@@ -213,11 +277,6 @@
       return;
     }
 
-    var prefix = typeof wc.protocol_prefix === "string" ? wc.protocol_prefix : "argus.ed25519.v1";
-    var hybridPrefix =
-      typeof wc.hybrid_protocol_prefix === "string"
-        ? wc.hybrid_protocol_prefix
-        : "argus.hybrid.ed25519_mldsa65.v1";
     var failures = [];
     var compilerState = "MISSING";
     var mlroState = "NOT_ATTACHED";
@@ -227,7 +286,7 @@
       if (wc.archive_security_error) {
         failures.push("ARCHIVE_SECURITY_ERROR");
       }
-      if (!wc.expected_payload_digest || wc.expected_payload_digest.length !== 64) {
+      if (!wc.expected_payload_digest || !HEX64_RE.test(wc.expected_payload_digest)) {
         failures.push("MISSING_PAYLOAD_DIGEST");
       }
 
@@ -242,8 +301,7 @@
         var compRes = await verifyArgusEd25519Signature(
           wc.compiler_public_key_pem,
           wc.compiler_signature,
-          prefix,
-          hybridPrefix
+          "argus.bundle.payload.v1"
         );
         compilerState = compRes.reason;
         if (!compRes.ok) {
@@ -266,21 +324,29 @@
           var revRes = await verifyArgusEd25519Signature(
             wc.reviewer_public_key_pem,
             wc.approval_signature,
-            prefix,
-            hybridPrefix
+            "argus.approval.envelope.v1"
           );
           mlroState = revRes.reason;
           if (!revRes.ok) {
             failures.push("MLRO_" + revRes.reason);
           }
+          var compKeys = splitSpkiBundle(wc.compiler_public_key_pem);
+          var revKeys = splitSpkiBundle(wc.reviewer_public_key_pem);
+          var spkiOverlap = Boolean(
+            compKeys &&
+              revKeys &&
+              (bytesEqual(compKeys.edSpki, revKeys.edSpki) ||
+                (compKeys.mlSpki && revKeys.mlSpki && bytesEqual(compKeys.mlSpki, revKeys.mlSpki)))
+          );
           if (
-            wc.compiler_signature &&
-            (wc.approval_signature.key_id === wc.compiler_signature.key_id ||
-              (wc.approval_signature.ed25519_key_id &&
-                (wc.approval_signature.ed25519_key_id === wc.compiler_signature.ed25519_key_id ||
-                  wc.approval_signature.ed25519_key_id === wc.compiler_signature.key_id)) ||
-              (wc.compiler_signature.ed25519_key_id &&
-                wc.approval_signature.key_id === wc.compiler_signature.ed25519_key_id))
+            spkiOverlap ||
+            (wc.compiler_signature &&
+              (wc.approval_signature.key_id === wc.compiler_signature.key_id ||
+                (wc.approval_signature.ed25519_key_id &&
+                  (wc.approval_signature.ed25519_key_id === wc.compiler_signature.ed25519_key_id ||
+                    wc.approval_signature.ed25519_key_id === wc.compiler_signature.key_id)) ||
+                (wc.compiler_signature.ed25519_key_id &&
+                  wc.approval_signature.key_id === wc.compiler_signature.ed25519_key_id)))
           ) {
             failures.push("SELF_APPROVAL_SAME_KEY_FORBIDDEN");
           }
@@ -299,8 +365,7 @@
           var recRes = await verifyArgusEd25519Signature(
             wc.compiler_public_key_pem,
             wc.audit_receipt_signature,
-            prefix,
-            hybridPrefix
+            "argus.audit.receipt.v1"
           );
           receiptState = recRes.reason;
           if (!recRes.ok) {

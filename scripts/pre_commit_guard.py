@@ -15,6 +15,7 @@ exit code `2` on any non-negotiable `CLAUDE.md` architectural or hygiene violati
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -169,7 +170,7 @@ _FALLBACK_EXCLUDED_DIRS: frozenset[str] = frozenset({
 def _staged_files(repo_root: Path) -> list[Path]:
     try:
         proc = subprocess.run(
-            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
+            ["git", "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -184,25 +185,24 @@ def _staged_files(repo_root: Path) -> list[Path]:
 
 
 def _walk_project_files_fallback(repo_root: Path) -> list[Path]:
-    """Deterministic pure-Python fallback enumerating project source/config files when git is unavailable."""
+    """Deterministic pruned os.walk fallback enumerating project source/config files when git is unavailable."""
     found: list[Path] = []
-    for path in sorted(repo_root.rglob("*")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(repo_root)
-        if any(
-            part in _FALLBACK_EXCLUDED_DIRS or part.endswith(".egg-info")
-            for part in rel.parts[:-1]
-        ):
-            continue
-        found.append(path)
+    for root, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d.lower() not in _FALLBACK_EXCLUDED_DIRS and not d.lower().endswith(".egg-info")
+        )
+        root_path = Path(root)
+        for fn in sorted(filenames):
+            found.append(root_path / fn)
     return found
 
 
 def _all_tracked_files(repo_root: Path) -> list[Path]:
     try:
         proc = subprocess.run(
-            ["git", "ls-files"],
+            ["git", "-c", "core.quotePath=false", "ls-files"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,

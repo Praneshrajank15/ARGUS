@@ -395,7 +395,7 @@ class SelectiveDiscloseRequest(BaseModel):
 class SQLAuditRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    sql: str
+    sql: str = Field(min_length=1, max_length=65_536)
     tables: dict[str, list[dict[str, Any]]]
     base_table: str | None = None
     pk_column: str = "id"
@@ -412,7 +412,7 @@ class ReplayCohortRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cases: list[dict[str, Any]] | None = None
-    cohort_csv: str | None = None
+    cohort_csv: str | None = Field(default=None, max_length=2_000_000)
     default_ledger: dict[str, Any] | None = None
     policy_pack: dict[str, Any] | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
@@ -422,6 +422,10 @@ class ReplayCohortRequest(BaseModel):
 _SAFE_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _MAX_SQL_AUDIT_TABLES = 16
 _MAX_SQL_AUDIT_ROWS = 25_000
+_MAX_SQL_AUDIT_COLUMNS = 64
+_MAX_SQL_AUDIT_CELLS = 250_000
+_MAX_SQL_AUDIT_CELL_CHARS = 4_096
+_MAX_REPLAY_CASES = 500
 
 
 def _build_memory_sqlite_warehouse(tables: dict[str, list[dict[str, Any]]]) -> sqlite3.Connection:
@@ -430,10 +434,16 @@ def _build_memory_sqlite_warehouse(tables: dict[str, list[dict[str, Any]]]) -> s
         raise ValueError(f"tables must provide between 1 and {_MAX_SQL_AUDIT_TABLES} table(s)")
     conn = sqlite3.connect(":memory:")
     total_rows = 0
+    total_cells = 0
+    seen_tables_lower: set[str] = set()
     try:
         for table_name, rows in sorted(tables.items()):
             if not _SAFE_SQL_IDENT_RE.fullmatch(table_name):
                 raise ValueError(f"Invalid SQL table identifier: {table_name!r}")
+            t_low = table_name.lower()
+            if t_low in seen_tables_lower:
+                raise ValueError(f"Duplicate SQL table identifier (case-insensitive): {table_name!r}")
+            seen_tables_lower.add(t_low)
             if not isinstance(rows, list):
                 raise ValueError(f"Table '{table_name}' rows must be a list of JSON objects")
             total_rows += len(rows)
@@ -441,6 +451,7 @@ def _build_memory_sqlite_warehouse(tables: dict[str, list[dict[str, Any]]]) -> s
                 raise ValueError(f"Total rows across tables exceed maximum ({_MAX_SQL_AUDIT_ROWS})")
             col_order: list[str] = []
             seen_cols: set[str] = set()
+            seen_cols_lower: set[str] = set()
             for row in rows:
                 if not isinstance(row, dict):
                     raise ValueError(f"Table '{table_name}' contains non-object row")
@@ -448,10 +459,23 @@ def _build_memory_sqlite_warehouse(tables: dict[str, list[dict[str, Any]]]) -> s
                     if not isinstance(col, str) or not _SAFE_SQL_IDENT_RE.fullmatch(col):
                         raise ValueError(f"Invalid SQL column identifier in '{table_name}': {col!r}")
                     if col not in seen_cols:
+                        c_low = col.lower()
+                        if c_low in seen_cols_lower:
+                            raise ValueError(
+                                f"Duplicate SQL column identifier in '{table_name}' (case-insensitive): {col!r}"
+                            )
                         seen_cols.add(col)
+                        seen_cols_lower.add(c_low)
                         col_order.append(col)
+                        if len(col_order) > _MAX_SQL_AUDIT_COLUMNS:
+                            raise ValueError(
+                                f"Table '{table_name}' exceeds maximum column count ({_MAX_SQL_AUDIT_COLUMNS})"
+                            )
             if not col_order:
                 raise ValueError(f"Table '{table_name}' must contain at least one row with columns")
+            total_cells += len(rows) * len(col_order)
+            if total_cells > _MAX_SQL_AUDIT_CELLS:
+                raise ValueError(f"Total cells across tables exceed maximum ({_MAX_SQL_AUDIT_CELLS})")
             cols_sql = ", ".join(f'"{c}" TEXT' for c in col_order)
             conn.execute(f'CREATE TABLE "{table_name}" ({cols_sql})')
             placeholders = ", ".join("?" for _ in col_order)
@@ -462,9 +486,18 @@ def _build_memory_sqlite_warehouse(tables: dict[str, list[dict[str, Any]]]) -> s
                 for col in col_order:
                     v = row.get(col)
                     if v is None or isinstance(v, (int, float, str)):
+                        if isinstance(v, str) and len(v) > _MAX_SQL_AUDIT_CELL_CHARS:
+                            raise ValueError(
+                                f"Cell value in '{table_name}.{col}' exceeds maximum length ({_MAX_SQL_AUDIT_CELL_CHARS})"
+                            )
                         vals.append(v)
                     else:
-                        vals.append(str(v))
+                        sv = str(v)
+                        if len(sv) > _MAX_SQL_AUDIT_CELL_CHARS:
+                            raise ValueError(
+                                f"Cell value in '{table_name}.{col}' exceeds maximum length ({_MAX_SQL_AUDIT_CELL_CHARS})"
+                            )
+                        vals.append(sv)
                 batch.append(tuple(vals))
             conn.executemany(insert_sql, batch)
         conn.commit()
@@ -1072,10 +1105,20 @@ def create_sidecar_app(
             cohort_cases: list[HistoricalCohortCase] = []
             if req.cohort_csv is not None:
                 cohort_cases.extend(load_historical_cohort_csv(req.cohort_csv))
+                if len(cohort_cases) > _MAX_REPLAY_CASES:
+                    raise ValueError(f"Cohort case count exceeds maximum ({_MAX_REPLAY_CASES})")
             if req.cases is not None:
+                if len(cohort_cases) + len(req.cases) > _MAX_REPLAY_CASES:
+                    raise ValueError(f"Cohort case count exceeds maximum ({_MAX_REPLAY_CASES})")
                 for item in req.cases:
                     if not isinstance(item, dict):
                         raise ValueError("Each cohort case entry must be a JSON object")
+                    raw_cited = item.get("cited_event_ids")
+                    if raw_cited is not None and not isinstance(raw_cited, list):
+                        raise ValueError("cited_event_ids must be a JSON array of event ID strings")
+                    raw_holes = item.get("typed_holes")
+                    if raw_holes is not None and not isinstance(raw_holes, list):
+                        raise ValueError("typed_holes must be a JSON array")
                     cohort_cases.append(
                         HistoricalCohortCase(
                             case_id=str(item["case_id"]),
@@ -1086,9 +1129,10 @@ def create_sidecar_app(
                             sql_certificate=item.get("sql_certificate"),
                             window_start_utc=item.get("window_start_utc"),
                             window_end_utc=item.get("window_end_utc"),
-                            cited_event_ids=tuple(str(x) for x in (item.get("cited_event_ids") or ())),
+                            cited_event_ids=tuple(str(x) for x in (raw_cited or ())),
                             legacy_analyst_id=item.get("legacy_analyst_id"),
                             legacy_notes=str(item.get("legacy_notes") or ""),
+                            typed_holes=tuple(raw_holes or ()),
                         )
                     )
             if not cohort_cases:

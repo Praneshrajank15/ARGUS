@@ -434,7 +434,7 @@ def _compute_reversal_state(
             raise LedgerIntegrityError(
                 f"Reversal '{t.id}' amount ({t.amount}) exceeds original event '{target.id}' amount ({target.amount})"
             )
-        if t.fx_counter_amount is not None or t.fx_counter_currency is not None:
+        if t.fx_counter_amount is not None or t.fx_counter_currency is not None or t.fx_rate is not None:
             if (
                 target.event_type != "FX_CONVERSION"
                 or target.fx_counter_amount is None
@@ -443,31 +443,30 @@ def _compute_reversal_state(
                 raise LedgerIntegrityError(
                     f"Reversal '{t.id}' specifies FX counter-leg for non-conserved-FX event '{target.id}'"
                 )
-            if t.fx_counter_currency != target.fx_counter_currency or t.fx_counter_amount is None:
-                raise LedgerIntegrityError(
-                    f"Reversal '{t.id}' FX counter-currency '{t.fx_counter_currency}' mismatches '{target.fx_counter_currency}'"
-                )
-            rev_c_amt = Decimal(t.fx_counter_amount)
-            orig_c_amt = Decimal(target.fx_counter_amount)
-            if rev_c_amt > orig_c_amt:
-                raise LedgerIntegrityError(
-                    f"Reversal '{t.id}' fx_counter_amount ({t.fx_counter_amount}) exceeds original ({target.fx_counter_amount})"
-                )
-            with localcontext() as ctx:
-                ctx.prec = 64
-                expected_c_amt = (orig_c_amt * rev_amt) / orig_amt
-            max_c_drift = max(
-                expected_c_amt * Decimal("0.25"),
-                min(Decimal("0.01"), orig_c_amt * Decimal("0.25")),
-                Decimal("0.000001"),
-            )
-            if abs(rev_c_amt - expected_c_amt) > max_c_drift:
-                raise LedgerIntegrityError(
-                    f"Reversal '{t.id}' fx_counter_amount ({t.fx_counter_amount}) is disproportionate to "
-                    f"primary leg ({t.amount}/{target.amount}; expected ~{decimal_string(expected_c_amt.quantize(Decimal('0.000001')))})"
-                )
-            if t.status == "POSTED":
-                posted_counter_revs_by_target.setdefault(target.id, []).append(rev_c_amt)
+            if t.fx_counter_amount is None and t.fx_counter_currency is None:
+                pass
+            else:
+                if t.fx_counter_currency != target.fx_counter_currency or t.fx_counter_amount is None:
+                    raise LedgerIntegrityError(
+                        f"Reversal '{t.id}' FX counter-currency '{t.fx_counter_currency}' mismatches '{target.fx_counter_currency}'"
+                    )
+                rev_c_amt = Decimal(t.fx_counter_amount)
+                orig_c_amt = Decimal(target.fx_counter_amount)
+                if rev_c_amt > orig_c_amt:
+                    raise LedgerIntegrityError(
+                        f"Reversal '{t.id}' fx_counter_amount ({t.fx_counter_amount}) exceeds original ({target.fx_counter_amount})"
+                    )
+                with localcontext() as ctx:
+                    ctx.prec = 64
+                    expected_c_amt = (orig_c_amt * rev_amt) / orig_amt
+                max_c_drift = max(expected_c_amt * Decimal("0.25"), Decimal("0.000001"))
+                if abs(rev_c_amt - expected_c_amt) > max_c_drift:
+                    raise LedgerIntegrityError(
+                        f"Reversal '{t.id}' fx_counter_amount ({t.fx_counter_amount}) is disproportionate to "
+                        f"primary leg ({t.amount}/{target.amount}; expected ~{decimal_string(expected_c_amt.quantize(Decimal('0.000001')))})"
+                    )
+                if t.status == "POSTED":
+                    posted_counter_revs_by_target.setdefault(target.id, []).append(rev_c_amt)
         if t.status == "POSTED":
             posted_revs_by_target.setdefault(target.id, []).append(rev_amt)
 
@@ -505,6 +504,24 @@ def _compute_reversal_state(
                     f"cannot exhaust entire fx_counter_amount ({decimal_string(total_c_rev)}/{target_tx.fx_counter_amount})"
                 )
             if total_rev < orig_amt and total_c_rev > 0:
+                with localcontext() as ctx:
+                    ctx.prec = 64
+                    expected_tot_c = (orig_c_amt * total_rev) / orig_amt
+                    rem_p = orig_amt - total_rev
+                    rem_c = orig_c_amt - total_c_rev
+                    expected_rem_c = (orig_c_amt * rem_p) / orig_amt
+                max_tot_drift = max(expected_tot_c * Decimal("0.25"), Decimal("0.000001"))
+                max_rem_drift = max(expected_rem_c * Decimal("0.25"), Decimal("0.000001"))
+                if abs(total_c_rev - expected_tot_c) > max_tot_drift:
+                    raise LedgerIntegrityError(
+                        f"Cumulative FX counter-reversals on '{target_id}' ({decimal_string(total_c_rev)}) "
+                        f"are disproportionate to primary reversals ({decimal_string(total_rev)}/{target_tx.amount})"
+                    )
+                if abs(rem_c - expected_rem_c) > max_rem_drift:
+                    raise LedgerIntegrityError(
+                        f"Residual net FX counter-amount on '{target_id}' ({decimal_string(rem_c)}) "
+                        f"is disproportionate to residual primary amount ({decimal_string(rem_p)}/{target_tx.amount})"
+                    )
                 partial_counter_totals[target_id] = total_c_rev
         if total_rev == orig_amt:
             fully_reversed.add(target_id)
@@ -871,6 +888,7 @@ class CanonicalLedger:
         visible_txs = [
             tx for _, tx in sorted(self.transactions.items())
             if parse_utc_timestamp(tx.posted_at) <= cutoff_dt
+            and parse_utc_timestamp(tx.event_at) <= cutoff_dt
         ]
         visible_rels: list[RelationshipRecord] = []
         for rel in self.relationships:
@@ -909,8 +927,19 @@ class CanonicalLedger:
             provenance=projected_prov,
             validate_references=False,
         )
-        if isinstance(self.reconciliation.get("sql_proof"), Mapping):
-            projected.reconciliation["sql_proof"] = dict(self.reconciliation["sql_proof"])
+        # Preserve reconciliation & sql_proof ONLY when cutoff did not drop rows and sql_proof does not post-date cutoff
+        if len(visible_txs) == len(self.transactions):
+            if self.reconciliation.get("status") == "RECONCILED":
+                projected.reconciliation = dict(self.reconciliation)
+                if "sql_proof" in projected.reconciliation and isinstance(self.reconciliation.get("sql_proof"), Mapping):
+                    projected.reconciliation["sql_proof"] = dict(self.reconciliation["sql_proof"])
+            elif isinstance(self.reconciliation.get("sql_proof"), Mapping):
+                projected.reconciliation["sql_proof"] = dict(self.reconciliation["sql_proof"])
+            sp = projected.reconciliation.get("sql_proof")
+            if isinstance(sp, Mapping):
+                latest_ev = sp.get("latest_event_at_utc")
+                if isinstance(latest_ev, str) and parse_utc_timestamp(latest_ev) > cutoff_dt:
+                    projected.reconciliation.pop("sql_proof", None)
         return projected
 
     def owners_at(self, account_id: str, event_dt: datetime) -> list[str]:
@@ -930,11 +959,12 @@ class CanonicalLedger:
         *,
         entity_id: str | None = None,
         account_id: str | None = None,
+        inclusive_end: bool = False,
     ) -> list[RelationshipRecord]:
-        """Return relationships whose `[valid_from, valid_to)` interval overlaps `[start_dt, end_dt)`.
+        """Return relationships whose `[valid_from, valid_to)` interval overlaps `[start_dt, end_dt)` (or `[start_dt, end_dt]`).
 
-        Enforces `valid_from < end_dt` and `(valid_to is None or valid_to > start_dt)` for positive-length
-        windows, and matches `owners_at(start_dt)` (`valid_from <= start_dt < valid_to`) when `start_dt == end_dt`.
+        Enforces `valid_from < end_dt` (or `<=` when `inclusive_end=True` or `start_dt == end_dt`) and
+        `(valid_to is None or valid_to > start_dt)`.
         """
         if isinstance(start_dt, str):
             s_dt = parse_utc_timestamp(start_dt)
@@ -964,7 +994,7 @@ class CanonicalLedger:
                 continue
             r_start = parse_utc_timestamp(rel.valid_from)
             r_end = parse_utc_timestamp(rel.valid_to) if rel.valid_to else None
-            starts_before_end = (r_start <= e_dt) if s_dt == e_dt else (r_start < e_dt)
+            starts_before_end = (r_start <= e_dt) if (s_dt == e_dt or inclusive_end) else (r_start < e_dt)
             ends_after_start = r_end is None or r_end > s_dt
             if starts_before_end and ends_after_start:
                 matched.append(rel)

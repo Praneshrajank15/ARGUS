@@ -1,10 +1,10 @@
 """In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–7).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 175 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 185 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`175 / 175` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`185 / 185` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
@@ -263,11 +263,11 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         description="BUG_3 regression: bypass temporal ownership window in resolve_subject_accounts",
         target=(
             "    if w_start is not None and w_end is not None:\n"
-            "        active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id)"
+            "        active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id, inclusive_end=True)"
         ),
         replacement=(
             "    if False and w_start is not None and w_end is not None:\n"
-            "        active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id)"
+            "        active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id, inclusive_end=True)"
         ),
         fast_tests=("tests/test_claim_ir_and_policy_compiler.py::test_bug3_temporal_ownership_and_bitemporal_knowledge_cutoff",),
     ),
@@ -333,8 +333,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M27",
         module="argus_verify.policy",
         description="BUG_11 regression: disable USD_EQUIV cross-currency FX projection",
-        target="if has_non_usd and (subj_usd_equiv or ubo_usd_equiv):",
-        replacement="if False and has_non_usd and (subj_usd_equiv or ubo_usd_equiv):",
+        target="    emit_usd_equiv = bool(has_non_usd and (subj_usd_equiv or ubo_usd_equiv))",
+        replacement="    emit_usd_equiv = False",
         fast_tests=("tests/test_claim_ir_and_policy_compiler.py::test_bug11_multicurrency_eur_gbp_btc_usdc_and_jpy_anti_false_positive",),
     ),
     ComplianceMutant(
@@ -467,7 +467,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M40",
         module="argus_verify.verifier",
         description="Skip TYPED_HOLE_SELF_APPROVAL_FORBIDDEN contributor independence check",
-        target="        if hole.resolved_by is not None and hole.resolved_by in contributor_set:",
+        target="        if hole.resolved_by is not None and hole.resolved_by.strip() in contributor_set:",
         replacement="        if False and hole.resolved_by is not None:",
         fast_tests=("tests/test_cedar_drt_and_claim_ir_theorems.py::test_probe_6_typed_hole_security_audit_and_canonical_narrative_visibility",),
     ),
@@ -1719,14 +1719,16 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.policy",
         description="D2 4-dep isomorphism regression: drop UBOSubsetRule integration in evaluate_policy_pack_exact",
         target=(
-            "    for rid in triggered_ubo_ids:\n"
-            "        ur = ubo_by_id[rid]\n"
-            '        if ur.effect == "STATUTORY_FLOOR":'
+            "        for rid in snap.ubo_triggered_rule_ids:\n"
+            "            ur = ubo_by_id.get(rid)\n"
+            "            if ur is None:\n"
+            "                continue"
         ),
         replacement=(
-            "    for rid in ():\n"
-            "        ur = ubo_by_id[rid]\n"
-            '        if ur.effect == "STATUTORY_FLOOR":'
+            "        for rid in ():\n"
+            "            ur = ubo_by_id.get(rid)\n"
+            "            if ur is None:\n"
+            "                continue"
         ),
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d2_d3_ubo_4dep_z3_isomorphism_and_sold_account_evasion",),
     ),
@@ -1796,11 +1798,13 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         description="D5 narrative side-door regression: skip factual grounding on proposal.typed_holes",
         target=(
             "        for hole in proposal.typed_holes:\n"
+            '            hole_is_off_ledger = hole.hole_kind in ("OFF_LEDGER_EVIDENCE", "EXTERNAL_LAW_ENFORCEMENT_REFERRAL")\n'
             "            _audit_grounded_prose_block(\n"
             '                f"typed_holes[{hole.hole_id}].summary",\n'
             '                f"typed_holes[{hole.hole_id}].summary",\n'
             "                hole.summary,\n"
             "                run_safety_checks=False,\n"
+            "                check_dates=not hole_is_off_ledger,\n"
             "            )"
         ),
         replacement="        for hole in ():\n            pass",
@@ -1837,12 +1841,12 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.bundle",
         description="D12a MLRO governance regression: allow material contributor self-resolution in resolve_typed_holes_and_reseal",
         target=(
-            "    if reviewer_id in contributors:\n"
+            "    if norm_reviewer_id in contributors:\n"
             "        raise ReviewerIndependenceError(\n"
-            '            f"Independent MLRO hole resolution denied: reviewer \'{reviewer_id}\' is listed in material_contributors"\n'
+            '            f"Independent MLRO hole resolution denied: reviewer \'{norm_reviewer_id}\' is listed in material_contributors"\n'
             "        )"
         ),
-        replacement="    if False and reviewer_id in contributors:\n        pass",
+        replacement="    if False and norm_reviewer_id in contributors:\n        pass",
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d12a_mlro_typed_hole_resolution_and_resealing_lifecycle",),
     ),
     ComplianceMutant(
@@ -1872,6 +1876,116 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
             "            members = {n: _z.read(n) for n in _z.namelist()}"
         ),
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d11_legacy_cli_hardened_zip_and_fail_closed_pre_commit_guard",),
+    ),
+    # ── Adversarial Principal-Engineer Review Closure Mutants (M176–M185) ────
+    ComplianceMutant(
+        mutant_id="M176",
+        module="argus_verify.crypto",
+        description="C1 self-approval regression: allow omitted key_id on Ed25519 signature envelope",
+        target=(
+            '        if not isinstance(raw_kid, str) or not raw_kid.strip():\n'
+            '            return False, "Ed25519 signature envelope missing required key_id"'
+        ),
+        replacement='        if False:\n            return False, "bypassed"',
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_c1_c2_m1_m4_self_approval_bypasses_and_policy_strip_downgrade_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M177",
+        module="argus_verify.bundle",
+        description="C1 PQC key-reuse regression: drop SPKI component overlap check between compiler and reviewer keys",
+        target=(
+            "            if compiler_public_key_pem is not None and reviewer_public_key_pem is not None:\n"
+            "                if _pem_spki_components(compiler_public_key_pem) & _pem_spki_components(reviewer_public_key_pem):\n"
+            "                    same_key_reuse = True"
+        ),
+        replacement="            if False and compiler_public_key_pem is not None:\n                same_key_reuse = True",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_c1_c2_m1_m4_self_approval_bypasses_and_policy_strip_downgrade_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M178",
+        module="argus_verify.bundle",
+        description="C2 policy-strip regression: drop require_embedded_policy_file=True during resolve_typed_holes_and_reseal",
+        target=(
+            "        policy_pack=policy_pack,\n"
+            "        require_approval=False,\n"
+            "        require_scitt=False,\n"
+            "        require_embedded_policy_file=True,\n"
+            "    )"
+        ),
+        replacement=(
+            "        policy_pack=policy_pack,\n"
+            "        require_approval=False,\n"
+            "        require_scitt=False,\n"
+            "        require_embedded_policy_file=False,\n"
+            "    )"
+        ),
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_c1_c2_m1_m4_self_approval_bypasses_and_policy_strip_downgrade_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M179",
+        module="argus_verify.smt_policy",
+        description="H1 deontic isolation regression: allow cross-currency AUTO_EXEMPT to suppress UBOSubsetRule",
+        target=(
+            "                    if urule.effect == \"STATUTORY_FLOOR\" or not exempt_by_cur.get(_ubo_scope_cur(m_cur))"
+        ),
+        replacement=(
+            "                    if urule.effect == \"STATUTORY_FLOOR\" or not all_exempted"
+        ),
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h1_h3_h6_per_currency_ubo_exempt_unmapped_fx_layering_and_inclusive_end",),
+    ),
+    ComplianceMutant(
+        mutant_id="M180",
+        module="argus_verify.ledger",
+        description="H2 FX conservation regression: drop net residual FX proportionality guard",
+        target="                if abs(rem_c - expected_rem_c) > max_rem_drift:",
+        replacement="                if False and abs(rem_c - expected_rem_c) > max_rem_drift:",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h2_h4_fx_residual_conservation_and_bitemporal_sql_proof_leak_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M181",
+        module="argus_verify.completeness",
+        description="H3 unmapped FX layering regression: re-apply currency_filter globally across Hop-2+ edges",
+        target="                if prev is None and currency_filter is not None and nxt.currency != currency_filter:",
+        replacement="                if currency_filter is not None and nxt.currency != currency_filter:",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h1_h3_h6_per_currency_ubo_exempt_unmapped_fx_layering_and_inclusive_end",),
+    ),
+    ComplianceMutant(
+        mutant_id="M182",
+        module="argus_verify.ledger",
+        description="H4 bi-temporal leak regression: blindly copy sql_proof onto truncated as_of() snapshot",
+        target="        if len(visible_txs) == len(self.transactions):",
+        replacement="        if True:",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h2_h4_fx_residual_conservation_and_bitemporal_sql_proof_leak_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M183",
+        module="argus_verify.verifier",
+        description="H5 claim side-door regression: skip factual prose grounding on factual_claims[*].statement",
+        target=(
+            "        for clm_idx, clm in enumerate(proposal.factual_claims):\n"
+            "            clm_extra_amts: dict[str, set[Decimal]] = {}"
+        ),
+        replacement=(
+            "        for clm_idx, clm in ():\n"
+            "            clm_extra_amts: dict[str, set[Decimal]] = {}"
+        ),
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h5_p0_m2_m3_prose_side_doors_count_boundaries_and_fx_rate_guards",),
+    ),
+    ComplianceMutant(
+        mutant_id="M184",
+        module="argus_verify.ledger",
+        description="H6 closed-window endpoint regression: ignore inclusive_end in active_relationships_in_window",
+        target="            starts_before_end = (r_start <= e_dt) if (s_dt == e_dt or inclusive_end) else (r_start < e_dt)",
+        replacement="            starts_before_end = (r_start <= e_dt) if s_dt == e_dt else (r_start < e_dt)",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h1_h3_h6_per_currency_ubo_exempt_unmapped_fx_layering_and_inclusive_end",),
+    ),
+    ComplianceMutant(
+        mutant_id="M185",
+        module="argus_verify.server",
+        description="H7 /v1/sql/audit DoS regression: drop max column count cap in _build_memory_sqlite_warehouse",
+        target="                        if len(col_order) > _MAX_SQL_AUDIT_COLUMNS:",
+        replacement="                        if False and len(col_order) > _MAX_SQL_AUDIT_COLUMNS:",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h7_h8_m6_sidecar_dos_caps_webcrypto_strictness_and_guard_walk",),
     ),
 )
 

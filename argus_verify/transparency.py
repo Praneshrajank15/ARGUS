@@ -603,6 +603,9 @@ class TransparencyLog:
             sth2 = second_sth or self._sth_from_hashes(hashes)
             if sth2.tree_size != len(hashes):
                 raise TransparencyError("Supplied second_sth does not match current store size")
+            actual_root = compute_merkle_root(hashes).hex()
+            if sth2.root_hash != actual_root:
+                raise TransparencyError("Supplied second_sth root_hash does not match current store Merkle root")
             first_root = compute_merkle_root(hashes[:first_size]).hex()
             path_nodes = build_consistency_path(hashes, first_size)
             cose_bytes: bytes | None = None

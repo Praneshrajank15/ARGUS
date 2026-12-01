@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
@@ -406,12 +407,16 @@ def verify_investigation(
                     )
                 )
 
-    contributor_set = set(proposal.contributors)
+    _audit_auxiliary_text("case_id", proposal.case_id)
+    _audit_auxiliary_text("proposer_model", proposal.proposer_model)
+    contributor_set = {c.strip() for c in proposal.contributors if isinstance(c, str) and c.strip()}
     for hole in proposal.typed_holes:
         _audit_auxiliary_text(f"typed_holes[{hole.hole_id}].summary", hole.summary)
+        if hole.statutory_basis is not None:
+            _audit_auxiliary_text(f"typed_holes[{hole.hole_id}].statutory_basis", hole.statutory_basis)
         if hole.resolution_rationale is not None:
             _audit_auxiliary_text(f"typed_holes[{hole.hole_id}].resolution_rationale", hole.resolution_rationale)
-        if hole.resolved_by is not None and hole.resolved_by in contributor_set:
+        if hole.resolved_by is not None and hole.resolved_by.strip() in contributor_set:
             violations.append(
                 Violation(
                     code="TYPED_HOLE_SELF_APPROVAL_FORBIDDEN",
@@ -443,7 +448,11 @@ def verify_investigation(
     for eid, excl_text in sorted(proposal.excluded_event_explanations.items()):
         _audit_auxiliary_text(f"excluded_event_explanations[{eid}]", excl_text)
     for interp in proposal.interpretations:
+        _audit_auxiliary_text(f"interpretations[{interp.interpretation_id}].interpretation_id", interp.interpretation_id)
+        _audit_auxiliary_text(f"interpretations[{interp.interpretation_id}].author_id", interp.author_id)
         _audit_auxiliary_text(f"interpretations[{interp.interpretation_id}].text", interp.text)
+    for clm_idx, clm in enumerate(proposal.factual_claims):
+        _audit_auxiliary_text(f"factual_claims[{clm_idx}].statement", clm.statement)
 
     # ── 1. Subject & top-level citation existence / eligibility ──
     if proposal.subject_id not in ledger.entities and proposal.subject_id not in ledger.accounts:
@@ -978,6 +987,8 @@ def verify_investigation(
             is_where_section: bool = False,
             run_safety_checks: bool = True,
             exclusion_event_id: str | None = None,
+            check_dates: bool = True,
+            extra_allowed_amounts: Mapping[str, set[Decimal]] | None = None,
         ) -> None:
             nonlocal narrative_amounts_checked
             if run_safety_checks:
@@ -1021,6 +1032,9 @@ def verify_investigation(
             # Exclusion rationales may legitimately mention the excluded event's own ID, reversal, amount, & date
             excl_allowed_tx_ids: set[str] = set()
             excl_extra_amts_by_cur: dict[str, set[Decimal]] = {}
+            if extra_allowed_amounts:
+                for e_cur, e_vals in extra_allowed_amounts.items():
+                    excl_extra_amts_by_cur.setdefault(e_cur, set()).update(e_vals)
             excl_extra_dates: set[date] = set()
             if exclusion_event_id is not None and exclusion_event_id in ledger.transactions:
                 excl_tx = ledger.transactions[exclusion_event_id]
@@ -1029,11 +1043,22 @@ def verify_investigation(
                 excl_net = ledger.net_amount(exclusion_event_id)
                 if excl_net > 0:
                     excl_extra_amts_by_cur.setdefault(excl_tx.currency, set()).add(excl_net)
+                if excl_tx.fx_counter_currency and excl_tx.fx_counter_amount:
+                    excl_extra_amts_by_cur.setdefault(excl_tx.fx_counter_currency, set()).add(
+                        Decimal(excl_tx.fx_counter_amount)
+                    )
+                    excl_c_net = ledger.net_counter_amount(exclusion_event_id)
+                    if excl_c_net is not None and excl_c_net > 0:
+                        excl_extra_amts_by_cur.setdefault(excl_tx.fx_counter_currency, set()).add(excl_c_net)
                 excl_extra_dates.add(parse_utc_timestamp(excl_tx.event_at).date())
                 for tid, tobj in ledger.transactions.items():
                     if tobj.event_type == "REVERSAL" and tobj.related_event_id == exclusion_event_id:
                         excl_allowed_tx_ids.add(tid)
                         excl_extra_amts_by_cur.setdefault(tobj.currency, set()).add(Decimal(tobj.amount))
+                        if tobj.fx_counter_currency and tobj.fx_counter_amount:
+                            excl_extra_amts_by_cur.setdefault(tobj.fx_counter_currency, set()).add(
+                                Decimal(tobj.fx_counter_amount)
+                            )
                         excl_extra_dates.add(parse_utc_timestamp(tobj.event_at).date())
 
             # 4d. Hallucinated / ineligible transaction IDs in prose
@@ -1144,7 +1169,7 @@ def verify_investigation(
                             span=span,
                         ))
 
-                if allowed_date_bounds or excl_extra_dates:
+                if check_dates and (allowed_date_bounds or excl_extra_dates):
                     min_d = allowed_date_bounds[0] if allowed_date_bounds else min(excl_extra_dates)
                     max_d = allowed_date_bounds[-1] if allowed_date_bounds else max(excl_extra_dates)
                     for found_d, raw_d, span in extract_prose_dates(raw_text):
@@ -1210,19 +1235,42 @@ def verify_investigation(
                 run_safety_checks=False,
             )
         for hole in proposal.typed_holes:
+            hole_is_off_ledger = hole.hole_kind in ("OFF_LEDGER_EVIDENCE", "EXTERNAL_LAW_ENFORCEMENT_REFERRAL")
             _audit_grounded_prose_block(
                 f"typed_holes[{hole.hole_id}].summary",
                 f"typed_holes[{hole.hole_id}].summary",
                 hole.summary,
                 run_safety_checks=False,
+                check_dates=not hole_is_off_ledger,
             )
+            if hole.statutory_basis is not None:
+                _audit_grounded_prose_block(
+                    f"typed_holes[{hole.hole_id}].statutory_basis",
+                    f"typed_holes[{hole.hole_id}].statutory_basis",
+                    hole.statutory_basis,
+                    run_safety_checks=False,
+                    check_dates=False,
+                )
             if hole.resolution_rationale is not None:
                 _audit_grounded_prose_block(
                     f"typed_holes[{hole.hole_id}].resolution_rationale",
                     f"typed_holes[{hole.hole_id}].resolution_rationale",
                     hole.resolution_rationale,
                     run_safety_checks=False,
+                    check_dates=False,
                 )
+        for clm_idx, clm in enumerate(proposal.factual_claims):
+            clm_extra_amts: dict[str, set[Decimal]] = {}
+            if isinstance(clm, NoThresholdBreachClaim):
+                clm_extra_amts.setdefault(clm.currency, set()).add(Decimal(clm.max_claimed_volume))
+            _audit_grounded_prose_block(
+                f"factual_claims[{clm_idx}].statement",
+                f"factual_claims[{clm_idx}].statement",
+                clm.statement,
+                run_safety_checks=False,
+                check_dates=False,
+                extra_allowed_amounts=clm_extra_amts or None,
+            )
         for excl in proposal.structured_exclusions:
             _audit_grounded_prose_block(
                 f"structured_exclusions[{excl.event_id}].rationale",

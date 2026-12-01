@@ -29,4 +29,4 @@ Run lightweight targeted checks locally (or full matrix on CI runners) before cl
 .venv/Scripts/python.exe -B scripts/mutation_gate.py
 .venv/Scripts/argus.exe demo --format json
 ```
-Every gate must pass with `0` type errors, `0` lint issues, `>= 90.0%` coverage, `100.0%` mutants killed (`175/175`, `0` survivors, `0` incompetent), `scripts/generate_sbom.py --check`, `scripts/verify_deployment.py --audit-iac`, and `argus demo` in `<= 2.0s` (`rc=0`).
+Every gate must pass with `0` type errors, `0` lint issues, `>= 90.0%` coverage, `100.0%` mutants killed (`185/185`, `0` survivors, `0` incompetent), `scripts/generate_sbom.py --check`, `scripts/verify_deployment.py --audit-iac`, and `argus demo` in `<= 2.0s` (`rc=0`).

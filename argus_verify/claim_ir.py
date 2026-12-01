@@ -235,6 +235,17 @@ class TypedHole(BaseModel):
             raise ValueError("TypedHole.summary must contain at least 3 distinct substantive words")
         return stripped
 
+    @field_validator("statutory_basis", mode="before")
+    @classmethod
+    def _clean_statutory_basis(cls, value: object) -> str | None:
+        if value in (None, ""):
+            return None
+        s = str(value).strip()
+        uni_err = detect_unicode_smuggling_reason(s)
+        if uni_err is not None:
+            raise ValueError(f"TypedHole.statutory_basis failed Unicode security check: {uni_err}")
+        return s
+
     @field_validator("resolved_by", mode="before")
     @classmethod
     def _clean_resolved_by(cls, value: object) -> str | None:

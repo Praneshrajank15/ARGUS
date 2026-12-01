@@ -292,21 +292,46 @@ def scan_unicode_smuggling(section_name: str, text: str) -> list[ProseDiagnostic
     return diags
 
 
+_COUNT_NOUN_FOLLOW_RE = re.compile(rf"^\s+{_COUNT_NOUNS}\b", re.IGNORECASE)
+_ISO_CURRENCY_TOKENS: frozenset[str] = frozenset({"usd", "eur", "gbp", "inr", "usdc", "pyusd"})
+
+
 def extract_spelled_amounts(section_name: str, text: str) -> list[tuple[str, Decimal, str, tuple[int, int]]]:
     """Extract spelled-out English monetary quantities like 'ninety-five thousand dollars'."""
     out: list[tuple[str, Decimal, str, tuple[int, int]]] = []
     for m in _SPELLED_MONEY_RE.finditer(text):
+        raw_cur_tok = m.group(2).lower()
+        # Distinguish "Two USD transfers" (event count of USD-denominated transfers) from "two thousand USD"
+        if raw_cur_tok in _ISO_CURRENCY_TOKENS and _COUNT_NOUN_FOLLOW_RE.match(text[m.end() :]):
+            continue
         val = parse_english_number(m.group(1))
-        cur = _CURRENCY_WORD_MAP.get(m.group(2).lower())
+        cur = _CURRENCY_WORD_MAP.get(raw_cur_tok)
         if val is not None and val > 0 and cur is not None:
             out.append((cur, Decimal(val), m.group(0), m.span()))
     return out
 
 
+_COUNT_EXCLUDE_SPAN_RE = re.compile(
+    r"(?:US\$|R\$|[$€£₹₽₪]|(?:\b(?:PYUSD|USDC|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\s+))"
+    r"[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?"
+    r"|(?:US\$|R\$|[$€£₹₽₪]|(?:\b(?:PYUSD|USDC|USD|EUR|GBP|INR|CHF|JPY|CNY|CAD|AUD|BTC|RUB|MXN|BRL|SAR|ILS)\s+))"
+    r"[0-9]+(?:\.[0-9]+)?"
+    r"|\b[0-9]+\.[0-9]+\b"
+    r"|\b[A-Za-z][A-Za-z0-9_]*-[0-9]+\b",
+    re.IGNORECASE,
+)
+
+
 def extract_prose_counts(text: str) -> list[tuple[int, str, tuple[int, int]]]:
     """Extract event/transaction counts written either as digits ('15 transfers') or English words ('fifteen wires')."""
+    excluded_spans = [m.span() for m in _COUNT_EXCLUDE_SPAN_RE.finditer(text)]
     counts: list[tuple[int, str, tuple[int, int]]] = []
     for m in _DIGIT_COUNT_RE.finditer(text):
+        num_start, num_end = m.span(1)
+        if num_start > 0 and text[num_start - 1] in "$,.-_€£₹₽₪/":
+            continue
+        if any(num_start < ex_end and ex_start < num_end for ex_start, ex_end in excluded_spans):
+            continue
         val = int(m.group(1))
         if val > 0:
             counts.append((val, m.group(0), m.span()))
@@ -358,7 +383,7 @@ def audit_prose_directions(
         if tid in ledger.transactions
     ]
     active_rels = (
-        ledger.active_relationships_in_window(min(cited_dts), max(cited_dts))
+        ledger.active_relationships_in_window(min(cited_dts), max(cited_dts), inclusive_end=True)
         if cited_dts
         else list(ledger.relationships)
     )

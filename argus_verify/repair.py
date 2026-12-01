@@ -223,13 +223,25 @@ def apply_deterministic_repair_directives(
     if codes & {"SMT_SOLVER_UNKNOWN_ESCALATE", "COUNTERFACTUAL_SEARCH_BUDGET_EXCEEDED", "UNRESOLVED_TYPED_HOLE_BLOCKS_AUTO_DISMISSAL"}:
         patched.disposition = "ESCALATE_HUMAN_REVIEW"
         patched.classification = "PRE_SAR_INVESTIGATION"
-    elif codes & {"SMT_POLICY_VIOLATION", "COUNTERFACTUAL_FALSE_DISMISSAL"}:
+    elif codes & {
+        "SMT_POLICY_VIOLATION",
+        "COUNTERFACTUAL_FALSE_DISMISSAL",
+        "COUNTERFACTUAL_VOLUME_CAP_BREACH",
+        "COUNTERFACTUAL_UNREVERSED_ACTIVITY",
+    }:
         if patched.disposition == "AUTO_DISPOSITION_NO_SAR":
             has_claim_only_smt = all(
                 d.field.startswith("factual_claims[")
                 for d in feedback.directives
                 if d.code == "SMT_POLICY_VIOLATION"
-            ) and "COUNTERFACTUAL_FALSE_DISMISSAL" not in codes
+            ) and not (
+                codes
+                & {
+                    "COUNTERFACTUAL_FALSE_DISMISSAL",
+                    "COUNTERFACTUAL_VOLUME_CAP_BREACH",
+                    "COUNTERFACTUAL_UNREVERSED_ACTIVITY",
+                }
+            )
             if not has_claim_only_smt:
                 patched.disposition = "SAR_ESCALATION_DRAFT"
                 patched.classification = "BSA_PRIVILEGED_SAR_DRAFT"
@@ -331,14 +343,24 @@ def apply_deterministic_repair_directives(
             start_dt = parse_utc_timestamp(clm.window_start_utc)
             end_dt = parse_utc_timestamp(clm.window_end_utc)
             acct_set = set(clm.account_ids)
-            actual_amts = [
-                ledger.net_amount(tid)
-                for tid, tx in sorted(ledger.transactions.items())
-                if ledger.eligibility(tid)[0]
-                and tx.currency == clm.currency
-                and (tx.source_account_id in acct_set or tx.target_account_id in acct_set)
-                and start_dt <= parse_utc_timestamp(tx.event_at) <= end_dt
-            ]
+            actual_amts: list[Decimal] = []
+            for tid, tx in sorted(ledger.transactions.items()):
+                if not ledger.eligibility(tid)[0]:
+                    continue
+                if not (tx.source_account_id in acct_set or tx.target_account_id in acct_set):
+                    continue
+                if not (start_dt <= parse_utc_timestamp(tx.event_at) <= end_dt):
+                    continue
+                if tx.currency == clm.currency:
+                    actual_amts.append(ledger.net_amount(tid))
+                elif (
+                    tx.event_type == "FX_CONVERSION"
+                    and tx.fx_counter_currency == clm.currency
+                    and tx.fx_counter_amount is not None
+                ):
+                    c_net = ledger.net_counter_amount(tid)
+                    if c_net is not None and c_net > 0:
+                        actual_amts.append(c_net)
             repaired_claims.append(
                 clm.model_copy(update={"max_claimed_volume": decimal_string(exact_sum(actual_amts))})
             )
@@ -356,9 +378,11 @@ def apply_deterministic_repair_directives(
             "ARITHMETIC_TOTAL_MISMATCH",
             "ARITHMETIC_COUNT_MISMATCH",
             "INELIGIBLE_TRANSACTION_CITED",
+            "DOUBLE_POSTING_RAW_LEG_CITED",
+            "TIME_WINDOW_MISMATCH",
+            "MATERIAL_OMISSION_CHERRY_PICK",
+            "WINDOW_TRUNCATION_OMISSION",
             "TEMPORAL_OWNERSHIP_VIOLATION",
-            "OWNERSHIP_TEMPORAL_MISMATCH",
-            "OWNERSHIP_UNVERIFIED",
             "NARRATIVE_UNVERIFIED_AMOUNT",
             "NARRATIVE_UNVERIFIED_SPELLED_AMOUNT",
             "NARRATIVE_COUNT_MISMATCH",
@@ -373,6 +397,8 @@ def apply_deterministic_repair_directives(
             "PROMPT_INJECTION_ARTIFACT",
             "SMT_POLICY_VIOLATION",
             "COUNTERFACTUAL_FALSE_DISMISSAL",
+            "COUNTERFACTUAL_VOLUME_CAP_BREACH",
+            "COUNTERFACTUAL_UNREVERSED_ACTIVITY",
             "UNGROUNDED_DEFENSIVE_SAR",
         }
         if codes & prose_dirty_codes:

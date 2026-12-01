@@ -117,16 +117,34 @@ def compute_fincen_usd_total(
 
     norm_rates: dict[str, str] | None = None
     if fx_rates_to_usd is not None:
-        norm_rates = {
-            str(k).strip().upper(): (decimal_string(v) if isinstance(v, Decimal) else str(v).strip())
-            for k, v in fx_rates_to_usd.items()
-        }
+        norm_rates = {}
+        for k, v in fx_rates_to_usd.items():
+            ck = str(k).strip().upper()
+            raw_v = decimal_string(v) if isinstance(v, Decimal) else str(v).strip()
+            try:
+                rv_dec = Decimal(raw_v)
+            except Exception as exc:
+                raise ValueError(f"Invalid FX rate for currency '{ck}': {raw_v!r}") from exc
+            if not rv_dec.is_finite() or rv_dec <= 0:
+                raise ValueError(f"FX rate for currency '{ck}' must be strictly positive, got {raw_v!r}")
+            canon_v = decimal_string(rv_dec)
+            if ck in norm_rates and norm_rates[ck] != canon_v:
+                raise ValueError(
+                    f"Conflicting duplicate FX rates for currency '{ck}': {norm_rates[ck]} vs {canon_v}"
+                )
+            norm_rates[ck] = canon_v
 
+    # Aggregate case-variant currency keys (e.g. "EUR" + "eur") before conversion
+    agg_totals: dict[str, list[Decimal]] = {}
     for raw_cur in sorted(computed_totals_by_currency):
         cur = str(raw_cur).strip().upper()
         amt = Decimal(str(computed_totals_by_currency[raw_cur]))
         if amt <= 0:
             continue
+        agg_totals.setdefault(cur, []).append(amt)
+
+    for cur in sorted(agg_totals):
+        amt = exact_sum(agg_totals[cur])
         if cur == "USD":
             parts.append(amt)
             continue
@@ -313,7 +331,7 @@ def compile_fincen_sar_xml(
     if subject_entities:
         for ent in subject_entities:
             active_rels = (
-                ledger.active_relationships_in_window(dts[0], dts[-1], entity_id=ent.id)
+                ledger.active_relationships_in_window(dts[0], dts[-1], entity_id=ent.id, inclusive_end=True)
                 if dts
                 else [rel for rel in ledger.relationships if rel.entity_id == ent.id]
             )

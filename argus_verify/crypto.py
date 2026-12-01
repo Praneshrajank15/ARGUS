@@ -643,6 +643,9 @@ def verify_any_signature_envelope(
     except CryptoError as exc:
         return False, str(exc)
 
+    if bundled_ml_pem is not None and mldsa65_public_key_pem is not None:
+        if bundled_ml_pem.strip() != mldsa65_public_key_pem.strip():
+            return False, "Conflicting ML-DSA-65 public keys supplied in bundle PEM and explicit parameter"
     eff_ml_pem = mldsa65_public_key_pem or bundled_ml_pem
     alg = str(signature_obj.get("algorithm") or "")
 
@@ -657,13 +660,15 @@ def verify_any_signature_envelope(
         if eff_ml_pem is None:
             return False, "Hybrid Ed25519 + ML-DSA-65 signature requires ML-DSA-65 public key PEM"
         raw_kid = signature_obj.get("key_id")
+        if not isinstance(raw_kid, str) or not raw_kid.strip():
+            return False, "Hybrid signature envelope missing required key_id"
         return verify_hybrid_ed25519_mldsa65_signature(
             signature_obj,
             domain,
             digest_hex,
             ed25519_public_key_pem=ed_pem,
             mldsa65_public_key_pem=eff_ml_pem,
-            expected_key_id=str(raw_kid) if isinstance(raw_kid, str) and raw_kid else None,
+            expected_key_id=raw_kid,
         )
 
     if alg == "Ed25519":
@@ -676,12 +681,14 @@ def verify_any_signature_envelope(
         if signature_obj.get("signed_digest") != digest_hex:
             return False, "signed_digest mismatch"
         raw_kid = signature_obj.get("key_id")
+        if not isinstance(raw_kid, str) or not raw_kid.strip():
+            return False, "Ed25519 signature envelope missing required key_id"
         return verify_ed25519_signature(
             ed_pem,
             domain,
             digest_hex,
             str(signature_obj.get("signature_b64", "")),
-            expected_key_id=str(raw_kid) if isinstance(raw_kid, str) and raw_kid else None,
+            expected_key_id=raw_kid,
         )
 
     return False, f"Unsupported signature algorithm: {alg!r}"
