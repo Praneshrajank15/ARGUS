@@ -35,7 +35,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
-import itertools
 import json
 import os
 import sqlite3
@@ -68,7 +67,6 @@ from argus_verify.claim_ir import (
 )
 from argus_verify.completeness import (
     CounterfactualPolicy,
-    convert_amount_to_usd_exact,
     resolve_subject_accounts,
 )
 from argus_verify.crypto import Ed25519Signer
@@ -92,6 +90,7 @@ from argus_verify.llm_adapter import (
 from argus_verify.policy import (
     BankPolicyPack,
     evaluate_policy_pack_exact,
+    evaluate_ubo_subset_rule_exact,
     extract_subject_policy_metrics,
     resolve_ubo_cluster_accounts,
     us_bsa_institutional_policy_pack,
@@ -613,92 +612,18 @@ def _check_ubo_subset_rules_exact(
     ledger: CanonicalLedger,
     pack: BankPolicyPack,
 ) -> list[str]:
-    """Pure-Python external-boundary `UBOSubsetRule` checker isomorphic to Z3 0-1 integer linear model."""
-    enabled = [u for u in pack.ubo_subset_rules if u.enabled]
-    if not enabled:
-        return []
-    ubo_accts, owner_entities = resolve_ubo_cluster_accounts(
-        proposal.subject_id,
-        ledger,
-        window_start=proposal.declared_window_start_utc,
-        window_end=proposal.declared_window_end_utc,
-    )
-    ubo_set = set(ubo_accts)
-    if not ubo_set:
-        return []
-
-    def _active_in_ubo(aid: str | None, at_dt: datetime) -> bool:
-        if aid is None or aid not in ubo_set:
-            return False
-        if proposal.subject_id == aid:
-            return True
-        if owner_entities:
-            return bool(set(ledger.owners_at(aid, at_dt)) & owner_entities)
-        return True
-
+    """Delegate directly to canonical kernel `evaluate_ubo_subset_rule_exact` (zero shadow logic)."""
     triggered: list[str] = []
-    for u_rule in enabled:
-        min_amt = Decimal(u_rule.min_tx_amount)
-        max_amt = Decimal(u_rule.max_tx_amount) if u_rule.max_tx_amount is not None else None
-        min_tot = Decimal(u_rule.min_subset_total)
-        cands: list[tuple[datetime, str, Decimal]] = []
-        for tid in sorted(ledger.transactions):
-            if not ledger.eligibility(tid)[0]:
-                continue
-            tx = ledger.transactions[tid]
-            ev_dt = parse_utc_timestamp(tx.event_at)
-            src_in = _active_in_ubo(tx.source_account_id, ev_dt)
-            dst_in = _active_in_ubo(tx.target_account_id, ev_dt)
-            if not (src_in or dst_in):
-                continue
-            if src_in and dst_in:
-                continue
-            if u_rule.direction == "INFLOW" and not dst_in:
-                continue
-            if u_rule.direction == "OUTFLOW" and not src_in:
-                continue
-            acct_key = tx.source_account_id if src_in else tx.target_account_id
-            if acct_key is None:
-                continue
-            net = ledger.net_amount(tid)
-            if tx.currency == u_rule.currency:
-                eff_amt = net
-            elif u_rule.currency == "USD":
-                conv = convert_amount_to_usd_exact(net, tx.currency, pack.fx_rates_to_usd)
-                if conv is None:
-                    continue
-                eff_amt = conv
-            else:
-                continue
-            if eff_amt >= min_amt and (max_amt is None or eff_amt <= max_amt):
-                cands.append((ev_dt, acct_key, eff_amt))
-
-        cands.sort(key=lambda item: item[0])
-        matched = False
-        max_k = min(len(cands), u_rule.max_subset_count or len(cands))
-        for start_i, (t0, _, _) in enumerate(cands):
-            win = [
-                c
-                for c in cands[start_i:]
-                if (c[0] - t0).total_seconds() <= u_rule.window_seconds
-            ]
-            if len(win) < u_rule.min_subset_count:
-                continue
-            if len({c[1] for c in win}) < u_rule.min_distinct_accounts:
-                continue
-            upper_k = min(len(win), max_k)
-            for k in range(u_rule.min_subset_count, upper_k + 1):
-                for comb in itertools.combinations(win, k):
-                    if len({c[1] for c in comb}) < u_rule.min_distinct_accounts:
-                        continue
-                    if exact_sum(c[2] for c in comb) >= min_tot:
-                        matched = True
-                        break
-                if matched:
-                    break
-            if matched:
-                break
-        if matched:
+    for u_rule in pack.ubo_subset_rules:
+        if not u_rule.enabled:
+            continue
+        status, _witness, _detail = evaluate_ubo_subset_rule_exact(
+            u_rule,
+            proposal.subject_id,
+            ledger,
+            fx_rates_to_usd=pack.fx_rates_to_usd,
+        )
+        if status == "WITNESS_FOUND":
             triggered.append(u_rule.rule_id)
     return sorted(triggered)
 

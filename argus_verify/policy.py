@@ -17,9 +17,10 @@ Hard Security & Mathematical Invariants:
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from typing import Annotated, Any, Literal, TypeVar
@@ -719,6 +720,8 @@ class SubjectMetricSnapshot:
     ubo_accounts: list[str]
     metrics: dict[str, Decimal | int]
     attributes: dict[str, bool]
+    ubo_triggered_rule_ids: tuple[str, ...] = ()
+    ubo_witness_event_ids: tuple[str, ...] = ()
 
     def to_plain_dict(self) -> dict[str, Any]:
         return {
@@ -734,6 +737,68 @@ class SubjectMetricSnapshot:
         }
 
 
+def _intervals_overlap(
+    s1: datetime,
+    e1: datetime | None,
+    s2: datetime,
+    e2: datetime | None,
+) -> bool:
+    """Return True iff half-open intervals `[s1, e1)` and `[s2, e2)` share at least one instant."""
+    return (e2 is None or s1 < e2) and (e1 is None or s2 < e1)
+
+
+def _build_ubo_membership_checker(
+    subject_id: str,
+    ledger: CanonicalLedger,
+) -> Callable[[str | None, datetime], bool]:
+    """Build a fast point-in-time UBO-cluster membership predicate `fn(account_id, event_dt)`."""
+    subj_entity_rels: list[tuple[str, datetime, datetime | None]] = []
+    is_entity = subject_id in ledger.entities
+    is_account = subject_id in ledger.accounts
+    if is_entity:
+        for rel in ledger.relationships:
+            if rel.entity_id == subject_id and rel.account_id in ledger.accounts:
+                subj_entity_rels.append(
+                    (
+                        rel.account_id,
+                        parse_utc_timestamp(rel.valid_from),
+                        parse_utc_timestamp(rel.valid_to) if rel.valid_to else None,
+                    )
+                )
+
+    def _is_active(account_id: str | None, event_dt: datetime) -> bool:
+        if account_id is None or account_id not in ledger.accounts:
+            return False
+        if subject_id == account_id:
+            return True
+        acct_owners = set(ledger.owners_at(account_id, event_dt))
+        if not acct_owners:
+            return False
+        if subject_id in acct_owners:
+            return True
+        cluster_entities: set[str] = set()
+        if is_entity:
+            cluster_entities.add(subject_id)
+            for aid, r_start, r_end in subj_entity_rels:
+                if r_start <= event_dt and (r_end is None or event_dt < r_end):
+                    cluster_entities.update(ledger.owners_at(aid, event_dt))
+        elif is_account:
+            cluster_entities.update(ledger.owners_at(subject_id, event_dt))
+        return bool(acct_owners & cluster_entities)
+
+    return _is_active
+
+
+def is_ubo_account_at(
+    subject_id: str,
+    account_id: str | None,
+    event_dt: datetime,
+    ledger: CanonicalLedger,
+) -> bool:
+    """Return True iff `account_id` belongs to `subject_id`'s active UBO cluster at `event_dt`."""
+    return _build_ubo_membership_checker(subject_id, ledger)(account_id, event_dt)
+
+
 def resolve_ubo_cluster_accounts(
     subject_id: str,
     ledger: CanonicalLedger,
@@ -741,7 +806,7 @@ def resolve_ubo_cluster_accounts(
     window_start: datetime | str | None = None,
     window_end: datetime | str | None = None,
 ) -> tuple[list[str], set[str]]:
-    """Resolve all accounts and owner entities in the subject's temporally active UBO cluster."""
+    """Resolve all accounts and simultaneous co-owner entities in the subject's active UBO cluster."""
     w_start: datetime | None = (
         parse_utc_timestamp(window_start) if isinstance(window_start, str) else window_start
     )
@@ -769,14 +834,188 @@ def resolve_ubo_cluster_accounts(
     owner_entities: set[str] = set()
     if subject_id in ledger.entities:
         owner_entities.add(subject_id)
-    for rel in active_rels:
-        if rel.account_id in subject_accts and rel.entity_id in ledger.entities:
-            owner_entities.add(rel.entity_id)
+        subj_intervals_by_acct: dict[str, list[tuple[datetime, datetime | None]]] = {}
+        for rel in active_rels:
+            if rel.entity_id == subject_id and rel.account_id in subject_accts:
+                subj_intervals_by_acct.setdefault(rel.account_id, []).append(
+                    (
+                        parse_utc_timestamp(rel.valid_from),
+                        parse_utc_timestamp(rel.valid_to) if rel.valid_to else None,
+                    )
+                )
+        for rel in active_rels:
+            if rel.entity_id not in ledger.entities or rel.account_id not in subj_intervals_by_acct:
+                continue
+            r_start = parse_utc_timestamp(rel.valid_from)
+            r_end = parse_utc_timestamp(rel.valid_to) if rel.valid_to else None
+            if any(
+                _intervals_overlap(s_start, s_end, r_start, r_end)
+                for s_start, s_end in subj_intervals_by_acct[rel.account_id]
+            ):
+                owner_entities.add(rel.entity_id)
+    else:
+        for rel in active_rels:
+            if rel.account_id in subject_accts and rel.entity_id in ledger.entities:
+                owner_entities.add(rel.entity_id)
+
     ubo_accts = set(subject_accts)
     for rel in active_rels:
         if rel.entity_id in owner_entities and rel.account_id in ledger.accounts:
             ubo_accts.add(rel.account_id)
     return sorted(ubo_accts), owner_entities
+
+
+def extract_ubo_subset_candidates(
+    rule: UBOSubsetRule,
+    subject_id: str,
+    ledger: CanonicalLedger,
+    *,
+    fx_rates_to_usd: Mapping[str, str] | None = None,
+) -> dict[str, list[tuple[TransactionRecord, Decimal, str]]]:
+    """Canonical point-in-time external-boundary candidate extractor shared by Z3 & 4-dep evaluators.
+
+    Evaluates UBO cluster membership strictly at `tx.event_at` (`owners_at`), excluding true
+    simultaneous intra-UBO self-transfers while preserving outflows to formerly-owned sold accounts.
+    """
+    lo = Decimal(rule.min_tx_amount)
+    hi = Decimal(rule.max_tx_amount) if rule.max_tx_amount is not None else None
+    is_ubo_at = _build_ubo_membership_checker(subject_id, ledger)
+
+    by_bucket: dict[str, list[tuple[TransactionRecord, Decimal, str]]] = {}
+    for tx_id in sorted(ledger.transactions):
+        if not ledger.eligibility(tx_id)[0]:
+            continue
+        tx = ledger.transactions[tx_id]
+        ev_dt = parse_utc_timestamp(tx.event_at)
+        src_in = is_ubo_at(tx.source_account_id, ev_dt)
+        dst_in = is_ubo_at(tx.target_account_id, ev_dt)
+        # Exclude simultaneous internal intra-UBO transfers
+        if src_in and dst_in:
+            continue
+        if not (src_in or dst_in):
+            continue
+        if rule.direction == "INFLOW" and not dst_in:
+            continue
+        if rule.direction == "OUTFLOW" and not src_in:
+            continue
+
+        touched_acct = tx.target_account_id if dst_in else tx.source_account_id
+        assert touched_acct is not None
+
+        if (
+            tx.event_type == "FX_CONVERSION"
+            and tx.fx_counter_currency
+            and tx.fx_counter_amount
+            and dst_in
+        ):
+            eff_cur = tx.fx_counter_currency
+            eff_amt = ledger.net_counter_amount(tx_id) or Decimal("0")
+        else:
+            eff_cur = tx.currency
+            eff_amt = ledger.net_amount(tx_id)
+
+        if rule.currency is not None and rule.currency != "USD":
+            if eff_cur == rule.currency and eff_amt >= lo and (hi is None or eff_amt <= hi):
+                by_bucket.setdefault(eff_cur, []).append((tx, eff_amt, touched_acct))
+        else:
+            rate_s = (fx_rates_to_usd or {}).get(eff_cur)
+            if eff_cur == "USD" or (rate_s is not None and Decimal(rate_s) >= Decimal("1")):
+                if eff_amt >= lo and (hi is None or eff_amt <= hi):
+                    by_bucket.setdefault(eff_cur, []).append((tx, eff_amt, touched_acct))
+            usd_amt = convert_amount_to_usd_exact(eff_amt, eff_cur, fx_rates_to_usd)
+            if usd_amt is not None and usd_amt >= lo and (hi is None or usd_amt <= hi):
+                by_bucket.setdefault("USD_EQUIV", []).append((tx, usd_amt, touched_acct))
+    return by_bucket
+
+
+def evaluate_ubo_subset_rule_exact(
+    rule: UBOSubsetRule,
+    subject_id: str,
+    ledger: CanonicalLedger,
+    *,
+    fx_rates_to_usd: Mapping[str, str] | None = None,
+) -> tuple[str, list[str], str | None]:
+    """Exact pure-Python O(N^2 log N) matroid/greedy witness solver isomorphic to Z3 0-1 QF_LIA.
+
+    Because all eligible amounts are strictly positive and only a lower bound (`min_subset_total`)
+    is required, a valid subset in window `W` exists iff the maximum-sum subset of size `max_k`
+    covering `>= min_distinct_accounts` achieves sum `>= min_subset_total`.
+    """
+    by_bucket = extract_ubo_subset_candidates(
+        rule,
+        subject_id,
+        ledger,
+        fx_rates_to_usd=fx_rates_to_usd,
+    )
+    min_total_dec = Decimal(rule.min_subset_total)
+    win_delta = timedelta(seconds=rule.window_seconds)
+    req_accts = rule.min_distinct_accounts
+
+    for cur in sorted(by_bucket):
+        all_cands = by_bucket[cur]
+        if len(all_cands) < rule.min_subset_count:
+            continue
+        if exact_sum(item[1] for item in all_cands) < min_total_dec:
+            continue
+        if req_accts > 1 and len({item[2] for item in all_cands}) < req_accts:
+            continue
+        if rule.max_subset_count is not None and rule.max_subset_count < max(rule.min_subset_count, req_accts):
+            continue
+
+        timed = sorted(
+            ((parse_utc_timestamp(tx.event_at), tx, amt, acct) for tx, amt, acct in all_cands),
+            key=lambda item: (item[0], item[1].id),
+        )
+        right = 0
+        prev_right = -1
+        for left, (t_left, _, _, _) in enumerate(timed):
+            while right < len(timed) and (timed[right][0] - t_left) <= win_delta:
+                right += 1
+            if right == prev_right:
+                continue
+            prev_right = right
+            window = timed[left:right]
+            if len(window) < rule.min_subset_count:
+                continue
+            max_k = (
+                min(len(window), rule.max_subset_count)
+                if rule.max_subset_count is not None
+                else len(window)
+            )
+            if max_k < rule.min_subset_count or max_k < req_accts:
+                continue
+
+            best_per_acct: dict[str, tuple[datetime, TransactionRecord, Decimal, str]] = {}
+            for item in window:
+                acct = item[3]
+                prev_best = best_per_acct.get(acct)
+                if prev_best is None or (item[2], item[1].id) > (prev_best[2], prev_best[1].id):
+                    best_per_acct[acct] = item
+            if len(best_per_acct) < req_accts:
+                continue
+
+            top_by_acct = sorted(
+                best_per_acct.values(),
+                key=lambda item: (item[2], item[1].id),
+                reverse=True,
+            )
+            chosen = list(top_by_acct[:req_accts])
+            if max_k > len(chosen):
+                chosen_ids = {item[1].id for item in chosen}
+                remaining = [item for item in window if item[1].id not in chosen_ids]
+                remaining.sort(key=lambda item: (item[2], item[1].id), reverse=True)
+                chosen.extend(remaining[: max_k - len(chosen)])
+
+            tot = exact_sum(item[2] for item in chosen)
+            if len(chosen) >= rule.min_subset_count and tot >= min_total_dec:
+                witness_ids = sorted(item[1].id for item in chosen)
+                return (
+                    "WITNESS_FOUND",
+                    witness_ids,
+                    f"{cur} {decimal_string(tot)} across {len(witness_ids)} external UBO events",
+                )
+
+    return "NO_WITNESS", [], None
 
 
 def _rolling_structuring_stats(
@@ -873,12 +1112,27 @@ def _build_snapshot_from_pairs(
     sg_vol: Decimal,
     pack: BankPolicyPack,
     base_attributes: dict[str, bool],
+    is_subject_acct_at: Callable[[str | None, datetime], bool] | None = None,
+    ubo_triggered_rule_ids: tuple[str, ...] = (),
+    ubo_witness_event_ids: tuple[str, ...] = (),
 ) -> SubjectMetricSnapshot:
     s_min = Decimal(pack.structuring_min_amount)
     s_max = Decimal(pack.structuring_max_amount)
 
-    in_txs = [(tx, amt) for tx, amt in stxs if tx.target_account_id in subject_acct_set]
-    out_txs = [(tx, amt) for tx, amt in stxs if tx.source_account_id in subject_acct_set]
+    if is_subject_acct_at is not None:
+        in_txs = [
+            (tx, amt)
+            for tx, amt in stxs
+            if is_subject_acct_at(tx.target_account_id, parse_utc_timestamp(tx.event_at))
+        ]
+        out_txs = [
+            (tx, amt)
+            for tx, amt in stxs
+            if is_subject_acct_at(tx.source_account_id, parse_utc_timestamp(tx.event_at))
+        ]
+    else:
+        in_txs = [(tx, amt) for tx, amt in stxs if tx.target_account_id in subject_acct_set]
+        out_txs = [(tx, amt) for tx, amt in stxs if tx.source_account_id in subject_acct_set]
 
     total_in = exact_sum(amt for _, amt in in_txs)
     total_out = exact_sum(amt for _, amt in out_txs)
@@ -910,9 +1164,20 @@ def _build_snapshot_from_pairs(
 
     counterparties: set[str] = set()
     for tx, _ in stxs:
-        if tx.source_account_id and tx.source_account_id not in subject_acct_set:
+        ev_dt = parse_utc_timestamp(tx.event_at)
+        src_subj = (
+            is_subject_acct_at(tx.source_account_id, ev_dt)
+            if is_subject_acct_at is not None
+            else (tx.source_account_id in subject_acct_set)
+        )
+        dst_subj = (
+            is_subject_acct_at(tx.target_account_id, ev_dt)
+            if is_subject_acct_at is not None
+            else (tx.target_account_id in subject_acct_set)
+        )
+        if tx.source_account_id and not src_subj:
             counterparties.add(tx.source_account_id)
-        if tx.target_account_id and tx.target_account_id not in subject_acct_set:
+        if tx.target_account_id and not dst_subj:
             counterparties.add(tx.target_account_id)
 
     if len(stxs) >= 2:
@@ -960,6 +1225,8 @@ def _build_snapshot_from_pairs(
         ubo_accounts=ubo_accts,
         metrics=metrics,
         attributes=dict(base_attributes),
+        ubo_triggered_rule_ids=ubo_triggered_rule_ids,
+        ubo_witness_event_ids=ubo_witness_event_ids,
     )
 
 
@@ -981,7 +1248,6 @@ def extract_subject_policy_metrics(
     ubo_accts, owner_entities = resolve_ubo_cluster_accounts(
         proposal.subject_id, ledger, window_start=w_start, window_end=w_end
     )
-    ubo_acct_set = set(ubo_accts)
 
     subj_txs_by_cur: dict[str, list[tuple[TransactionRecord, Decimal]]] = {}
     ubo_txs_by_cur: dict[str, list[tuple[TransactionRecord, Decimal]]] = {}
@@ -1004,21 +1270,20 @@ def extract_subject_policy_metrics(
             return proposal.subject_id in ledger.owners_at(aid, at_dt)
         return True
 
-    def _acct_active_for_ubo(aid: str | None, at_dt: datetime) -> bool:
-        if aid is None or aid not in ubo_acct_set:
-            return False
-        if proposal.subject_id == aid:
-            return True
-        if owner_entities:
-            return bool(set(ledger.owners_at(aid, at_dt)) & owner_entities)
-        return True
+    _acct_active_for_ubo = _build_ubo_membership_checker(proposal.subject_id, ledger)
 
+    outgoing_by_acct: dict[str, list[TransactionRecord]] = {}
     for tx_id in sorted(ledger.transactions):
         tx = ledger.transactions[tx_id]
         ev_dt = parse_utc_timestamp(tx.event_at)
 
-        touches_subj = _acct_active_for_subject(tx.source_account_id, ev_dt) or _acct_active_for_subject(tx.target_account_id, ev_dt)
-        touches_ubo = _acct_active_for_ubo(tx.source_account_id, ev_dt) or _acct_active_for_ubo(tx.target_account_id, ev_dt)
+        src_subj = _acct_active_for_subject(tx.source_account_id, ev_dt)
+        dst_subj = _acct_active_for_subject(tx.target_account_id, ev_dt)
+        touches_subj = src_subj or dst_subj
+
+        src_ubo = _acct_active_for_ubo(tx.source_account_id, ev_dt)
+        dst_ubo = _acct_active_for_ubo(tx.target_account_id, ev_dt)
+        touches_ubo = src_ubo or dst_ubo
 
         if touches_ubo and tx.event_type == "FX_CONVERSION":
             has_fx = True
@@ -1027,14 +1292,17 @@ def extract_subject_policy_metrics(
         if not ledger.eligibility(tx_id)[0]:
             continue
 
+        if tx.event_type in ("TRANSFER", "FX_CONVERSION") and tx.source_account_id and tx.target_account_id:
+            outgoing_by_acct.setdefault(tx.source_account_id, []).append(tx)
+
         net_src = ledger.net_amount(tx_id)
         if touches_subj:
             if (
                 tx.event_type == "FX_CONVERSION"
                 and tx.fx_counter_currency
                 and tx.fx_counter_amount
-                and tx.target_account_id in subject_acct_set
-                and tx.source_account_id not in subject_acct_set
+                and dst_subj
+                and not src_subj
             ):
                 eff_cur = tx.fx_counter_currency
                 eff_amt = ledger.net_counter_amount(tx_id) or Decimal("0")
@@ -1053,8 +1321,8 @@ def extract_subject_policy_metrics(
                 tx.event_type == "FX_CONVERSION"
                 and tx.fx_counter_currency
                 and tx.fx_counter_amount
-                and tx.target_account_id in ubo_acct_set
-                and tx.source_account_id not in ubo_acct_set
+                and dst_ubo
+                and not src_ubo
             ):
                 u_cur = tx.fx_counter_currency
                 u_amt = ledger.net_counter_amount(tx_id) or Decimal("0")
@@ -1068,11 +1336,35 @@ def extract_subject_policy_metrics(
             if u_usd is not None:
                 ubo_usd_equiv.append((tx, u_usd))
 
-            # Temporal counterparty owner lookup strictly at tx.event_at (BUG_3 fix)
-            if tx.source_account_id and tx.source_account_id not in ubo_acct_set:
+            # Temporal counterparty owner lookup strictly at tx.event_at
+            if tx.source_account_id and not src_ubo:
                 counterparty_entities.update(ledger.owners_at(tx.source_account_id, ev_dt))
-            if tx.target_account_id and tx.target_account_id not in ubo_acct_set:
+            if tx.target_account_id and not dst_ubo:
                 counterparty_entities.update(ledger.owners_at(tx.target_account_id, ev_dt))
+
+    # Bounded reachable multi-hop FX/non-USD detection so Hop-2 USD->EUR layering runs USD_EQUIV
+    if not has_non_usd and subject_accts:
+        bfs_max_depth = max(pack.layering_min_hops, 4)
+        visited_accts: set[str] = set(subject_accts)
+        queue: deque[tuple[str, int]] = deque((aid, 0) for aid in subject_accts)
+        while queue and not has_non_usd:
+            curr_aid, depth = queue.popleft()
+            if depth >= bfs_max_depth:
+                continue
+            for edge in outgoing_by_acct.get(curr_aid, ()):
+                if depth == 0 and not _acct_active_for_subject(curr_aid, parse_utc_timestamp(edge.event_at)):
+                    continue
+                if edge.currency != "USD" or (
+                    edge.event_type == "FX_CONVERSION"
+                    and edge.fx_counter_currency
+                    and edge.fx_counter_currency != "USD"
+                ):
+                    has_non_usd = True
+                    break
+                dst_aid = edge.target_account_id
+                if dst_aid and dst_aid not in visited_accts:
+                    visited_accts.add(dst_aid)
+                    queue.append((dst_aid, depth + 1))
 
     active_currencies = sorted(set(subj_txs_by_cur) | set(ubo_txs_by_cur))
     if not active_currencies:
@@ -1124,6 +1416,24 @@ def extract_subject_policy_metrics(
         "reconciled_ledger": ledger.reconciliation.get("status") == "RECONCILED",
     }
 
+    # Exact pure-Python UBOSubsetRule witness evaluation (isomorphic to Z3 0-1 QF_LIA)
+    ubo_triggered_ids: list[str] = []
+    ubo_witness_ids: set[str] = set()
+    for urule in pack.ubo_subset_rules:
+        if not urule.enabled:
+            continue
+        ust, w_ids, _ = evaluate_ubo_subset_rule_exact(
+            urule,
+            proposal.subject_id,
+            ledger,
+            fx_rates_to_usd=pack.fx_rates_to_usd,
+        )
+        if ust == "WITNESS_FOUND":
+            ubo_triggered_ids.append(urule.rule_id)
+            ubo_witness_ids.update(w_ids)
+    ubo_triggered_tuple = tuple(sorted(set(ubo_triggered_ids)))
+    ubo_witness_tuple = tuple(sorted(ubo_witness_ids))
+
     subject_distinct_currencies = len(subj_txs_by_cur)
     snapshots: dict[str, SubjectMetricSnapshot] = {}
 
@@ -1131,7 +1441,9 @@ def extract_subject_policy_metrics(
         stxs = subj_txs_by_cur.get(cur, [])
         utxs = ubo_txs_by_cur.get(cur, [])
 
-        layer_res = _find_layering_counterexample_with_status(subject_accts, ledger, cf_pol, currency_filter=cur)
+        layer_res = _find_layering_counterexample_with_status(
+            subject_accts, ledger, cf_pol, currency_filter=cur, subject_id=proposal.subject_id
+        )
         if layer_res.budget_exceeded:
             raise PolicyError(
                 f"Layering DFS exceeded expansion budget ({cf_pol.max_dfs_expansions}) for currency {cur}"
@@ -1143,7 +1455,9 @@ def extract_subject_policy_metrics(
             layering_hops = 0
             layering_vol = Decimal("0")
 
-        sg_ce = _find_scatter_gather_counterexample(subject_accts, ledger, cf_pol, currency_filter=cur)
+        sg_ce = _find_scatter_gather_counterexample(
+            subject_accts, ledger, cf_pol, currency_filter=cur, subject_id=proposal.subject_id
+        )
         if sg_ce:
             sg_branches = len(sg_ce) // 2
             sg_first_hops = [tx for tx in sg_ce if tx.source_account_id in subject_acct_set]
@@ -1168,12 +1482,15 @@ def extract_subject_policy_metrics(
             sg_vol=sg_vol,
             pack=pack,
             base_attributes=base_attributes,
+            is_subject_acct_at=_acct_active_for_subject,
+            ubo_triggered_rule_ids=ubo_triggered_tuple,
+            ubo_witness_event_ids=ubo_witness_tuple,
         )
 
-    # Emit exact USD_EQUIV projection whenever non-USD activity exists (BUG_11 multi-currency fix)
+    # Emit exact USD_EQUIV projection whenever non-USD activity exists directly or on reachable layering hops
     if has_non_usd and (subj_usd_equiv or ubo_usd_equiv):
         layer_usd_res = _find_layering_counterexample_with_status(
-            subject_accts, ledger, cf_pol, use_usd_equiv=True
+            subject_accts, ledger, cf_pol, use_usd_equiv=True, subject_id=proposal.subject_id
         )
         if layer_usd_res.budget_exceeded:
             raise PolicyError(
@@ -1194,7 +1511,7 @@ def extract_subject_policy_metrics(
             l_usd_vol = Decimal("0")
 
         sg_usd_ce = _find_scatter_gather_counterexample(
-            subject_accts, ledger, cf_pol, use_usd_equiv=True
+            subject_accts, ledger, cf_pol, use_usd_equiv=True, subject_id=proposal.subject_id
         )
         if sg_usd_ce:
             sg_usd_branches = len(sg_usd_ce) // 2
@@ -1230,6 +1547,9 @@ def extract_subject_policy_metrics(
             sg_vol=sg_usd_vol,
             pack=pack,
             base_attributes=base_attributes,
+            is_subject_acct_at=_acct_active_for_subject,
+            ubo_triggered_rule_ids=ubo_triggered_tuple,
+            ubo_witness_event_ids=ubo_witness_tuple,
         )
 
     return snapshots
@@ -1357,6 +1677,25 @@ def evaluate_policy_pack_exact(
         all_mand.update(cur_mand)
         all_exempt.update(cur_exempt)
         all_effective.update(cur_eff)
+
+    ubo_by_id = {ur.rule_id: ur for ur in pack.ubo_subset_rules if ur.enabled}
+    triggered_ubo_ids = sorted(
+        {rid for snap in snapshots.values() for rid in snap.ubo_triggered_rule_ids if rid in ubo_by_id}
+    )
+    ubo_effective: list[str] = []
+    for rid in triggered_ubo_ids:
+        ur = ubo_by_id[rid]
+        if ur.effect == "STATUTORY_FLOOR":
+            all_floor.add(rid)
+            all_effective.add(rid)
+            ubo_effective.append(rid)
+        else:
+            all_mand.add(rid)
+            if not all_exempt:
+                all_effective.add(rid)
+                ubo_effective.append(rid)
+    if ubo_effective:
+        by_currency["UBO"] = sorted(ubo_effective)
 
     return ExactPolicyEvalSummary(
         escalation_required=bool(all_effective),

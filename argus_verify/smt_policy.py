@@ -35,8 +35,8 @@ from fractions import Fraction
 from typing import Any
 
 from .canonical import CanonicalError, decimal_string, exact_sum, parse_non_negative_money, parse_utc_timestamp
-from .completeness import CompletenessReport, convert_amount_to_usd_exact
-from .ledger import CanonicalLedger, TransactionRecord
+from .completeness import CompletenessReport
+from .ledger import CanonicalLedger
 from .policy import (
     ALL_POLICY_ATTRIBUTES,
     ALL_POLICY_METRICS,
@@ -58,7 +58,7 @@ from .policy import (
     _rules_for_currency_scope_exact,
     evaluate_policy_expr_exact,
     extract_subject_policy_metrics,
-    resolve_ubo_cluster_accounts,
+    extract_ubo_subset_candidates,
 )
 from .proposer import NoThresholdBreachClaim, ProposedInvestigation
 
@@ -1234,7 +1234,7 @@ def check_policy_regression_smt(
 def _solve_ubo_subset_rule(
     z3: Any,
     rule: UBOSubsetRule,
-    ubo_accts: set[str],
+    subject_id: str,
     ledger: CanonicalLedger,
     cfg: SMTConfig,
     *,
@@ -1242,62 +1242,18 @@ def _solve_ubo_subset_rule(
 ) -> tuple[str, list[str], str | None]:
     """Solve 0-1 QF_LIA subset witness search for external-boundary UBO flows.
 
-    Excludes intra-UBO self-transfers (`src in ubo_accts and dst in ubo_accts`) so an internal
-    sweep between two accounts owned by the same UBO can neither double-count volume nor fake
-    `min_distinct_accounts >= 2`. Uses exact conserved `ledger.net_amount` and supports
-    USD-equivalent aggregation when `rule.currency in (None, 'USD')`.
+    Consumes canonical point-in-time candidates from `policy.extract_ubo_subset_candidates` so
+    simultaneous intra-UBO self-transfers are excluded while outflows to formerly-owned sold
+    accounts remain visible, guaranteeing exact isomorphism with 4-dep pure-Python evaluation.
     """
-    lo = Decimal(rule.min_tx_amount)
-    hi = Decimal(rule.max_tx_amount) if rule.max_tx_amount is not None else None
     min_total_dec = Decimal(rule.min_subset_total)
     min_total_scaled = _decimal_to_scaled_int(min_total_dec)
-
-    # Map bucket_key -> list[(tx, effective_amount, touched_ubo_account_id)]
-    by_bucket: dict[str, list[tuple[TransactionRecord, Decimal, str]]] = {}
-    for tx_id in sorted(ledger.transactions):
-        if not ledger.eligibility(tx_id)[0]:
-            continue
-        tx = ledger.transactions[tx_id]
-        src_in = tx.source_account_id in ubo_accts
-        dst_in = tx.target_account_id in ubo_accts
-        # Exclude internal intra-UBO transfers (neither external inflow nor external outflow)
-        if src_in and dst_in:
-            continue
-        if not (src_in or dst_in):
-            continue
-        if rule.direction == "INFLOW" and not dst_in:
-            continue
-        if rule.direction == "OUTFLOW" and not src_in:
-            continue
-
-        touched_acct = tx.target_account_id if dst_in else tx.source_account_id
-        assert touched_acct is not None
-
-        if (
-            tx.event_type == "FX_CONVERSION"
-            and tx.fx_counter_currency
-            and tx.fx_counter_amount
-            and dst_in
-        ):
-            eff_cur = tx.fx_counter_currency
-            eff_amt = ledger.net_counter_amount(tx_id) or Decimal("0")
-        else:
-            eff_cur = tx.currency
-            eff_amt = ledger.net_amount(tx_id)
-
-        if rule.currency is not None and rule.currency != "USD":
-            if eff_cur == rule.currency and eff_amt >= lo and (hi is None or eff_amt <= hi):
-                by_bucket.setdefault(eff_cur, []).append((tx, eff_amt, touched_acct))
-        else:
-            # Native bucket for USD or high-unit currencies (fx >= 1.0)
-            rate_s = (fx_rates_to_usd or {}).get(eff_cur)
-            if eff_cur == "USD" or (rate_s is not None and Decimal(rate_s) >= Decimal("1")):
-                if eff_amt >= lo and (hi is None or eff_amt <= hi):
-                    by_bucket.setdefault(eff_cur, []).append((tx, eff_amt, touched_acct))
-            # Cross-currency USD_EQUIV bucket
-            usd_amt = convert_amount_to_usd_exact(eff_amt, eff_cur, fx_rates_to_usd)
-            if usd_amt is not None and usd_amt >= lo and (hi is None or usd_amt <= hi):
-                by_bucket.setdefault("USD_EQUIV", []).append((tx, usd_amt, touched_acct))
+    by_bucket = extract_ubo_subset_candidates(
+        rule,
+        subject_id,
+        ledger,
+        fx_rates_to_usd=fx_rates_to_usd,
+    )
 
     for cur in sorted(by_bucket):
         all_cands = by_bucket[cur]
@@ -1881,61 +1837,50 @@ def verify_proposal_with_policy_smt(
 
     # Bounded 0-1 UBO subset witness search across BOTH NO_SAR (refutation) and SAR_ESCALATION_DRAFT (grounding)
     if pack.ubo_subset_rules and proposal.disposition in ("AUTO_DISPOSITION_NO_SAR", "SAR_ESCALATION_DRAFT"):
-        if snapshots:
-            ubo_accts = set(next(iter(snapshots.values())).ubo_accounts)
-        else:
-            ubo_accts_list, _ = resolve_ubo_cluster_accounts(
-                proposal.subject_id,
-                ledger,
-                window_start=proposal.declared_window_start_utc,
-                window_end=proposal.declared_window_end_utc,
+        for urule in pack.ubo_subset_rules:
+            if not urule.enabled:
+                continue
+            ust, w_ids, detail = _solve_ubo_subset_rule(
+                z3, urule, proposal.subject_id, ledger, cfg, fx_rates_to_usd=pack.fx_rates_to_usd
             )
-            ubo_accts = set(ubo_accts_list)
-        if ubo_accts:
-            for urule in pack.ubo_subset_rules:
-                if not urule.enabled:
+            if ust == "WITNESS_FOUND":
+                # 3-tier lattice: AUTO_EXEMPT overrides MANDATORY_ESCALATE UBO rules, never STATUTORY_FLOOR
+                if urule.effect == "MANDATORY_ESCALATE" and all_exempted:
                     continue
-                ust, w_ids, detail = _solve_ubo_subset_rule(
-                    z3, urule, ubo_accts, ledger, cfg, fx_rates_to_usd=pack.fx_rates_to_usd
-                )
-                if ust == "WITNESS_FOUND":
-                    # 3-tier lattice: AUTO_EXEMPT overrides MANDATORY_ESCALATE UBO rules, never STATUTORY_FLOOR
-                    if urule.effect == "MANDATORY_ESCALATE" and all_exempted:
-                        continue
-                    all_triggered.add(urule.rule_id)
-                    all_witness_ids.update(w_ids)
-                    if proposal.disposition == "AUTO_DISPOSITION_NO_SAR":
-                        saw_witness = True
-                        core_tag = f"ubo_subset:{urule.rule_id}"
-                        if core_tag not in all_mus:
-                            all_mus.append(core_tag)
-                        all_violations.append(
-                            SMTViolationSpec(
-                                code="SMT_POLICY_VIOLATION",
-                                field="disposition",
-                                message=(
-                                    f"Z3 bounded 0-1 subset solver synthesized UBO structuring witness for "
-                                    f"rule '{urule.rule_id}' ({detail}): events={w_ids}"
-                                ),
-                                expected="ESCALATE_HUMAN_REVIEW or SAR_ESCALATION_DRAFT",
-                                observed=f"AUTO_DISPOSITION_NO_SAR despite UBO subset witness {w_ids}",
-                                unsat_core=[core_tag, "proposal:disposition=AUTO_DISPOSITION_NO_SAR"],
-                                witness_event_ids=w_ids,
-                                rule_ids=[urule.rule_id],
-                            )
-                        )
-                elif ust == "UNKNOWN_FAIL_CLOSED":
-                    saw_unknown = True
+                all_triggered.add(urule.rule_id)
+                all_witness_ids.update(w_ids)
+                if proposal.disposition == "AUTO_DISPOSITION_NO_SAR":
+                    saw_witness = True
+                    core_tag = f"ubo_subset:{urule.rule_id}"
+                    if core_tag not in all_mus:
+                        all_mus.append(core_tag)
                     all_violations.append(
                         SMTViolationSpec(
-                            code="SMT_SOLVER_UNKNOWN_ESCALATE",
+                            code="SMT_POLICY_VIOLATION",
                             field="disposition",
-                            message=f"Fail-closed: {detail}",
-                            expected="ESCALATE_HUMAN_REVIEW",
-                            observed="z3.unknown_or_truncated",
+                            message=(
+                                f"Z3 bounded 0-1 subset solver synthesized UBO structuring witness for "
+                                f"rule '{urule.rule_id}' ({detail}): events={w_ids}"
+                            ),
+                            expected="ESCALATE_HUMAN_REVIEW or SAR_ESCALATION_DRAFT",
+                            observed=f"AUTO_DISPOSITION_NO_SAR despite UBO subset witness {w_ids}",
+                            unsat_core=[core_tag, "proposal:disposition=AUTO_DISPOSITION_NO_SAR"],
+                            witness_event_ids=w_ids,
                             rule_ids=[urule.rule_id],
                         )
                     )
+            elif ust == "UNKNOWN_FAIL_CLOSED":
+                saw_unknown = True
+                all_violations.append(
+                    SMTViolationSpec(
+                        code="SMT_SOLVER_UNKNOWN_ESCALATE",
+                        field="disposition",
+                        message=f"Fail-closed: {detail}",
+                        expected="ESCALATE_HUMAN_REVIEW",
+                        observed="z3.unknown_or_truncated",
+                        rule_ids=[urule.rule_id],
+                    )
+                )
 
     # Bidirectional Anti-Defensive-SAR Gate (BUG_12 / FinCEN 91 FR 18704 / Wolfsberg 2025-2026)
     if (

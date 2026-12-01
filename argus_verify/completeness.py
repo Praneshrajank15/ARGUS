@@ -522,6 +522,7 @@ def _find_layering_counterexample_with_status(
     *,
     currency_filter: str | None = None,
     use_usd_equiv: bool = False,
+    subject_id: str | None = None,
 ) -> LayeringSearchResult:
     """Deterministic iterative DFS with explicit fail-closed search-budget tracking."""
     outgoing: dict[str, list[TransactionRecord]] = {}
@@ -535,12 +536,27 @@ def _find_layering_counterexample_with_status(
         if tx.event_type in ("TRANSFER", "FX_CONVERSION") and tx.source_account_id and tx.target_account_id:
             outgoing.setdefault(tx.source_account_id, []).append(tx)
 
-    def _edge_amt(tx: TransactionRecord) -> Decimal | None:
+    def _edge_in_amt(tx: TransactionRecord) -> Decimal | None:
         raw = ledger.net_amount(tx.id)
         if not use_usd_equiv:
             return raw
         return convert_amount_to_usd_exact(raw, tx.currency, pol.fx_rates_to_usd)
 
+    def _edge_out_cur_and_amt(tx: TransactionRecord) -> tuple[str, Decimal | None]:
+        if tx.event_type == "FX_CONVERSION" and tx.fx_counter_currency and tx.fx_counter_amount:
+            c_amt = ledger.net_counter_amount(tx.id)
+            if c_amt is not None and c_amt > 0:
+                if not use_usd_equiv:
+                    return tx.fx_counter_currency, c_amt
+                c_usd = convert_amount_to_usd_exact(c_amt, tx.fx_counter_currency, pol.fx_rates_to_usd)
+                if c_usd is not None:
+                    return "USD_EQUIV", c_usd
+        raw = ledger.net_amount(tx.id)
+        if not use_usd_equiv:
+            return tx.currency, raw
+        return "USD_EQUIV", convert_amount_to_usd_exact(raw, tx.currency, pol.fx_rates_to_usd)
+
+    start_acct_set = set(start_accounts)
     total_expansions = 0
     for start in start_accounts:
         stack: list[tuple[str, list[TransactionRecord], frozenset[str]]] = [
@@ -556,25 +572,30 @@ def _find_layering_counterexample_with_status(
             if len(path) >= pol.layering_max_depth:
                 continue
             prev = path[-1] if path else None
-            prev_amt = _edge_amt(prev) if prev is not None else None
+            prev_out_cur, prev_out_amt = _edge_out_cur_and_amt(prev) if prev is not None else (None, None)
             for nxt in reversed(outgoing.get(curr, ())):
                 dst = nxt.target_account_id
                 if dst is None or (dst in visited and not (dst == start and len(path) + 1 >= pol.layering_min_hops)):
                     continue
-                nxt_amt = _edge_amt(nxt)
+                if prev is None and subject_id is not None:
+                    if not _subject_owns_account_at(
+                        subject_id, curr, parse_utc_timestamp(nxt.event_at), ledger, start_acct_set
+                    ):
+                        continue
+                nxt_amt = _edge_in_amt(nxt)
                 if nxt_amt is None or nxt_amt <= 0:
                     continue
                 if prev is None and pol.layering_min_amount > 0 and nxt_amt < pol.layering_min_amount:
                     continue
                 if prev is not None:
-                    if not use_usd_equiv and nxt.currency != prev.currency:
+                    if not use_usd_equiv and nxt.currency != prev_out_cur:
                         continue
                     dt_gap = (parse_utc_timestamp(nxt.event_at) - parse_utc_timestamp(prev.event_at)).total_seconds()
                     if not (0 <= dt_gap <= pol.layering_max_hop_delay_seconds):
                         continue
-                    if prev_amt is None or prev_amt <= 0:
+                    if prev_out_amt is None or prev_out_amt <= 0:
                         continue
-                    decay = (prev_amt - nxt_amt) / prev_amt
+                    decay = (prev_out_amt - nxt_amt) / prev_out_amt
                     if not (pol.layering_decay_min <= decay <= pol.layering_decay_max):
                         continue
                 stack.append((dst, [*path, nxt], visited | {dst}))
@@ -590,6 +611,7 @@ def _find_layering_counterexample(
     *,
     currency_filter: str | None = None,
     use_usd_equiv: bool = False,
+    subject_id: str | None = None,
 ) -> list[TransactionRecord] | None:
     """Deterministic iterative DFS finding any chronological decaying multi-hop transfer path."""
     return _find_layering_counterexample_with_status(
@@ -598,6 +620,7 @@ def _find_layering_counterexample(
         pol,
         currency_filter=currency_filter,
         use_usd_equiv=use_usd_equiv,
+        subject_id=subject_id,
     ).path
 
 
@@ -608,6 +631,7 @@ def _find_scatter_gather_counterexample(
     *,
     currency_filter: str | None = None,
     use_usd_equiv: bool = False,
+    subject_id: str | None = None,
 ) -> list[TransactionRecord] | None:
     """Detect converging 2-hop scatter-gather layering (start -> multiple mids -> same collector)."""
     outgoing: dict[str, list[TransactionRecord]] = {}
@@ -621,40 +645,62 @@ def _find_scatter_gather_counterexample(
         if tx.event_type in ("TRANSFER", "FX_CONVERSION") and tx.source_account_id and tx.target_account_id:
             outgoing.setdefault(tx.source_account_id, []).append(tx)
 
-    def _edge_amt(tx: TransactionRecord) -> Decimal | None:
+    def _edge_in_amt(tx: TransactionRecord) -> Decimal | None:
         raw = ledger.net_amount(tx.id)
         if not use_usd_equiv:
             return raw
         return convert_amount_to_usd_exact(raw, tx.currency, pol.fx_rates_to_usd)
 
+    def _edge_out_cur_and_amt(tx: TransactionRecord) -> tuple[str, Decimal | None]:
+        if tx.event_type == "FX_CONVERSION" and tx.fx_counter_currency and tx.fx_counter_amount:
+            c_amt = ledger.net_counter_amount(tx.id)
+            if c_amt is not None and c_amt > 0:
+                if not use_usd_equiv:
+                    return tx.fx_counter_currency, c_amt
+                c_usd = convert_amount_to_usd_exact(c_amt, tx.fx_counter_currency, pol.fx_rates_to_usd)
+                if c_usd is not None:
+                    return "USD_EQUIV", c_usd
+        raw = ledger.net_amount(tx.id)
+        if not use_usd_equiv:
+            return tx.currency, raw
+        return "USD_EQUIV", convert_amount_to_usd_exact(raw, tx.currency, pol.fx_rates_to_usd)
+
+    start_acct_set = set(start_accounts)
     for start in start_accounts:
         convergences: dict[tuple[str, str], dict[str, tuple[TransactionRecord, TransactionRecord]]] = {}
         for tx1 in outgoing.get(start, ()):
             mid = tx1.target_account_id
             if not mid or mid == start:
                 continue
-            a1 = _edge_amt(tx1)
-            if a1 is None or a1 <= 0:
-                continue
-            if pol.scatter_gather_min_amount > 0 and a1 < pol.scatter_gather_min_amount:
-                continue
             t1 = parse_utc_timestamp(tx1.event_at)
+            if subject_id is not None and not _subject_owns_account_at(
+                subject_id, start, t1, ledger, start_acct_set
+            ):
+                continue
+            a1_in = _edge_in_amt(tx1)
+            if a1_in is None or a1_in <= 0:
+                continue
+            if pol.scatter_gather_min_amount > 0 and a1_in < pol.scatter_gather_min_amount:
+                continue
+            out1_cur, a1_out = _edge_out_cur_and_amt(tx1)
+            if a1_out is None or a1_out <= 0:
+                continue
             for tx2 in outgoing.get(mid, ()):
                 collector = tx2.target_account_id
                 if not collector or collector in (start, mid):
                     continue
-                if not use_usd_equiv and tx2.currency != tx1.currency:
+                if not use_usd_equiv and tx2.currency != out1_cur:
                     continue
                 dt_gap = (parse_utc_timestamp(tx2.event_at) - t1).total_seconds()
                 if not (0 <= dt_gap <= pol.layering_max_hop_delay_seconds):
                     continue
-                a2 = _edge_amt(tx2)
+                a2 = _edge_in_amt(tx2)
                 if a2 is None or a2 <= 0:
                     continue
-                decay = (a1 - a2) / a1
+                decay = (a1_out - a2) / a1_out
                 if not (pol.layering_decay_min <= decay <= pol.layering_decay_max):
                     continue
-                cur_key = "USD_EQUIV" if use_usd_equiv else tx1.currency
+                cur_key = "USD_EQUIV" if use_usd_equiv else out1_cur
                 bucket = convergences.setdefault((collector, cur_key), {})
                 bucket.setdefault(mid, (tx1, tx2))
                 if len(bucket) >= pol.scatter_gather_min_branches:
@@ -767,14 +813,23 @@ def verify_disposition_claims_and_counterfactuals(
             if cited_usd_total < pol.min_untriggered_sar_usd:
                 has_pattern = False
                 if subject_accts:
+                    subj_acct_set = set(subject_accts)
                     for acct_id in subject_accts:
                         incoming = [
                             tx for tx_id, tx in sorted(ledger.transactions.items())
-                            if ledger.eligibility(tx_id)[0] and tx.target_account_id == acct_id
+                            if ledger.eligibility(tx_id)[0]
+                            and tx.target_account_id == acct_id
+                            and _subject_owns_account_at(
+                                proposal.subject_id, acct_id, parse_utc_timestamp(tx.event_at), ledger, subj_acct_set
+                            )
                         ]
                         outgoing = [
                             tx for tx_id, tx in sorted(ledger.transactions.items())
-                            if ledger.eligibility(tx_id)[0] and tx.source_account_id == acct_id
+                            if ledger.eligibility(tx_id)[0]
+                            and tx.source_account_id == acct_id
+                            and _subject_owns_account_at(
+                                proposal.subject_id, acct_id, parse_utc_timestamp(tx.event_at), ledger, subj_acct_set
+                            )
                         ]
                         if (
                             _find_structuring_counterexample(incoming, pol, ledger) is not None
@@ -783,8 +838,20 @@ def verify_disposition_claims_and_counterfactuals(
                             has_pattern = True
                             break
                     if not has_pattern:
-                        lr = _find_layering_counterexample_with_status(subject_accts, ledger, pol)
-                        sg = _find_scatter_gather_counterexample(subject_accts, ledger, pol)
+                        lr = _find_layering_counterexample_with_status(
+                            subject_accts, ledger, pol, subject_id=proposal.subject_id
+                        )
+                        if lr.path is None and not lr.budget_exceeded:
+                            lr = _find_layering_counterexample_with_status(
+                                subject_accts, ledger, pol, use_usd_equiv=True, subject_id=proposal.subject_id
+                            )
+                        sg = _find_scatter_gather_counterexample(
+                            subject_accts, ledger, pol, subject_id=proposal.subject_id
+                        )
+                        if sg is None:
+                            sg = _find_scatter_gather_counterexample(
+                                subject_accts, ledger, pol, use_usd_equiv=True, subject_id=proposal.subject_id
+                            )
                         has_pattern = lr.path is not None or sg is not None
                 if not has_pattern:
                     violations.append(
@@ -813,11 +880,19 @@ def verify_disposition_claims_and_counterfactuals(
     for acct_id in subject_accts:
         incoming = [
             tx for tx_id, tx in sorted(ledger.transactions.items())
-            if ledger.eligibility(tx_id)[0] and tx.target_account_id == acct_id
+            if ledger.eligibility(tx_id)[0]
+            and tx.target_account_id == acct_id
+            and _subject_owns_account_at(
+                proposal.subject_id, acct_id, parse_utc_timestamp(tx.event_at), ledger, acct_set
+            )
         ]
         outgoing = [
             tx for tx_id, tx in sorted(ledger.transactions.items())
-            if ledger.eligibility(tx_id)[0] and tx.source_account_id == acct_id
+            if ledger.eligibility(tx_id)[0]
+            and tx.source_account_id == acct_id
+            and _subject_owns_account_at(
+                proposal.subject_id, acct_id, parse_utc_timestamp(tx.event_at), ledger, acct_set
+            )
         ]
         for direction, evs in (("FAN_IN", incoming), ("FAN_OUT", outgoing)):
             ce = _find_structuring_counterexample(evs, pol, ledger)
@@ -839,7 +914,9 @@ def verify_disposition_claims_and_counterfactuals(
                     )
                 )
 
-    layering_res = _find_layering_counterexample_with_status(subject_accts, ledger, pol)
+    layering_res = _find_layering_counterexample_with_status(
+        subject_accts, ledger, pol, subject_id=proposal.subject_id
+    )
     if layering_res.path is not None:
         chain_ids = [t.id for t in layering_res.path]
         violations.append(
@@ -870,7 +947,7 @@ def verify_disposition_claims_and_counterfactuals(
     else:
         # Also evaluate USD-equivalent layering when native check found no path (catches cross-currency/BTC chains)
         layering_usd = _find_layering_counterexample_with_status(
-            subject_accts, ledger, pol, use_usd_equiv=True
+            subject_accts, ledger, pol, use_usd_equiv=True, subject_id=proposal.subject_id
         )
         if layering_usd.path is not None:
             chain_ids = [t.id for t in layering_usd.path]
@@ -900,9 +977,13 @@ def verify_disposition_claims_and_counterfactuals(
                 )
             )
 
-    sg_ce = _find_scatter_gather_counterexample(subject_accts, ledger, pol)
+    sg_ce = _find_scatter_gather_counterexample(
+        subject_accts, ledger, pol, subject_id=proposal.subject_id
+    )
     if sg_ce is None:
-        sg_ce = _find_scatter_gather_counterexample(subject_accts, ledger, pol, use_usd_equiv=True)
+        sg_ce = _find_scatter_gather_counterexample(
+            subject_accts, ledger, pol, use_usd_equiv=True, subject_id=proposal.subject_id
+        )
     if sg_ce is not None:
         sg_ids = [t.id for t in sg_ce]
         violations.append(
