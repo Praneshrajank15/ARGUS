@@ -453,6 +453,19 @@ def _compute_reversal_state(
                 raise LedgerIntegrityError(
                     f"Reversal '{t.id}' fx_counter_amount ({t.fx_counter_amount}) exceeds original ({target.fx_counter_amount})"
                 )
+            with localcontext() as ctx:
+                ctx.prec = 64
+                expected_c_amt = (orig_c_amt * rev_amt) / orig_amt
+            max_c_drift = max(
+                expected_c_amt * Decimal("0.25"),
+                min(Decimal("0.01"), orig_c_amt * Decimal("0.25")),
+                Decimal("0.000001"),
+            )
+            if abs(rev_c_amt - expected_c_amt) > max_c_drift:
+                raise LedgerIntegrityError(
+                    f"Reversal '{t.id}' fx_counter_amount ({t.fx_counter_amount}) is disproportionate to "
+                    f"primary leg ({t.amount}/{target.amount}; expected ~{decimal_string(expected_c_amt.quantize(Decimal('0.000001')))})"
+                )
             if t.status == "POSTED":
                 posted_counter_revs_by_target.setdefault(target.id, []).append(rev_c_amt)
         if t.status == "POSTED":
@@ -471,15 +484,25 @@ def _compute_reversal_state(
             )
         counter_revs = posted_counter_revs_by_target.get(target_id)
         if counter_revs:
+            if len(counter_revs) != len(rev_amts):
+                raise LedgerIntegrityError(
+                    f"Mixed explicit and omitted fx_counter_amount reversals on FX event '{target_id}' "
+                    f"({len(counter_revs)} of {len(rev_amts)} posted reversals specified fx_counter_amount)"
+                )
             orig_c_amt = Decimal(target_tx.fx_counter_amount or "0")
             total_c_rev = exact_sum(counter_revs)
             if total_c_rev > orig_c_amt:
                 raise LedgerIntegrityError(
                     f"Cumulative posted FX counter-reversals ({decimal_string(total_c_rev)}) exceed original '{target_id}' ({target_tx.fx_counter_amount})"
                 )
-            if total_rev == orig_amt and len(counter_revs) == len(rev_amts) and total_c_rev != orig_c_amt:
+            if total_rev == orig_amt and total_c_rev != orig_c_amt:
                 raise LedgerIntegrityError(
                     f"Full reversal of FX event '{target_id}' must also fully reverse fx_counter_amount ({decimal_string(total_c_rev)} != {target_tx.fx_counter_amount})"
+                )
+            if total_rev < orig_amt and total_c_rev >= orig_c_amt:
+                raise LedgerIntegrityError(
+                    f"Partial reversal of FX event '{target_id}' ({decimal_string(total_rev)}/{target_tx.amount}) "
+                    f"cannot exhaust entire fx_counter_amount ({decimal_string(total_c_rev)}/{target_tx.fx_counter_amount})"
                 )
             if total_rev < orig_amt and total_c_rev > 0:
                 partial_counter_totals[target_id] = total_c_rev

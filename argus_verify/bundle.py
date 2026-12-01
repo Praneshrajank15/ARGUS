@@ -292,6 +292,11 @@ def compile_signed_bundle(
 
     Fails closed via `VerificationFailedError` if ANY claim, prose, completeness, or counterfactual check fails.
     """
+    cutoff_utc: str | None = None
+    if policy is not None and policy.knowledge_cutoff_utc is not None:
+        cutoff_utc = parse_utc_timestamp(policy.knowledge_cutoff_utc).isoformat()
+        ledger = ledger.as_of(cutoff_utc)
+
     ver = verify_investigation(proposal, ledger, policy=policy)
     if not ver.passed:
         raise VerificationFailedError(ver)
@@ -432,6 +437,21 @@ def compile_signed_bundle(
 
     contributors = sorted(contributors_set)
     full_ledger_snapshot = ledger.to_dict()
+    ledger_manifest_section: dict[str, Any] = {
+        "namespace": ledger.namespace,
+        "schema_version": ledger.schema_version,
+        "ledger_digest": ver.ledger_digest,
+        "reconciliation": ledger.reconciliation,
+        "snapshot": {
+            "entities": full_ledger_snapshot["entities"],
+            "accounts": full_ledger_snapshot["accounts"],
+            "relationships": full_ledger_snapshot["relationships"],
+            "transactions": full_ledger_snapshot["transactions"],
+            "source_files": full_ledger_snapshot["source_files"],
+        },
+    }
+    if cutoff_utc is not None:
+        ledger_manifest_section["knowledge_cutoff_utc"] = cutoff_utc
     manifest: dict[str, Any] = {
         "spec_version": BUNDLE_SPEC_VERSION,
         "filing_status": "REVIEW_PACKAGE_NOT_FILED",
@@ -455,19 +475,7 @@ def compile_signed_bundle(
             "typed_holes": [h.model_dump() for h in proposal.typed_holes],
             "unresolved_typed_hole_count": len(unresolved_holes),
         },
-        "ledger": {
-            "namespace": ledger.namespace,
-            "schema_version": ledger.schema_version,
-            "ledger_digest": ver.ledger_digest,
-            "reconciliation": ledger.reconciliation,
-            "snapshot": {
-                "entities": full_ledger_snapshot["entities"],
-                "accounts": full_ledger_snapshot["accounts"],
-                "relationships": full_ledger_snapshot["relationships"],
-                "transactions": full_ledger_snapshot["transactions"],
-                "source_files": full_ledger_snapshot["source_files"],
-            },
-        },
+        "ledger": ledger_manifest_section,
         "policy": policy_meta,
         "verification": {
             "verifier_version": ver.verifier_version,
@@ -1726,11 +1734,42 @@ def verify_bundle_files(
             "parent_bundle_digest": case_meta.get("parent_bundle_digest"),
         })
 
+        manifest_cutoff_raw = ledger_hdr.get("knowledge_cutoff_utc") if isinstance(ledger_hdr, dict) else None
+        manifest_cutoff_utc: str | None = None
+        if manifest_cutoff_raw is not None:
+            cutoff_dt = parse_utc_timestamp(str(manifest_cutoff_raw))
+            manifest_cutoff_utc = cutoff_dt.isoformat()
+            leaked_txs = sorted(
+                tx.id
+                for tx in embedded_ledger.transactions.values()
+                if parse_utc_timestamp(tx.posted_at) > cutoff_dt
+            )
+            if leaked_txs:
+                errors.append(
+                    f"Bi-temporal knowledge_cutoff_utc ({manifest_cutoff_utc}) violated: "
+                    f"embedded snapshot leaks post-cutoff transaction(s) {leaked_txs[:5]}"
+                )
+            leaked_rels = sorted(
+                rel.id
+                for rel in embedded_ledger.relationships
+                if parse_utc_timestamp(rel.valid_from) > cutoff_dt
+                or (rel.valid_to is not None and parse_utc_timestamp(rel.valid_to) > cutoff_dt)
+            )
+            if leaked_rels:
+                errors.append(
+                    f"Bi-temporal knowledge_cutoff_utc ({manifest_cutoff_utc}) violated: "
+                    f"embedded snapshot leaks post-cutoff relationship(s) {leaked_rels[:5]}"
+                )
+
         effective_policy_pack = policy_pack or embedded_policy_pack
         use_smt_recheck = effective_policy_pack is not None and (policy_pack is not None or is_smt_available())
         recheck_policy = (
-            VerificationPolicy(bank_policy_pack=effective_policy_pack, smt_config=smt_config)
-            if use_smt_recheck
+            VerificationPolicy(
+                bank_policy_pack=effective_policy_pack if use_smt_recheck else None,
+                smt_config=smt_config if use_smt_recheck else None,
+                knowledge_cutoff_utc=manifest_cutoff_utc,
+            )
+            if (use_smt_recheck or manifest_cutoff_utc is not None)
             else None
         )
         recheck = verify_investigation(proposal, embedded_ledger, policy=recheck_policy)
