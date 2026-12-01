@@ -1,10 +1,10 @@
-"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–5).
+"""In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–7).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 116 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 175 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`116 / 116` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`175 / 175` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
@@ -243,10 +243,10 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M20",
-        module="argus_verify.smt_policy",
+        module="argus_verify.policy",
         description="BUG_2c regression: allow intra-UBO self-transfer to fake min_distinct_accounts=2",
         target=(
-            "        # Exclude internal intra-UBO transfers (neither external inflow nor external outflow)\n"
+            "        # Exclude simultaneous internal intra-UBO transfers\n"
             "        if src_in and dst_in:\n"
             "            continue"
         ),
@@ -276,14 +276,12 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.verifier",
         description="BUG_4 regression: restrict fabricated geography audit to WHERE section only",
         target=(
-            "            for sec_name, sec_text in section_map.items():\n"
-            "                sec_geo = strip_invisible_and_normalize_for_audit(sec_text)\n"
-            "                sec_lower = sec_geo.lower()"
+            "            # 4h. Fabricated geography / jurisdiction check (incl. OFAC/FATF)\n"
+            "            if pol.strict_geography_audit:"
         ),
         replacement=(
-            '            for sec_name, sec_text in [("WHERE", section_map["WHERE"])]:\n'
-            "                sec_geo = strip_invisible_and_normalize_for_audit(sec_text)\n"
-            "                sec_lower = sec_geo.lower()"
+            "            # 4h. Fabricated geography / jurisdiction check (incl. OFAC/FATF)\n"
+            "            if pol.strict_geography_audit and is_where_section:"
         ),
         fast_tests=("tests/test_claim_ir_and_policy_compiler.py::test_bug4_and_m05_all_section_prose_audit_ofac_multiword_and_unicode",),
     ),
@@ -1668,6 +1666,212 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         target='    if "max-age=" not in hsts:\n        failures.append(f"HSTS_MISSING({label}): observed={hsts!r}")',
         replacement='    if False and "max-age=" not in hsts:\n        failures.append("bypassed")',
         fast_tests=("tests/test_layer7_release_sovereignty.py::test_verify_deployment_loopback_sidecar_and_swa_pass_and_tamper_rejection",),
+    ),
+    # ── Frontier Deep-Audit Closure Mutants (D1–D12, M160–M175) ──────────────
+    ComplianceMutant(
+        mutant_id="M160",
+        module="argus_verify.bundle",
+        description="D1 bi-temporal regression: skip ledger.as_of(cutoff_utc) projection in compile_signed_bundle",
+        target=(
+            "    if policy is not None and policy.knowledge_cutoff_utc is not None:\n"
+            "        cutoff_utc = parse_utc_timestamp(policy.knowledge_cutoff_utc).isoformat()\n"
+            "        ledger = ledger.as_of(cutoff_utc)"
+        ),
+        replacement=(
+            "    if False and policy is not None and policy.knowledge_cutoff_utc is not None:\n"
+            "        cutoff_utc = parse_utc_timestamp(policy.knowledge_cutoff_utc).isoformat()\n"
+            "        ledger = ledger.as_of(cutoff_utc)"
+        ),
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d1_bitemporal_knowledge_cutoff_bundle_sealing_and_offline_audit",),
+    ),
+    ComplianceMutant(
+        mutant_id="M161",
+        module="argus_verify.bundle",
+        description="D1 offline-audit regression: skip post-cutoff transaction leak detection in verify_bundle_files",
+        target=(
+            "            if leaked_txs:\n"
+            "                errors.append(\n"
+            '                    f"Bi-temporal knowledge_cutoff_utc ({manifest_cutoff_utc}) violated: "\n'
+            '                    f"embedded snapshot leaks post-cutoff transaction(s) {leaked_txs[:5]}"\n'
+            "                )"
+        ),
+        replacement="            if False and leaked_txs:\n                pass",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d1_bitemporal_knowledge_cutoff_bundle_sealing_and_offline_audit",),
+    ),
+    ComplianceMutant(
+        mutant_id="M162",
+        module="argus_verify.ledger",
+        description="D8 FX conservation regression: bypass FX partial-reversal counter-leg proportionality guard",
+        target="            if abs(rev_c_amt - expected_c_amt) > max_c_drift:",
+        replacement="            if False and abs(rev_c_amt - expected_c_amt) > max_c_drift:",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d8_fx_partial_reversal_conservation_and_mixed_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M163",
+        module="argus_verify.ledger",
+        description="D8 FX conservation regression: allow mixed explicit and omitted fx_counter_amount reversals",
+        target="            if len(counter_revs) != len(rev_amts):",
+        replacement="            if False and len(counter_revs) != len(rev_amts):",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d8_fx_partial_reversal_conservation_and_mixed_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M164",
+        module="argus_verify.policy",
+        description="D2 4-dep isomorphism regression: drop UBOSubsetRule integration in evaluate_policy_pack_exact",
+        target=(
+            "    for rid in triggered_ubo_ids:\n"
+            "        ur = ubo_by_id[rid]\n"
+            '        if ur.effect == "STATUTORY_FLOOR":'
+        ),
+        replacement=(
+            "    for rid in ():\n"
+            "        ur = ubo_by_id[rid]\n"
+            '        if ur.effect == "STATUTORY_FLOOR":'
+        ),
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d2_d3_ubo_4dep_z3_isomorphism_and_sold_account_evasion",),
+    ),
+    ComplianceMutant(
+        mutant_id="M165",
+        module="argus_verify.policy",
+        description="D3 temporal UBO regression: bypass simultaneous interval overlap in resolve_ubo_cluster_accounts",
+        target=(
+            "            if any(\n"
+            "                _intervals_overlap(s_start, s_end, r_start, r_end)\n"
+            "                for s_start, s_end in subj_intervals_by_acct[rel.account_id]\n"
+            "            ):\n"
+            "                owner_entities.add(rel.entity_id)"
+        ),
+        replacement="            owner_entities.add(rel.entity_id)",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d2_d3_ubo_4dep_z3_isomorphism_and_sold_account_evasion",),
+    ),
+    ComplianceMutant(
+        mutant_id="M166",
+        module="argus_verify.policy",
+        description="D3 temporal UBO regression: ignore ownership end timestamp in _build_ubo_membership_checker",
+        target="                if r_start <= event_dt and (r_end is None or event_dt < r_end):",
+        replacement="                if True:",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d2_d3_ubo_4dep_z3_isomorphism_and_sold_account_evasion",),
+    ),
+    ComplianceMutant(
+        mutant_id="M167",
+        module="argus_verify.policy",
+        description="D4 Hop-2 FX layering regression: skip reachable multi-hop non-USD BFS detection",
+        target="    if not has_non_usd and subject_accts:",
+        replacement="    if False and not has_non_usd and subject_accts:",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d4_hop2_cross_currency_fx_layering_and_temporal_hop1",),
+    ),
+    ComplianceMutant(
+        mutant_id="M168",
+        module="argus_verify.completeness",
+        description="D4 temporal layering regression: skip Hop-1 temporal ownership check in layering DFS",
+        target=(
+            "                if prev is None and subject_id is not None:\n"
+            "                    if not _subject_owns_account_at(\n"
+            "                        subject_id, curr, parse_utc_timestamp(nxt.event_at), ledger, start_acct_set\n"
+            "                    ):\n"
+            "                        continue"
+        ),
+        replacement="                if False and prev is None and subject_id is not None:\n                    continue",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d4_hop2_cross_currency_fx_layering_and_temporal_hop1",),
+    ),
+    ComplianceMutant(
+        mutant_id="M169",
+        module="argus_verify.verifier",
+        description="D5 narrative side-door regression: skip factual grounding on proposal.interpretations",
+        target=(
+            "        for interp in proposal.interpretations:\n"
+            "            _audit_grounded_prose_block(\n"
+            '                f"interpretations[{interp.interpretation_id}].text",\n'
+            '                f"interpretations[{interp.interpretation_id}].text",\n'
+            "                interp.text,\n"
+            "                run_safety_checks=False,\n"
+            "            )"
+        ),
+        replacement="        for _interp in ():\n            pass",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d5_auxiliary_prose_grounding_side_door_closed",),
+    ),
+    ComplianceMutant(
+        mutant_id="M170",
+        module="argus_verify.verifier",
+        description="D5 narrative side-door regression: skip factual grounding on proposal.typed_holes",
+        target=(
+            "        for hole in proposal.typed_holes:\n"
+            "            _audit_grounded_prose_block(\n"
+            '                f"typed_holes[{hole.hole_id}].summary",\n'
+            '                f"typed_holes[{hole.hole_id}].summary",\n'
+            "                hole.summary,\n"
+            "                run_safety_checks=False,\n"
+            "            )"
+        ),
+        replacement="        for hole in ():\n            pass",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d5_auxiliary_prose_grounding_side_door_closed",),
+    ),
+    ComplianceMutant(
+        mutant_id="M171",
+        module="argus_verify.fincen_xml",
+        description="D6 FinCEN FX regression: drop policy-pinned non-USD conversion in compute_fincen_usd_total",
+        target=(
+            "        usd_eq = convert_amount_to_usd_exact(amt, cur, norm_rates)\n"
+            "        if usd_eq is None:\n"
+            "            unconverted.append(cur)\n"
+            "            continue"
+        ),
+        replacement=(
+            "        usd_eq = None\n"
+            "        if usd_eq is None:\n"
+            "            unconverted.append(cur)\n"
+            "            continue"
+        ),
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d6_fincen_xml_policy_pinned_usdc_and_eur_usd_conversion",),
+    ),
+    ComplianceMutant(
+        mutant_id="M172",
+        module="argus_verify.crypto",
+        description="D9 Hybrid PQC anti-downgrade regression: allow classical Ed25519 signature under hybrid public key",
+        target="    if eff_ml_pem is not None and alg != HYBRID_PQC_ALGORITHM:",
+        replacement="    if False and eff_ml_pem is not None and alg != HYBRID_PQC_ALGORITHM:",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d9_hybrid_ed25519_mldsa65_bundle_approval_and_inspector_e2e",),
+    ),
+    ComplianceMutant(
+        mutant_id="M173",
+        module="argus_verify.bundle",
+        description="D12a MLRO governance regression: allow material contributor self-resolution in resolve_typed_holes_and_reseal",
+        target=(
+            "    if reviewer_id in contributors:\n"
+            "        raise ReviewerIndependenceError(\n"
+            '            f"Independent MLRO hole resolution denied: reviewer \'{reviewer_id}\' is listed in material_contributors"\n'
+            "        )"
+        ),
+        replacement="    if False and reviewer_id in contributors:\n        pass",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d12a_mlro_typed_hole_resolution_and_resealing_lifecycle",),
+    ),
+    ComplianceMutant(
+        mutant_id="M174",
+        module="argus_verify.replay",
+        description="D7 replay governance regression: omit COUNTERFACTUAL_VOLUME_CAP_BREACH from _FALSE_DISMISSAL_CODES",
+        target='    "COUNTERFACTUAL_VOLUME_CAP_BREACH",\n',
+        replacement="",
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d7_replay_false_dismissal_and_temporal_ownership_repair",),
+    ),
+    ComplianceMutant(
+        mutant_id="M175",
+        module="argus_verify.cli",
+        description="D11 ZIP-bomb hardening regression: bypass read_hardened_bundle_zip in _cmd_log_append",
+        target=(
+            "    log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())\n"
+            "    tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))\n"
+            "    try:\n"
+            "        members = read_hardened_bundle_zip(Path(args.bundle))"
+        ),
+        replacement=(
+            "    import zipfile as _zf\n"
+            "    log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())\n"
+            "    tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))\n"
+            "    try:\n"
+            "        with _zf.ZipFile(Path(args.bundle), 'r') as _z:\n"
+            "            members = {n: _z.read(n) for n in _z.namelist()}"
+        ),
+        fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d11_legacy_cli_hardened_zip_and_fail_closed_pre_commit_guard",),
     ),
 )
 
