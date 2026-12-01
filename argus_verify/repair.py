@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from .canonical import decimal_string, exact_sum, parse_utc_timestamp
 from .claim_ir import ClaimIR, compile_claim_ir_to_claims, compile_claim_ir_to_sections
-from .completeness import resolve_subject_accounts
+from .completeness import _subject_owns_account_at, resolve_subject_accounts
 from .ledger import CanonicalLedger
 from .proposer import (
     CountEventsClaim,
@@ -207,7 +207,12 @@ def apply_deterministic_repair_directives(
             if tid in seen_eids or not ledger.eligibility(tid)[0]:
                 continue
             tx = ledger.transactions[tid]
-            if tx.source_account_id in subj_accts or tx.target_account_id in subj_accts:
+            ev_dt = parse_utc_timestamp(tx.event_at)
+            if _subject_owns_account_at(
+                patched.subject_id, tx.source_account_id, ev_dt, ledger, subj_accts
+            ) or _subject_owns_account_at(
+                patched.subject_id, tx.target_account_id, ev_dt, ledger, subj_accts
+            ):
                 cleaned_cited.append(tid)
                 seen_eids.add(tid)
         patched.excluded_event_explanations = {}
@@ -351,6 +356,7 @@ def apply_deterministic_repair_directives(
             "ARITHMETIC_TOTAL_MISMATCH",
             "ARITHMETIC_COUNT_MISMATCH",
             "INELIGIBLE_TRANSACTION_CITED",
+            "TEMPORAL_OWNERSHIP_VIOLATION",
             "OWNERSHIP_TEMPORAL_MISMATCH",
             "OWNERSHIP_UNVERIFIED",
             "NARRATIVE_UNVERIFIED_AMOUNT",

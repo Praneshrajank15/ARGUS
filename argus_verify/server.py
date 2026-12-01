@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -49,6 +50,12 @@ from .policy_compiler import compile_sop_policy
 from .proposer import ProposedInvestigation
 from .reconciliation import reconcile_custodial_fbo
 from .repair import build_repair_feedback
+from .replay import (
+    HistoricalCohortCase,
+    load_historical_cohort_csv,
+    normalize_legacy_disposition,
+    replay_historical_cohort,
+)
 from .selective_disclosure import SaltedClaimTree, create_selective_disclosure
 from .smt_policy import (
     SMTConfig,
@@ -57,6 +64,7 @@ from .smt_policy import (
     is_smt_available,
     verify_policy_pack_smt,
 )
+from .sql_proof import SQLAuditConfig, audit_sql_query
 from .transparency import InclusionProof, JsonlFileLogStore, LogStore, MemoryLogStore, TransparencyLog
 from .ui import (
     SECURITY_RESPONSE_HEADERS,
@@ -294,6 +302,7 @@ class VerifyRequest(BaseModel):
     strict_narrative_audit: bool = True
     strict_geography_audit: bool = True
     policy_pack: dict[str, Any] | None = None
+    knowledge_cutoff_utc: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -320,6 +329,7 @@ class CompileRequest(BaseModel):
     log_to_scitt: bool = True
     institution: dict[str, Any] | None = None
     policy_pack: dict[str, Any] | None = None
+    knowledge_cutoff_utc: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -380,6 +390,88 @@ class SelectiveDiscloseRequest(BaseModel):
     scitt_leaf_payload: dict[str, Any] | None = None
     scitt_inclusion_proof: dict[str, Any] | None = None
     scitt_cose_receipt_b64: str | None = None
+
+
+class SQLAuditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sql: str
+    tables: dict[str, list[dict[str, Any]]]
+    base_table: str | None = None
+    pk_column: str = "id"
+    amount_column: str = "amount"
+    currency_column: str = "currency"
+    default_currency: str = "USD"
+    expected_window_start_utc: str | None = None
+    expected_window_end_utc: str | None = None
+    forbid_any_limit: bool = False
+    sign: bool = True
+
+
+class ReplayCohortRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cases: list[dict[str, Any]] | None = None
+    cohort_csv: str | None = None
+    default_ledger: dict[str, Any] | None = None
+    policy_pack: dict[str, Any] | None = None
+    smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
+    smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
+
+
+_SAFE_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_MAX_SQL_AUDIT_TABLES = 16
+_MAX_SQL_AUDIT_ROWS = 25_000
+
+
+def _build_memory_sqlite_warehouse(tables: dict[str, list[dict[str, Any]]]) -> sqlite3.Connection:
+    """Materialize bounded JSON table payloads into an isolated in-memory SQLite warehouse."""
+    if not tables or len(tables) > _MAX_SQL_AUDIT_TABLES:
+        raise ValueError(f"tables must provide between 1 and {_MAX_SQL_AUDIT_TABLES} table(s)")
+    conn = sqlite3.connect(":memory:")
+    total_rows = 0
+    try:
+        for table_name, rows in sorted(tables.items()):
+            if not _SAFE_SQL_IDENT_RE.fullmatch(table_name):
+                raise ValueError(f"Invalid SQL table identifier: {table_name!r}")
+            if not isinstance(rows, list):
+                raise ValueError(f"Table '{table_name}' rows must be a list of JSON objects")
+            total_rows += len(rows)
+            if total_rows > _MAX_SQL_AUDIT_ROWS:
+                raise ValueError(f"Total rows across tables exceed maximum ({_MAX_SQL_AUDIT_ROWS})")
+            col_order: list[str] = []
+            seen_cols: set[str] = set()
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError(f"Table '{table_name}' contains non-object row")
+                for col in row:
+                    if not isinstance(col, str) or not _SAFE_SQL_IDENT_RE.fullmatch(col):
+                        raise ValueError(f"Invalid SQL column identifier in '{table_name}': {col!r}")
+                    if col not in seen_cols:
+                        seen_cols.add(col)
+                        col_order.append(col)
+            if not col_order:
+                raise ValueError(f"Table '{table_name}' must contain at least one row with columns")
+            cols_sql = ", ".join(f'"{c}" TEXT' for c in col_order)
+            conn.execute(f'CREATE TABLE "{table_name}" ({cols_sql})')
+            placeholders = ", ".join("?" for _ in col_order)
+            insert_sql = f'INSERT INTO "{table_name}" VALUES ({placeholders})'
+            batch: list[tuple[Any, ...]] = []
+            for row in rows:
+                vals: list[Any] = []
+                for col in col_order:
+                    v = row.get(col)
+                    if v is None or isinstance(v, (int, float, str)):
+                        vals.append(v)
+                    else:
+                        vals.append(str(v))
+                batch.append(tuple(vals))
+            conn.executemany(insert_sql, batch)
+        conn.commit()
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 _SAFE_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -550,6 +642,8 @@ def create_sidecar_app(
                 "GET /inspector/assets/inspector.js",
                 "GET /v1/public-key",
                 "POST /v1/policy/check",
+                "POST /v1/sql/audit",
+                "POST /v1/replay",
                 "POST /v1/verify",
                 "POST /v1/verify-disposition",
                 "POST /v1/compile",
@@ -705,6 +799,7 @@ def create_sidecar_app(
             strict_geography_audit=req.strict_geography_audit,
             bank_policy_pack=pack,
             smt_config=smt_cfg,
+            knowledge_cutoff_utc=req.knowledge_cutoff_utc,
         )
         try:
             res = verify_investigation(proposal, ledger, policy=pol)
@@ -727,6 +822,7 @@ def create_sidecar_app(
             strict_geography_audit=req.strict_geography_audit,
             bank_policy_pack=pack,
             smt_config=smt_cfg,
+            knowledge_cutoff_utc=req.knowledge_cutoff_utc,
         )
         try:
             res = verify_investigation(proposal, ledger, policy=pol)
@@ -752,7 +848,15 @@ def create_sidecar_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid compile input: {exc}") from None
 
-        pol = VerificationPolicy(bank_policy_pack=pack, smt_config=smt_cfg) if pack is not None else None
+        pol = (
+            VerificationPolicy(
+                bank_policy_pack=pack,
+                smt_config=smt_cfg,
+                knowledge_cutoff_utc=req.knowledge_cutoff_utc,
+            )
+            if (pack is not None or req.knowledge_cutoff_utc is not None)
+            else None
+        )
         try:
             bundle = compile_signed_bundle(
                 proposal,
@@ -925,5 +1029,83 @@ def create_sidecar_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid selective disclosure request: {exc}") from None
         return proof.to_dict()
+
+    @app.post("/v1/sql/audit")
+    def sql_audit_endpoint(req: SQLAuditRequest) -> dict[str, Any]:
+        """Execute 5-layer read-only SQL warehouse completeness audit (pi_SQL) and emit signed certificate."""
+        try:
+            conn = _build_memory_sqlite_warehouse(req.tables)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid SQL warehouse table payload: {exc}") from None
+        try:
+            cfg = SQLAuditConfig(
+                base_table=req.base_table,
+                pk_column=req.pk_column,
+                amount_column=req.amount_column,
+                currency_column=req.currency_column,
+                default_currency=req.default_currency,
+                expected_window_start_utc=req.expected_window_start_utc,
+                expected_window_end_utc=req.expected_window_end_utc,
+                forbid_any_limit_clause=req.forbid_any_limit,
+            )
+            cert = audit_sql_query(
+                req.sql,
+                conn,
+                config=cfg,
+                signer=signer if req.sign else None,
+            )
+            return cert.to_dict()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"SQL completeness audit failed: {exc}") from None
+        finally:
+            conn.close()
+
+    @app.post("/v1/replay")
+    def replay_endpoint(req: ReplayCohortRequest) -> dict[str, Any]:
+        """Execute read-only historical bank disposition cohort shadow-audit ($0 LLM tokens)."""
+        try:
+            default_ledger = (
+                CanonicalLedger.from_dict(req.default_ledger) if req.default_ledger is not None else None
+            )
+            pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
+            smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
+            cohort_cases: list[HistoricalCohortCase] = []
+            if req.cohort_csv is not None:
+                cohort_cases.extend(load_historical_cohort_csv(req.cohort_csv))
+            if req.cases is not None:
+                for item in req.cases:
+                    if not isinstance(item, dict):
+                        raise ValueError("Each cohort case entry must be a JSON object")
+                    cohort_cases.append(
+                        HistoricalCohortCase(
+                            case_id=str(item["case_id"]),
+                            subject_id=str(item["subject_id"]),
+                            legacy_disposition=normalize_legacy_disposition(str(item["legacy_disposition"])),
+                            ledger=item.get("ledger"),
+                            proposal=item.get("proposal"),
+                            sql_certificate=item.get("sql_certificate"),
+                            window_start_utc=item.get("window_start_utc"),
+                            window_end_utc=item.get("window_end_utc"),
+                            cited_event_ids=tuple(str(x) for x in (item.get("cited_event_ids") or ())),
+                            legacy_analyst_id=item.get("legacy_analyst_id"),
+                            legacy_notes=str(item.get("legacy_notes") or ""),
+                        )
+                    )
+            if not cohort_cases:
+                raise ValueError("Provide non-empty 'cases' list or 'cohort_csv'")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid cohort replay payload: {exc}") from None
+        try:
+            report = replay_historical_cohort(
+                cohort_cases,
+                default_ledger=default_ledger,
+                policy_pack=pack,
+                smt_config=smt_cfg,
+            )
+            return report.to_dict()
+        except SMTUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Cohort replay failed: {exc}") from None
 
     return app

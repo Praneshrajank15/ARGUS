@@ -150,29 +150,68 @@ def check_files_hygiene(
     return violations
 
 
+_FALLBACK_EXCLUDED_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".venv",
+    "archive",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".hypothesis",
+    "dist",
+    "build",
+    "data",
+    "node_modules",
+})
+
+
 def _staged_files(repo_root: Path) -> list[Path]:
-    proc = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"GIT_STAGED_ENUMERATION_FAILED: {exc}") from None
     if proc.returncode != 0:
-        return []
+        detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"GIT_STAGED_ENUMERATION_FAILED: {detail}")
     return [repo_root / ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
 
 
+def _walk_project_files_fallback(repo_root: Path) -> list[Path]:
+    """Deterministic pure-Python fallback enumerating project source/config files when git is unavailable."""
+    found: list[Path] = []
+    for path in sorted(repo_root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(repo_root)
+        if any(
+            part in _FALLBACK_EXCLUDED_DIRS or part.endswith(".egg-info")
+            for part in rel.parts[:-1]
+        ):
+            continue
+        found.append(path)
+    return found
+
+
 def _all_tracked_files(repo_root: Path) -> list[Path]:
-    proc = subprocess.run(
-        ["git", "ls-files"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return _walk_project_files_fallback(repo_root)
     if proc.returncode != 0:
-        return []
+        return _walk_project_files_fallback(repo_root)
     return [repo_root / ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
 
 
@@ -203,12 +242,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.files is not None:
-        target_files = [Path(f) for f in args.files]
-    elif args.all_tracked:
-        target_files = _all_tracked_files(REPO_ROOT)
-    else:
-        target_files = _staged_files(REPO_ROOT)
+    try:
+        if args.files is not None:
+            target_files = [Path(f) for f in args.files]
+        elif args.all_tracked:
+            target_files = _all_tracked_files(REPO_ROOT)
+            if not target_files:
+                raise RuntimeError("ALL_TRACKED_EMPTY: enumerated 0 repository files (refusing fail-open pass)")
+        else:
+            target_files = _staged_files(REPO_ROOT)
+    except RuntimeError as exc:
+        print("PRE-COMMIT GUARDRAIL BLOCKED (Exit Code 2):", file=sys.stderr)
+        print(f"  - {exc}", file=sys.stderr)
+        return 2
     pyproject_path = Path(args.pyproject) if args.pyproject else None
     violations = check_files_hygiene(target_files, pyproject_path=pyproject_path)
 

@@ -872,16 +872,23 @@ def _cmd_validate_fincen(args: argparse.Namespace) -> int:
 
 def _cmd_log_append(args: argparse.Namespace) -> int:
     import json
-    import zipfile
     from pathlib import Path
 
+    from .bundle import BundleError, BundleSecurityError, read_hardened_bundle_zip
     from .crypto import Ed25519Signer
     from .transparency import JsonlFileLogStore, TransparencyLog
 
     log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
     tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
-    with zipfile.ZipFile(Path(args.bundle), "r") as zf:
-        receipt = json.loads(zf.read("audit_receipt.json").decode("utf-8"))
+    try:
+        members = read_hardened_bundle_zip(Path(args.bundle))
+    except (BundleSecurityError, BundleError) as exc:
+        print(f"Bundle archive rejected: {exc}", file=sys.stderr)
+        return 1
+    if "audit_receipt.json" not in members:
+        print("Bundle archive missing required audit_receipt.json", file=sys.stderr)
+        return 1
+    receipt = json.loads(members["audit_receipt.json"].decode("utf-8"))
     _, proof = tlog.append_digest_leaf(receipt)
     proof_dict = proof.to_dict()
     if args.out_receipt:
@@ -940,18 +947,24 @@ def _cmd_log_verify_consistency(args: argparse.Namespace) -> int:
 
 def _cmd_disclose(args: argparse.Namespace) -> int:
     import json
-    import zipfile
     from pathlib import Path
 
+    from .bundle import BundleError, BundleSecurityError, read_hardened_bundle_zip
     from .selective_disclosure import SaltedClaimTree, create_selective_disclosure
     from .transparency import InclusionProof
 
-    with zipfile.ZipFile(Path(args.bundle), "r") as zf:
-        names = set(zf.namelist())
-        salts = json.loads(zf.read("salts.json").decode("utf-8"))
-        sigs = json.loads(zf.read("signatures.json").decode("utf-8"))
-        receipt = json.loads(zf.read("audit_receipt.json").decode("utf-8")) if "audit_receipt.json" in names else None
-        scitt_raw = json.loads(zf.read("scitt_receipt.json").decode("utf-8")) if "scitt_receipt.json" in names else None
+    try:
+        members = read_hardened_bundle_zip(Path(args.bundle))
+    except (BundleSecurityError, BundleError) as exc:
+        print(f"Bundle archive rejected: {exc}", file=sys.stderr)
+        return 1
+    if "salts.json" not in members or "signatures.json" not in members:
+        print("Bundle archive missing required salts.json or signatures.json", file=sys.stderr)
+        return 1
+    salts = json.loads(members["salts.json"].decode("utf-8"))
+    sigs = json.loads(members["signatures.json"].decode("utf-8"))
+    receipt = json.loads(members["audit_receipt.json"].decode("utf-8")) if "audit_receipt.json" in members else None
+    scitt_raw = json.loads(members["scitt_receipt.json"].decode("utf-8")) if "scitt_receipt.json" in members else None
 
     tree = SaltedClaimTree.from_salts_dict(salts)
     fields = [f.strip() for f in args.fields.split(",") if f.strip()]
