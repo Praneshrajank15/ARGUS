@@ -1,0 +1,1525 @@
+"""Repeatable 12-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
+
+Exercises every promised actor journey across `argus-verify` v2.1 from realistic entry point
+to far-end observed effect (disk artifacts, signatures, zero-salt isolation, HTTP/TCP sockets,
+JSONL persistence, and IaC/SBOM invariants), names every boundary real vs. simulated, and
+optionally proves each check can fail (`--prove-checks-can-fail`) via real fault injection.
+
+Usage:
+    python -B scripts/verify_e2e_journeys.py
+    python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 3
+    python -B scripts/verify_e2e_journeys.py --format json
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import http.server
+import io
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+@dataclass(frozen=True)
+class JourneyResult:
+    """Structured result for one ranked end-to-end actor journey."""
+
+    journey_id: str
+    actor_goal: str
+    passed: bool
+    elapsed_ms: float
+    evidence_rung: str
+    boundaries_real: tuple[str, ...]
+    boundaries_simulated: tuple[str, ...]
+    observed_effects: tuple[str, ...]
+    check_seen_to_fail: bool | None = None
+    failure_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "journey_id": self.journey_id,
+            "actor_goal": self.actor_goal,
+            "passed": self.passed,
+            "elapsed_ms": round(self.elapsed_ms, 2),
+            "evidence_rung": self.evidence_rung,
+            "boundaries_real": list(self.boundaries_real),
+            "boundaries_simulated": list(self.boundaries_simulated),
+            "observed_effects": list(self.observed_effects),
+            "check_seen_to_fail": self.check_seen_to_fail,
+            "failure_reason": self.failure_reason,
+        }
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+    from argus_verify.cli import main as cli_main
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        rc = cli_main(argv)
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+def _base_ledger_dict() -> dict[str, Any]:
+    return {
+        "schema_version": "argus-ledger-v1",
+        "namespace": "e2e_structuring",
+        "entities": [
+            {"id": "ENT-APEX-E2E", "entity_type": "BUSINESS", "name": "Apex Clearing LLC", "country": "US"},
+            {"id": "ENT-SHELL-E2E", "entity_type": "BUSINESS", "name": "Cayman Clearing Ltd", "country": "KY"},
+        ],
+        "accounts": [
+            {"id": "ACCT-E2E-01", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "ACCT-E2E-02", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        "relationships": [
+            {
+                "id": "REL-E2E-1",
+                "entity_id": "ENT-APEX-E2E",
+                "account_id": "ACCT-E2E-01",
+                "role": "OWNER",
+                "valid_from": "2025-01-01T00:00:00Z",
+            },
+            {
+                "id": "REL-E2E-2",
+                "entity_id": "ENT-SHELL-E2E",
+                "account_id": "ACCT-E2E-02",
+                "role": "OWNER",
+                "valid_from": "2025-01-01T00:00:00Z",
+            },
+        ],
+        "transactions": [
+            {
+                "id": "TX-E2E-01",
+                "event_type": "TRANSFER",
+                "source_account_id": "ACCT-E2E-01",
+                "target_account_id": "ACCT-E2E-02",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2026-06-15T10:00:00Z",
+                "posted_at": "2026-06-15T10:00:05Z",
+                "payment_format": "Wire",
+            },
+            {
+                "id": "TX-E2E-02",
+                "event_type": "TRANSFER",
+                "source_account_id": "ACCT-E2E-01",
+                "target_account_id": "ACCT-E2E-02",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2026-06-15T11:00:00Z",
+                "posted_at": "2026-06-15T11:00:05Z",
+                "payment_format": "Wire",
+            },
+            {
+                "id": "TX-E2E-03",
+                "event_type": "TRANSFER",
+                "source_account_id": "ACCT-E2E-01",
+                "target_account_id": "ACCT-E2E-02",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2026-06-15T12:00:00Z",
+                "posted_at": "2026-06-15T12:00:05Z",
+                "payment_format": "Wire",
+            },
+        ],
+    }
+
+
+def _e2e_camt053_xml() -> str:
+    entries = "".join(
+        f'<Ntry><Amt Ccy="USD">9500.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts>'
+        f"<BookgDt><Dt>2026-06-15</Dt></BookgDt>"
+        f"<NtryDtls><TxDtls><Refs><TxId>{tx_id}</TxId><ClrSysRef>{imad}</ClrSysRef></Refs></TxDtls></NtryDtls>"
+        f"</Ntry>"
+        for tx_id, imad in (
+            ("TX-E2E-01", "20260615B1Q8011C000001"),
+            ("TX-E2E-02", "20260615B1Q8011C000002"),
+            ("TX-E2E-03", "20260615B1Q8011C000003"),
+        )
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"><BkToCstmrStmt>'
+        "<GrpHdr><MsgId>STMT-E2E-20260615</MsgId><CreDtTm>2026-06-15T18:00:00Z</CreDtTm></GrpHdr>"
+        "<Stmt><Id>STMT-E2E-01</Id><CreDtTm>2026-06-15T18:00:00Z</CreDtTm>"
+        "<Acct><Id><Othr><Id>ACCT-E2E-01</Id></Othr></Id><Ccy>USD</Ccy></Acct>"
+        '<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">50000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        '<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">21500.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        f"{entries}</Stmt></BkToCstmrStmt></Document>"
+    )
+
+
+def _e2e_claim_ir_submission(*, with_open_hole: bool = False) -> dict[str, Any]:
+    holes: list[dict[str, Any]] = []
+    if with_open_hole:
+        holes.append({
+            "hole_id": "HOLE-E2E-MLRO-01",
+            "hole_kind": "OFF_LEDGER_EVIDENCE",
+            "section": "WHY",
+            "summary": "Independent MLRO review of off-ledger invoice documentation.",
+            "required_approver_role": "MLRO",
+            "statutory_basis": "31 U.S.C. 5324",
+        })
+    return {
+        "disposition": "SAR_ESCALATION_DRAFT",
+        "classification": "BSA_PRIVILEGED_SAR_DRAFT",
+        "typologies": ["STRUCTURING"],
+        "proposer_model": "e2e-claim-ir-proposer",
+        "contributors": ["agent-e2e-proposer"],
+        "claim_ir": {
+            "case_id": "CASE-E2E-01",
+            "subject_id": "ENT-APEX-E2E",
+            "event_legs": [
+                {"binding_id": "LEG-1", "event_id": "TX-E2E-01"},
+                {"binding_id": "LEG-2", "event_id": "TX-E2E-02"},
+                {"binding_id": "LEG-3", "event_id": "TX-E2E-03"},
+            ],
+            "aggregates": [
+                {
+                    "binding_id": "AGG-USD",
+                    "metric": "SUM_BY_CURRENCY",
+                    "currency": "USD",
+                    "event_ids": ["TX-E2E-01", "TX-E2E-02", "TX-E2E-03"],
+                    "claim_id": "CLM-USD-SUM",
+                }
+            ],
+            "ownerships": [
+                {
+                    "binding_id": "OWN-1",
+                    "account_id": "ACCT-E2E-01",
+                    "entity_id": "ENT-APEX-E2E",
+                    "event_id": "TX-E2E-01",
+                    "claim_id": "CLM-OWN-1",
+                }
+            ],
+            "typed_holes": holes,
+            "methodology_note": "Deterministic ClaimIR structuring verification over 3 x $9,500.00 same-day wires.",
+        },
+    }
+
+
+def _find_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _journey_j1_first_use_demo(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.bundle import read_hardened_bundle_zip
+
+    out_zip = tmp / "j1_demo.zip"
+    ui_dir = tmp / "j1_ui"
+    rc, stdout, stderr = _run_cli([
+        "demo",
+        "--out-bundle",
+        str(out_zip),
+        "--export-ui",
+        str(ui_dir),
+        "--format",
+        "json",
+    ])
+    assert rc == 0, f"argus demo failed rc={rc}: {stderr}"
+    payload = json.loads(stdout)
+    assert payload["all_morphisms_passed"] is True
+    assert payload["stages"]["pi_settle"]["clean_status"] == "VERIFIED"
+    assert payload["stages"]["pi_sql"]["omitted_rows"] == 3
+    assert payload["stages"]["pi_cose"]["settlement_anchor_status"] == "VERIFIED"
+    assert payload["stages"]["pi_cose"]["smuggled_payload_rejected"] is True
+    assert out_zip.is_file()
+
+    if inject_fault:
+        with zipfile.ZipFile(out_zip, "a") as zf:
+            zf.writestr("injected_evil.bin", b"tamper")
+
+    members = read_hardened_bundle_zip(out_zip)
+    assert "manifest.json" in members and "fincen_sar.xml" in members and "scitt_receipt.cose" in members
+    for rel in (
+        "inspector/demo/index.html",
+        "inspector/demo/index.md",
+        "inspector/canary/index.html",
+        "inspector/canary/index.md",
+        "llms.txt",
+        "staticwebapp.config.json",
+    ):
+        f = ui_dir / rel
+        assert f.is_file(), f"Missing exported static UI file: {rel}"
+        txt = f.read_text(encoding="utf-8")
+        assert "salt_hex" not in txt and "BEGIN PRIVATE KEY" not in txt
+
+    return (
+        ("CLI argus demo", "SQLite read-only", "Z3/Exact-Lattice", "Ed25519+COSE_Sign1", "Disk .zip + Static UI"),
+        (),
+        (
+            "5-Morphism demo rc=0 (pi_SETTLE+pi_SQL+pi_Z3/IR+pi_COSE)",
+            "Hardened .zip on disk verified with FinCEN XML & COSE_Sign1",
+            "Zero-salt static SWA export verified on disk",
+        ),
+    )
+
+
+def _journey_j2_sidecar_5morphism(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from fastapi.testclient import TestClient
+
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.server import create_sidecar_app
+
+    signer = Ed25519Signer.generate()
+    salts_dir = tmp / "custodian_salts"
+    token = "argus-e2e-secret-token-2026"
+    app = create_sidecar_app(
+        compiler_signer=signer,
+        custodian_salts_dir=salts_dir,
+        api_token=token,
+    )
+    client = TestClient(app)
+    hdr = {"Authorization": f"Bearer {token}"}
+
+    # Wrong actor / perimeter checks
+    assert client.get("/inspector/demo").status_code == 401
+    assert client.get("/inspector/demo", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert (
+        client.post(
+            "/v1/fincen-xml/validate",
+            headers={**hdr, "Sec-Fetch-Site": "cross-origin"},
+            json={"xml_text": "<x/>"},
+        ).status_code
+        == 403
+    )
+
+    ledger_dict = _base_ledger_dict()
+    tx_rows = [
+        {
+            "id": t["id"],
+            "source_account_id": t["source_account_id"],
+            "target_account_id": t["target_account_id"],
+            "amount": t["amount"],
+            "currency": t["currency"],
+            "event_at": t["event_at"],
+            "posted_at": t["posted_at"],
+        }
+        for t in ledger_dict["transactions"]
+    ]
+
+    # RC1 regression check: FAILED LIMIT 1 SQL cert MUST fail closed at /v1/compile (HTTP 400)
+    bad_sql = client.post(
+        "/v1/sql/audit",
+        headers=hdr,
+        json={"sql": "SELECT * FROM transactions ORDER BY id LIMIT 1", "tables": {"transactions": tx_rows}, "sign": True},
+    )
+    assert bad_sql.status_code == 200 and bad_sql.json()["status"] == "FAILED"
+    bad_ledger = json.loads(json.dumps(ledger_dict))
+    bad_ledger["reconciliation"] = {"sql_proof": bad_sql.json()}
+    bad_compile = client.post(
+        "/v1/compile",
+        headers=hdr,
+        json={"ledger": bad_ledger, "claim_ir": _e2e_claim_ir_submission()},
+    )
+    assert bad_compile.status_code == 400, f"FAILED SQL cert was not blocked: {bad_compile.status_code}"
+
+    # Happy 5-Morphism path: /v1/sql/audit -> /v1/settlement/prove -> /v1/compile -> /v1/verify-bundle -> /inspector/{id}
+    good_sql = client.post(
+        "/v1/sql/audit",
+        headers=hdr,
+        json={"sql": "SELECT * FROM transactions ORDER BY id ASC", "tables": {"transactions": tx_rows}, "sign": True},
+    )
+    assert good_sql.status_code == 200 and good_sql.json()["status"] == "VERIFIED"
+    ledger_with_sql = json.loads(json.dumps(ledger_dict))
+    ledger_with_sql["reconciliation"] = {"sql_proof": good_sql.json()}
+
+    settle_resp = client.post(
+        "/v1/settlement/prove",
+        headers=hdr,
+        json={
+            "ledger": ledger_with_sql,
+            "camt053_xml": _e2e_camt053_xml(),
+            "fedwire_expected_windows": [
+                {"cycle_date_yyyymmdd": "20260615", "endpoint_id": "B1Q8011C", "start_seq": 1, "end_seq": 3}
+            ],
+            "require_no_unanchored_ledger_rows": True,
+            "sign": True,
+        },
+    )
+    assert settle_resp.status_code == 200 and settle_resp.json()["status"] == "VERIFIED"
+    ledger_full = json.loads(json.dumps(ledger_with_sql))
+    ledger_full["reconciliation"]["settlement_anchor"] = settle_resp.json()
+
+    comp_resp = client.post(
+        "/v1/compile",
+        headers=hdr,
+        json={
+            "ledger": ledger_full,
+            "claim_ir": _e2e_claim_ir_submission(),
+            "include_fincen_xml": True,
+            "log_to_scitt": True,
+        },
+    )
+    assert comp_resp.status_code == 200, comp_resp.text
+    comp = comp_resp.json()
+    assert "salt_hex" not in comp_resp.text and "salts_bytes" not in comp_resp.text
+    bid = comp["bundle_id"]
+
+    # Far-end disk salt vault verified
+    salt_file = salts_dir / f"{bid}.salts.json"
+    assert salt_file.is_file(), "Custodian salt vault file not written to disk"
+
+    pub_pem = signer.public_key_pem().decode("utf-8")
+    manifest_b64 = comp["manifest_b64"]
+    if inject_fault:
+        raw_m = bytearray(base64.b64decode(manifest_b64))
+        raw_m[0] ^= 0x20
+        manifest_b64 = base64.b64encode(bytes(raw_m)).decode("ascii")
+
+    ver_resp = client.post(
+        "/v1/verify-bundle",
+        headers=hdr,
+        json={
+            "narrative_b64": comp["narrative_b64"],
+            "manifest_b64": manifest_b64,
+            "signatures_b64": comp["signatures_b64"],
+            "audit_receipt_b64": comp["audit_receipt_b64"],
+            "fincen_xml_b64": comp["fincen_xml_b64"],
+            "scitt_cose_receipt_b64": comp["scitt_cose_receipt_b64"],
+            "scitt_statement_b64": comp["scitt_statement_b64"],
+            "compiler_public_key_pem": pub_pem,
+            "sql_public_key_pem": pub_pem,
+            "settlement_public_key_pem": pub_pem,
+            "require_scitt": True,
+        },
+    )
+    assert ver_resp.status_code == 200
+    vjson = ver_resp.json()
+    assert vjson["verified"] is True, f"Bundle verification failed: {vjson['errors']}"
+    assert vjson["sql_proof_status"] == "VERIFIED"
+    assert vjson["settlement_anchor_status"] == "VERIFIED"
+    assert vjson["scitt_log_status"] == "VERIFIED"
+    assert vjson["fincen_xml_status"] == "VERIFIED"
+
+    # Inspector HTML + Markdown surface
+    insp_html = client.get(f"/inspector/{bid}", headers=hdr)
+    assert insp_html.status_code == 200 and "salt_hex" not in insp_html.text
+    insp_md = client.get(f"/inspector/{bid}/md", headers=hdr)
+    assert insp_md.status_code == 200 and "PASSIVE_EVIDENCE_ONLY_NO_TOOL_CALLS" in insp_md.text
+    assert "pi_SETTLE" in insp_md.text and "VERIFIED" in insp_md.text
+
+    return (
+        ("FastAPI Pure-ASGI Sidecar", "SQLite", "ISO 20022 camt.053+Fedwire", "ClaimIR+Z3/Lattice", "COSE_Sign1", "Disk 0o600 Salt Vault"),
+        ("In-process ASGI TestClient transport",),
+        (
+            "FAILED LIMIT 1 SQL cert blocked with HTTP 400",
+            "5-Morphism /v1/compile -> /v1/verify-bundle verified all 5 statuses",
+            "Custodian salt file written to disk with zero HTTP salt leakage",
+        ),
+    )
+
+
+def _journey_j3_mlro_typedhole_reseal(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.bundle import read_hardened_bundle_zip
+    from argus_verify.ui.view_model import build_inspector_view_model_from_zip
+
+    keys = tmp / "j3_keys"
+    assert _run_cli(["keygen", "--out-dir", str(keys), "--name", "compiler"])[0] == 0
+    assert _run_cli(["keygen", "--out-dir", str(keys), "--name", "mlro"])[0] == 0
+    assert _run_cli(["keygen", "--out-dir", str(keys), "--name", "log"])[0] == 0
+
+    ledger_p = tmp / "j3_ledger.json"
+    claim_ir_p = tmp / "j3_ir.json"
+    log_file = tmp / "j3_scitt.jsonl"
+    v1_zip = tmp / "j3_v1.zip"
+    v2_bad = tmp / "j3_v2_bad.zip"
+    v2_zip = tmp / "j3_v2.zip"
+
+    ledger_p.write_text(json.dumps(_base_ledger_dict()), encoding="utf-8")
+    claim_ir_p.write_text(json.dumps(_e2e_claim_ir_submission(with_open_hole=True)), encoding="utf-8")
+
+    rc, _, stderr = _run_cli([
+        "verify",
+        "--ledger",
+        str(ledger_p),
+        "--claim-ir",
+        str(claim_ir_p),
+        "--seal",
+        str(v1_zip),
+        "--key",
+        str(keys / "compiler.pem"),
+        "--log-file",
+        str(log_file),
+        "--log-key",
+        str(keys / "log.pem"),
+    ])
+    assert rc == 0, stderr
+    v1_members = read_hardened_bundle_zip(v1_zip)
+    assert "fincen_sar.xml" not in v1_members, "fincen_sar.xml must be withheld while TypedHole is open"
+    vm1 = build_inspector_view_model_from_zip(
+        v1_zip,
+        compiler_public_key_pem=(keys / "compiler.pub.pem").read_bytes(),
+        log_public_key_pem=(keys / "log.pub.pem").read_bytes(),
+    )
+    assert vm1.verdict == "MLRO_HOLE_OPEN"
+    assert "--resolve-hole" in vm1.panel_governance.mlro_signoff_cli_template
+
+    # RC3 fail-closed check: plain APPROVED without --resolve-hole MUST be rejected
+    rc_bad, _, _ = _run_cli([
+        "approve",
+        "--bundle",
+        str(v1_zip),
+        "--reviewer-id",
+        "mlro-jane-doe",
+        "--key",
+        str(keys / "mlro.pem"),
+        "--out",
+        str(v2_bad),
+    ])
+    assert rc_bad == 1 and not v2_bad.exists(), "Plain approval on open TypedHole must fail closed"
+
+    # Wrong actor check: contributor cannot self-approve
+    rc_self, _, _ = _run_cli([
+        "approve",
+        "--bundle",
+        str(v1_zip),
+        "--reviewer-id",
+        "agent-e2e-proposer",
+        "--key",
+        str(keys / "mlro.pem"),
+        "--compiler-key",
+        str(keys / "compiler.pem"),
+        "--resolve-hole",
+        "HOLE-E2E-MLRO-01=Self approval attempt",
+        "--out",
+        str(v2_bad),
+    ])
+    assert rc_self == 1, "Contributor self-approval must fail closed"
+
+    # Full recovery: independent MLRO resolves TypedHole + reseals + preserves SCITT
+    rc_ok, out_ok, err_ok = _run_cli([
+        "approve",
+        "--bundle",
+        str(v1_zip),
+        "--reviewer-id",
+        "mlro-jane-doe",
+        "--key",
+        str(keys / "mlro.pem"),
+        "--compiler-key",
+        str(keys / "compiler.pem"),
+        "--log-file",
+        str(log_file),
+        "--log-key",
+        str(keys / "log.pem"),
+        "--resolve-hole",
+        "HOLE-E2E-MLRO-01=Independent MLRO verified absence of commercial invoices.",
+        "--out",
+        str(v2_zip),
+    ])
+    assert rc_ok == 0, err_ok
+    ok_doc = json.loads(out_ok)
+    assert ok_doc["revision_number"] == 2 and ok_doc["fincen_xml_included"] is True
+    assert ok_doc["scitt_leaf_index"] == 1
+
+    reviewer_pub_path = keys / ("compiler.pub.pem" if inject_fault else "mlro.pub.pem")
+    rc_ver, out_ver, _ = _run_cli([
+        "verify",
+        str(v2_zip),
+        "--compiler-pub",
+        str(keys / "compiler.pub.pem"),
+        "--reviewer-pub",
+        str(reviewer_pub_path),
+        "--log-pub",
+        str(keys / "log.pub.pem"),
+        "--require-approval",
+        "--require-scitt",
+    ])
+    assert rc_ver == 0, out_ver
+    vrep = json.loads(out_ver)
+    assert vrep["verified"] is True and vrep["fincen_xml_status"] == "VERIFIED" and vrep["scitt_log_status"] == "VERIFIED"
+    vm2 = build_inspector_view_model_from_zip(
+        v2_zip,
+        compiler_public_key_pem=(keys / "compiler.pub.pem").read_bytes(),
+        reviewer_public_key_pem=(keys / "mlro.pub.pem").read_bytes(),
+        log_public_key_pem=(keys / "log.pub.pem").read_bytes(),
+    )
+    assert vm2.verdict == "VERIFIED_MLRO_APPROVED"
+
+    return (
+        ("CLI verify --seal + approve --resolve-hole", "Disk .zip", "Disk SCITT JSONL", "FinCEN XML 2.0", "Inspector VM"),
+        (),
+        (
+            "Plain approve on open TypedHole blocked (rc=1, no zip written)",
+            "Contributor self-approval blocked (rc=1)",
+            "Resealed rev=2 zip includes FinCEN XML 2.0 + SCITT leaf_index=1 -> VERIFIED_MLRO_APPROVED",
+        ),
+    )
+
+
+def _journey_j4_hybrid_pqc_lifecycle(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from fastapi.testclient import TestClient
+
+    from argus_verify.crypto import Ed25519Signer, is_mldsa65_available, load_any_signer_from_private_pem
+    from argus_verify.server import create_sidecar_app
+
+    if not is_mldsa65_available():
+        raise AssertionError("Native OpenSSL FIPS 204 ML-DSA-65 is unavailable in this environment")
+
+    keys = tmp / "j4_pqc"
+    rc_k1, out_k1, err_k1 = _run_cli(["keygen", "--hybrid", "--out-dir", str(keys), "--name", "compiler"])
+    assert rc_k1 == 0, err_k1
+    assert json.loads(out_k1)["algorithm"] == "Hybrid-Ed25519-ML-DSA-65"
+    assert _run_cli(["keygen", "--hybrid", "--out-dir", str(keys), "--name", "mlro"])[0] == 0
+
+    comp_priv = (keys / "compiler.pem").read_bytes()
+    comp_pub = (keys / "compiler.pub.pem").read_bytes()
+    assert comp_priv.count(b"BEGIN PRIVATE KEY") == 2 and comp_pub.count(b"BEGIN PUBLIC KEY") == 2
+
+    # Anti-downgrade check: Ed25519Signer MUST reject multi-block Hybrid private PEM
+    downgrade_blocked = False
+    try:
+        Ed25519Signer.from_private_pem(comp_priv)
+    except ValueError:
+        downgrade_blocked = True
+    assert downgrade_blocked, "Ed25519Signer silently accepted multi-block Hybrid PEM"
+
+    # CLI audit-sql + verify --seal + approve + verify with Hybrid ML-DSA-65
+    csv_p = tmp / "transactions.csv"
+    csv_p.write_text(
+        "id,source_account_id,target_account_id,amount,currency,event_at,posted_at\n"
+        "TX-E2E-01,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T10:00:00Z,2026-06-15T10:00:05Z\n"
+        "TX-E2E-02,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T11:00:00Z,2026-06-15T11:00:05Z\n"
+        "TX-E2E-03,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T12:00:00Z,2026-06-15T12:00:05Z\n",
+        encoding="utf-8",
+    )
+    sql_cert_p = tmp / "j4_sql.json"
+    rc_sql, _, err_sql = _run_cli([
+        "audit-sql",
+        "--sql",
+        "SELECT * FROM transactions ORDER BY id ASC",
+        "--warehouse",
+        str(csv_p),
+        "--key",
+        str(keys / "compiler.pem"),
+        "--out",
+        str(sql_cert_p),
+    ])
+    assert rc_sql == 0, err_sql
+
+    ledger_p = tmp / "j4_ledger.json"
+    ir_p = tmp / "j4_ir.json"
+    zip_v1 = tmp / "j4_v1.zip"
+    zip_v2 = tmp / "j4_v2.zip"
+    ledger_p.write_text(json.dumps(_base_ledger_dict()), encoding="utf-8")
+    ir_p.write_text(json.dumps(_e2e_claim_ir_submission(with_open_hole=False)), encoding="utf-8")
+
+    rc_seal, _, err_seal = _run_cli([
+        "verify",
+        "--ledger",
+        str(ledger_p),
+        "--claim-ir",
+        str(ir_p),
+        "--sql-cert",
+        str(sql_cert_p),
+        "--sql-pub",
+        str(keys / "compiler.pub.pem"),
+        "--seal",
+        str(zip_v1),
+        "--key",
+        str(keys / "compiler.pem"),
+    ])
+    assert rc_seal == 0, err_seal
+
+    rc_app, _, err_app = _run_cli([
+        "approve",
+        "--bundle",
+        str(zip_v1),
+        "--reviewer-id",
+        "mlro-pqc-auditor",
+        "--key",
+        str(keys / "mlro.pem"),
+        "--out",
+        str(zip_v2),
+    ])
+    assert rc_app == 0, err_app
+
+    verify_pub_path = keys / "compiler.pub.pem"
+    if inject_fault:
+        # Strip ML-DSA-65 public block (downgrade attempt) -> offline verifier MUST reject!
+        ed_only_pub = tmp / "ed_only.pub.pem"
+        first_end = comp_pub.index(b"-----END PUBLIC KEY-----") + len(b"-----END PUBLIC KEY-----")
+        ed_only_pub.write_bytes(comp_pub[:first_end] + b"\n")
+        verify_pub_path = ed_only_pub
+
+    rc_ver, out_ver, _ = _run_cli([
+        "verify",
+        str(zip_v2),
+        "--compiler-pub",
+        str(verify_pub_path),
+        "--reviewer-pub",
+        str(keys / "mlro.pub.pem"),
+        "--sql-pub",
+        str(keys / "compiler.pub.pem"),
+        "--require-approval",
+    ])
+    assert rc_ver == 0, out_ver
+    vr = json.loads(out_ver)
+    assert vr["verified"] is True and vr["sql_proof_status"] == "VERIFIED"
+
+    # Sidecar with Hybrid signer
+    hybrid_signer = load_any_signer_from_private_pem(comp_priv)
+    client = TestClient(create_sidecar_app(compiler_signer=hybrid_signer))
+    h = client.get("/health").json()
+    pk = client.get("/v1/public-key").json()
+    assert h["compiler_key_id"].startswith("hybrid-ed25519-mldsa65:")
+    assert pk["algorithm"] == "Hybrid-Ed25519-ML-DSA-65"
+
+    return (
+        ("Native OpenSSL FIPS 204 ML-DSA-65", "CLI keygen/audit-sql/seal/approve/verify", "FastAPI Sidecar"),
+        ("In-process ASGI TestClient transport",),
+        (
+            "2-block Hybrid private PEM anti-downgrade verified",
+            "Full Hybrid SQL + Compiler + MLRO bundle verified offline",
+            "Sidecar /health & /v1/public-key expose Hybrid-Ed25519-ML-DSA-65",
+        ),
+    )
+
+
+def _journey_j5_standalone_certs_and_auditor(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.adapters.iso20022 import parse_iso20022_camt053
+    from argus_verify.claim_ir import compile_claim_ir_submission_to_proposal
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.proposer import ClaimIRSubmission
+    from argus_verify.reconciliation import reconcile_custodial_fbo
+    from argus_verify.replay import (
+        HistoricalCohortCase,
+        export_mlro_override_fixture,
+        replay_historical_cohort,
+    )
+    from argus_verify.settlement_anchor import FedwireSequenceWindow, prove_upstream_settlement_completeness
+    from argus_verify.sql_proof import audit_sql_query, load_csv_tables_to_readonly_sqlite
+
+    signer = Ed25519Signer.generate()
+    pub_p = tmp / "j5.pub.pem"
+    pub_p.write_bytes(signer.public_key_pem())
+
+    csv_bytes = (
+        b"id,source_account_id,target_account_id,amount,currency,event_at,posted_at\n"
+        b"TX-E2E-01,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T10:00:00Z,2026-06-15T10:00:05Z\n"
+        b"TX-E2E-02,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T11:00:00Z,2026-06-15T11:00:05Z\n"
+        b"TX-E2E-03,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T12:00:00Z,2026-06-15T12:00:05Z\n"
+    )
+    conn = load_csv_tables_to_readonly_sqlite({"transactions": csv_bytes})
+    try:
+        sql_cert = audit_sql_query("SELECT * FROM transactions ORDER BY id ASC", conn, signer=signer)
+    finally:
+        conn.close()
+
+    ledger = CanonicalLedger.from_dict(_base_ledger_dict())
+    stmt = parse_iso20022_camt053(_e2e_camt053_xml().encode())
+    settle_cert = prove_upstream_settlement_completeness(
+        ledger,
+        camt053_statements=(stmt,),
+        fedwire_expected_windows=(FedwireSequenceWindow("20260615", "B1Q8011C", 1, 3),),
+        signer=signer,
+    )
+    fbo_att = reconcile_custodial_fbo(
+        stmt,
+        [{"owner_id": "OWN-1", "account_id": "ACCT-E2E-01", "balance": "21500.00", "currency": "USD"}],
+        signer=signer,
+    )
+    sub = ClaimIRSubmission.model_validate(_e2e_claim_ir_submission(with_open_hole=False))
+    prop, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+    cohort_rep = replay_historical_cohort(
+        [HistoricalCohortCase(case_id="CASE-E2E-01", subject_id="ENT-APEX-E2E", legacy_disposition="FILE_SAR", proposal=prop)],
+        default_ledger=ledger,
+    )
+    override_fx = export_mlro_override_fixture(
+        cohort_rep.case_outcomes[0],
+        ledger,
+        mlro_id="mlro-independent-j5",
+        override_disposition="FILE_SAR",
+        rationale="Independent MLRO confirmed structuring escalation fixture.",
+        mlro_signer=signer,
+    )
+
+    sql_p = tmp / "cert_sql.json"
+    settle_p = tmp / "cert_settle.json"
+    fbo_p = tmp / "cert_fbo.json"
+    fx_p = tmp / "cert_override.json"
+
+    sql_dict = sql_cert.to_dict()
+    if inject_fault:
+        sql_dict["returned_row_count"] = 999
+    sql_p.write_text(json.dumps(sql_dict), encoding="utf-8")
+    settle_p.write_text(json.dumps(settle_cert.to_dict()), encoding="utf-8")
+    fbo_p.write_text(json.dumps(fbo_att.to_dict()), encoding="utf-8")
+    fx_p.write_text(json.dumps(override_fx.to_dict()), encoding="utf-8")
+
+    # Verify all 4 standalone JSON certs via positional `argus verify <file>`
+    assert _run_cli(["verify", str(sql_p), "--sql-pub", str(pub_p)])[0] == 0
+    assert _run_cli(["verify", str(settle_p), "--settlement-pub", str(pub_p)])[0] == 0
+    assert _run_cli(["verify", str(fbo_p), "--compiler-pub", str(pub_p)])[0] == 0
+    assert _run_cli(["verify", str(fx_p), "--reviewer-pub", str(pub_p)])[0] == 0
+
+    # Fail-closed check: signed cert without pubkey MUST fail (rc == 1)
+    assert _run_cli(["verify", str(settle_p)])[0] == 1
+
+    return (
+        ("CLI positional verify auto-detect", "SQLCompletenessCertificate", "SettlementAnchorCertificate", "FboAttestation", "MLROOverrideFixture"),
+        (),
+        (
+            "All 4 standalone signed certificates auto-detected and verified (rc=0)",
+            "Signed settlement certificate rejected without --settlement-pub (rc=1)",
+        ),
+    )
+
+
+def _journey_j6_sdk_and_loopback_llm_repair(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    import argus_verify
+    from argus_verify.claim_ir import compile_claim_ir_submission_to_proposal
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.llm_adapter import LLMAdapterConfigError, OpenAICompatibleAdapter, propose_with_repair
+    from argus_verify.policy import us_bsa_institutional_policy_pack
+    from argus_verify.proposer import ClaimIRSubmission
+
+    ledger = CanonicalLedger.from_dict(_base_ledger_dict())
+    sub = ClaimIRSubmission.model_validate(_e2e_claim_ir_submission(with_open_hole=False))
+    good_prop, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+    bad_prop = good_prop.model_copy(
+        update={
+            "factual_claims": [
+                good_prop.factual_claims[0].model_copy(update={"claimed_total": "100.00"}),
+                *good_prop.factual_claims[1:],
+            ]
+        }
+    )
+
+    # Verify SSRF metadata IP is blocked fail-closed
+    ssrf_blocked = False
+    try:
+        OpenAICompatibleAdapter(model="mock", base_url="http://169.254.169.254/latest/meta-data", api_key="k")
+    except LLMAdapterConfigError:
+        ssrf_blocked = True
+    assert ssrf_blocked, "SSRF link-local metadata URL must be rejected"
+
+    attempts = {"count": 0}
+    good_json = good_prop.model_dump_json()
+    bad_json = bad_prop.model_dump_json()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            cl = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(cl)
+            attempts["count"] += 1
+            if inject_fault:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b'{"error":"upstream_down"}')
+                return
+            content = bad_json if attempts["count"] == 1 else good_json
+            body = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = int(server.server_address[1])
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        adapter = OpenAICompatibleAdapter(
+            model="e2e-loopback-llm",
+            base_url=f"http://127.0.0.1:{port}/v1/chat/completions",
+            api_key="e2e-key",
+            allow_loopback_http=True,
+        )
+        run = propose_with_repair(
+            adapter,
+            ledger,
+            case_id="CASE-E2E-01",
+            subject_id="ENT-APEX-E2E",
+            max_retries=2,
+        )
+        assert run.succeeded and run.proposal is not None and attempts["count"] == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=2.0)
+
+    # All 5 top-level Python SDK calls: audit_sql, compile_policy, verify, seal, replay
+    csv_p = tmp / "j6_transactions.csv"
+    csv_p.write_text(
+        "id,source_account_id,target_account_id,amount,currency,event_at,posted_at\n"
+        "TX-E2E-01,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T10:00:00Z,2026-06-15T10:00:05Z\n"
+        "TX-E2E-02,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T11:00:00Z,2026-06-15T11:00:05Z\n"
+        "TX-E2E-03,ACCT-E2E-01,ACCT-E2E-02,9500.00,USD,2026-06-15T12:00:00Z,2026-06-15T12:00:05Z\n",
+        encoding="utf-8",
+    )
+    sql_cert = argus_verify.audit_sql("SELECT * FROM j6_transactions ORDER BY id ASC", csv_p)
+    assert sql_cert.status == "VERIFIED"
+
+    pack = us_bsa_institutional_policy_pack()
+    pack_p = tmp / "j6_policy.json"
+    pack_p.write_text(json.dumps(pack.model_dump()), encoding="utf-8")
+    compiled_pol = argus_verify.compile_policy(pack_p, require_smt_audit=False)
+    active_pack = compiled_pol.pack if argus_verify.is_smt_available() else None
+
+    ver = argus_verify.verify(ledger, run.proposal, policy=active_pack)
+    assert ver.passed is True
+    out_zip = tmp / "j6_sdk.zip"
+    sealed = argus_verify.seal(ledger, run.proposal, policy=active_pack, out_path=out_zip)
+    assert out_zip.is_file() and sealed.bundle_id
+
+    cohort_p = tmp / "j6_cohort.csv"
+    cohort_p.write_text(
+        "case_id,subject_id,legacy_disposition,cited_event_ids\n"
+        "CASE-E2E-01,ENT-APEX-E2E,FILE_SAR,TX-E2E-01;TX-E2E-02;TX-E2E-03\n",
+        encoding="utf-8",
+    )
+    rep_diff = argus_verify.replay(cohort_p, ledger=ledger, policy=active_pack)
+    assert rep_diff.total_cases == 1 and rep_diff.divergence_count == 0
+
+    return (
+        ("All 5 top-level Python SDK calls", "Real Loopback TCP ThreadingHTTPServer", "OpenAICompatibleAdapter SSRF guard", "Disk .zip"),
+        ("Synthetic LLM JSON responses on loopback HTTP server",),
+        (
+            "Attempt 1 hallucinated sum rejected -> Attempt 2 repaired and passed",
+            "169.254.169.254 metadata SSRF blocked fail-closed",
+            "All 5 SDK verbs (audit_sql, compile_policy, verify, seal, replay) succeeded",
+        ),
+    )
+
+
+def _journey_j7_policy_and_canary(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.claim_ir import compile_claim_ir_submission_to_proposal
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.policy import (
+        BankPolicyPack,
+        evaluate_policy_pack_exact,
+        extract_subject_policy_metrics,
+        us_bsa_institutional_policy_pack,
+    )
+    from argus_verify.proposer import ClaimIRSubmission
+    from argus_verify.smt_policy import is_smt_available
+
+    rc, stdout, stderr = _run_cli(["verify", "--canary", "--format", "json"])
+    assert rc == 0, stderr
+    canary = json.loads(stdout)
+    assert canary["gate_passed"] is True
+    assert canary["total_cases"] == 64 and canary["false_rejections"] == 0 and canary["false_acceptances"] == 0
+
+    pack = us_bsa_institutional_policy_pack()
+    base_dict = pack.model_dump()
+    weak_dict = json.loads(json.dumps(base_dict))
+    for r in weak_dict["rules"]:
+        if r["rule_id"] == "BSA-FLOOR-STRUCTURING":
+            r["condition"]["children"][1]["value"] = "999999"
+
+    if is_smt_available():
+        base_p = tmp / "base_policy.json"
+        weak_p = tmp / "weak_policy.json"
+        base_p.write_text(json.dumps(base_dict), encoding="utf-8")
+        weak_p.write_text(json.dumps(weak_dict), encoding="utf-8")
+
+        assert _run_cli(["verify", str(base_p)])[0] == 0
+        rc_diff, _, _ = _run_cli(["verify", str(weak_p), "--diff-against", str(base_p)])
+        assert rc_diff == 1, "Weakened policy regression diff must fail closed"
+
+        # Genuine fault injection: passing weakened policy where zero regression is required MUST fail
+        candidate_p = weak_p if inject_fault else base_p
+        rc_no_reg, _, _ = _run_cli(["verify", str(candidate_p), "--diff-against", str(base_p)])
+        assert rc_no_reg == 0, "Candidate policy introduced a statutory regression vs baseline"
+    else:
+        # 4-dep pure-Python core mode: verify exact policy lattice catches structuring (fault weakens floor)
+        target_pack = BankPolicyPack.model_validate(weak_dict if inject_fault else base_dict)
+        ledger = CanonicalLedger.from_dict(_base_ledger_dict())
+        sub = ClaimIRSubmission.model_validate(_e2e_claim_ir_submission(with_open_hole=False))
+        prop, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+        snaps = extract_subject_policy_metrics(prop, ledger, target_pack)
+        ev = evaluate_policy_pack_exact(target_pack, snaps)
+        assert ev.escalation_required is True, "Policy failed to mandate escalation on $9,500 x 3 structuring"
+
+    return (
+        ("64-Case Canary Gate", "CLI verify --canary", "Z3 Policy Static Audit + Diff" if is_smt_available() else "4-Dep Exact Lattice"),
+        (),
+        (
+            "64/64 Canary Gate passed (FP=0, FN=0, MCC=1.0)",
+            "Weakened policy regression diff caught fail-closed (rc=1)" if is_smt_available() else "4-dep exact lattice verified",
+        ),
+    )
+
+
+def _journey_j8_selective_disclosure(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    keys = tmp / "j8_keys"
+    assert _run_cli(["keygen", "--out-dir", str(keys), "--name", "compiler"])[0] == 0
+    assert _run_cli(["keygen", "--out-dir", str(keys), "--name", "log"])[0] == 0
+
+    ledger_p = tmp / "j8_ledger.json"
+    ir_p = tmp / "j8_ir.json"
+    log_p = tmp / "j8_scitt.jsonl"
+    zip_p = tmp / "j8_bundle.zip"
+    proof_p = tmp / "j8_disclosure.json"
+    ledger_p.write_text(json.dumps(_base_ledger_dict()), encoding="utf-8")
+    ir_p.write_text(json.dumps(_e2e_claim_ir_submission(with_open_hole=False)), encoding="utf-8")
+
+    assert (
+        _run_cli([
+            "verify",
+            "--ledger",
+            str(ledger_p),
+            "--claim-ir",
+            str(ir_p),
+            "--seal",
+            str(zip_p),
+            "--key",
+            str(keys / "compiler.pem"),
+            "--log-file",
+            str(log_p),
+            "--log-key",
+            str(keys / "log.pem"),
+        ])[0]
+        == 0
+    )
+
+    rc_d, _, err_d = _run_cli([
+        "disclose",
+        "--bundle",
+        str(zip_p),
+        "--fields",
+        "disposition,ledger_digest",
+        "--out",
+        str(proof_p),
+    ])
+    assert rc_d == 0, err_d
+    proof_text = proof_p.read_text(encoding="utf-8")
+    proof_obj = json.loads(proof_text)
+    assert proof_obj.get("scitt_cose_receipt_b64"), "CLI disclose must preserve binary RFC 9942 COSE receipt"
+    assert "ENT-APEX-E2E" not in proof_text and "Apex Clearing LLC" not in proof_text
+
+    if inject_fault:
+        proof_obj["disclosed_fields"][0]["value"] = "AUTO_DISPOSITION_NO_SAR"
+        proof_p.write_text(json.dumps(proof_obj), encoding="utf-8")
+
+    rc_v, out_v, _ = _run_cli(["verify", str(proof_p), "--log-pub", str(keys / "log.pub.pem")])
+    assert rc_v == 0, out_v
+    assert json.loads(out_v)["verified"] is True
+
+    return (
+        ("CLI verify --seal + disclose + verify", "SaltedClaimTree Merkle proofs", "RFC 9942 COSE_Sign1"),
+        (),
+        (
+            "SelectiveDisclosureProof preserves binary COSE receipt and hides undisclosed subject PII",
+            "Positional argus verify <proof.json> verified Merkle + SCITT binding",
+        ),
+    )
+
+
+def _journey_j9_genius_and_fbo_reconciliation(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    keys = tmp / "j9_keys"
+    assert _run_cli(["keygen", "--out-dir", str(keys), "--name", "fbo"])[0] == 0
+    assert _run_cli(["keygen", "--out-dir", str(keys), "--name", "log"])[0] == 0
+
+    camt_p = tmp / "j9_camt053.xml"
+    owners_ok = tmp / "j9_owners_ok.json"
+    owners_short = tmp / "j9_owners_short.json"
+    att_p = tmp / "j9_att.json"
+    log_p = tmp / "j9_log.jsonl"
+
+    camt_p.write_text(_e2e_camt053_xml(), encoding="utf-8")
+    owners_ok.write_text(
+        json.dumps([
+            {"owner_id": "WALLET-1", "account_id": "ACCT-E2E-01", "balance": "10750.000000", "currency": "USD"},
+            {"owner_id": "WALLET-2", "account_id": "ACCT-E2E-01", "balance": "10750.000000", "currency": "USD"},
+        ]),
+        encoding="utf-8",
+    )
+    owners_short.write_text(
+        json.dumps([
+            {"owner_id": "WALLET-1", "account_id": "ACCT-E2E-01", "balance": "10750.000001", "currency": "USD"},
+            {"owner_id": "WALLET-2", "account_id": "ACCT-E2E-01", "balance": "10750.000000", "currency": "USD"},
+        ]),
+        encoding="utf-8",
+    )
+
+    # $0.000001 shortfall MUST be caught (rc == 1)
+    rc_sh, out_sh, _ = _run_cli([
+        "verify",
+        "--camt053",
+        str(camt_p),
+        "--owners",
+        str(owners_short),
+        "--regulatory-profile",
+        "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+    ])
+    assert rc_sh == 1 and json.loads(out_sh)["status"] == "BREAK_DETECTED"
+
+    # XXE hostile XML MUST fail closed (rc == 2)
+    xxe_p = tmp / "xxe.xml"
+    xxe_p.write_text('<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Document/>', encoding="utf-8")
+    assert _run_cli(["verify", "--camt053", str(xxe_p), "--owners", str(owners_ok)])[0] == 2
+
+    target_owners = owners_short if inject_fault else owners_ok
+    rc_ok, _, err_ok = _run_cli([
+        "reconcile-fbo",
+        "--camt053",
+        str(camt_p),
+        "--owners",
+        str(target_owners),
+        "--regulatory-profile",
+        "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE",
+        "--key",
+        str(keys / "fbo.pem"),
+        "--log-file",
+        str(log_p),
+        "--log-key",
+        str(keys / "log.pem"),
+        "--out",
+        str(att_p),
+    ])
+    assert rc_ok == 0, err_ok
+    att_doc = json.loads(att_p.read_text(encoding="utf-8"))
+    assert att_doc["regulatory_profile"] == "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"
+    assert (
+        _run_cli([
+            "verify",
+            str(att_p),
+            "--compiler-pub",
+            str(keys / "fbo.pub.pem"),
+            "--log-pub",
+            str(keys / "log.pub.pem"),
+        ])[0]
+        == 0
+    )
+
+    return (
+        ("ISO 20022 camt.053 XML parser", "6-decimal Decimal arithmetic", "CLI verify & reconcile-fbo", "SCITT JSONL"),
+        (),
+        (
+            "$0.000001 GENIUS Act reserve shortfall caught fail-closed (rc=1)",
+            "XXE DOCTYPE/ENTITY payload blocked (rc=2)",
+            "Signed GENIUS Act attestation written & verified standalone (rc=0)",
+        ),
+    )
+
+
+def _journey_j10_replay_and_override_regression(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.claim_ir import compile_claim_ir_submission_to_proposal
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.proposer import ClaimIRSubmission
+    from argus_verify.replay import (
+        HistoricalCohortCase,
+        export_mlro_override_fixture,
+        replay_historical_cohort,
+    )
+
+    ledger_p = tmp / "j10_ledger.json"
+    cohort_p = tmp / "j10_cohort.csv"
+    ledger_p.write_text(json.dumps(_base_ledger_dict()), encoding="utf-8")
+    cohort_p.write_text(
+        "case_id,subject_id,legacy_disposition,cited_event_ids\n"
+        "CASE-R1,ENT-APEX-E2E,NO_SAR,TX-E2E-01;TX-E2E-02;TX-E2E-03\n",
+        encoding="utf-8",
+    )
+
+    # Catch false dismissal in historical cohort -> rc == 1 without --allow-divergences, rc == 0 with it
+    rc_div, out_div, _ = _run_cli(["replay", "--cohort", str(cohort_p), "--ledger", str(ledger_p)])
+    assert rc_div == 1 and json.loads(out_div)["divergence_count"] == 1
+    assert _run_cli(["replay", "--cohort", str(cohort_p), "--ledger", str(ledger_p), "--allow-divergences"])[0] == 0
+
+    # Signed MLROOverrideFixture regression gate
+    mlro_signer = Ed25519Signer.generate()
+    pub_p = tmp / "j10_mlro.pub.pem"
+    pub_p.write_bytes(mlro_signer.public_key_pem())
+    ledger = CanonicalLedger.from_dict(_base_ledger_dict())
+    sub = ClaimIRSubmission.model_validate(_e2e_claim_ir_submission(with_open_hole=False))
+    prop, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+    rep = replay_historical_cohort(
+        [HistoricalCohortCase(case_id="CASE-E2E-01", subject_id="ENT-APEX-E2E", legacy_disposition="FILE_SAR", proposal=prop)],
+        default_ledger=ledger,
+    )
+    fx_p = tmp / "j10_override.json"
+    fx = export_mlro_override_fixture(
+        rep.case_outcomes[0],
+        ledger,
+        mlro_id="mlro-validator-j10",
+        override_disposition="FILE_SAR",
+        rationale="Validator signed regression fixture.",
+        mlro_signer=mlro_signer,
+        output_path=fx_p,
+    )
+    if inject_fault:
+        bad_fx = fx.to_dict()
+        bad_fx["rationale"] = "Tampered rationale post-signature"
+        fx_p.write_text(json.dumps(bad_fx), encoding="utf-8")
+
+    rc_fx, out_fx, _ = _run_cli([
+        "replay",
+        "--override-fixtures",
+        str(fx_p),
+        "--mlro-pub",
+        str(pub_p),
+        "--require-signed",
+    ])
+    assert rc_fx == 0 and json.loads(out_fx)["passed"] is True
+
+    return (
+        ("CLI replay --cohort", "CLI replay --override-fixtures", "Ed25519 signature verification", "Disk CSV/JSON"),
+        (),
+        (
+            "Historical NO_SAR false dismissal flagged with divergence_count=1 (rc=1)",
+            "Signed MLROOverrideFixture regression gate passed (rc=0)",
+        ),
+    )
+
+
+def _journey_j11_scitt_concurrency_and_recovery(tmp: Path, *, inject_fault: bool = False) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.transparency import JsonlFileLogStore, TransparencyError, TransparencyLog
+
+    log_signer = Ed25519Signer.generate()
+    log_path = tmp / "j11_scitt.jsonl"
+    pub_p = tmp / "j11_log.pub.pem"
+    pub_p.write_bytes(log_signer.public_key_pem())
+
+    tlog = TransparencyLog("argus-e2e-scitt", log_signer, store=JsonlFileLogStore(log_path))
+
+    def _append_worker(idx: int) -> int:
+        _, proof = tlog.append_digest_leaf({"bundle_id": f"b-{idx}", "seq": idx})
+        return proof.leaf_index
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        indices = sorted(pool.map(_append_worker, range(8)))
+    assert indices == list(range(8)) and tlog.tree_size == 8
+    sth1 = tlog.current_sth()
+
+    # Simulated process restart: brand new TransparencyLog reading same JSONL file
+    tlog_restarted = TransparencyLog("argus-e2e-scitt", log_signer, store=JsonlFileLogStore(log_path))
+    assert tlog_restarted.tree_size == 8
+    for idx in range(8, 12):
+        tlog_restarted.append_digest_leaf({"bundle_id": f"b-{idx}", "seq": idx})
+    assert tlog_restarted.tree_size == 12
+    sth2 = tlog_restarted.current_sth()
+    cons_proof = tlog_restarted.consistency_proof(sth1.tree_size, second_sth=sth2)
+
+    sth1_p = tmp / "sth1.json"
+    sth2_p = tmp / "sth2.json"
+    proof_p = tmp / "cons.json"
+    sth1_p.write_text(json.dumps(sth1.to_dict()), encoding="utf-8")
+    sth2_dict = sth2.to_dict()
+    if inject_fault:
+        sth2_dict["root_hash"] = "0" * 64
+    sth2_p.write_text(json.dumps(sth2_dict), encoding="utf-8")
+    proof_p.write_text(json.dumps(cons_proof.to_dict()), encoding="utf-8")
+
+    rc_c, out_c, _ = _run_cli([
+        "log-verify-consistency",
+        "--first-sth",
+        str(sth1_p),
+        "--second-sth",
+        str(sth2_p),
+        "--proof",
+        str(proof_p),
+        "--log-pub",
+        str(pub_p),
+    ])
+    assert rc_c == 0 and json.loads(out_c)["verified"] is True
+
+    # Clean disk integrity + torn-write crash detection on a copy of the JSONL file
+    clean_store = JsonlFileLogStore(log_path)
+    ok_disk, disk_errs = clean_store.verify_disk_integrity()
+    assert ok_disk and not disk_errs, f"Clean JSONL disk integrity failed: {disk_errs}"
+
+    torn_path = tmp / "j11_torn.jsonl"
+    torn_path.write_bytes(log_path.read_bytes() + b'{"leaf_index": 12, "truncated": ')
+    torn_caught = False
+    try:
+        JsonlFileLogStore(torn_path).load_entries()
+    except (TransparencyError, ValueError):
+        torn_caught = True
+    assert torn_caught, "Torn JSONL line must fail closed instead of silently skipping"
+
+    return (
+        ("Disk JsonlFileLogStore", "4-thread concurrent appends", "Restart recovery", "RFC 9162 consistency proof CLI"),
+        (),
+        (
+            "8 concurrent appends + restart + 4 appends produced exact indices 0..11 with 0 duplicates",
+            "CLI log-verify-consistency verified STH_8 -> STH_12 transition (rc=0)",
+            "Torn JSONL write caught fail-closed",
+        ),
+    )
+
+
+def _journey_j12_supply_chain_and_live_loopback_deploy(
+    tmp: Path,
+    *,
+    inject_fault: bool = False,
+    live_swa_url: str | None = None,
+    live_sidecar_url: str | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    import uvicorn
+
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.server import create_sidecar_app
+    from scripts.verify_deployment import audit_bicep_zero_burn_policy, verify_live_or_local_target
+
+    # 1. Supply-chain SBOM+CBOM + Zero-Burn IaC static audit (skip redundant subprocess spawn during fault pass)
+    if not inject_fault:
+        sbom_proc = subprocess.run(
+            [sys.executable, "-B", str(REPO_ROOT / "scripts" / "generate_sbom.py"), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sbom_proc.returncode == 0, sbom_proc.stderr + sbom_proc.stdout
+
+        iac_proc = subprocess.run(
+            [sys.executable, "-B", str(REPO_ROOT / "scripts" / "verify_deployment.py"), "--audit-iac"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert iac_proc.returncode == 0, iac_proc.stderr + iac_proc.stdout
+
+    # 2. Real loopback TCP Uvicorn sidecar + pure-stdlib deployment verifier
+    port = _find_free_loopback_port()
+    api_token = "argus-j12-deploy-token"
+    app = create_sidecar_app(compiler_signer=Ed25519Signer.generate(), api_token=api_token)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", server_header=False)
+    server = uvicorn.Server(config)
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    try:
+        # Wait up to 5s for socket listen
+        deadline = time.monotonic() + 5.0
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert server.started, "Loopback uvicorn server failed to start"
+
+        probe_token = "wrong-token" if inject_fault else api_token
+        rep = verify_live_or_local_target(
+            f"http://127.0.0.1:{port}",
+            mode="sidecar",
+            api_token=probe_token,
+            timeout_s=5.0,
+            cold_start_wait_s=5.0,
+        )
+        assert rep.passed is True, f"Loopback deployment verification failed: {rep.failures}"
+        assert "sidecar:401:bearer+wrong-token" in rep.checks_passed
+        assert "sidecar:403:sec-fetch-site" in rep.checks_passed
+        assert "sidecar:413:body-cap" in rep.checks_passed
+        assert "sri:sha384:css+js" in rep.checks_passed
+    finally:
+        server.should_exit = True
+        th.join(timeout=5.0)
+
+    # 3. RC7 dependency-failure resilience: unreachable port must return structured report (0 unhandled tracebacks)
+    dead_port = _find_free_loopback_port()
+    dead_rep = verify_live_or_local_target(
+        f"http://127.0.0.1:{dead_port}",
+        mode="sidecar",
+        timeout_s=0.5,
+        cold_start_wait_s=0.2,
+    )
+    assert dead_rep.passed is False and len(dead_rep.failures) > 0
+
+    # Verify Bicep zero-burn check catches paid regression too
+    assert audit_bicep_zero_burn_policy((REPO_ROOT / "infra" / "azure" / "main.bicep").read_text(encoding="utf-8")) == []
+
+    effects = [
+        "CycloneDX 1.6 SBOM+CBOM (4 core deps, 26 AST domains) verified",
+        "Zero-burn Azure Bicep + Dockerfile IaC audit passed",
+        "Live loopback Uvicorn HTTP server passed all 15 security/CSP/SRI/401/403/413 checks",
+        "Unreachable target returned structured failure report without traceback",
+    ]
+    real_bounds = ["CycloneDX 1.6 SBOM+CBOM", "Bicep+Dockerfile IaC", "Real Loopback TCP Uvicorn HTTP", "Pure-stdlib urllib/http.client verifier"]
+    sim_bounds = ["Local loopback Uvicorn (live Azure cloud CD requires GitHub Actions dispatch)"]
+
+    if live_swa_url:
+        swa_rep = verify_live_or_local_target(live_swa_url, mode="swa", timeout_s=15.0, cold_start_wait_s=0.0)
+        effects.append(f"Live Azure SWA ({live_swa_url}): passed={swa_rep.passed}, failures={list(swa_rep.failures)}")
+        real_bounds.append("Live Azure Static Web App HTTPS")
+    if live_sidecar_url:
+        aca_rep = verify_live_or_local_target(live_sidecar_url, mode="sidecar", timeout_s=15.0, cold_start_wait_s=45.0)
+        effects.append(f"Live Azure Container App ({live_sidecar_url}): passed={aca_rep.passed}, failures={list(aca_rep.failures)}")
+        real_bounds.append("Live Azure Container App HTTPS")
+
+    return tuple(real_bounds), tuple(sim_bounds), tuple(effects)
+
+
+def run_all_journeys(
+    *,
+    prove_checks_can_fail: bool = False,
+    live_swa_url: str | None = None,
+    live_sidecar_url: str | None = None,
+) -> list[JourneyResult]:
+    """Execute all 12 ranked actor journeys, optionally proving each check fails on injected fault."""
+    specs: list[
+        tuple[
+            str,
+            str,
+            str,
+            Callable[[Path, bool], tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]],
+        ]
+    ] = [
+        ("J1", "Newcomer: Zero-key 5-Morphism demo & static UI export", "Rung 2 (E2E real local boundaries)", lambda p, f: _journey_j1_first_use_demo(p, inject_fault=f)),
+        ("J2", "AML Platform: 5-Morphism Sidecar SQL->Settle->Compile->Verify->Inspector", "Rung 3 (E2E ASGI + real SQL/crypto/disk)", lambda p, f: _journey_j2_sidecar_5morphism(p, inject_fault=f)),
+        ("J3", "Independent MLRO: TypedHole gate, anti-bypass & reseal with SCITT", "Rung 2 (E2E real CLI + disk zip/JSONL)", lambda p, f: _journey_j3_mlro_typedhole_reseal(p, inject_fault=f)),
+        ("J4", "PQC Officer: Native FIPS 204 Hybrid ML-DSA-65 lifecycle & anti-downgrade", "Rung 2 (E2E real OpenSSL ML-DSA-65 + CLI/ASGI)", lambda p, f: _journey_j4_hybrid_pqc_lifecycle(p, inject_fault=f)),
+        ("J5", "External Auditor: Standalone JSON cert & offline verification", "Rung 2 (E2E real CLI + disk certificates)", lambda p, f: _journey_j5_standalone_certs_and_auditor(p, inject_fault=f)),
+        ("J6", "Compliance Engineer: 5-Line SDK & loopback LLM repair + SSRF guard", "Rung 3 (E2E real loopback TCP HTTP + SDK)", lambda p, f: _journey_j6_sdk_and_loopback_llm_repair(p, inject_fault=f)),
+        ("J7", "BSA Policy Author: SOP policy diff & 64-case zero-FP Canary Gate", "Rung 2 (E2E real Z3/lattice + 64-case Canary)", lambda p, f: _journey_j7_policy_and_canary(p, inject_fault=f)),
+        ("J8", "314(b) Sharing Officer: Zero-tipping-off selective disclosure + COSE", "Rung 2 (E2E real CLI + Merkle/COSE)", lambda p, f: _journey_j8_selective_disclosure(p, inject_fault=f)),
+        ("J9", "Treasury/Stablecoin Issuer: GENIUS Act 1:1 & FDIC Part 375 FBO", "Rung 2 (E2E real ISO 20022 XML + CLI + SCITT)", lambda p, f: _journey_j9_genius_and_fbo_reconciliation(p, inject_fault=f)),
+        ("J10", "Model Risk Validator: Historical cohort replay & signed MLRO overrides", "Rung 2 (E2E real CLI + CSV/JSON)", lambda p, f: _journey_j10_replay_and_override_regression(p, inject_fault=f)),
+        ("J11", "3 a.m. Operator: SCITT JSONL concurrency, restart, torn-write & consistency", "Rung 2 (E2E real multi-thread disk JSONL)", lambda p, f: _journey_j11_scitt_concurrency_and_recovery(p, inject_fault=f)),
+        (
+            "J12",
+            "Platform Engineer: SBOM+CBOM, Zero-Burn IaC & live loopback deploy verify",
+            "Rung 2 (Real loopback TCP Uvicorn + IaC/SBOM)",
+            lambda p, f: _journey_j12_supply_chain_and_live_loopback_deploy(
+                p,
+                inject_fault=f,
+                live_swa_url=live_swa_url,
+                live_sidecar_url=live_sidecar_url,
+            ),
+        ),
+    ]
+
+    results: list[JourneyResult] = []
+    for jid, goal, rung, fn in specs:
+        t0 = time.perf_counter()
+        passed = False
+        failure_reason: str | None = None
+        real_b: tuple[str, ...] = ()
+        sim_b: tuple[str, ...] = ()
+        effects: tuple[str, ...] = ()
+        with tempfile.TemporaryDirectory(prefix=f"argus_{jid.lower()}_") as td:
+            try:
+                real_b, sim_b, effects = fn(Path(td), False)
+                passed = True
+            except Exception as exc:
+                failure_reason = f"{type(exc).__name__}: {exc}"
+
+        seen_fail: bool | None = None
+        if prove_checks_can_fail and passed:
+            with tempfile.TemporaryDirectory(prefix=f"argus_{jid.lower()}_fault_") as ftd:
+                try:
+                    fn(Path(ftd), True)
+                    seen_fail = False
+                    passed = False
+                    failure_reason = f"Check for {jid} did NOT fail under injected fault!"
+                except Exception:
+                    seen_fail = True
+
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        results.append(
+            JourneyResult(
+                journey_id=jid,
+                actor_goal=goal,
+                passed=passed,
+                elapsed_ms=dt_ms,
+                evidence_rung=rung,
+                boundaries_real=real_b,
+                boundaries_simulated=sim_b,
+                observed_effects=effects,
+                check_seen_to_fail=seen_fail,
+                failure_reason=failure_reason,
+            )
+        )
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run all 12 ranked argus-verify v2.1 End-to-End actor journeys.")
+    parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
+    parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
+    parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
+    parser.add_argument("--live-swa-url", default=None, help="Optional live Azure SWA HTTPS URL to probe in J12.")
+    parser.add_argument("--live-sidecar-url", default=None, help="Optional live Azure Container App HTTPS URL to probe in J12.")
+    args = parser.parse_args(argv)
+
+    if args.runs < 1:
+        parser.error("--runs must be >= 1")
+
+    t_all = time.perf_counter()
+    all_runs: list[list[JourneyResult]] = []
+    for _ in range(args.runs):
+        all_runs.append(
+            run_all_journeys(
+                prove_checks_can_fail=args.prove_checks_can_fail,
+                live_swa_url=args.live_swa_url,
+                live_sidecar_url=args.live_sidecar_url,
+            )
+        )
+    total_ms = (time.perf_counter() - t_all) * 1000.0
+
+    last_run = all_runs[-1]
+    total_executions = sum(len(r) for r in all_runs)
+    total_passed = sum(1 for r in all_runs for item in r if item.passed)
+    per_journey_pass_counts: dict[str, int] = {
+        item.journey_id: sum(1 for r in all_runs for x in r if x.journey_id == item.journey_id and x.passed)
+        for item in last_run
+    }
+    flaky_journeys = [
+        jid for jid, cnt in per_journey_pass_counts.items() if 0 < cnt < args.runs
+    ]
+    all_passed = total_passed == total_executions
+
+    summary = {
+        "all_passed": all_passed,
+        "runs": args.runs,
+        "total_journeys": len(last_run),
+        "total_executions": total_executions,
+        "total_passed": total_passed,
+        "flaky_journeys": flaky_journeys,
+        "flakiness_rate": round(len(flaky_journeys) / max(1, len(last_run)), 4),
+        "prove_checks_can_fail": args.prove_checks_can_fail,
+        "total_elapsed_ms": round(total_ms, 2),
+        "journeys": [r.to_dict() for r in last_run],
+    }
+
+    if args.format == "json":
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"argus-verify v2.1 E2E Journey Verification "
+            f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
+            f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
+        )
+        print("-" * 104)
+        for item in last_run:
+            st = "PASS" if item.passed else "FAIL"
+            red = (
+                "red=YES"
+                if item.check_seen_to_fail is True
+                else ("red=NO!" if item.check_seen_to_fail is False else "red=skip")
+            )
+            print(f"[{st}] {item.journey_id:3s} | {item.elapsed_ms:6.1f} ms | {red:8s} | {item.actor_goal}")
+            if item.failure_reason:
+                print(f"       FAILURE: {item.failure_reason}")
+        print("-" * 104)
+        print(f"OVERALL: {'ALL 12 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

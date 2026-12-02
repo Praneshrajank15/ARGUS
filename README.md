@@ -29,9 +29,13 @@ See [SPEC.md](SPEC.md) for the full `argus-pc-sar-v1.1` protocol specification a
 
 ---
 
-## Installation
+## Installation (Clean-Machine Setup)
 
 ```bash
+# Create & activate a fresh virtual environment (Python 3.11-3.14)
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate   |   Windows PowerShell: .\.venv\Scripts\Activate.ps1
+
 # Core SDK & CLI (strictly 4 pure-Python deps: cryptography, pydantic, rfc8785, tzdata)
 pip install -e .
 
@@ -41,20 +45,24 @@ pip install -e ".[smt]"
 # Optional stateless HTTP verification sidecar (FastAPI + uvicorn)
 pip install -e ".[sidecar]"
 
-# Full developer environment (core + SMT + sidecar + mypy/pytest/ruff)
+# Full developer environment (core + SMT + sidecar + mypy/pytest/ruff) + pre-commit hook
 pip install -e ".[dev,sidecar,smt]"
+git config core.hooksPath .githooks
 ```
 
 ---
 
-## Quickstart (`<= 2.0s` Zero-Key Cold Start)
+## Quickstart (`<= 2.0s` Zero-Key Cold Start & One-Command E2E Proof)
 
-### 1. Run the Live 4-Morphism Proof Showcase (Zero API Keys, Zero PEM Keygens)
+### 1. Run the Live 5-Morphism Proof Showcase (Zero API Keys, Zero PEM Keygens)
 
 ```bash
 pip install -e ".[smt]"   # or `pip install -e .` for strict 4-dependency pure-Python mode
-argus demo                # runs live pi_SQL + pi_Z3/IR + pi_COSE + tamper rejection in <= 2.0s
+argus demo                # runs live pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE + tamper rejection in <= 2.0s
 argus demo --format json  # machine-verifiable JSON output for agents and CI
+
+# One-command 12-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
+python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail
 ```
 
 ### 2. 5-Line Python SDK (PEP 562 Lazy Imports, `< 60 ms` Cold Import)

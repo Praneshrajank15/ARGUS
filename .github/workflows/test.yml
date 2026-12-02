@@ -41,6 +41,10 @@ jobs:
         run: pytest tests/ -v
       - name: Run zero-key 5-Morphism argus demo & static UI export (pure-Python core)
         run: argus demo --export-ui /tmp/argus_swa_dist --format json
+      - name: Run 12-journey End-to-End Verification Gate with red-to-green proof (pure-Python core)
+        env:
+          PYTHONHASHSEED: "0"
+        run: python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2
       - name: Run 64-case Operational Canary Gate (FP==0 & FN==0, pure-Python core)
         env:
           PYTHONHASHSEED: "0"
@@ -91,6 +95,10 @@ jobs:
         run: argus verify --canary --format json
       - name: Run zero-key 5-Morphism argus demo (Z3 SMT)
         run: argus demo --format json
+      - name: Run 12-journey End-to-End Verification Gate with red-to-green proof (Z3 SMT)
+        env:
+          PYTHONHASHSEED: "0"
+        run: python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2
       - name: Run FinBench-AML-Verify anti-Goodhart RLVR suite (Z3 SMT)
         env:
           PYTHONHASHSEED: "0"
