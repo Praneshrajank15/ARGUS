@@ -32,7 +32,12 @@ from .canonical import (
     sha256_hex,
     uuid7_from_digest,
 )
-from .claim_ir import ClaimIR, TypedHole, compile_claim_ir_to_proposal
+from .claim_ir import (
+    ClaimIR,
+    TypedHole,
+    compile_claim_ir_to_proposal,
+    compute_claim_ir_compilation_proof,
+)
 from .cose_scitt import (
     encode_scitt_transparent_statement,
     inspect_cose_inclusion_metadata,
@@ -533,7 +538,15 @@ def compile_signed_bundle(
     }
     if proposal.claim_ir is not None and proposal.claim_ir_proof is not None:
         manifest["claim_ir"] = proposal.claim_ir.model_dump(mode="json")
-        manifest["claim_ir_proof"] = proposal.claim_ir_proof.model_dump(mode="json")
+        sealed_ir_proof = compute_claim_ir_compilation_proof(
+            claim_ir_digest=proposal.claim_ir_proof.claim_ir_digest,
+            ledger_digest=ver.ledger_digest,
+            sections_digest=proposal.claim_ir_proof.sections_digest,
+            claims_digest=proposal.claim_ir_proof.claims_digest,
+            span_proofs_digest=proposal.claim_ir_proof.span_proofs_digest,
+            compiler_version=proposal.claim_ir_proof.compiler_version,
+        )
+        manifest["claim_ir_proof"] = sealed_ir_proof.model_dump(mode="json")
     if proposal.span_proofs:
         manifest["span_proofs"] = list(proposal.span_proofs)
 
@@ -2172,6 +2185,12 @@ def verify_bundle_files(
         has_ir_in_manifest = manifest.get("claim_ir") is not None or manifest.get("claim_ir_proof") is not None
         if has_ir_in_manifest:
             claim_ir_failed = any(v.code == "CLAIM_IR_COMPILATION_MISMATCH" for v in recheck.violations)
+            raw_ir_proof = manifest.get("claim_ir_proof")
+            if isinstance(raw_ir_proof, Mapping) and raw_ir_proof.get("ledger_digest") != ledger_digest:
+                claim_ir_failed = True
+                errors.append(
+                    "Manifest claim_ir_proof.ledger_digest does not match pinned manifest ledger_digest"
+                )
             claim_ir_status = "FAILED" if claim_ir_failed else "VERIFIED"
         else:
             claim_ir_status = "NOT_PINNED"

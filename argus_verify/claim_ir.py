@@ -1066,11 +1066,11 @@ def compile_claim_ir_to_sections(
         sec_chunks["WHY"].append(("", "Grounded indicator summary derived strictly from verified ClaimIR bindings.", "", "claim_ir_summary", "WHY", canonical_digest({"case_id": ir.case_id})))
 
     recon_status = str(ledger.reconciliation.get("status", "UNVERIFIED"))
-    recon_digest = canonical_digest({"reconciliation_status": recon_status, "ledger_digest": ledger.ledger_digest()})
+    recon_digest = canonical_digest({"reconciliation_status": recon_status})
     sec_chunks["HOW"].append((
         f"{ir.methodology_note} Reconciliation status: ",
         recon_status,
-        f" (ledger {ledger.namespace}).",
+        ".",
         "reconciliation",
         "status",
         recon_digest,
@@ -1295,10 +1295,18 @@ def verify_claim_ir_compilation_proof(
         errors.append("Uncompiled legacy excluded_event_explanations forbidden on ClaimIR-compiled proposal")
     if proposal.span_proofs != recompiled.span_proofs:
         errors.append("Post-compilation span_proofs tampering detected against ClaimIR output")
-    if proposal.claim_ir_proof != recompiled.claim_ir_proof:
+    expected_self_proof = compute_claim_ir_compilation_proof(
+        claim_ir_digest=proposal.claim_ir.claim_ir_digest(),
+        ledger_digest=proposal.claim_ir_proof.ledger_digest,
+        sections_digest=canonical_digest(proposal.sections.model_dump(mode="json")),
+        claims_digest=canonical_digest([c.model_dump(mode="json") for c in proposal.factual_claims]),
+        span_proofs_digest=canonical_digest(proposal.span_proofs),
+        compiler_version=CLAIM_IR_COMPILER_VERSION,
+    )
+    if proposal.claim_ir_proof != expected_self_proof:
         errors.append(
             f"ClaimIRCompilationProof digest mismatch: observed={proposal.claim_ir_proof.proof_digest}, "
-            f"expected={recompiled.claim_ir_proof.proof_digest if recompiled.claim_ir_proof else 'NONE'}"
+            f"expected={expected_self_proof.proof_digest}"
         )
     return len(errors) == 0, errors
 

@@ -461,6 +461,39 @@ def verify_live_or_local_target(
         if not any(f.startswith("MARKDOWN_") for f in failures):
             checks_passed.append("surface:markdown:camel+spotlighting")
 
+    # 2b. Operational Canary Workpaper Dual-Surface (/inspector/canary + /inspector/canary/md)
+    canary_html_resp = _http_request(
+        f"{root}/inspector/canary",
+        headers={**auth_headers, "Accept": "text/html"},
+        timeout_s=timeout_s,
+    )
+    if canary_html_resp.status != 200:
+        failures.append(f"CANARY_HTML_STATUS: expected 200, got {canary_html_resp.status}")
+    else:
+        _check_security_headers(canary_html_resp, "/inspector/canary", failures)
+        _check_zero_secret_leaks(canary_html_resp, "/inspector/canary", failures)
+        if "ZERO-FP" not in canary_html_resp.text():
+            failures.append("CANARY_HTML_GATE_MARKER_MISSING")
+        elif not any(f.startswith("CANARY_HTML_") for f in failures):
+            checks_passed.append("inspector:/inspector/canary:ZERO-FP")
+
+    canary_md_resp = _http_request(
+        f"{root}/inspector/canary/md",
+        headers={**auth_headers, "Accept": "text/markdown"},
+        timeout_s=timeout_s,
+    )
+    if canary_md_resp.status != 200:
+        failures.append(f"CANARY_MD_STATUS: expected 200, got {canary_md_resp.status}")
+    else:
+        _check_security_headers(canary_md_resp, "/inspector/canary/md", failures)
+        _check_zero_secret_leaks(canary_md_resp, "/inspector/canary/md", failures)
+        if "gate_passed" not in canary_md_resp.text():
+            failures.append("CANARY_MD_GATE_FIELD_MISSING")
+        if "ai-train=no" not in canary_md_resp.header("content-signal"):
+            failures.append("CANARY_MD_CONTENT_SIGNAL_MISSING")
+        if not any(f.startswith("CANARY_MD_") for f in failures):
+            checks_passed.append("surface:canary:markdown")
+
     # 3. Poison-Proof Static Agent Manifest (/llms.txt)
     llms_resp = _http_request(f"{root}/llms.txt", headers=auth_headers, timeout_s=timeout_s)
     if llms_resp.status != 200:

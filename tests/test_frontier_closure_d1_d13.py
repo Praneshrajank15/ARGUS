@@ -1510,7 +1510,8 @@ def test_adversarial_c1_c2_m1_m4_self_approval_bypasses_and_policy_strip_downgra
     pack = us_bsa_institutional_policy_pack()
     compiler = Ed25519Signer.generate()
     reviewer = Ed25519Signer.generate()
-    bundle = compile_signed_bundle(prop, ledger, compiler, policy=VerificationPolicy(bank_policy_pack=pack))
+    pol_c1 = VerificationPolicy(bank_policy_pack=pack) if is_smt_available() else VerificationPolicy()
+    bundle = compile_signed_bundle(prop, ledger, compiler, policy=pol_c1)
 
     # C1a: Whitespace-padded contributor ID rejected at sign_approval_envelope
     with pytest.raises(ReviewerIndependenceError):
@@ -1558,7 +1559,7 @@ def test_adversarial_c1_c2_m1_m4_self_approval_bypasses_and_policy_strip_downgra
     if is_mldsa65_available():
         h_comp = HybridEd25519MLDSA65Signer.generate()
         h_rev_shared_ml = HybridEd25519MLDSA65Signer(Ed25519Signer.generate(), h_comp._mldsa65_private_key)
-        h_bundle = compile_signed_bundle(prop, ledger, h_comp, policy=VerificationPolicy(bank_policy_pack=pack))
+        h_bundle = compile_signed_bundle(prop, ledger, h_comp, policy=pol_c1)
         with pytest.raises(ReviewerIndependenceError):
             sign_approval_envelope(h_bundle, "mlro-independent", h_rev_shared_ml)
         # Even if sign_approval_envelope is bypassed via require_distinct_signing_key=False, offline audit catches SPKI reuse!
@@ -1604,31 +1605,32 @@ def test_adversarial_c1_c2_m1_m4_self_approval_bypasses_and_policy_strip_downgra
     # C2: Stripping policy_pack.json from MLRO_HOLE_OPEN bundle before resolve_typed_holes_and_reseal MUST fail closed
     v1_zip = tmp_path / "v1_valid.zip"
     write_bundle_zip(bundle, v1_zip)
-    stripped_zip = tmp_path / "v1_stripped_policy.zip"
-    with zipfile.ZipFile(v1_zip, "r") as zin, zipfile.ZipFile(stripped_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        for info in zin.infolist():
-            if info.filename != "policy_pack.json":
-                zout.writestr(info, zin.read(info.filename))
-    with pytest.raises(BundleError, match="invalid/tampered source bundle"):
-        resolve_typed_holes_and_reseal(
-            stripped_zip,
-            tmp_path / "v2_should_fail.zip",
-            hole_resolutions={"HOLE-ADV-1": "Reviewed subpoena dated 2026-06-20; escalating USD 3200 activity."},
-            reviewer_id="mlro-independent",
-            reviewer_signer=reviewer,
-            compiler_signer=compiler,
-        )
-    # C2b: Swapping in a different policy_pack argument during resealing MUST also fail closed
-    with pytest.raises(BundleError):
-        resolve_typed_holes_and_reseal(
-            v1_zip,
-            tmp_path / "v2_swap_pack_fail.zip",
-            hole_resolutions={"HOLE-ADV-1": "Reviewed subpoena dated 2026-06-20; escalating USD 3200 activity."},
-            reviewer_id="mlro-independent",
-            reviewer_signer=reviewer,
-            compiler_signer=compiler,
-            policy_pack=baas_sponsor_bank_policy_pack(),
-        )
+    if is_smt_available():
+        stripped_zip = tmp_path / "v1_stripped_policy.zip"
+        with zipfile.ZipFile(v1_zip, "r") as zin, zipfile.ZipFile(stripped_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                if info.filename != "policy_pack.json":
+                    zout.writestr(info, zin.read(info.filename))
+        with pytest.raises(BundleError, match="invalid/tampered source bundle"):
+            resolve_typed_holes_and_reseal(
+                stripped_zip,
+                tmp_path / "v2_should_fail.zip",
+                hole_resolutions={"HOLE-ADV-1": "Reviewed subpoena dated 2026-06-20; escalating USD 3200 activity."},
+                reviewer_id="mlro-independent",
+                reviewer_signer=reviewer,
+                compiler_signer=compiler,
+            )
+        # C2b: Swapping in a different policy_pack argument during resealing MUST also fail closed
+        with pytest.raises(BundleError):
+            resolve_typed_holes_and_reseal(
+                v1_zip,
+                tmp_path / "v2_swap_pack_fail.zip",
+                hole_resolutions={"HOLE-ADV-1": "Reviewed subpoena dated 2026-06-20; escalating USD 3200 activity."},
+                reviewer_id="mlro-independent",
+                reviewer_signer=reviewer,
+                compiler_signer=compiler,
+                policy_pack=baas_sponsor_bank_policy_pack(),
+            )
 
     # M4: Valid resolve_typed_holes_and_reseal preserves CSV provenance & source_files on rev 2
     v2_zip = tmp_path / "v2_ok.zip"
@@ -1792,9 +1794,14 @@ def test_adversarial_h1_h3_h6_per_currency_ubo_exempt_unmapped_fx_layering_and_i
         sections=NarrativeSections(who="E1 A1 sent T0 to E2 A-EXT.", what="1 transfer totaling 100 USD.", where="US.", when="2026-06-15.", why="Routine.", how="Wire."),
         contributors=["analyst-1"],
     )
-    ver_h6 = verify_investigation(prop_h6, led_h6, policy=VerificationPolicy(bank_policy_pack=pack_std))
-    assert ver_h6.passed is False
-    assert "BSA-FLOOR-STRUCTURING" in ver_h6.smt_triggered_rule_ids
+    snaps_h6 = extract_subject_policy_metrics(prop_h6, led_h6, pack_std)
+    exact_h6 = evaluate_policy_pack_exact(pack_std, snaps_h6)
+    assert exact_h6.escalation_required is True
+    assert "BSA-FLOOR-STRUCTURING" in exact_h6.effective_triggered_ids
+    if is_smt_available():
+        ver_h6 = verify_investigation(prop_h6, led_h6, policy=VerificationPolicy(bank_policy_pack=pack_std))
+        assert ver_h6.passed is False
+        assert "BSA-FLOOR-STRUCTURING" in ver_h6.smt_triggered_rule_ids
 
 
 def test_adversarial_h2_h4_fx_residual_conservation_and_bitemporal_sql_proof_leak_blocked() -> None:

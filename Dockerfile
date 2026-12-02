@@ -78,13 +78,17 @@ assert is_mldsa65_available(); \
 hs = HybridEd25519MLDSA65Signer.generate(); \
 env = hs.sign_digest(b'argus.release.provenance.v1', '0' * 64); \
 assert verify_hybrid_ed25519_mldsa65_signature(env, b'argus.release.provenance.v1', '0' * 64, ed25519_public_key_pem=hs.ed25519_public_key_pem(), mldsa65_public_key_pem=hs.mldsa65_public_key_pem()); \
+from argus_verify.canary import run_canary_evaluation; \
+from argus_verify.settlement_anchor import keccak256; \
+assert keccak256(b'').hex() == 'c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470'; \
+assert run_canary_evaluation().gate_passed; \
 from argus_verify.server import create_sidecar_app; \
 from argus_verify.ui import compute_sri_sha384, load_inspector_asset_text; \
 css = load_inspector_asset_text('inspector.css'); js = load_inspector_asset_text('inspector.js'); \
 assert compute_sri_sha384(css).startswith('sha384-'); \
 assert compute_sri_sha384(js).startswith('sha384-'); \
 app = create_sidecar_app(); \
-print(f'ARGUS_SIDECAR_READY version={app.version} z3={z3.get_version_string()} fips204=ML-DSA-65')"
+print(f'ARGUS_SIDECAR_READY version={app.version} z3={z3.get_version_string()} fips204=ML-DSA-65 canary=64/64')"
 
 # Drop privileges to unprivileged non-root uid/gid 1000:1000
 RUN groupadd --gid 1000 appuser \

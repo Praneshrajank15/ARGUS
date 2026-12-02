@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -1126,11 +1126,15 @@ def _summarize_group(name: str, items: list[CanaryCaseResult]) -> CanarySliceSum
     )
 
 
-def run_canary_evaluation(*, evaluated_at_utc: str | None = None) -> CanaryEvaluationReport:
+def run_canary_evaluation(
+    *,
+    evaluated_at_utc: str | None = None,
+    override_results: Sequence[CanaryCaseResult] | None = None,
+) -> CanaryEvaluationReport:
     """Execute the full 64-case, 10-slice Benign Messy KYC + Adversarial Canary Gate."""
     t0 = time.perf_counter()
     ts = evaluated_at_utc or datetime.now(UTC).isoformat()
-    results = _build_all_canary_results()
+    results = list(override_results) if override_results is not None else _build_all_canary_results()
 
     tn = sum(1 for r in results if r.classification == "TN")
     tp = sum(1 for r in results if r.classification == "TP")

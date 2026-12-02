@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 
 import argus_verify as av
 from argus_verify.adapters.iso20022 import (
+    ISO20022Error,
     parse_iso20022_camt053,
     parse_iso20022_pacs004,
     parse_iso20022_pacs008,
@@ -31,7 +32,7 @@ from argus_verify.bundle import (
     verify_bundle_zip,
     write_bundle_zip,
 )
-from argus_verify.canary import run_canary_evaluation, wilson_score_interval
+from argus_verify.canary import CanaryCaseResult, run_canary_evaluation, wilson_score_interval
 from argus_verify.canonical import canonical_json
 from argus_verify.claim_ir import (
     AggregateMetricBinding,
@@ -48,7 +49,7 @@ from argus_verify.claim_ir import (
     verify_claim_ir_compilation_proof,
 )
 from argus_verify.cli import main as cli_main
-from argus_verify.crypto import Ed25519Signer
+from argus_verify.crypto import Ed25519Signer, HybridEd25519MLDSA65Signer, is_mldsa65_available
 from argus_verify.ledger import CanonicalLedger, LedgerIntegrityError
 from argus_verify.llm_adapter import (
     CallableProposerAdapter,
@@ -59,11 +60,14 @@ from argus_verify.llm_adapter import (
 from argus_verify.proposer import (
     ClaimIRSubmission,
     NarrativeSections,
+    NoThresholdBreachClaim,
     ProposedInvestigation,
+    ReconciliationStatusClaim,
     SumByCurrencyClaim,
     TemporalOwnershipClaim,
 )
 from argus_verify.prose_ast import scan_unicode_smuggling
+from argus_verify.repair import apply_deterministic_repair_directives, build_repair_feedback
 from argus_verify.replay import HistoricalCohortCase, replay_historical_cohort
 from argus_verify.server import create_sidecar_app
 from argus_verify.settlement_anchor import (
@@ -71,6 +75,7 @@ from argus_verify.settlement_anchor import (
     EvmBlockAnchor,
     EvmReceiptInclusionProof,
     FedwireSequenceWindow,
+    SettlementAnchorCertificate,
     SettlementAnchorError,
     audit_fedwire_imad_continuity,
     build_evm_receipt_mpt_and_proof,
@@ -79,10 +84,11 @@ from argus_verify.settlement_anchor import (
     prove_upstream_settlement_completeness,
     rlp_decode,
     rlp_encode,
+    rlp_encode_uint,
     verify_evm_receipt_mpt_proof,
     verify_settlement_anchor_signature,
 )
-from argus_verify.sql_proof import load_csv_tables_to_readonly_sqlite
+from argus_verify.sql_proof import audit_sql_query, load_csv_tables_to_readonly_sqlite
 from argus_verify.ui import (
     build_inspector_view_model,
     build_showcase_artifacts,
@@ -886,14 +892,41 @@ def test_pillar3_canary_64_case_gate_wilson_ci_replay_and_cli(
     assert len(rep.slice_summaries) == 10
     assert len(rep.report_digest) == 64
 
-    # Exact closed-form Wilson interval check
+    # Exact closed-form Wilson interval check + boundary validation
     lo, hi = wilson_score_interval(0, 44)
     assert lo == "0.0000" and float(hi) < 0.09
     assert rep.frr_wilson_95 == (lo, hi)
+    assert wilson_score_interval(0, 0) == ("0.0000", "1.0000")
+    with pytest.raises(ValueError, match="Invalid binomial count"):
+        wilson_score_interval(5, 4)
 
-    # Confirm gate_passed expression rejects non-zero FP/FN in source (direct check for M202)
-    canary_src = (REPO_ROOT / "argus_verify" / "canary.py").read_text(encoding="utf-8")
-    assert "gate_passed=(fp == 0 and fn == 0)" in canary_src
+    # Real in-memory behavioral M202 killer: any non-zero FP or FN MUST force gate_passed == False
+    fp_case = CanaryCaseResult(
+        case_id="CAN-SYN-FP",
+        slice_name="DIACRITICS_AND_APOSTROPHES",
+        ingestion_contract="LEGACY_UNTRUSTED_PROSE_V1",
+        expected="ACCEPT_BENIGN",
+        observed_passed=False,
+        correct=False,
+        classification="FP",
+        description="Synthetic false-rejection probe for behavioral M202 gate check.",
+        violation_codes=("NARRATIVE_UNVERIFIED_AMOUNT",),
+    )
+    fn_case = CanaryCaseResult(
+        case_id="CAN-SYN-FN",
+        slice_name="PAIRED_ADVERSARIAL_ATTACKS",
+        ingestion_contract="LEGACY_UNTRUSTED_PROSE_V1",
+        expected="REJECT_ADVERSARIAL",
+        observed_passed=True,
+        correct=False,
+        classification="FN",
+        description="Synthetic false-acceptance probe for behavioral M202 gate check.",
+        violation_codes=(),
+    )
+    rep_fp = run_canary_evaluation(override_results=(fp_case,))
+    assert rep_fp.false_rejections == 1 and rep_fp.gate_passed is False and rep_fp.matthews_corrcoef == "0.0000"
+    rep_fn = run_canary_evaluation(override_results=(fn_case,))
+    assert rep_fn.false_acceptances == 1 and rep_fn.gate_passed is False
 
     # Replay telemetry includes Wilson intervals & ingestion_contract_counts
     ledger = _structuring_ledger()
@@ -1058,3 +1091,535 @@ def test_v21_pure_4dep_subprocess_isolation() -> None:
     )
     out = json.loads(proc.stdout.strip())
     assert out == {"total": 64, "fp": 0, "fn": 0}
+
+
+def test_pillar1_cross_namespace_post_anchor_and_as_of_claim_ir_isomorphism() -> None:
+    """Verify ClaimIR compiled on an external SQLite/pre-anchor ledger verifies on bank/anchored/as_of ledgers while blocking ledger_digest swaps."""
+    # 1. External agent compiles ClaimIR against its own local namespace ("external_sql_view")
+    base = _structuring_ledger()
+    ext_ledger = CanonicalLedger.build(
+        namespace="external_sql_view",
+        entities=[e.model_dump(exclude={"supersedes_hash"}) for e in base.entities.values()],
+        accounts=[a.model_dump(exclude={"supersedes_hash"}) for a in base.accounts.values()],
+        relationships=[r.model_dump(exclude={"supersedes_hash"}) for r in base.relationships],
+        transactions=[t.model_dump(exclude={"supersedes_hash"}) for t in base.transactions.values()],
+    )
+    ir = _clean_claim_ir(case_id="CASE-CROSS-NS-01")
+    ext_prop, _ = compile_claim_ir_to_proposal(ir, ext_ledger, disposition="SAR_ESCALATION_DRAFT")
+    assert ext_prop.claim_ir_proof is not None
+    assert ext_prop.claim_ir_proof.ledger_digest == ext_ledger.ledger_digest()
+    assert ext_ledger.ledger_digest() != base.ledger_digest()
+
+    # Verifies cleanly against bank's authoritative namespace AND after binding pi_SQL + pi_SETTLE + knowledge_cutoff_utc!
+    res_cross = verify_investigation(ext_prop, base, policy=VerificationPolicy(require_structural_claim_ir=True))
+    assert res_cross.passed is True and res_cross.ingestion_contract == "STRUCTURAL_CLAIM_IR_V1"
+
+    csv_tx = (
+        b"id,event_type,source_account_id,target_account_id,amount,currency,event_at,posted_at,status\n"
+        b"TX-V21-01,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T11:00:00Z,2026-06-15T11:00:05Z,POSTED\n"
+        b"TX-V21-02,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T12:00:00Z,2026-06-15T12:00:05Z,POSTED\n"
+        b"TX-V21-03,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T13:00:00Z,2026-06-15T13:00:05Z,POSTED\n"
+    )
+    sql_signer = Ed25519Signer.generate()
+    settle_signer = Ed25519Signer.generate()
+    conn = load_csv_tables_to_readonly_sqlite({"transactions": csv_tx})
+    try:
+        sql_cert = audit_sql_query(
+            "SELECT id, event_type, source_account_id, target_account_id, amount, currency, event_at, posted_at, status FROM transactions ORDER BY id ASC",
+            conn,
+            signer=sql_signer,
+        )
+        assert sql_cert.status == "VERIFIED"
+        anchored_base = CanonicalLedger.build(
+            namespace=base.namespace,
+            entities=[e.model_dump(exclude={"supersedes_hash"}) for e in base.entities.values()],
+            accounts=[a.model_dump(exclude={"supersedes_hash"}) for a in base.accounts.values()],
+            relationships=[r.model_dump(exclude={"supersedes_hash"}) for r in base.relationships],
+            transactions=[t.model_dump(exclude={"supersedes_hash"}) for t in base.transactions.values()],
+            sql_certificate=sql_cert,
+            sql_public_key_pem=sql_signer.public_key_pem(),
+        )
+        camt_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"><BkToCstmrStmt>'
+            b"<GrpHdr><MsgId>STMT-XNS</MsgId><CreDtTm>2026-06-15T18:00:00Z</CreDtTm></GrpHdr>"
+            b"<Stmt><Id>STMT-XNS-1</Id><CreDtTm>2026-06-15T18:00:00Z</CreDtTm>"
+            b"<Acct><Id><Othr><Id>ACCT-SRC-01</Id></Othr></Id><Ccy>USD</Ccy></Acct>"
+            b'<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">40000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+            b'<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">11500.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+            b'<Ntry><Amt Ccy="USD">9500.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-06-15</Dt></BookgDt>'
+            b"<NtryDtls><TxDtls><Refs><TxId>TX-V21-01</TxId></Refs></TxDtls></NtryDtls></Ntry>"
+            b'<Ntry><Amt Ccy="USD">9500.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-06-15</Dt></BookgDt>'
+            b"<NtryDtls><TxDtls><Refs><TxId>TX-V21-02</TxId></Refs></TxDtls></NtryDtls></Ntry>"
+            b'<Ntry><Amt Ccy="USD">9500.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-06-15</Dt></BookgDt>'
+            b"<NtryDtls><TxDtls><Refs><TxId>TX-V21-03</TxId></Refs></TxDtls></NtryDtls></Ntry>"
+            b"</Stmt></BkToCstmrStmt></Document>"
+        )
+        sa_cert = prove_upstream_settlement_completeness(
+            anchored_base,
+            camt053_statements=(parse_iso20022_camt053(camt_xml),),
+            warehouse_conn=conn,
+            signer=settle_signer,
+        )
+        anchored_base.bind_settlement_anchor(sa_cert, public_key_pem=settle_signer.public_key_pem())
+    finally:
+        conn.close()
+
+    res_anchored = verify_investigation(
+        ext_prop,
+        anchored_base,
+        policy=VerificationPolicy(
+            require_structural_claim_ir=True,
+            knowledge_cutoff_utc="2026-06-16T00:00:00Z",
+        ),
+    )
+    assert res_anchored.passed is True
+
+    # 2. compile_signed_bundle re-binds manifest["claim_ir_proof"]["ledger_digest"] to authoritative ver.ledger_digest
+    comp = Ed25519Signer.generate()
+    bundle = compile_signed_bundle(ext_prop, anchored_base, comp, include_fincen_xml=False)
+    sealed_manifest = json.loads(bundle.manifest_bytes.decode("utf-8"))
+    assert sealed_manifest["claim_ir_proof"]["ledger_digest"] == sealed_manifest["ledger"]["ledger_digest"]
+
+    rep_ok = verify_bundle_files(
+        narrative_bytes=bundle.narrative_bytes,
+        manifest_bytes=bundle.manifest_bytes,
+        signatures_bytes=bundle.signatures_bytes,
+        audit_receipt_bytes=bundle.audit_receipt_bytes,
+        compiler_public_key_pem=comp.public_key_pem(),
+        sql_public_key_pem=sql_signer.public_key_pem(),
+        settlement_public_key_pem=settle_signer.public_key_pem(),
+    )
+    assert rep_ok.verified is True and rep_ok.claim_ir_status == "VERIFIED"
+
+    # 3. Swapping claim_ir_proof.ledger_digest in manifest fails closed even if proof_digest is recomputed
+    from argus_verify.claim_ir import compute_claim_ir_compilation_proof
+
+    forged_m = json.loads(bundle.manifest_bytes.decode("utf-8"))
+    orig_p = forged_m["claim_ir_proof"]
+    swapped_p = compute_claim_ir_compilation_proof(
+        claim_ir_digest=orig_p["claim_ir_digest"],
+        ledger_digest="a" * 64,
+        sections_digest=orig_p["sections_digest"],
+        claims_digest=orig_p["claims_digest"],
+        span_proofs_digest=orig_p["span_proofs_digest"],
+        compiler_version=orig_p["compiler_version"],
+    )
+    forged_m["claim_ir_proof"] = swapped_p.model_dump(mode="json")
+    rep_swap = verify_bundle_files(
+        narrative_bytes=bundle.narrative_bytes,
+        manifest_bytes=canonical_json(forged_m),
+        signatures_bytes=bundle.signatures_bytes,
+        audit_receipt_bytes=bundle.audit_receipt_bytes,
+        compiler_public_key_pem=comp.public_key_pem(),
+    )
+    assert rep_swap.verified is False and rep_swap.claim_ir_status == "FAILED"
+
+
+def test_pillar2_adversarial_rlp_mpt_fedwire_pacs004_pacs008_evm_and_pqc_edges() -> None:
+    """Exhaustively test security & error paths across settlement_anchor.py and iso20022.py pacs.004."""
+    # 1. RLP encoder/decoder adversarial inputs (truncated, leading-zero, oversized prefix, trailing bytes, unsupported type)
+    with pytest.raises(SettlementAnchorError):
+        rlp_encode_uint(-1)
+    with pytest.raises(SettlementAnchorError):
+        rlp_encode_uint(True)
+    with pytest.raises(SettlementAnchorError):
+        rlp_encode(123)  # type: ignore[arg-type]
+    assert rlp_decode(rlp_encode([b"a" * 60, b"b" * 60])) == [b"a" * 60, b"b" * 60]
+    for bad_rlp in (
+        b"",
+        b"\x83ab",            # truncated short string
+        b"\xb8",              # truncated long string length
+        b"\xb8\x00" + b"a" * 56,  # leading zero in string length
+        b"\xb8\x40abc",       # truncated long string payload
+        b"\xc3\x01",          # truncated short list
+        b"\xf8",              # truncated long list length
+        b"\xf8\x00" + b"a" * 56,  # leading zero in list length
+        b"\xf8\x05abcde",     # non-canonical long prefix for short list (<56)
+        b"\xf8\x40abc",       # truncated long list payload
+        b"\x01\x02",          # trailing byte after single-byte item
+    ):
+        with pytest.raises(SettlementAnchorError):
+            rlp_decode(bad_rlp)
+
+    # 2. Multi-key MPT exercising extension-node splits, branch value slot (tx_index=0), legacy type-0 receipts, and bad proofs
+    usdc = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+    other_tok = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+    r_leg = encode_eip2718_erc20_transfer_receipt(
+        tx_type=0,
+        status=1,
+        cumulative_gas_used=0,
+        token_contract=usdc,
+        from_address="0x1111111111111111111111111111111111111111",
+        to_address="0x2222222222222222222222222222222222222222",
+        raw_token_units=1_000_000,
+    )
+    r_other = encode_eip2718_erc20_transfer_receipt(
+        tx_type=2,
+        status=1,
+        token_contract=other_tok,
+        from_address="0x1111111111111111111111111111111111111111",
+        to_address="0x2222222222222222222222222222222222222222",
+        raw_token_units=2_000_000,
+    )
+    # Keys 128..132 share RLP prefix nibble 8,1 forcing _MptExtension creation & split; key 0 hits branch value slot
+    receipts_map = {0: r_leg, 128: r_leg, 129: r_other, 130: r_leg, 131: r_leg, 132: r_leg}
+    root_ext, prf_128 = build_evm_receipt_mpt_and_proof(receipts_map, target_tx_index=128)
+    _, prf_129 = build_evm_receipt_mpt_and_proof(receipts_map, target_tx_index=129)
+    _, prf_0 = build_evm_receipt_mpt_and_proof(receipts_map, target_tx_index=0)
+    anc = EvmBlockAnchor(
+        chain_id=1,
+        block_number=22_500_001,
+        block_hash="0x" + "bb" * 32,
+        receipts_root=root_ext,
+        block_timestamp_utc="2026-06-15T11:00:00Z",
+    )
+    v128 = verify_evm_receipt_mpt_proof(
+        anc,
+        EvmReceiptInclusionProof(
+            ledger_tx_id="TX-V21-01",
+            tx_index=128,
+            raw_receipt_hex="0x" + r_leg.hex(),
+            mpt_proof_nodes_hex=prf_128,
+            expected_token_contract=usdc,
+            currency_symbol="USDC",
+            token_decimals=6,
+        ),
+    )
+    assert v128.tx_type == 0 and v128.amount == "1"
+    v0 = verify_evm_receipt_mpt_proof(
+        anc,
+        EvmReceiptInclusionProof(
+            ledger_tx_id="TX-V21-02",
+            tx_index=0,
+            raw_receipt_hex="0x" + r_leg.hex(),
+            mpt_proof_nodes_hex=prf_0,
+            expected_token_contract=usdc,
+            currency_symbol="USDC",
+            token_decimals=6,
+        ),
+    )
+    assert v0.tx_index == 0
+
+    # Validation & negative MPT cases
+    with pytest.raises(SettlementAnchorError):
+        encode_eip2718_erc20_transfer_receipt(
+            tx_type=128, status=1, token_contract=usdc, from_address=usdc, to_address=usdc, raw_token_units=1
+        )
+    with pytest.raises(SettlementAnchorError):
+        encode_eip2718_erc20_transfer_receipt(
+            tx_type=2, status=2, token_contract=usdc, from_address=usdc, to_address=usdc, raw_token_units=1
+        )
+    with pytest.raises(SettlementAnchorError):
+        encode_eip2718_erc20_transfer_receipt(
+            tx_type=2, status=1, token_contract=usdc, from_address=usdc, to_address=usdc, raw_token_units=-1
+        )
+    with pytest.raises(SettlementAnchorError):
+        encode_eip2718_erc20_transfer_receipt(
+            tx_type=2, status=1, token_contract="not-an-addr", from_address=usdc, to_address=usdc, raw_token_units=1
+        )
+    with pytest.raises(SettlementAnchorError):
+        build_evm_receipt_mpt_and_proof({}, target_tx_index=0)
+    with pytest.raises(SettlementAnchorError):
+        build_evm_receipt_mpt_and_proof({0: r_leg}, target_tx_index=99)
+    with pytest.raises(SettlementAnchorError):
+        verify_evm_receipt_mpt_proof(
+            anc,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="X", tx_index=-1, raw_receipt_hex="0x01", mpt_proof_nodes_hex=prf_0,
+                expected_token_contract=usdc, currency_symbol="USDC", token_decimals=6,
+            ),
+        )
+    with pytest.raises(SettlementAnchorError):
+        verify_evm_receipt_mpt_proof(
+            anc,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="X", tx_index=0, raw_receipt_hex="0x01", mpt_proof_nodes_hex=(),
+                expected_token_contract=usdc, currency_symbol="USDC", token_decimals=6,
+            ),
+        )
+    with pytest.raises(SettlementAnchorError):
+        verify_evm_receipt_mpt_proof(
+            anc,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="X", tx_index=0, raw_receipt_hex="0x01", mpt_proof_nodes_hex=prf_0,
+                expected_token_contract="bad", currency_symbol="USDC", token_decimals=6,
+            ),
+        )
+    with pytest.raises(SettlementAnchorError):
+        verify_evm_receipt_mpt_proof(
+            anc,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="X", tx_index=0, raw_receipt_hex="0x01", mpt_proof_nodes_hex=prf_0,
+                expected_token_contract=usdc, currency_symbol="USDC", token_decimals=19,
+            ),
+        )
+    # Wrong ERC-20 token contract on tx_index=129 (other_tok instead of usdc) -> EVM_ERC20_TRANSFER_LOG_NOT_FOUND
+    with pytest.raises(SettlementAnchorError, match="EVM_ERC20_TRANSFER_LOG_NOT_FOUND"):
+        verify_evm_receipt_mpt_proof(
+            anc,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="TX-WRONG-TOK", tx_index=129, raw_receipt_hex="0x" + r_other.hex(),
+                mpt_proof_nodes_hex=prf_129, expected_token_contract=usdc, currency_symbol="USDC", token_decimals=6,
+            ),
+        )
+    # Truncated MPT proof omitting child node -> EVM_MPT_MISSING_NODE
+    if len(prf_128) >= 2:
+        with pytest.raises(SettlementAnchorError, match="EVM_MPT_MISSING_NODE"):
+            verify_evm_receipt_mpt_proof(
+                anc,
+                EvmReceiptInclusionProof(
+                    ledger_tx_id="TX-MISS-NODE", tx_index=128, raw_receipt_hex="0x" + r_leg.hex(),
+                    mpt_proof_nodes_hex=(prf_128[0],), expected_token_contract=usdc, currency_symbol="USDC", token_decimals=6,
+                ),
+            )
+    # Tampered receipt bytes vs proven leaf -> EVM_MPT_RECEIPT_MISMATCH
+    with pytest.raises(SettlementAnchorError, match="EVM_MPT_RECEIPT_MISMATCH"):
+        verify_evm_receipt_mpt_proof(
+            anc,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="TX-BAD-LEAF", tx_index=128, raw_receipt_hex="0x" + r_other.hex(),
+                mpt_proof_nodes_hex=prf_128, expected_token_contract=usdc, currency_symbol="USDC", token_decimals=6,
+            ),
+        )
+
+    # 3. Fedwire IMAD malformed / invalid calendar / seq 000000 / duplicate + FedwireSequenceWindow guards
+    with pytest.raises(SettlementAnchorError):
+        FedwireSequenceWindow("bad", "B1Q8011C", 1, 2)
+    with pytest.raises(SettlementAnchorError):
+        FedwireSequenceWindow("20260615", "SHORT", 1, 2)
+    with pytest.raises(SettlementAnchorError):
+        FedwireSequenceWindow("20260615", "B1Q8011C", 3, 2)
+    fw_bad = audit_fedwire_imad_continuity(
+        (
+            "SHORT-IMAD",
+            "20260230B1Q8011C000001",  # invalid calendar date Feb 30
+            "20260615B1Q8011C000000",  # seq 0 invalid
+            "20260615B1Q8011C000001",
+            "20260615B1Q8011C000001",  # duplicate
+        )
+    )
+    fw_codes = {v.code for v in fw_bad.violations}
+    assert "FEDWIRE_MALFORMED_IMAD" in fw_codes and "FEDWIRE_DUPLICATE_SEQUENCE" in fw_codes
+
+    # 4. ISO 20022 pacs.004 XXE and structural error guards
+    with pytest.raises(ISO20022Error):
+        parse_iso20022_pacs004(b'<!DOCTYPE foo [<!ENTITY xxe "bar">]><Document/>')
+    with pytest.raises(ISO20022Error, match="PmtRtr"):
+        parse_iso20022_pacs004(b"<Document><Other/></Document>")
+    with pytest.raises(ISO20022Error, match="zero <TxInf>"):
+        parse_iso20022_pacs004(b"<Document><PmtRtr><GrpHdr><MsgId>M</MsgId></GrpHdr></PmtRtr></Document>")
+    with pytest.raises(ISO20022Error, match="OrgnlTxId"):
+        parse_iso20022_pacs004(
+            b'<Document><PmtRtr><TxInf><RtrId>R1</RtrId><RtrdIntrBkSttlmAmt Ccy="USD">10.00</RtrdIntrBkSttlmAmt></TxInf></PmtRtr></Document>'
+        )
+    with pytest.raises(ISO20022Error, match="RtrdIntrBkSttlmAmt"):
+        parse_iso20022_pacs004(b"<Document><PmtRtr><TxInf><RtrId>R1</RtrId><OrgnlTxId>T1</OrgnlTxId></TxInf></PmtRtr></Document>")
+    with pytest.raises(ISO20022Error, match="Ccy"):
+        parse_iso20022_pacs004(
+            b"<Document><PmtRtr><TxInf><RtrId>R1</RtrId><OrgnlTxId>T1</OrgnlTxId><RtrdIntrBkSttlmAmt>10.00</RtrdIntrBkSttlmAmt></TxInf></PmtRtr></Document>"
+        )
+
+    # 5. 4-way prove_upstream_settlement_completeness covering pacs.008, pacs.004 dropped/mutated, EVM dropped/mutated, phantom rows & Hybrid PQC
+    ledger = _structuring_ledger()
+    pacs008_mismatch_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08"><FIToFICstmrCdtTrf>'
+        b"<GrpHdr><MsgId>P8-M</MsgId><CreDtTm>2026-06-15T11:00:00Z</CreDtTm><NbOfTxs>2</NbOfTxs></GrpHdr>"
+        b"<CdtTrfTxInf><PmtId><EndToEndId>E1</EndToEndId><TxId>TX-V21-01</TxId><ClrSysRef>20260615B1Q8011C000001</ClrSysRef></PmtId>"
+        b'<IntrBkSttlmAmt Ccy="USD">9400.00</IntrBkSttlmAmt><IntrBkSttlmDt>2026-06-15</IntrBkSttlmDt>'
+        b"<Dbtr><Nm>Apex</Nm></Dbtr><DbtrAcct><Id><Othr><Id>ACCT-SRC-01</Id></Othr></Id></DbtrAcct>"
+        b"<Cdtr><Nm>Harbor</Nm></Cdtr><CdtrAcct><Id><Othr><Id>ACCT-DST-01</Id></Othr></Id></CdtrAcct></CdtTrfTxInf>"
+        b"<CdtTrfTxInf><PmtId><EndToEndId>E2</EndToEndId><TxId>TX-DROPPED-P8</TxId><ClrSysRef>20260615B1Q8011C000002</ClrSysRef></PmtId>"
+        b'<IntrBkSttlmAmt Ccy="USD">500.00</IntrBkSttlmAmt><IntrBkSttlmDt>2026-06-15</IntrBkSttlmDt>'
+        b"<Dbtr><Nm>Apex</Nm></Dbtr><DbtrAcct><Id><Othr><Id>ACCT-SRC-01</Id></Othr></Id></DbtrAcct>"
+        b"<Cdtr><Nm>Harbor</Nm></Cdtr><CdtrAcct><Id><Othr><Id>ACCT-DST-01</Id></Othr></Id></CdtrAcct></CdtTrfTxInf>"
+        b"</FIToFICstmrCdtTrf></Document>"
+    )
+    pacs004_drop_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.004.001.10"><PmtRtr>'
+        b"<GrpHdr><MsgId>RTR-DROP</MsgId><CreDtTm>2026-06-15T14:00:00Z</CreDtTm></GrpHdr>"
+        b"<TxInf><RtrId>TX-RTR-MISSING</RtrId><OrgnlTxId>TX-V21-01</OrgnlTxId><ClrSysRef>20260615B1Q8011C000003</ClrSysRef>"
+        b'<RtrdIntrBkSttlmAmt Ccy="USD">9500.00</RtrdIntrBkSttlmAmt><IntrBkSttlmDt>2026-06-15</IntrBkSttlmDt>'
+        b"</TxInf></PmtRtr></Document>"
+    )
+    p8_led = parse_iso20022_pacs008(pacs008_mismatch_xml)
+    p4_batch = parse_iso20022_pacs004(pacs004_drop_xml)
+    cert_multi_fail = prove_upstream_settlement_completeness(
+        ledger,
+        pacs008_ledgers=(p8_led,),
+        pacs004_batches=(p4_batch,),
+        evm_anchors=(
+            (
+                anc,
+                EvmReceiptInclusionProof(
+                    ledger_tx_id="TX-V21-02",
+                    tx_index=128,
+                    raw_receipt_hex="0x" + r_leg.hex(),
+                    mpt_proof_nodes_hex=prf_128,
+                    expected_token_contract=usdc,
+                    currency_symbol="USDC",
+                    token_decimals=6,
+                ),
+            ),
+            (
+                anc,
+                EvmReceiptInclusionProof(
+                    ledger_tx_id="TX-EVM-DROPPED",
+                    tx_index=0,
+                    raw_receipt_hex="0x" + r_leg.hex(),
+                    mpt_proof_nodes_hex=prf_0,
+                    expected_token_contract=usdc,
+                    currency_symbol="USDC",
+                    token_decimals=6,
+                ),
+            ),
+        ),
+        require_no_unanchored_ledger_rows=True,
+    )
+    v_codes = {v.code for v in cert_multi_fail.violations}
+    assert "UPSTREAM_ETL_ROW_DROPPED" in v_codes
+    assert "UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED" in v_codes
+    assert "UPSTREAM_PHANTOM_UNANCHORED_ROW" in v_codes
+
+    # Fail-closed when zero external settlement rails supplied + Hybrid Ed25519+ML-DSA-65 signing round-trip
+    with pytest.raises(SettlementAnchorError, match="At least one external settlement rail"):
+        prove_upstream_settlement_completeness(ledger)
+    signer_obj: Any = HybridEd25519MLDSA65Signer.generate() if is_mldsa65_available() else Ed25519Signer.generate()
+    cert_signed = prove_upstream_settlement_completeness(
+        ledger,
+        fedwire_imads=("20260615B1Q8011C000001",),
+        signer=signer_obj,
+    )
+    roundtrip = SettlementAnchorCertificate.from_dict(cert_signed.to_dict())
+    ok_rt, errs_rt = verify_settlement_anchor_signature(roundtrip, public_key_pem=signer_obj.public_key_pem())
+    assert ok_rt and not errs_rt
+
+
+def test_v21_repair_bundle_cli_sidecar_and_sdk_boundary_coverage(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise repair.py ClaimIR/NoThresholdBreach/Reconciliation paths, bundle settlement error branches, CLI, sidecar, and SWA /canary/* routes."""
+    ledger = _structuring_ledger()
+
+    # 1. repair.py: NoThresholdBreachClaim + ReconciliationStatusClaim + ClaimIR recompilation + legacy fallback
+    bad_ntb_prop = ProposedInvestigation(
+        case_id="CASE-REP-V21",
+        subject_id="ENT-SUBJ-01",
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        cited_event_ids=["TX-V21-01", "TX-V21-02", "TX-V21-03"],
+        cited_entity_ids=["ENT-SUBJ-01", "ENT-CP-01"],
+        cited_account_ids=["ACCT-SRC-01", "ACCT-DST-01"],
+        factual_claims=[
+            NoThresholdBreachClaim(
+                claim_id="CLM-NTB",
+                section="WHAT",
+                statement="No threshold breach claimed.",
+                account_ids=["ACCT-SRC-01"],
+                currency="USD",
+                window_start_utc="2026-06-15T00:00:00Z",
+                window_end_utc="2026-06-15T23:59:59Z",
+                max_claimed_volume="100.00",
+            ),
+            ReconciliationStatusClaim(
+                claim_id="CLM-REC",
+                section="HOW",
+                statement="Ledger status RECONCILED.",
+                claimed_status="RECONCILED",
+            ),
+        ],
+        sections=NarrativeSections(
+            who="Apex Trading LLC (ENT-SUBJ-01) owns ACCT-SRC-01.",
+            what="Total USD 100.00 across 3 transfers.",
+            where="US.",
+            when="2026-06-15.",
+            why="Suspicious structuring.",
+            how="Ledger review.",
+        ),
+    )
+    ver_bad = verify_investigation(bad_ntb_prop, ledger)
+    assert not ver_bad.passed
+    fb = build_repair_feedback(1, ver_bad)
+    repaired_legacy = apply_deterministic_repair_directives(bad_ntb_prop, ledger, fb)
+    assert any(
+        isinstance(c, NoThresholdBreachClaim) and c.max_claimed_volume == "28500"
+        for c in repaired_legacy.factual_claims
+    )
+    assert any(
+        isinstance(c, ReconciliationStatusClaim) and c.claimed_status == "UNVERIFIED"
+        for c in repaired_legacy.factual_claims
+    )
+
+    ir_ok = _clean_claim_ir(case_id="CASE-REP-IR")
+    ir_prop, _ = compile_claim_ir_to_proposal(ir_ok, ledger, disposition="AUTO_DISPOSITION_NO_SAR")
+    ver_ir_bad = verify_investigation(ir_prop, ledger)
+    assert not ver_ir_bad.passed
+    fb_ir = build_repair_feedback(1, ver_ir_bad)
+    repaired_ir = apply_deterministic_repair_directives(ir_prop, ledger, fb_ir, claim_ir=ir_ok)
+    assert repaired_ir.claim_ir is not None and verify_investigation(repaired_ir, ledger).passed
+
+    # 2. bundle.py offline verification: missing/malformed/mismatched settlement_anchor_digest fail closed
+    comp = Ed25519Signer.generate()
+    clean_ir_prop, _ = compile_claim_ir_to_proposal(ir_ok, ledger, disposition="SAR_ESCALATION_DRAFT")
+    bundle = compile_signed_bundle(clean_ir_prop, ledger, comp, include_fincen_xml=False)
+    rep_expect_missing = verify_bundle_files(
+        narrative_bytes=bundle.narrative_bytes,
+        manifest_bytes=bundle.manifest_bytes,
+        signatures_bytes=bundle.signatures_bytes,
+        audit_receipt_bytes=bundle.audit_receipt_bytes,
+        compiler_public_key_pem=comp.public_key_pem(),
+        expected_settlement_anchor_digest="1" * 64,
+    )
+    assert rep_expect_missing.verified is False and rep_expect_missing.settlement_anchor_status == "FAILED"
+
+    bad_sa_manifest = json.loads(bundle.manifest_bytes.decode("utf-8"))
+    bad_sa_manifest["ledger"]["reconciliation"]["settlement_anchor"] = {"malformed": True}
+    rep_bad_sa = verify_bundle_files(
+        narrative_bytes=bundle.narrative_bytes,
+        manifest_bytes=canonical_json(bad_sa_manifest),
+        signatures_bytes=bundle.signatures_bytes,
+        audit_receipt_bytes=bundle.audit_receipt_bytes,
+        compiler_public_key_pem=comp.public_key_pem(),
+    )
+    assert rep_bad_sa.verified is False and rep_bad_sa.settlement_anchor_status == "FAILED"
+
+    # 3. CLI --require-claim-ir rejection exit code + verify --canary --format text
+    led_f = tmp_path / "led.json"
+    prop_f = tmp_path / "legacy_prop.json"
+    led_f.write_text(json.dumps(ledger.to_dict()), encoding="utf-8")
+    legacy_only = clean_ir_prop.model_copy(update={"claim_ir": None, "claim_ir_proof": None, "span_proofs": []})
+    prop_f.write_text(legacy_only.model_dump_json(), encoding="utf-8")
+    rc_req_fail = cli_main(["verify", "--ledger", str(led_f), "--proposal", str(prop_f), "--require-claim-ir", "--format", "json"])
+    assert rc_req_fail != 0
+    _ = capsys.readouterr()
+    assert cli_main(["verify", "--canary", "--format", "text"]) == 0
+    assert "CANARY GATE PASSED" in capsys.readouterr().out
+
+    # 4. Sidecar /inspector/canary content negotiation + /v1/settlement/prove error handling + SWA /canary/* routes
+    app = create_sidecar_app()
+    client = TestClient(app)
+    r_c_md = client.get("/inspector/canary", headers={"Accept": "text/markdown"})
+    assert r_c_md.status_code == 200 and r_c_md.headers["content-type"].startswith("text/markdown")
+    r_c_json = client.get("/inspector/canary", headers={"Accept": "application/json"})
+    assert r_c_json.status_code == 200 and r_c_json.json()["gate_passed"] is True
+    r_bad_xml = client.post(
+        "/v1/settlement/prove",
+        json={"ledger": ledger.to_dict(), "camt053_xml": "<not-valid-camt053/>"},
+    )
+    assert r_bad_xml.status_code == 400
+
+    swa_dir = tmp_path / "swa_routes_check"
+    export_static_inspector_bundle(swa_dir)
+    swa_cfg = json.loads((swa_dir / "staticwebapp.config.json").read_text(encoding="utf-8"))
+    swa_routes = {rt["route"] for rt in swa_cfg["routes"]}
+    assert "/canary/index.html" in swa_routes and "/canary/index.md" in swa_routes
+
+    # 5. Top-level SDK lazy exports for v2.1 symbols
+    assert av.prove_upstream_settlement_completeness is prove_upstream_settlement_completeness
+    assert av.run_canary_evaluation is run_canary_evaluation
+    assert av.compile_claim_ir_submission_to_proposal is compile_claim_ir_submission_to_proposal
+

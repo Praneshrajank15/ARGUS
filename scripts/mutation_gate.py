@@ -1,10 +1,10 @@
 """In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–7).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 185 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 205 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`185 / 185` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`205 / 205` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
@@ -2006,8 +2006,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M188",
         module="argus_verify.claim_ir",
         description="Pillar-1 regression: bypass ClaimIRCompilationProof digest mismatch rejection in verify_claim_ir_compilation_proof",
-        target="    if proposal.claim_ir_proof != recompiled.claim_ir_proof:",
-        replacement="    if False and proposal.claim_ir_proof != recompiled.claim_ir_proof:",
+        target="    if proposal.claim_ir_proof != expected_self_proof:",
+        replacement="    if False and proposal.claim_ir_proof != expected_self_proof:",
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar1_claim_ir_proof_tamper_lock_and_strict_schema",),
     ),
     ComplianceMutant(

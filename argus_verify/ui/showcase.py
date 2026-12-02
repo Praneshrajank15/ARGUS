@@ -768,9 +768,18 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
                     "Content-Signal": "ai-train=no, search=no, ai-input=yes",
                 },
             },
+            {
+                "route": "/canary/index.md",
+                "rewrite": "/inspector/canary/index.md",
+                "headers": {
+                    "Content-Type": "text/markdown; charset=utf-8",
+                    "Content-Signal": "ai-train=no, search=no, ai-input=yes",
+                },
+            },
             {"route": "/demo/index.html", "rewrite": "/inspector/demo/index.html"},
             {"route": "/demo-hole-open/index.html", "rewrite": "/inspector/demo-hole-open/index.html"},
             {"route": "/demo-tampered/index.html", "rewrite": "/inspector/demo-tampered/index.html"},
+            {"route": "/canary/index.html", "rewrite": "/inspector/canary/index.html"},
             {"route": "/inspector", "rewrite": "/inspector/index.html"},
             {"route": "/inspector/canary", "rewrite": "/inspector/canary/index.html"},
             {
