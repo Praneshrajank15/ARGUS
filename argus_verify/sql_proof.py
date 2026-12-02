@@ -677,8 +677,9 @@ def verify_sql_certificate_signature(
                 cert.signature,
             )
             if not ok or cert.signature.get("signed_digest") != recomputed:
+                alg_label = str(cert.signature.get("algorithm") or "Ed25519")
                 errors.append(
-                    f"SQL certificate signature invalid: {sig_err or 'signed_digest mismatch'}"
+                    f"SQL certificate {alg_label} signature invalid: {sig_err or 'signed_digest mismatch'}"
                 )
     elif public_key_pem is not None:
         errors.append("public_key_pem was supplied but SQLCompletenessCertificate is unsigned")
