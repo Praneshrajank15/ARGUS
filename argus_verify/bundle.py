@@ -725,6 +725,7 @@ def _signer_key_ids(signer: AnySigner) -> set[str]:
     ids = {signer.key_id}
     if isinstance(signer, HybridEd25519MLDSA65Signer):
         ids.add(signer.ed25519_key_id)
+        ids.add(signer.mldsa65_key_id)
     return ids
 
 
@@ -732,7 +733,7 @@ def _sig_dict_key_ids(sig_obj: Mapping[str, Any] | None) -> set[str]:
     if not isinstance(sig_obj, Mapping):
         return set()
     ids: set[str] = set()
-    for fld in ("key_id", "ed25519_key_id"):
+    for fld in ("key_id", "ed25519_key_id", "mldsa65_key_id"):
         val = sig_obj.get(fld)
         if isinstance(val, str) and val:
             ids.add(val)
@@ -1134,6 +1135,7 @@ def add_approval_to_bundle_zip(
     review_note: str = "",
     current_ledger_digest: str | None = None,
     require_distinct_signing_key: bool = True,
+    compiler_public_key_pem: bytes | None = None,
 ) -> SignedApproval:
     """Read an existing hardened bundle .zip, sign an independent approval envelope, and write approved .zip."""
     members = read_hardened_bundle_zip(source_zip)
@@ -1243,6 +1245,11 @@ def add_approval_to_bundle_zip(
         policy_pack_bytes=policy_pack_bytes,
         scitt_cose_bytes=scitt_cose_bytes,
         scitt_statement_bytes=scitt_statement_bytes,
+        _compiler_spki_components=(
+            _pem_spki_components(compiler_public_key_pem)
+            if compiler_public_key_pem is not None
+            else frozenset()
+        ),
     )
     approval = sign_approval_envelope(
         reconstructed,
@@ -1835,6 +1842,16 @@ def verify_bundle_files(
                     errors.append(f"Embedded SQLCompletenessCertificate status is {emb_cert_obj.status}, not VERIFIED")
                 elif sql_proof_status != "FAILED":
                     sql_proof_status = "VERIFIED"
+            elif sql_certificate is None and emb_cert_obj.signature is not None:
+                ok_emb_struct, emb_struct_errs = verify_sql_certificate_signature(
+                    emb_cert_obj,
+                    public_key_pem=None,
+                    allow_unkeyed_structural_only=True,
+                )
+                if not ok_emb_struct:
+                    sql_proof_status = "FAILED"
+                    for ee in emb_struct_errs:
+                        errors.append(f"Embedded SQLCompletenessCertificate verification failed: {ee}")
         except Exception as exc:
             sql_proof_status = "FAILED"
             errors.append(f"Malformed embedded SQLCompletenessCertificate in manifest: {exc}")

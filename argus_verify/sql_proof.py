@@ -46,7 +46,12 @@ from .canonical import (
     sha256_hex,
     uuid7_from_digest,
 )
-from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
+from .crypto import (
+    AnySigner,
+    serialize_signature_envelope,
+    validate_signature_envelope_structure,
+    verify_any_signature_envelope,
+)
 
 SQL_PROOF_VERSION = "argus-sql-proof-v1"
 SQL_PROOF_DIGEST_DOMAIN = b"argus.sql.proof.v1"
@@ -632,6 +637,7 @@ def verify_sql_certificate_signature(
     certificate: SQLCompletenessCertificate | Mapping[str, Any],
     *,
     public_key_pem: bytes | None = None,
+    allow_unkeyed_structural_only: bool = False,
 ) -> tuple[bool, list[str]]:
     """Independently verify a `SQLCompletenessCertificate`'s digest, internal status consistency, and Ed25519 signature."""
     errors: list[str] = []
@@ -668,7 +674,18 @@ def verify_sql_certificate_signature(
 
     if cert.signature is not None:
         if public_key_pem is None:
-            errors.append("public_key_pem is required to verify a signed SQLCompletenessCertificate")
+            if allow_unkeyed_structural_only:
+                ok_struct, struct_err = validate_signature_envelope_structure(
+                    SQL_PROOF_SIG_DOMAIN,
+                    recomputed,
+                    cert.signature,
+                )
+                if not ok_struct:
+                    errors.append(
+                        f"SQL certificate signature envelope structurally invalid: {struct_err}"
+                    )
+            else:
+                errors.append("public_key_pem is required to verify a signed SQLCompletenessCertificate")
         else:
             ok, sig_err = verify_any_signature_envelope(
                 public_key_pem,

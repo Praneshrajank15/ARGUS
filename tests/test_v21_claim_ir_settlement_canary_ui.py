@@ -1821,3 +1821,181 @@ def test_pi_settle_counterparty_polarity_multilog_evm_and_dos_bounds() -> None:
         rlp_decode(b"\xc1" * 1200 + b"\x80")
 
 
+def test_stage2_structural_signature_envelopes_and_hybrid_mldsa65_independence(tmp_path: Path) -> None:
+    """Zero-mock proof for F2a (structural unkeyed envelope checks) & F6 (Hybrid ML-DSA-65 independence)."""
+    from dataclasses import replace as dc_replace
+
+    from argus_verify import (
+        BUNDLE_SIG_DOMAIN,
+        SETTLEMENT_ANCHOR_SIG_DOMAIN,
+        SQL_PROOF_SIG_DOMAIN,
+        HybridEd25519MLDSA65Signer,
+        LedgerIntegrityError,
+        ReviewerIndependenceError,
+        add_approval_to_bundle_zip,
+        audit_sql_query,
+        compute_mldsa65_key_id,
+        is_mldsa65_available,
+        load_csv_tables_to_readonly_sqlite,
+        validate_signature_envelope_structure,
+        verify_bundle_zip,
+        verify_hybrid_ed25519_mldsa65_signature,
+        verify_sql_certificate_signature,
+        write_bundle_zip,
+    )
+
+    # 1. Direct structural envelope validator checks
+    ed = Ed25519Signer.generate()
+    digest = "a" * 64
+    good_sig = ed.sign_envelope(SETTLEMENT_ANCHOR_SIG_DOMAIN, digest).to_dict()
+    assert validate_signature_envelope_structure(SETTLEMENT_ANCHOR_SIG_DOMAIN, digest, good_sig) == (True, None)
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, digest, good_sig)[0] is False
+    assert validate_signature_envelope_structure(SETTLEMENT_ANCHOR_SIG_DOMAIN, "b" * 64, good_sig)[0] is False
+    bad_b64 = dict(good_sig, signature_b64="!!!not-base64!!!")
+    assert validate_signature_envelope_structure(SETTLEMENT_ANCHOR_SIG_DOMAIN, digest, bad_b64)[0] is False
+    short_sig = dict(good_sig, signature_b64="AAAA")
+    assert validate_signature_envelope_structure(SETTLEMENT_ANCHOR_SIG_DOMAIN, digest, short_sig)[0] is False
+    no_kid = dict(good_sig, key_id="")
+    assert validate_signature_envelope_structure(SETTLEMENT_ANCHOR_SIG_DOMAIN, digest, no_kid)[0] is False
+    bad_alg = dict(good_sig, algorithm="none")
+    assert validate_signature_envelope_structure(SETTLEMENT_ANCHOR_SIG_DOMAIN, digest, bad_alg)[0] is False
+
+    # 2. Unkeyed SettlementAnchorCertificate rejects structurally malformed signature envelopes
+    led = _structuring_ledger()
+    sa_cert = prove_upstream_settlement_completeness(
+        led,
+        fedwire_imads=("20260615B1Q8011C000001", "20260615B1Q8011C000002"),
+        signer=ed,
+    )
+    assert verify_settlement_anchor_signature(sa_cert, public_key_pem=None) == (True, [])
+    bad_sa = dc_replace(
+        sa_cert,
+        signature={
+            "algorithm": "Ed25519",
+            "key_id": "ed25519:forged0000000000",
+            "domain": "argus.wrong.domain.v1",
+            "signed_digest": sa_cert.anchor_digest,
+            "signature_b64": "AAAA",
+        },
+    )
+    ok_bad_sa, bad_sa_errs = verify_settlement_anchor_signature(bad_sa, public_key_pem=None)
+    assert ok_bad_sa is False
+    assert any("structurally invalid" in e for e in bad_sa_errs)
+    with pytest.raises(LedgerIntegrityError, match="structurally invalid"):
+        led.bind_settlement_anchor(bad_sa, public_key_pem=None)
+
+    # 3. Unkeyed SQLCompletenessCertificate: standalone fails closed; _allow_unkeyed still rejects malformed sigs
+    tx_csv = (
+        b"id,event_type,source_account_id,target_account_id,amount,currency,event_at,posted_at,payment_format\n"
+        b"TX-V21-01,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T11:00:00Z,2026-06-15T11:00:05Z,Wire\n"
+        b"TX-V21-02,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T12:00:00Z,2026-06-15T12:00:05Z,Wire\n"
+        b"TX-V21-03,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T13:00:00Z,2026-06-15T13:00:05Z,Wire\n"
+    )
+    conn = load_csv_tables_to_readonly_sqlite({"transactions": tx_csv})
+    try:
+        sql_cert = audit_sql_query("SELECT * FROM transactions", conn, signer=ed)
+    finally:
+        conn.close()
+    assert verify_sql_certificate_signature(sql_cert, public_key_pem=None)[0] is False
+    assert verify_sql_certificate_signature(
+        sql_cert, public_key_pem=None, allow_unkeyed_structural_only=True
+    ) == (True, [])
+    bad_sql_cert = dc_replace(
+        sql_cert,
+        signature={
+            "algorithm": "Ed25519",
+            "key_id": "ed25519:forged0000000000",
+            "domain": SQL_PROOF_SIG_DOMAIN.decode("ascii"),
+            "signed_digest": "0" * 64,
+            "signature_b64": "AAAA",
+        },
+    )
+    with pytest.raises(LedgerIntegrityError, match="structurally invalid"):
+        CanonicalLedger.build(
+            namespace="bad_sql_env",
+            entities=[e.model_dump() for e in led.entities.values()],
+            accounts=[a.model_dump() for a in led.accounts.values()],
+            relationships=[r.model_dump() for r in led.relationships],
+            transactions=[t.model_dump() for t in led.transactions.values()],
+            sql_certificate=bad_sql_cert,
+            sql_public_key_pem=None,
+            _allow_unkeyed_signed_sql_proof=True,
+        )
+
+    # 4. Hybrid Ed25519 + ML-DSA-65 mldsa65_key_id emission, 400-day backward compat, & immediate reuse rejection
+    if is_mldsa65_available():
+        comp_h = HybridEd25519MLDSA65Signer.generate()
+        assert comp_h.mldsa65_key_id == compute_mldsa65_key_id(comp_h.mldsa65_public_key_pem())
+        h_env = comp_h.sign_digest(BUNDLE_SIG_DOMAIN, digest)
+        h_dict = h_env.to_dict()
+        assert h_dict["mldsa65_key_id"] == comp_h.mldsa65_key_id
+        assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, digest, h_dict) == (True, None)
+        assert verify_hybrid_ed25519_mldsa65_signature(
+            h_dict,
+            BUNDLE_SIG_DOMAIN,
+            digest,
+            ed25519_public_key_pem=comp_h.ed25519_public_key_pem(),
+            mldsa65_public_key_pem=comp_h.mldsa65_public_key_pem(),
+        ) == (True, None)
+        # Tampered mldsa65_key_id fails closed
+        assert verify_hybrid_ed25519_mldsa65_signature(
+            dict(h_dict, mldsa65_key_id="mldsa65:0000000000000000"),
+            BUNDLE_SIG_DOMAIN,
+            digest,
+            ed25519_public_key_pem=comp_h.ed25519_public_key_pem(),
+            mldsa65_public_key_pem=comp_h.mldsa65_public_key_pem(),
+        )[0] is False
+        # 400-day v2.0 legacy envelope omitting mldsa65_key_id remains verifiable
+        legacy_h_dict = {k: v for k, v in h_dict.items() if k != "mldsa65_key_id"}
+        assert verify_hybrid_ed25519_mldsa65_signature(
+            legacy_h_dict,
+            BUNDLE_SIG_DOMAIN,
+            digest,
+            ed25519_public_key_pem=comp_h.ed25519_public_key_pem(),
+            mldsa65_public_key_pem=comp_h.mldsa65_public_key_pem(),
+        ) == (True, None)
+
+        # Shared ML-DSA-65 private key with fresh Ed25519 key MUST fail immediately in add_approval_to_bundle_zip
+        rev_shared_ml = HybridEd25519MLDSA65Signer.from_private_pems(
+            Ed25519Signer.generate().private_key_pem(),
+            comp_h.mldsa65_private_key_pem(),
+        )
+        prop, _ = compile_claim_ir_submission_to_proposal(
+            ClaimIRSubmission(
+                claim_ir=_clean_claim_ir(case_id="CASE-STAGE2-HYBRID"),
+                contributors=("analyst_1",),
+                proposer_model="claim-ir-stage2-test",
+            ),
+            led,
+        )
+        bundle_h = compile_signed_bundle(prop, led, comp_h)
+        src_zip = tmp_path / "hybrid_src.zip"
+        dst_zip = tmp_path / "hybrid_dst.zip"
+        write_bundle_zip(bundle_h, src_zip)
+        with pytest.raises(ReviewerIndependenceError, match="distinct from compiler"):
+            add_approval_to_bundle_zip(
+                src_zip,
+                dst_zip,
+                reviewer_id="mlro_independent",
+                reviewer_signer=rev_shared_ml,
+            )
+        # Distinct hybrid reviewer succeeds and verifies cleanly offline
+        rev_distinct = HybridEd25519MLDSA65Signer.generate()
+        add_approval_to_bundle_zip(
+            src_zip,
+            dst_zip,
+            reviewer_id="mlro_independent",
+            reviewer_signer=rev_distinct,
+            compiler_public_key_pem=comp_h.public_key_pem(),
+        )
+        audit_ok = verify_bundle_zip(
+            dst_zip,
+            compiler_public_key_pem=comp_h.public_key_pem(),
+            reviewer_public_key_pem=rev_distinct.public_key_pem(),
+            require_approval=True,
+        )
+        assert audit_ok.verified is True
+        assert audit_ok.reviewer_signature_status == "VERIFIED"
+
+
+

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, Literal
@@ -796,16 +796,11 @@ class CanonicalLedger:
                 if isinstance(sql_certificate, SQLCompletenessCertificate)
                 else SQLCompletenessCertificate.from_dict(sql_certificate)
             )
-            if _allow_unkeyed_signed_sql_proof and sql_public_key_pem is None and cert_obj.signature is not None:
-                ok_sql, sql_errs = verify_sql_certificate_signature(
-                    replace(cert_obj, signature=None),
-                    public_key_pem=None,
-                )
-            else:
-                ok_sql, sql_errs = verify_sql_certificate_signature(
-                    cert_obj,
-                    public_key_pem=sql_public_key_pem,
-                )
+            ok_sql, sql_errs = verify_sql_certificate_signature(
+                cert_obj,
+                public_key_pem=sql_public_key_pem,
+                allow_unkeyed_structural_only=_allow_unkeyed_signed_sql_proof and sql_public_key_pem is None,
+            )
             if not ok_sql:
                 raise LedgerIntegrityError(
                     f"Invalid or tampered SQLCompletenessCertificate: {'; '.join(sql_errs)}"

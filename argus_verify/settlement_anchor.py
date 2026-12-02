@@ -35,7 +35,12 @@ from .canonical import (
     parse_utc_timestamp,
     uuid7_from_digest,
 )
-from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
+from .crypto import (
+    AnySigner,
+    serialize_signature_envelope,
+    validate_signature_envelope_structure,
+    verify_any_signature_envelope,
+)
 from .ledger import CanonicalLedger
 
 SETTLEMENT_ANCHOR_VERSION = "argus-settlement-anchor-v1"
@@ -1172,6 +1177,14 @@ def verify_settlement_anchor_signature(
             )
             if not ok_sig:
                 errors.append(f"SettlementAnchorCertificate signature failed: {sig_err}")
+    elif cert.signature is not None:
+        ok_struct, struct_err = validate_signature_envelope_structure(
+            SETTLEMENT_ANCHOR_SIG_DOMAIN,
+            expected_digest,
+            cert.signature,
+        )
+        if not ok_struct:
+            errors.append(f"SettlementAnchorCertificate signature envelope structurally invalid: {struct_err}")
     return len(errors) == 0, errors
 
 

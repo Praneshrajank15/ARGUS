@@ -418,6 +418,9 @@ if TYPE_CHECKING:
         compute_key_id as compute_key_id,
     )
     from .crypto import (
+        compute_mldsa65_key_id as compute_mldsa65_key_id,
+    )
+    from .crypto import (
         is_mldsa65_available as is_mldsa65_available,
     )
     from .crypto import (
@@ -428,6 +431,9 @@ if TYPE_CHECKING:
     )
     from .crypto import (
         serialize_signature_envelope as serialize_signature_envelope,
+    )
+    from .crypto import (
+        validate_signature_envelope_structure as validate_signature_envelope_structure,
     )
     from .crypto import (
         verify_any_signature_envelope as verify_any_signature_envelope,
@@ -1630,10 +1636,12 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "Signer",
         "compute_hybrid_key_id",
         "compute_key_id",
+        "compute_mldsa65_key_id",
         "is_mldsa65_available",
         "load_any_signer_from_private_pem",
         "parse_public_key_pem_bundle",
         "serialize_signature_envelope",
+        "validate_signature_envelope_structure",
         "verify_any_signature_envelope",
         "verify_ed25519_raw_bytes",
         "verify_ed25519_signature",

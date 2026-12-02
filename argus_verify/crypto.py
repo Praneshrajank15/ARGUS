@@ -286,6 +286,12 @@ def _mldsa65_pub_and_spki_der(public_key_pem: bytes) -> tuple[Any, bytes]:
     return pub, spki_der
 
 
+def compute_mldsa65_key_id(mldsa65_public_key_pem: bytes) -> str:
+    """Derive a deterministic, human-readable key identifier from a FIPS 204 ML-DSA-65 SPKI PEM."""
+    _, ml_der = _mldsa65_pub_and_spki_der(mldsa65_public_key_pem)
+    return f"mldsa65:{sha256_hex(ml_der)[:16]}"
+
+
 def compute_hybrid_key_id(ed25519_public_key_pem: bytes, mldsa65_public_key_pem: bytes) -> str:
     """Derive a deterministic key identifier committing to both Ed25519 and ML-DSA-65 SPKI keys."""
     _, ed_der = _ed25519_pub_and_spki_der(ed25519_public_key_pem)
@@ -337,9 +343,10 @@ class HybridSignatureEnvelope:
     ed25519_key_id: str
     ed25519_signature_b64: str
     mldsa65_signature_b64: str
+    mldsa65_key_id: str | None = None
 
     def to_dict(self) -> dict[str, str]:
-        return {
+        out = {
             "algorithm": self.algorithm,
             "key_id": self.key_id,
             "domain": self.domain,
@@ -348,6 +355,9 @@ class HybridSignatureEnvelope:
             "ed25519_signature_b64": self.ed25519_signature_b64,
             "mldsa65_signature_b64": self.mldsa65_signature_b64,
         }
+        if self.mldsa65_key_id is not None:
+            out["mldsa65_key_id"] = self.mldsa65_key_id
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HybridSignatureEnvelope:
@@ -366,7 +376,14 @@ class HybridSignatureEnvelope:
             if not isinstance(val, str) or not val:
                 raise CryptoError(f"HybridSignatureEnvelope missing required string field '{field}'")
             extracted[field] = val
-        return cls(**extracted)
+        raw_ml_kid = data.get("mldsa65_key_id")
+        if raw_ml_kid is not None:
+            if not isinstance(raw_ml_kid, str) or not raw_ml_kid.strip():
+                raise CryptoError("HybridSignatureEnvelope field 'mldsa65_key_id' must be a non-empty string")
+            ml_kid: str | None = raw_ml_kid
+        else:
+            ml_kid = None
+        return cls(mldsa65_key_id=ml_kid, **extracted)
 
 
 class HybridEd25519MLDSA65Signer:
@@ -389,6 +406,7 @@ class HybridEd25519MLDSA65Signer:
         )
         _, self._ed25519_spki_der = _ed25519_pub_and_spki_der(self._ed25519_public_pem)
         _, self._mldsa65_spki_der = _mldsa65_pub_and_spki_der(self._mldsa65_public_pem)
+        self._mldsa65_key_id = compute_mldsa65_key_id(self._mldsa65_public_pem)
         self._key_id = compute_hybrid_key_id(self._ed25519_public_pem, self._mldsa65_public_pem)
 
     @classmethod
@@ -465,6 +483,10 @@ class HybridEd25519MLDSA65Signer:
         return self._ed25519_signer.key_id
 
     @property
+    def mldsa65_key_id(self) -> str:
+        return self._mldsa65_key_id
+
+    @property
     def ed25519_signer(self) -> Ed25519Signer:
         return self._ed25519_signer
 
@@ -513,6 +535,7 @@ class HybridEd25519MLDSA65Signer:
             ed25519_key_id=self._ed25519_signer.key_id,
             ed25519_signature_b64=base64.urlsafe_b64encode(ed_sig).decode("ascii"),
             mldsa65_signature_b64=base64.urlsafe_b64encode(ml_sig).decode("ascii"),
+            mldsa65_key_id=self._mldsa65_key_id,
         )
 
 
@@ -555,9 +578,12 @@ def verify_hybrid_ed25519_mldsa65_signature(
         return False, f"Invalid hybrid public key PEM: {type(exc).__name__}: {exc}"
 
     actual_ed_kid = compute_key_id(ed25519_public_key_pem)
+    actual_ml_kid = compute_mldsa65_key_id(mldsa65_public_key_pem)
     actual_hybrid_kid = compute_hybrid_key_id(ed25519_public_key_pem, mldsa65_public_key_pem)
     if env.ed25519_key_id != actual_ed_kid:
         return False, f"Ed25519 key_id mismatch: envelope={env.ed25519_key_id}, supplied={actual_ed_kid}"
+    if env.mldsa65_key_id is not None and env.mldsa65_key_id != actual_ml_kid:
+        return False, f"ML-DSA-65 key_id mismatch: envelope={env.mldsa65_key_id}, supplied={actual_ml_kid}"
     if env.key_id != actual_hybrid_kid:
         return False, f"Hybrid key_id mismatch: envelope={env.key_id}, supplied={actual_hybrid_kid}"
     if expected_key_id and actual_hybrid_kid != expected_key_id:
@@ -778,5 +804,78 @@ def verify_any_signature_envelope(
             str(signature_obj.get("signature_b64", "")),
             expected_key_id=raw_kid,
         )
+
+    return False, f"Unsupported signature algorithm: {alg!r}"
+
+
+_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+
+
+def _decode_strict_base64url(value: Any, expected_len: int, label: str) -> tuple[bytes | None, str | None]:
+    if not isinstance(value, str) or not value or not _BASE64URL_RE.fullmatch(value):
+        return None, f"Malformed base64url {label} encoding"
+    try:
+        decoded = base64.urlsafe_b64decode(value.encode("ascii"))
+    except Exception:
+        return None, f"Malformed base64url {label} encoding"
+    if len(decoded) != expected_len:
+        return None, f"Invalid {label} length ({len(decoded)} bytes, expected {expected_len})"
+    return decoded, None
+
+
+def validate_signature_envelope_structure(
+    domain: bytes,
+    digest_hex: str,
+    signature_obj: Mapping[str, Any],
+) -> tuple[bool, str | None]:
+    """Validate structural integrity of an Ed25519 or Hybrid PQC signature envelope without a public key.
+
+    Rejects unsupported algorithms, cross-domain replay, mismatched `signed_digest`, missing `key_id`,
+    and malformed or truncated base64url signatures even when operating in unkeyed structural mode.
+    Does NOT assert cryptographic possession of the private key (use `verify_any_signature_envelope`
+    with a pinned public key for cryptographic authenticity).
+    """
+    if not isinstance(signature_obj, Mapping):
+        return False, "Signature envelope must be a JSON object"
+    try:
+        domain_str = domain.decode("ascii")
+        _validate_digest_hex(digest_hex)
+    except (UnicodeDecodeError, CryptoError) as exc:
+        return False, str(exc)
+
+    alg = signature_obj.get("algorithm")
+    if alg == "Ed25519":
+        raw_kid = signature_obj.get("key_id")
+        if not isinstance(raw_kid, str) or not raw_kid.strip():
+            return False, "Ed25519 signature envelope missing required key_id"
+        if signature_obj.get("domain") != domain_str:
+            return False, f"Domain mismatch: signature claims {signature_obj.get('domain')!r}, expected {domain_str!r}"
+        if signature_obj.get("signed_digest") != digest_hex:
+            return False, "signed_digest mismatch"
+        _, b64_err = _decode_strict_base64url(signature_obj.get("signature_b64"), 64, "Ed25519 signature")
+        if b64_err is not None:
+            return False, b64_err
+        return True, None
+
+    if alg == HYBRID_PQC_ALGORITHM:
+        try:
+            env = HybridSignatureEnvelope.from_dict(signature_obj)
+        except CryptoError as exc:
+            return False, str(exc)
+        if not env.key_id.strip() or not env.ed25519_key_id.strip():
+            return False, "Hybrid signature envelope missing required key_id"
+        if env.domain != domain_str:
+            return False, f"Hybrid domain mismatch: envelope claims {env.domain!r}, expected {domain_str!r}"
+        if env.signed_digest != digest_hex:
+            return False, "Hybrid signed_digest does not match expected target digest"
+        _, ed_err = _decode_strict_base64url(env.ed25519_signature_b64, 64, "Hybrid Ed25519 signature")
+        if ed_err is not None:
+            return False, ed_err
+        _, ml_err = _decode_strict_base64url(
+            env.mldsa65_signature_b64, MLDSA65_SIGNATURE_BYTES, "Hybrid ML-DSA-65 signature"
+        )
+        if ml_err is not None:
+            return False, ml_err
+        return True, None
 
     return False, f"Unsupported signature algorithm: {alg!r}"
