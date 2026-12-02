@@ -252,14 +252,20 @@ See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–7 module map, [D
 
 ## Verification
 
+> **Local vs. CI/CD Policy:** Run only lightweight targeted checks locally (changed-file `ruff`/`mypy`, targeted single-test `pytest <file>::<test> -q`, and fast static `--check`/`--audit-iac` commands) to respect local laptop hardware limits (`14 GB RAM / RTX 3050`). Offload all heavy suites—full `pytest --cov`, full `185/185` `mutation_gate.py`, Docker/Harbor builds, full `FinBench` sweeps, and release/deploy pipelines—to **GitHub Actions** (`.github/workflows/`).
+
 ```bash
-mypy --strict argus_verify benchmarks tests scripts
-ruff check argus_verify benchmarks tests scripts
-python -B scripts/pre_commit_guard.py --all-tracked --skip-tools
+# Lightweight local checks (targeted files / tests)
+ruff check <changed_files>
+mypy --strict <changed_files>
+pytest tests/<target_file>.py::<test_name> -q
+python -B scripts/pre_commit_guard.py --files <changed_files> --skip-tools
 python -B scripts/generate_sbom.py --check
 python -B scripts/verify_deployment.py --audit-iac
+argus demo --format json
+
+# Heavy CI/CD gates (run in GitHub Actions — do NOT run full sweeps on the local laptop)
 PYTHONHASHSEED=0 pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
 PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 python -B scripts/mutation_gate.py
 PYTHONHASHSEED=0 python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404
-argus demo --format json
 ```

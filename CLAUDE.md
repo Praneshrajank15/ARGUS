@@ -20,13 +20,14 @@
 - **Module Map:** See `FEATURE_MAP.md` and `SPEC.md` (Clause-to-Proof Statutory Matrix).
 - **Pre-Commit Hook:** Run `git config core.hooksPath .githooks` to arm the self-enforcing `Exit Code 2` guardrail (`scripts/pre_commit_guard.py`).
 
-## 4. Mandatory 5-Command Verification Gate
-Run lightweight targeted checks locally (or full matrix on CI runners) before closing a milestone:
+## 4. Verification Split: Lightweight Local vs. Heavy GitHub Actions CI/CD
+**Hardware Policy (Permanent):** Development runs on a **14 GB RAM / NVIDIA RTX 3050** laptop. **NEVER run heavy CI/CD locally** (no full `pytest tests/` + `--cov`, no full `scripts/mutation_gate.py` sweep or `--workers > 2`, no local Docker/Harbor builds, no full benchmark sweeps). Offload all heavy verification & release pipelines to **GitHub Actions** (`.github/workflows/test.yml`, `.github/workflows/release-and-deploy.yml`).
+
+- **Local (lightweight targeted checks only):**
 ```bash
-.venv/Scripts/python.exe -m mypy --strict argus_verify benchmarks tests scripts
-.venv/Scripts/python.exe -m ruff check argus_verify benchmarks tests scripts
-.venv/Scripts/python.exe -m pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
-.venv/Scripts/python.exe -B scripts/mutation_gate.py
-.venv/Scripts/argus.exe demo --format json
+.venv/Scripts/python.exe -m ruff check <changed_files>
+.venv/Scripts/python.exe -m mypy --strict <changed_files>
+.venv/Scripts/python.exe -m pytest tests/<target_file>.py::<test_name> -q
+.venv/Scripts/python.exe -B scripts/pre_commit_guard.py --files <changed_files> --skip-tools
 ```
-Every gate must pass with `0` type errors, `0` lint issues, `>= 90.0%` coverage, `100.0%` mutants killed (`185/185`, `0` survivors, `0` incompetent), `scripts/generate_sbom.py --check`, `scripts/verify_deployment.py --audit-iac`, and `argus demo` in `<= 2.0s` (`rc=0`).
+- **GitHub Actions CI/CD (full heavy gate on push/PR/workflow dispatch):** full `pytest tests/ --cov=argus_verify --cov-fail-under=90.0`, full `scripts/mutation_gate.py` (`185/185`, `0` survivors, `0` incompetent), `scripts/generate_sbom.py --check`, `scripts/verify_deployment.py --audit-iac`, reproducible wheel/Docker/SCITT builds, and `argus demo` (`<= 2.0s`, `rc=0`).
