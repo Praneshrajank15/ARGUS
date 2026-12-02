@@ -5,6 +5,23 @@ The package and wire protocol maintain backward-compatible SemVer **`1.1.0`** (`
 
 ---
 
+## [v2.1 — Three Survival Pillars & 5-Morphism Dual-Surface Proof Inspector] — 2026-12-02
+
+### Added
+- **Pillar 1 — Structural `ClaimIR`-First Production Ingestion Contract (`argus_verify/claim_ir.py`, `proposer.py`, `llm_adapter.py`, `verifier.py`, `repair.py`, `bundle.py`, `__init__.py`, `cli.py`, `server.py`):**
+  - Added complete `ClaimIR` binding coverage (`NoThresholdBreachBinding`, `ReversalClearanceBinding`), `ClaimIRSubmission`, deterministic `ClaimIRCompilationProof` (`b"argus.claim_ir.ast.v1"`, `b"argus.claim_ir.proof.v1"`), fail-closed re-compilation verification (`verify_claim_ir_compilation_proof`), recursive `additionalProperties: false` JSON Schema (`build_claim_ir_json_schema`), `ClaimIR`-first LLM proposer pipeline (`build_claim_ir_prompt`, `parse_and_validate_claim_ir`, `propose_claim_ir_with_repair`), opt-in `VerificationPolicy.require_structural_claim_ir=True` (`UNTRUSTED_FREEFORM_PROSE_BLOCKED`), offline bundle re-verification + rev-2 reseal recompilation, direct SDK `verify()`/`seal()` coercion, CLI `--claim-ir` / `--require-claim-ir`, and sidecar `POST /v1/claim-ir/compile`.
+- **Pillar 2 — External Multi-Rail Settlement & Upstream ETL Completeness Prover (`pi_SETTLE`, `argus_verify/settlement_anchor.py`, `adapters/iso20022.py`, `ledger.py`, `bundle.py`, `server.py`):**
+  - Added XXE-safe ISO 20022 `pacs.004` (`<PmtRtr>`) return parser (`parse_iso20022_pacs004`) and Fedwire 22-char `IMAD`/`OMAD` capture on `pacs.008` / `camt.053`.
+  - Built 4-dep pure-Python Ethereum Keccak-256 (`0x01` pad), canonical RLP codec, and `EIP-2718` Receipt Merkle Patricia Trie (`receiptsRoot`) `ERC-20 Transfer` verifier (`verify_evm_receipt_mpt_proof`, rejecting reverted `status=0` receipts & non-canonical RLP), Fedwire 22-char `IMAD` continuity auditor (`audit_fedwire_imad_continuity`), and 4-way `prove_upstream_settlement_completeness` emitting Ed25519/Hybrid `SettlementAnchorCertificate` (`b"argus.settlement.anchor.v1"`, `b"argus.settlement.anchor.sig.v1"`), bound into `CanonicalLedger.bind_settlement_anchor` / `ledger_digest()`, offline bundle verification (`--settlement-pub`), and `POST /v1/settlement/prove`.
+- **Pillar 3 — False-Rejection Precision Hardening & 64-Case Benign Messy KYC Canary Gate (`argus_verify/canary.py`, `prose_ast.py`, `verifier.py`, `replay.py`, `.github/workflows/test.yml`):**
+  - Fixed real-world compliance false rejections (`F1` US postal city/state homonyms strictly gated on `"US" in allowed_geo_codes`; `F2` FinCEN `Form 111 SAR` & statutory `$2k/$3k/$5k` citations guarded against active `SAR` Saudi Riyal ledgers; `F3` exact ledger-pinned clean multi-script KYC legal names preserving all `Cf`/BiDi/mixed-script homoglyph blocks).
+  - Built 64-case, 10-slice `run_canary_evaluation()` (44 messy KYC/analyst/`ClaimIR` benign cases + 20 paired adversarial & `pi_SETTLE` attacks) with closed-form 95%/99% `wilson_score_interval` (`b"argus.canary.telemetry.v1"`), enriched `replay.py` with Wilson bounds & `ingestion_contract_counts`, exposed `argus verify --canary`, `argus replay --canary`, `GET /v1/telemetry/canary`, and wired `FP == 0 & FN == 0` into both `verify-core-4deps` and `verify-smt-z3` CI jobs.
+- **Highest-Frontier Dual-Surface Frontend (`argus_verify/ui/`, `DESIGN.md`, `server.py`):**
+  - Upgraded the Swiss-Ledger Glass Proof Inspector to a **5-Morphism strip** (`pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`), Panel 4 `ClaimIR` provenance bar & zero-eval span binding-class filter, Panel 1 `pi_SETTLE` multi-rail conservation waterfall & ledger filter, **5-domain browser `WebCrypto`** (`COMPILER`, `MLRO`, `RECEIPT`, `SQL_PROOF`, `SETTLEMENT_ANCHOR`) under `trusted-types 'none'` + `sha384` SRI, enriched live 3-case showcase (`camt.053` + Fedwire `IMAD` on `demo`, Ethereum `EIP-2718` `USDC` MPT on `demo-hole-open`), and added the live Dual-Surface **Canary & Confusion-Matrix Workpaper** (`/inspector/canary`, `/inspector/canary/md`, and static SWA export).
+- **Verification, Mutants & SBOM:** Added `tests/test_v21_claim_ir_settlement_canary_ui.py` (zero `unittest.mock`), `20` compliance mutants (`M186`–`M205` -> **`205`** total mutants), and regenerated AST-locked `sbom.cdx.json` (`26` `argus.*` SHA-256 domains).
+
+---
+
 ## [v2.0 Frontier Deep-Audit Closure — Soundness, Governance & PQC Wire Parity] — 2026-12-01
 
 ### Fixed & Hardened (`D1`–`D13`)

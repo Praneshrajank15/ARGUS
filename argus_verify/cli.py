@@ -144,10 +144,10 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
 
     explicit_conflict = any(
         bool(getattr(args, attr, None))
-        for attr in ("ledger", "proposal", "bundle", "fincen_xml", "disclosure_proof", "camt053", "owners")
+        for attr in ("ledger", "proposal", "claim_ir", "canary", "bundle", "fincen_xml", "disclosure_proof", "camt053", "owners")
     )
     if explicit_conflict:
-        raise ValueError("Do not combine a positional target with explicit --ledger/--bundle/--fincen-xml/--disclosure-proof/--camt053 flags")
+        raise ValueError("Do not combine a positional target with explicit --ledger/--proposal/--claim-ir/--canary/--bundle/--fincen-xml/--disclosure-proof/--camt053 flags")
 
     tp = Path(target)
     if not tp.exists():
@@ -196,7 +196,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     fmt: str = args.format
     _resolve_positional_verify_target(args)
-    proposal_mode = bool(args.ledger or args.proposal)
+    proposal_mode = bool(args.ledger or args.proposal or getattr(args, "claim_ir", None))
+    canary_mode = bool(getattr(args, "canary", False))
     bundle_mode = bool(args.bundle)
     fincen_mode = bool(args.fincen_xml)
     disclosure_mode = bool(args.disclosure_proof)
@@ -204,29 +205,82 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     policy_mode = bool(args.policy_pack) and not proposal_mode and not bundle_mode
 
     active_count = sum(
-        int(x) for x in (proposal_mode, bundle_mode, fincen_mode, disclosure_mode, fbo_mode, policy_mode)
+        int(x) for x in (proposal_mode, canary_mode, bundle_mode, fincen_mode, disclosure_mode, fbo_mode, policy_mode)
     )
     if active_count != 1:
         msg = (
-            "Specify exactly one verification target: <target-file>, (--ledger & --proposal), --bundle, "
-            "--policy-pack, --fincen-xml, --disclosure-proof, or (--camt053 & --owners)"
+            "Specify exactly one verification target: <target-file>, (--ledger & --proposal|--claim-ir), "
+            "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, or (--camt053 & --owners)"
         )
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
 
+    if canary_mode:
+        from .canary import run_canary_evaluation
+
+        rep = run_canary_evaluation()
+        rep_dict = rep.to_dict()
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(rep_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        summary = (
+            f"CANARY GATE {'PASSED' if rep.gate_passed else 'FAILED'}: "
+            f"total={rep.total_cases} (TN={rep.true_negatives}, TP={rep.true_positives}, "
+            f"FP={rep.false_rejections}, FN={rep.false_acceptances}, MCC={rep.matthews_corrcoef}, "
+            f"FRR_95={rep.frr_wilson_95})"
+        )
+        _emit(rep_dict, fmt=fmt, text_summary=summary)
+        return 0 if rep.gate_passed else 1
+
     if proposal_mode:
-        if not (args.ledger and args.proposal):
-            msg = "Proposal verification requires both --ledger and --proposal"
+        claim_ir_arg = getattr(args, "claim_ir", None)
+        if bool(args.proposal) and bool(claim_ir_arg):
+            msg = "Specify either --proposal or --claim-ir, not both"
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
-        from .proposer import ProposedInvestigation
+        if not (args.ledger and (args.proposal or claim_ir_arg)):
+            msg = "Proposal verification requires --ledger and either --proposal or --claim-ir"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        from .claim_ir import (
+            ClaimIR,
+            ClaimIRError,
+            compile_claim_ir_submission_to_proposal,
+            compile_claim_ir_to_proposal,
+        )
+        from .proposer import ClaimIRSubmission, ProposedInvestigation
         from .smt_policy import SMTUnavailableError
         from .verifier import VerificationPolicy, verify_investigation
 
         ledger = _load_ledger(args.ledger, namespace=args.namespace)
-        proposal = ProposedInvestigation.model_validate_json(_read_text_arg_or_stdin(args.proposal))
+        try:
+            if claim_ir_arg:
+                raw_ir_obj = json.loads(_read_text_arg_or_stdin(claim_ir_arg))
+                if not isinstance(raw_ir_obj, dict):
+                    raise ValueError("--claim-ir JSON must be an object")
+                if "claim_ir" in raw_ir_obj:
+                    sub = ClaimIRSubmission.model_validate(raw_ir_obj)
+                    proposal, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+                else:
+                    ir_model = ClaimIR.model_validate(raw_ir_obj)
+                    proposal, _ = compile_claim_ir_to_proposal(ir_model, ledger)
+            else:
+                raw_prop_obj = json.loads(_read_text_arg_or_stdin(args.proposal))
+                if isinstance(raw_prop_obj, dict) and "claim_ir" in raw_prop_obj and "sections" not in raw_prop_obj:
+                    sub = ClaimIRSubmission.model_validate(raw_prop_obj)
+                    proposal, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+                else:
+                    proposal = ProposedInvestigation.model_validate(raw_prop_obj)
+        except (ClaimIRError, ValueError) as exc:
+            _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=f"CLAIM-IR ERROR: {exc}", err=True)
+            return 1
         pack = _load_policy_pack(args.policy_pack)
-        pol = VerificationPolicy(bank_policy_pack=pack) if pack is not None else None
+        req_ir = bool(getattr(args, "require_claim_ir", False))
+        pol = (
+            VerificationPolicy(bank_policy_pack=pack, require_structural_claim_ir=req_ir)
+            if (pack is not None or req_ir)
+            else None
+        )
 
         if args.seal:
             from .bundle import VerificationFailedError, compile_signed_bundle, write_bundle_zip
@@ -314,6 +368,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         rev_pub = Path(args.reviewer_pub).read_bytes() if args.reviewer_pub else None
         log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
         sql_pub = Path(args.sql_pub).read_bytes() if args.sql_pub else None
+        settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
         src_dir = Path(args.source_dir) if args.source_dir else None
         pack = _load_policy_pack(args.policy_pack)
         try:
@@ -323,6 +378,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 reviewer_public_key_pem=rev_pub,
                 log_public_key_pem=log_pub,
                 sql_public_key_pem=sql_pub,
+                settlement_public_key_pem=settle_pub,
                 source_dir=src_dir,
                 policy_pack=pack,
                 require_approval=args.require_approval,
@@ -545,10 +601,29 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     from .smt_policy import SMTUnavailableError
 
     fmt: str = args.format
-    if bool(args.cohort) == bool(args.override_fixtures):
-        msg = "Provide exactly one of --cohort (historical shadow audit) or --override-fixtures (regression gate)"
+    replay_modes = sum(
+        int(bool(x)) for x in (args.cohort, args.override_fixtures, getattr(args, "canary", False))
+    )
+    if replay_modes != 1:
+        msg = "Provide exactly one of --cohort (historical shadow audit), --override-fixtures (regression gate), or --canary (zero-FP KYC canary gate)"
         _emit({"error": msg, "passed": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
+
+    if getattr(args, "canary", False):
+        from .canary import run_canary_evaluation
+
+        rep = run_canary_evaluation()
+        rep_dict = rep.to_dict()
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(rep_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        summary = (
+            f"CANARY GATE {'PASSED' if rep.gate_passed else 'FAILED'}: "
+            f"total={rep.total_cases} (TN={rep.true_negatives}, TP={rep.true_positives}, "
+            f"FP={rep.false_rejections}, FN={rep.false_acceptances}, MCC={rep.matthews_corrcoef})"
+        )
+        _emit(rep_dict, fmt=fmt, text_summary=summary)
+        return 0 if rep.gate_passed else 1
 
     pack = _load_policy_pack(args.policy_pack)
 
@@ -1183,13 +1258,17 @@ def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
             "2": "USAGE_INPUT_OR_CONFIG_ERROR",
         },
         "stdin_support": {
-            "verify.--proposal": "Pass '-' to read ProposedInvestigation JSON from stdin (<= 10 MiB)",
+            "verify.--proposal": "Pass '-' to read ProposedInvestigation or ClaimIRSubmission JSON from stdin (<= 10 MiB)",
+            "verify.--claim-ir": "Pass '-' to read ClaimIRSubmission or ClaimIR JSON from stdin (<= 10 MiB)",
             "audit-sql.--sql": "Pass '-' to read SQL query from stdin (<= 10 MiB)",
         },
         "verbs": verbs_spec,
     }
     if verb in (None, "verify"):
+        from .claim_ir import build_claim_ir_json_schema
+
         schema_doc["proposed_investigation_json_schema"] = ProposedInvestigation.model_json_schema()
+        schema_doc["claim_ir_submission_json_schema"] = build_claim_ir_json_schema()
     return schema_doc
 
 
@@ -1232,7 +1311,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ver.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
     p_ver.add_argument("--ledger", default=None, help="Canonical ledger JSON or CSV directory")
-    p_ver.add_argument("--proposal", default=None, help="Untrusted proposal JSON path (or '-' for stdin)")
+    p_ver.add_argument("--proposal", default=None, help="Untrusted proposal or ClaimIRSubmission JSON path (or '-' for stdin)")
+    p_ver.add_argument("--claim-ir", default=None, help="Structural ClaimIRSubmission or ClaimIR JSON path (or '-' for stdin)")
+    p_ver.add_argument(
+        "--require-claim-ir",
+        action="store_true",
+        help="Reject free-form proposals lacking a verified ClaimIR AST and ClaimIRCompilationProof",
+    )
+    p_ver.add_argument(
+        "--canary",
+        action="store_true",
+        help="Run the 64-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
+    )
     p_ver.add_argument("--namespace", default="cli_ledger")
     p_ver.add_argument("--seal", default=None, help="Compile & sign hardened .zip bundle if proposal verifies")
     p_ver.add_argument("--ephemeral-key", action="store_true", help="Generate ephemeral Ed25519 key when using --seal")
@@ -1242,6 +1332,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--reviewer-pub", default=None, help="Independent reviewer Ed25519 public key PEM")
     p_ver.add_argument("--log-pub", default=None, help="SCITT transparency log Ed25519 public key PEM")
     p_ver.add_argument("--sql-pub", default=None, help="SQL completeness certificate Ed25519 public key PEM")
+    p_ver.add_argument("--settlement-pub", default=None, help="Settlement anchor certificate Ed25519 public key PEM")
     p_ver.add_argument("--source-dir", default=None, help="Optional original CSV source directory")
     p_ver.add_argument("--require-approval", action="store_true")
     p_ver.add_argument("--require-scitt", action="store_true")
@@ -1308,6 +1399,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--override-fixtures", default=None, help="Saved MLROOverrideFixture JSON file or directory")
     p_rep.add_argument("--mlro-pub", default=None, help="MLRO Ed25519 public key PEM for signed override fixtures")
     p_rep.add_argument("--require-signed", action="store_true", help="Reject unsigned MLRO override fixtures")
+    p_rep.add_argument(
+        "--canary",
+        action="store_true",
+        help="Run the 64-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
+    )
     p_rep.set_defaults(func=_cmd_replay)
 
     p_srv = sub.add_parser(

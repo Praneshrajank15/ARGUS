@@ -86,7 +86,7 @@ VERDICT_METADATA: dict[InspectorVerdict, dict[str, str]] = {
         "border_geometry": "solid",
         "css_class": "verdict-approved",
         "guidance": (
-            "All 4 proof morphisms (pi_SQL, pi_Z3, pi_IR, pi_COSE) and independent MLRO Ed25519 "
+            "All 5 proof morphisms (pi_SETTLE, pi_SQL, pi_Z3, pi_IR, pi_COSE) and independent MLRO Ed25519 "
             "approval verified offline with zero unresolved TypedHoles. Filing remains an institutional act."
         ),
     },
@@ -169,6 +169,8 @@ def derive_verdict_lattice(
         or audit.claim_verification_status != "VERIFIED"
         or audit.policy_status == "FAILED"
         or audit.sql_proof_status == "FAILED"
+        or audit.settlement_anchor_status == "FAILED"
+        or audit.claim_ir_status == "FAILED"
         or audit.scitt_log_status in ("FAILED", "MISSING")
         or audit.fincen_xml_status in ("FAILED", "INVALID")
         or audit.provenance_status == "FAILED"
@@ -222,6 +224,7 @@ class SealedInspectorArtifact:
     reviewer_public_key_pem: bytes | None = None
     log_public_key_pem: bytes | None = None
     sql_public_key_pem: bytes | None = None
+    settlement_public_key_pem: bytes | None = None
     require_approval: bool = False
     require_scitt: bool = False
     archive_security_error: str | None = None
@@ -238,6 +241,7 @@ class SealedInspectorArtifact:
         reviewer_public_key_pem: bytes | None = None,
         log_public_key_pem: bytes | None = None,
         sql_public_key_pem: bytes | None = None,
+        settlement_public_key_pem: bytes | None = None,
         require_approval: bool = False,
         require_scitt: bool = False,
         showcase_slug: str | None = None,
@@ -271,6 +275,7 @@ class SealedInspectorArtifact:
             reviewer_public_key_pem=reviewer_public_key_pem,
             log_public_key_pem=log_public_key_pem,
             sql_public_key_pem=sql_public_key_pem,
+            settlement_public_key_pem=settlement_public_key_pem,
             require_approval=require_approval,
             require_scitt=require_scitt,
             showcase_slug=showcase_slug,
@@ -329,6 +334,14 @@ class SqlLedgerPanelVM:
     reconciliation_status: str
     entities: tuple[EntityRowVM, ...]
     transactions: tuple[LedgerTxRowVM, ...]
+    settlement_anchor_status: str = "NOT_PINNED"
+    settlement_anchor_digest: str | None = None
+    settlement_rails: tuple[str, ...] = ()
+    camt053_conservation: str | None = None
+    fedwire_imad_range: str | None = None
+    fedwire_gap_count: int | None = None
+    evm_verified_receipts: int = 0
+    settlement_violation_codes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -413,6 +426,10 @@ class GovernancePanelVM:
     structured_exclusions: tuple[ExclusionRowVM, ...]
     analyst_interpretations: tuple[InterpretationRowVM, ...]
     mlro_signoff_cli_template: str
+    ingestion_contract: str = "LEGACY_UNTRUSTED_PROSE_V1"
+    claim_ir_status: str = "NOT_PINNED"
+    claim_ir_digest: str | None = None
+    claim_ir_binding_counts: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -481,7 +498,7 @@ class CryptoCosePanelVM:
 
 @dataclass(frozen=True)
 class MorphismStepVM:
-    """One verified link in the 4-Morphism compositional chain (`pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`)."""
+    """One verified link in the 5-Morphism compositional chain (`pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`)."""
 
     morphism_id: str
     symbol: str
@@ -507,7 +524,7 @@ class MorphismStepVM:
 
 @dataclass(frozen=True)
 class WebCryptoEnvelopeVM:
-    """Strictly PUBLIC detached Ed25519 verification envelope enabling zero-trust browser `SubtleCrypto` re-audit."""
+    """Strictly PUBLIC detached Ed25519 verification envelope enabling zero-trust 5-domain browser `SubtleCrypto` re-audit."""
 
     expected_payload_digest: str
     compiler_public_key_pem: str | None
@@ -520,6 +537,12 @@ class WebCryptoEnvelopeVM:
     audit_receipt_digest: str | None
     audit_receipt_signature: dict[str, str] | None
     archive_security_error: str | None
+    sql_public_key_pem: str | None = None
+    sql_proof_digest: str | None = None
+    sql_proof_signature: dict[str, str] | None = None
+    settlement_public_key_pem: str | None = None
+    settlement_anchor_digest: str | None = None
+    settlement_anchor_signature: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -535,6 +558,14 @@ class WebCryptoEnvelopeVM:
             "audit_receipt_payload_digest": self.audit_receipt_payload_digest,
             "audit_receipt_digest": self.audit_receipt_digest,
             "audit_receipt_signature": dict(self.audit_receipt_signature) if self.audit_receipt_signature else None,
+            "sql_public_key_pem": self.sql_public_key_pem,
+            "sql_proof_digest": self.sql_proof_digest,
+            "sql_proof_signature": dict(self.sql_proof_signature) if self.sql_proof_signature else None,
+            "settlement_public_key_pem": self.settlement_public_key_pem,
+            "settlement_anchor_digest": self.settlement_anchor_digest,
+            "settlement_anchor_signature": (
+                dict(self.settlement_anchor_signature) if self.settlement_anchor_signature else None
+            ),
             "archive_security_error": self.archive_security_error,
         }
 
@@ -585,6 +616,11 @@ class InspectorViewModel:
             "policy_digest": self.panel_crypto_cose.policy_digest,
             "field_merkle_root": self.panel_crypto_cose.field_merkle_root,
             "total_committed_fields": self.panel_crypto_cose.total_committed_fields,
+            "ingestion_contract": self.panel_governance.ingestion_contract,
+            "claim_ir_status": self.panel_governance.claim_ir_status,
+            "claim_ir_digest": self.panel_governance.claim_ir_digest,
+            "settlement_anchor_status": self.panel_sql_ledger.settlement_anchor_status,
+            "settlement_anchor_digest": self.panel_sql_ledger.settlement_anchor_digest,
             "bsa_tipping_off_redacted": self.panel_crypto_cose.bsa_tipping_off_redacted,
             "unresolved_typed_hole_count": self.panel_governance.unresolved_typed_hole_count,
             "audit_report": self.audit_report.to_dict(),
@@ -686,8 +722,17 @@ def _derive_morphism_chain(
     verdict: InspectorVerdict,
     unresolved_count: int,
     bound_span_count: int,
+    settlement_rails: tuple[str, ...] = (),
 ) -> tuple[MorphismStepVM, ...]:
-    """Derive the 4-Morphism compositional chain (`pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`)."""
+    """Derive the 5-Morphism compositional chain (`pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`)."""
+    # 0. pi_SETTLE: External multi-rail settlement & upstream ETL completeness
+    if audit.settlement_anchor_status == "FAILED":
+        st_st, st_geom, st_cls = "FAILED", "double", "verdict-tampered"
+    elif audit.settlement_anchor_status == "VERIFIED":
+        st_st, st_geom, st_cls = "VERIFIED", "solid", "verdict-approved"
+    else:
+        st_st, st_geom, st_cls = audit.settlement_anchor_status, "dotted", "verdict-pending"
+
     # 1. pi_SQL: Warehouse-to-Ledger completeness
     if audit.sql_proof_status == "FAILED":
         sql_st, sql_geom, sql_cls = "FAILED", "double", "verdict-tampered"
@@ -707,6 +752,7 @@ def _derive_morphism_chain(
     # 3. pi_IR: ClaimIR narrative grounding, TypedHole (MLRO) & FinCEN SAR XML 2.0
     if (
         audit.claim_verification_status != "VERIFIED"
+        or audit.claim_ir_status == "FAILED"
         or audit.fincen_xml_status in ("FAILED", "INVALID")
         or verdict == "TAMPERED_OR_FAILED"
     ):
@@ -731,7 +777,23 @@ def _derive_morphism_chain(
     else:
         cose_st, cose_geom, cose_cls = "PENDING_MLRO_SIGN_OFF", "dotted", "verdict-pending"
 
+    rails_label = "+".join(settlement_rails) if settlement_rails else "UNPINNED"
+    anchor_short = (audit.settlement_anchor_digest or "")[:12] or "NONE"
+    contract_short = (
+        "CLAIM_IR" if audit.ingestion_contract == "STRUCTURAL_CLAIM_IR_V1" else "LEGACY_PROSE"
+    )
+
     return (
+        MorphismStepVM(
+            morphism_id="pi_SETTLE",
+            symbol="E -> W",
+            title="Multi-Rail Settlement Anchor",
+            status=st_st,
+            border_geometry=st_geom,
+            css_class=st_cls,
+            target_panel_id="panel-1-ledger",
+            detail=f"rails={rails_label} | anchor={anchor_short}",
+        ),
         MorphismStepVM(
             morphism_id="pi_SQL",
             symbol="W -> L",
@@ -760,7 +822,7 @@ def _derive_morphism_chain(
             border_geometry=ir_geom,
             css_class=ir_cls,
             target_panel_id="panel-4-defractor",
-            detail=f"spans={bound_span_count} | open_holes={unresolved_count} | xml={audit.fincen_xml_status}",
+            detail=f"contract={contract_short} | spans={bound_span_count} | holes={unresolved_count} | xml={audit.fincen_xml_status}",
         ),
         MorphismStepVM(
             morphism_id="pi_COSE",
@@ -797,6 +859,11 @@ def _compute_trusted_verdict_commitment(
             "reviewer_signature_status": audit.reviewer_signature_status,
             "scitt_log_status": audit.scitt_log_status,
             "sql_proof_status": audit.sql_proof_status,
+            "settlement_anchor_status": audit.settlement_anchor_status,
+            "settlement_anchor_digest": audit.settlement_anchor_digest,
+            "ingestion_contract": audit.ingestion_contract,
+            "claim_ir_status": audit.claim_ir_status,
+            "claim_ir_digest": audit.claim_ir_digest,
             "policy_status": audit.policy_status,
             "fincen_xml_status": audit.fincen_xml_status,
         },
@@ -924,6 +991,7 @@ def build_inspector_view_model(
             reviewer_public_key_pem=artifact.reviewer_public_key_pem,
             log_public_key_pem=artifact.log_public_key_pem,
             sql_public_key_pem=artifact.sql_public_key_pem,
+            settlement_public_key_pem=artifact.settlement_public_key_pem,
             require_approval=artifact.require_approval,
             require_scitt=artifact.require_scitt,
             require_embedded_policy_file=artifact.policy_pack_bytes is not None,
@@ -947,6 +1015,7 @@ def build_inspector_view_model(
     recon_meta: dict[str, Any] = _as_dict(ledger_meta.get("reconciliation"))
     sql_meta: dict[str, Any] = _as_dict(recon_meta.get("sql_proof"))
     sql_cert_meta: dict[str, Any] = _as_dict(sql_meta.get("certificate"))
+    settlement_meta: dict[str, Any] = _as_dict(recon_meta.get("settlement_anchor"))
 
     raw_holes: list[Any] = _as_list(case_meta.get("typed_holes"))
     typed_hole_rows: list[TypedHoleRowVM] = []
@@ -1050,6 +1119,33 @@ def build_inspector_view_model(
     sql_violation_codes = (
         tuple(str(v) for v in sql_viols_raw) if isinstance(sql_viols_raw, list) else ()
     )
+    settlement_rails = tuple(
+        str(r) for r in (settlement_meta.get("rails_verified") or ()) if isinstance(r, str)
+    )
+    camt_rows = [c for c in (settlement_meta.get("camt053_conservation") or ()) if isinstance(c, Mapping)]
+    camt_summary_parts: list[str] = []
+    for crow in camt_rows:
+        ccy = str(crow.get("currency") or "")
+        opn = str(crow.get("opening") or crow.get("opening_balance") or "0")
+        crd = str(crow.get("credits") or crow.get("total_credits") or "0")
+        dbt = str(crow.get("debits") or crow.get("total_debits") or "0")
+        cls_b = str(crow.get("closing") or crow.get("closing_balance") or "0")
+        cons_flag = "CONSERVED" if crow.get("conserved", True) else "BREAK"
+        camt_summary_parts.append(f"{ccy} {opn} + {crd} - {dbt} = {cls_b} ({cons_flag})")
+    camt_conservation_str = "; ".join(camt_summary_parts) if camt_summary_parts else None
+    fw_meta = _as_dict(settlement_meta.get("fedwire_continuity"))
+    fw_range = str(fw_meta["imad_range_summary"]) if fw_meta.get("imad_range_summary") else None
+    fw_gap_raw = fw_meta.get("gap_count")
+    fw_gap_count = int(fw_gap_raw) if isinstance(fw_gap_raw, int) and not isinstance(fw_gap_raw, bool) else None
+    evm_rcpts_raw = settlement_meta.get("evm_verified_receipts")
+    evm_rcpt_count = len(evm_rcpts_raw) if isinstance(evm_rcpts_raw, list) else 0
+    settle_viols_raw = settlement_meta.get("violations")
+    settle_violation_codes = (
+        tuple(str(v.get("code") or "") for v in settle_viols_raw if isinstance(v, Mapping) and v.get("code"))
+        if isinstance(settle_viols_raw, list)
+        else ()
+    )
+
     panel_sql_ledger = SqlLedgerPanelVM(
         sql_proof_status=audit.sql_proof_status,
         sql_proof_digest=audit.sql_proof_digest,
@@ -1078,6 +1174,14 @@ def build_inspector_view_model(
         reconciliation_status=str(recon_meta.get("status") or "UNVERIFIED"),
         entities=tuple(entity_rows),
         transactions=tuple(tx_rows),
+        settlement_anchor_status=audit.settlement_anchor_status,
+        settlement_anchor_digest=audit.settlement_anchor_digest,
+        settlement_rails=settlement_rails,
+        camt053_conservation=camt_conservation_str,
+        fedwire_imad_range=fw_range,
+        fedwire_gap_count=fw_gap_count,
+        evm_verified_receipts=evm_rcpt_count,
+        settlement_violation_codes=settle_violation_codes,
     )
 
     # Panel 2: Statutory & Policy Matrix (compute triggered rules live in 4-dep mode too if policy pack embedded)
@@ -1224,6 +1328,23 @@ def build_inspector_view_model(
         f"--out {safe_cli_name}_approved.zip "
         '--note "Independent MLRO review completed per 31 CFR 1020.320"'
     )
+    claim_ir_raw = _as_dict(manifest.get("claim_ir"))
+    ir_binding_counts: list[tuple[str, int]] = []
+    if claim_ir_raw:
+        for b_key, b_label in (
+            ("aggregates", "aggregates"),
+            ("event_legs", "event_legs"),
+            ("ownerships", "ownerships"),
+            ("flow_chains", "flow_chains"),
+            ("no_threshold_breaches", "no_breach"),
+            ("reversal_clearances", "reversals"),
+            ("exclusions", "exclusions"),
+            ("typed_holes", "typed_holes"),
+        ):
+            raw_b = claim_ir_raw.get(b_key)
+            if isinstance(raw_b, list) and raw_b:
+                ir_binding_counts.append((b_label, len(raw_b)))
+
     panel_governance = GovernancePanelVM(
         smt_status=str(ver_meta["smt_status"]) if ver_meta.get("smt_status") else None,
         smt_unsat_core=tuple(str(x) for x in (ver_meta.get("smt_unsat_core") or ())),
@@ -1236,11 +1357,17 @@ def build_inspector_view_model(
         structured_exclusions=tuple(exclusions),
         analyst_interpretations=tuple(interpretations),
         mlro_signoff_cli_template=signoff_cmd,
+        ingestion_contract=audit.ingestion_contract,
+        claim_ir_status=audit.claim_ir_status,
+        claim_ir_digest=audit.claim_ir_digest,
+        claim_ir_binding_counts=tuple(ir_binding_counts),
     )
 
     # Panel 4: Defractor 6-Section Narrative Proof Tour
     raw_sections: dict[str, Any] = _as_dict(manifest.get("sections"))
-    manifest_span_proofs: list[Any] = _as_list(manifest.get("grounded_span_proofs"))
+    manifest_span_proofs: list[Any] = _as_list(
+        manifest.get("span_proofs") or manifest.get("grounded_span_proofs")
+    )
     claims_mappings: list[Mapping[str, Any]] = [c for c in raw_claims if isinstance(c, Mapping)]
     holes_mappings: list[Mapping[str, Any]] = [h for h in raw_holes if isinstance(h, Mapping)]
     span_proof_mappings: list[Mapping[str, Any]] = [sp for sp in manifest_span_proofs if isinstance(sp, Mapping)]
@@ -1386,6 +1513,17 @@ def build_inspector_view_model(
             raise ValueError("Private key PEM forbidden in public inspector envelope")
         return decoded if "BEGIN PUBLIC KEY" in decoded else None
 
+    sql_sig_raw = _extract_public_sig_dict(sql_cert_meta.get("signature"))
+    sql_digest_raw = (
+        str(sql_cert_meta["certificate_digest"])
+        if sql_cert_meta.get("certificate_digest")
+        else (str(sql_meta["certificate_digest"]) if sql_meta.get("certificate_digest") else None)
+    )
+    settle_sig_raw = _extract_public_sig_dict(settlement_meta.get("signature"))
+    settle_digest_raw = (
+        str(settlement_meta["anchor_digest"]) if settlement_meta.get("anchor_digest") else None
+    )
+
     webcrypto_envelope = WebCryptoEnvelopeVM(
         expected_payload_digest=expected_payload_digest,
         compiler_public_key_pem=_safe_public_pem_str(artifact.compiler_public_key_pem),
@@ -1404,12 +1542,19 @@ def build_inspector_view_model(
         ),
         audit_receipt_signature=_extract_public_sig_dict(audit_receipt.get("receipt_signature")),
         archive_security_error=artifact.archive_security_error,
+        sql_public_key_pem=_safe_public_pem_str(artifact.sql_public_key_pem),
+        sql_proof_digest=sql_digest_raw,
+        sql_proof_signature=sql_sig_raw,
+        settlement_public_key_pem=_safe_public_pem_str(artifact.settlement_public_key_pem),
+        settlement_anchor_digest=settle_digest_raw,
+        settlement_anchor_signature=settle_sig_raw,
     )
     morphism_chain = _derive_morphism_chain(
         audit,
         verdict=verdict,
         unresolved_count=unresolved_count,
         bound_span_count=len(all_spans),
+        settlement_rails=settlement_rails,
     )
     trusted_verdict_commitment = _compute_trusted_verdict_commitment(
         verdict=verdict,
@@ -1446,6 +1591,7 @@ def build_inspector_view_model_from_zip(
     reviewer_public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
     sql_public_key_pem: bytes | None = None,
+    settlement_public_key_pem: bytes | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
     showcase_slug: str | None = None,
@@ -1491,6 +1637,7 @@ def build_inspector_view_model_from_zip(
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
         sql_public_key_pem=sql_public_key_pem,
+        settlement_public_key_pem=settlement_public_key_pem,
         require_approval=require_approval,
         require_scitt=require_scitt,
         showcase_slug=showcase_slug,
@@ -1570,6 +1717,7 @@ class InspectorBundleStore:
         compiler_public_key_pem: bytes,
         log_public_key_pem: bytes | None = None,
         sql_public_key_pem: bytes | None = None,
+        settlement_public_key_pem: bytes | None = None,
         approval_bytes: bytes | None = None,
         reviewer_public_key_pem: bytes | None = None,
     ) -> SealedInspectorArtifact:
@@ -1581,6 +1729,7 @@ class InspectorBundleStore:
             reviewer_public_key_pem=reviewer_public_key_pem,
             log_public_key_pem=log_public_key_pem,
             sql_public_key_pem=sql_public_key_pem,
+            settlement_public_key_pem=settlement_public_key_pem,
         )
         return self.put_artifact(artifact)
 

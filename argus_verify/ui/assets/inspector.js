@@ -281,6 +281,8 @@
     var compilerState = "MISSING";
     var mlroState = "NOT_ATTACHED";
     var receiptState = "NOT_ATTACHED";
+    var sqlState = "NOT_ATTACHED";
+    var settleState = "NOT_ATTACHED";
 
     try {
       if (wc.archive_security_error) {
@@ -374,6 +376,49 @@
         }
       }
 
+      // 3b. SQL Completeness Proof signature (Domain 4: argus.sql.proof.sig.v1)
+      if (wc.sql_proof_signature) {
+        if (!wc.sql_public_key_pem) {
+          sqlState = "KEY_NOT_SUPPLIED";
+        } else if (!wc.sql_proof_digest || wc.sql_proof_digest !== wc.sql_proof_signature.signed_digest) {
+          sqlState = "SQL_DIGEST_MISMATCH";
+          failures.push("SQL_DIGEST_MISMATCH");
+        } else {
+          var sqlRes = await verifyArgusEd25519Signature(
+            wc.sql_public_key_pem,
+            wc.sql_proof_signature,
+            "argus.sql.proof.sig.v1"
+          );
+          sqlState = sqlRes.reason;
+          if (!sqlRes.ok) {
+            failures.push("SQL_" + sqlRes.reason);
+          }
+        }
+      }
+
+      // 3c. External Multi-Rail Settlement Anchor signature (Domain 5: argus.settlement.anchor.sig.v1)
+      if (wc.settlement_anchor_signature) {
+        if (!wc.settlement_public_key_pem) {
+          settleState = "KEY_NOT_SUPPLIED";
+        } else if (
+          !wc.settlement_anchor_digest ||
+          wc.settlement_anchor_digest !== wc.settlement_anchor_signature.signed_digest
+        ) {
+          settleState = "SETTLE_DIGEST_MISMATCH";
+          failures.push("SETTLE_DIGEST_MISMATCH");
+        } else {
+          var stRes = await verifyArgusEd25519Signature(
+            wc.settlement_public_key_pem,
+            wc.settlement_anchor_signature,
+            "argus.settlement.anchor.sig.v1"
+          );
+          settleState = stRes.reason;
+          if (!stRes.ok) {
+            failures.push("SETTLE_" + stRes.reason);
+          }
+        }
+      }
+
       // 4. Anti-forgery DOM banner consistency check (EU AI Act Art. 14):
       // A DOM banner claiming VERIFIED_MLRO_APPROVED MUST have verified compiler + verified MLRO
       // signatures, 0 unresolved TypedHoles, and OfflineAuditReport.verified === true.
@@ -428,10 +473,93 @@
       " | MLRO_ED25519=" +
       mlroState +
       " | RECEIPT_ED25519=" +
-      receiptState;
+      receiptState +
+      " | SQL_ED25519=" +
+      sqlState +
+      " | SETTLE_ED25519=" +
+      settleState;
+  }
+
+  function initDeclarativeFilters() {
+    var filterButtons = Array.prototype.slice.call(document.querySelectorAll(".filter-btn[data-filter-group]"));
+    if (!filterButtons.length) {
+      return;
+    }
+
+    function applyFilter(group, val) {
+      for (var i = 0; i < filterButtons.length; i++) {
+        var b = filterButtons[i];
+        if (b.dataset.filterGroup === group) {
+          b.setAttribute("aria-pressed", b.dataset.filterValue === val ? "true" : "false");
+        }
+      }
+
+      if (group === "spans") {
+        var spans = document.querySelectorAll(".proof-span[data-span-class]");
+        var matched = 0;
+        for (var s = 0; s < spans.length; s++) {
+          var ok = val === "ALL" || spans[s].dataset.spanClass === val;
+          spans[s].classList.toggle("span-dimmed", !ok);
+          if (ok) {
+            matched += 1;
+          }
+        }
+        var spCount = document.getElementById("span-filter-count");
+        if (spCount) {
+          spCount.textContent = String(matched) + "/" + String(spans.length) + " shown";
+        }
+      } else if (group === "ledger") {
+        var txRows = document.querySelectorAll("tr[data-tx-id]");
+        var txShown = 0;
+        for (var t = 0; t < txRows.length; t++) {
+          var row = txRows[t];
+          var show =
+            val === "ALL" ||
+            (val === "CITED" && row.dataset.txScope === "CITED") ||
+            (val === "INELIGIBLE" && row.dataset.txElig === "INELIGIBLE");
+          row.classList.toggle("row-hidden", !show);
+          if (show) {
+            txShown += 1;
+          }
+        }
+        var txCount = document.getElementById("ledger-filter-count");
+        if (txCount) {
+          txCount.textContent = String(txShown) + "/" + String(txRows.length) + " rows";
+        }
+      } else if (group === "canary") {
+        var cRows = document.querySelectorAll("tr[data-canary-class]");
+        var cShown = 0;
+        for (var c = 0; c < cRows.length; c++) {
+          var cr = cRows[c];
+          var cShow =
+            val === "ALL" ||
+            (val === "FAILURES" && (cr.dataset.canaryClass === "FP" || cr.dataset.canaryClass === "FN")) ||
+            cr.dataset.canaryClass === val ||
+            cr.dataset.canaryContract === val;
+          cr.classList.toggle("row-hidden", !cShow);
+          if (cShow) {
+            cShown += 1;
+          }
+        }
+        var cCount = document.getElementById("canary-filter-count");
+        if (cCount) {
+          cCount.textContent = String(cShown) + "/" + String(cRows.length) + " cases";
+        }
+      }
+    }
+
+    for (var j = 0; j < filterButtons.length; j++) {
+      (function bindBtn(btn) {
+        btn.addEventListener("click", function () {
+          applyFilter(btn.dataset.filterGroup || "", btn.dataset.filterValue || "ALL");
+        });
+      })(filterButtons[j]);
+    }
   }
 
   ready(function initInspector() {
+    initDeclarativeFilters();
+
     var dataEl = document.getElementById("argus-inspector-data");
     if (!dataEl || !dataEl.textContent) {
       return;

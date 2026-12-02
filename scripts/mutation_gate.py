@@ -1985,6 +1985,179 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement="                        if False and len(col_order) > _MAX_SQL_AUDIT_COLUMNS:",
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h7_h8_m6_sidecar_dos_caps_webcrypto_strictness_and_guard_walk",),
     ),
+    # ── v2.1 Three Survival Pillars & 5-Morphism Frontend Mutants (M186–M205) ─
+    ComplianceMutant(
+        mutant_id="M186",
+        module="argus_verify.verifier",
+        description="Pillar-1 regression: bypass UNTRUSTED_FREEFORM_PROSE_BLOCKED lock when require_structural_claim_ir=True",
+        target="    elif pol.require_structural_claim_ir:",
+        replacement="    elif False and pol.require_structural_claim_ir:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar1_claim_ir_proof_tamper_lock_and_strict_schema",),
+    ),
+    ComplianceMutant(
+        mutant_id="M187",
+        module="argus_verify.claim_ir",
+        description="Pillar-1 regression: bypass post-compilation narrative section tampering detection in verify_claim_ir_compilation_proof",
+        target="    if proposal.sections != recompiled.sections:",
+        replacement="    if False and proposal.sections != recompiled.sections:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar1_claim_ir_proof_tamper_lock_and_strict_schema",),
+    ),
+    ComplianceMutant(
+        mutant_id="M188",
+        module="argus_verify.claim_ir",
+        description="Pillar-1 regression: bypass ClaimIRCompilationProof digest mismatch rejection in verify_claim_ir_compilation_proof",
+        target="    if proposal.claim_ir_proof != recompiled.claim_ir_proof:",
+        replacement="    if False and proposal.claim_ir_proof != recompiled.claim_ir_proof:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar1_claim_ir_proof_tamper_lock_and_strict_schema",),
+    ),
+    ComplianceMutant(
+        mutant_id="M189",
+        module="argus_verify.claim_ir",
+        description="Pillar-1 grammar regression: drop recursive additionalProperties: false enforcement in build_claim_ir_json_schema",
+        target='            out["additionalProperties"] = False',
+        replacement='            out["additionalProperties"] = True',
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar1_claim_ir_proof_tamper_lock_and_strict_schema",),
+    ),
+    ComplianceMutant(
+        mutant_id="M190",
+        module="argus_verify.claim_ir",
+        description="Pillar-1 regression: bypass ReversalClearanceBinding eligibility check allowing unreversed transfers as cleared",
+        target='        if reason != "REVERSED_ORIGINAL_EVENT":',
+        replacement='        if False and reason != "REVERSED_ORIGINAL_EVENT":',
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar1_no_threshold_breach_reversal_clearance_and_bundle_offline_proof",),
+    ),
+    ComplianceMutant(
+        mutant_id="M191",
+        module="argus_verify.bundle",
+        description="Pillar-1 offline audit regression: force claim_ir_status VERIFIED even when CLAIM_IR_COMPILATION_MISMATCH occurred",
+        target='            claim_ir_failed = any(v.code == "CLAIM_IR_COMPILATION_MISMATCH" for v in recheck.violations)',
+        replacement="            claim_ir_failed = False",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar1_no_threshold_breach_reversal_clearance_and_bundle_offline_proof",),
+    ),
+    ComplianceMutant(
+        mutant_id="M192",
+        module="argus_verify.settlement_anchor",
+        description="Pillar-2 crypto regression: corrupt Ethereum Keccak-256 0x01 sponge pad to NIST SHA3-256 0x06 pad",
+        target="    tail[rem] ^= 0x01",
+        replacement="    tail[rem] ^= 0x06",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_keccak256_rlp_and_evm_eip2718_mpt_verifier",),
+    ),
+    ComplianceMutant(
+        mutant_id="M193",
+        module="argus_verify.settlement_anchor",
+        description="Pillar-2 RLP regression: bypass canonical single-byte RLP encoding rejection",
+        target="        if str_len == 1 and payload[0] < 0x80:",
+        replacement="        if False and str_len == 1 and payload[0] < 0x80:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_keccak256_rlp_and_evm_eip2718_mpt_verifier",),
+    ),
+    ComplianceMutant(
+        mutant_id="M194",
+        module="argus_verify.settlement_anchor",
+        description="Pillar-2 EVM MPT regression: accept reverted status=0 EIP-2718 transaction receipts",
+        target="    if receipt_status != 1:",
+        replacement="    if False and receipt_status != 1:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_keccak256_rlp_and_evm_eip2718_mpt_verifier",),
+    ),
+    ComplianceMutant(
+        mutant_id="M195",
+        module="argus_verify.settlement_anchor",
+        description="Pillar-2 Fedwire regression: bypass 22-character IMAD/OMAD sequence gap detection",
+        target="            if expected_seq not in obs:",
+        replacement="            if False and expected_seq not in obs:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_fedwire_pacs004_camt053_four_way_anchor_and_offline_bundle",),
+    ),
+    ComplianceMutant(
+        mutant_id="M196",
+        module="argus_verify.settlement_anchor",
+        description="Pillar-2 pacs.004 regression: bypass UPSTREAM_EVENT_TYPE_MISLABELED when return lands as TRANSFER",
+        target='                if l_tx.event_type != "REVERSAL" or l_tx.related_event_id != ret.original_reference_id or l_tx.status != "POSTED":',
+        replacement="                if False:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_fedwire_pacs004_camt053_four_way_anchor_and_offline_bundle",),
+    ),
+    ComplianceMutant(
+        mutant_id="M197",
+        module="argus_verify.settlement_anchor",
+        description="Pillar-2 4-way ETL regression: bypass UPSTREAM_ETL_ROW_DROPPED when external wire is missing from warehouse",
+        target="        wh_row = warehouse_index.get(ref_id)\n        if wh_row is None:",
+        replacement="        wh_row = warehouse_index.get(ref_id)\n        if False and wh_row is None:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_fedwire_pacs004_camt053_four_way_anchor_and_offline_bundle",),
+    ),
+    ComplianceMutant(
+        mutant_id="M198",
+        module="argus_verify.bundle",
+        description="Pillar-2 offline audit regression: bypass SettlementAnchorCertificate signature verification inside verify_bundle_files",
+        target="                if ok_sa and not sa_local_errs:",
+        replacement="                if True:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_fedwire_pacs004_camt053_four_way_anchor_and_offline_bundle",),
+    ),
+    ComplianceMutant(
+        mutant_id="M199",
+        module="argus_verify.verifier",
+        description="Pillar-3 F1 regression: apply US postal homonym masking even when US is absent from ledger jurisdictions",
+        target='                if "US" in allowed_geo_codes:\n                    geo_scan_block = _mask_us_postal_homonyms(geo_scan_block)',
+        replacement="                if True:\n                    geo_scan_block = _mask_us_postal_homonyms(geo_scan_block)",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar3_precision_fixes_f1_f2_f3_and_adversarial_controls",),
+    ),
+    ComplianceMutant(
+        mutant_id="M200",
+        module="argus_verify.verifier",
+        description="Pillar-3 F2 regression: exempt Form 111 SAR even when Saudi Riyal (SAR) is an active ledger currency",
+        target='    if occ.currency != "SAR" or "SAR" in ledger_currencies:',
+        replacement='    if occ.currency != "SAR":',
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar3_precision_fixes_f1_f2_f3_and_adversarial_controls",),
+    ),
+    ComplianceMutant(
+        mutant_id="M201",
+        module="argus_verify.prose_ast",
+        description="Pillar-3 F3 regression: permit mixed-script homoglyph spoofing inside ledger-pinned KYC names",
+        target="        if has_confusable and _LATIN_OR_DIGIT_RE.search(tok):",
+        replacement="        if False and has_confusable and _LATIN_OR_DIGIT_RE.search(tok):",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar3_precision_fixes_f1_f2_f3_and_adversarial_controls",),
+    ),
+    ComplianceMutant(
+        mutant_id="M202",
+        module="argus_verify.canary",
+        description="Pillar-3 Canary Gate regression: force gate_passed=True ignoring non-zero false rejections or false acceptances",
+        target="        gate_passed=(fp == 0 and fn == 0),",
+        replacement="        gate_passed=True,",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar3_canary_64_case_gate_wilson_ci_replay_and_cli",),
+    ),
+    ComplianceMutant(
+        mutant_id="M203",
+        module="argus_verify.ui.view_model",
+        description="Layer-6 v2.1 Verdict Lattice regression: ignore failed pi_SETTLE settlement_anchor_status allowing green badge",
+        target='        or audit.settlement_anchor_status == "FAILED"',
+        replacement="        or False",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_frontend_v21_five_morphism_webcrypto_and_canary_dual_surface",),
+    ),
+    ComplianceMutant(
+        mutant_id="M204",
+        module="argus_verify.ui.view_model",
+        description="Layer-6 v2.1 Verdict Lattice regression: ignore failed claim_ir_status allowing green badge on tampered ClaimIR",
+        target=(
+            '        or audit.settlement_anchor_status == "FAILED"\n'
+            '        or audit.claim_ir_status == "FAILED"'
+        ),
+        replacement=(
+            '        or audit.settlement_anchor_status == "FAILED"\n'
+            "        or False"
+        ),
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_frontend_v21_five_morphism_webcrypto_and_canary_dual_surface",),
+    ),
+    ComplianceMutant(
+        mutant_id="M205",
+        module="argus_verify.ui.html_renderer",
+        description="Layer-6 v2.1 Canary UI SRI regression: strip sha384 integrity pin from inspector.js on /inspector/canary",
+        target=(
+            '        f\'<script id="argus-canary-data" type="application/json">{embedded_json}</script>\\n\'\n'
+            '        f\'<script src="{js_href}" integrity="{esc(js_sri)}" defer></script>\\n\''
+        ),
+        replacement=(
+            '        f\'<script id="argus-canary-data" type="application/json">{embedded_json}</script>\\n\'\n'
+            '        f\'<script src="{js_href}" defer></script>\\n\''
+        ),
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_frontend_v21_five_morphism_webcrypto_and_canary_dual_surface",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""

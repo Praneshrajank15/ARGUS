@@ -32,7 +32,7 @@ from .canonical import (
     sha256_hex,
     uuid7_from_digest,
 )
-from .claim_ir import TypedHole
+from .claim_ir import ClaimIR, TypedHole, compile_claim_ir_to_proposal
 from .cose_scitt import (
     encode_scitt_transparent_statement,
     inspect_cose_inclusion_metadata,
@@ -80,6 +80,7 @@ from .proposer import (
     TemporalOwnershipClaim,
 )
 from .selective_disclosure import SaltedClaimTree, verify_salted_claim_tree
+from .settlement_anchor import SettlementAnchorCertificate, verify_settlement_anchor_signature
 from .smt_policy import SMTConfig, is_smt_available
 from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
 from .transparency import InclusionProof, TransparencyLog, verify_inclusion_proof
@@ -197,6 +198,11 @@ class OfflineAuditReport:
     policy_status: str = "NOT_PINNED"
     sql_proof_digest: str | None = None
     sql_proof_status: str = "NOT_PINNED"
+    settlement_anchor_digest: str | None = None
+    settlement_anchor_status: str = "NOT_PINNED"
+    ingestion_contract: str = "LEGACY_UNTRUSTED_PROSE_V1"
+    claim_ir_digest: str | None = None
+    claim_ir_status: str = "NOT_PINNED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -207,6 +213,11 @@ class OfflineAuditReport:
             "policy_status": self.policy_status,
             "sql_proof_digest": self.sql_proof_digest,
             "sql_proof_status": self.sql_proof_status,
+            "settlement_anchor_digest": self.settlement_anchor_digest,
+            "settlement_anchor_status": self.settlement_anchor_status,
+            "ingestion_contract": self.ingestion_contract,
+            "claim_ir_digest": self.claim_ir_digest,
+            "claim_ir_status": self.claim_ir_status,
             "field_merkle_root": self.field_merkle_root,
             "compiler_signature_status": self.compiler_signature_status,
             "reviewer_signature_status": self.reviewer_signature_status,
@@ -496,6 +507,8 @@ def compile_signed_bundle(
         "verification": {
             "verifier_version": ver.verifier_version,
             "status": ver.status,
+            "ingestion_contract": ver.ingestion_contract,
+            "claim_ir_digest": ver.claim_ir_digest,
             "policy_digest": ver.policy_digest,
             "smt_status": ver.smt_status,
             "smt_unsat_core": list(ver.smt_unsat_core),
@@ -518,6 +531,11 @@ def compile_signed_bundle(
         "fincen_xml_sha256": fincen_xml_hash,
         "fincen_reconciliation": fincen_recon,
     }
+    if proposal.claim_ir is not None and proposal.claim_ir_proof is not None:
+        manifest["claim_ir"] = proposal.claim_ir.model_dump(mode="json")
+        manifest["claim_ir_proof"] = proposal.claim_ir_proof.model_dump(mode="json")
+    if proposal.span_proofs:
+        manifest["span_proofs"] = list(proposal.span_proofs)
 
     manifest_bytes = canonical_json(manifest)
     manifest_hash = sha256_hex(manifest_bytes)
@@ -556,6 +574,17 @@ def compile_signed_bundle(
         if isinstance(sql_proof_meta, Mapping) and sql_proof_meta.get("status")
         else None
     )
+    settlement_meta = ledger.reconciliation.get("settlement_anchor")
+    settlement_digest_val = (
+        str(settlement_meta["anchor_digest"])
+        if isinstance(settlement_meta, Mapping) and settlement_meta.get("anchor_digest")
+        else None
+    )
+    settlement_status_val = (
+        str(settlement_meta["status"])
+        if isinstance(settlement_meta, Mapping) and settlement_meta.get("status")
+        else None
+    )
 
     total_committed_fields = len(claim_tree.leaves)
     signatures: dict[str, Any] = {
@@ -574,6 +603,8 @@ def compile_signed_bundle(
         signatures["policy_pack_sha256"] = policy_pack_sha256
     if sql_proof_digest_val is not None:
         signatures["sql_proof_digest"] = sql_proof_digest_val
+    if settlement_digest_val is not None:
+        signatures["settlement_anchor_digest"] = settlement_digest_val
     signatures_bytes = canonical_json(signatures)
 
     # Tipping-Off Safe Audit Receipt (31 U.S.C. § 5318(g)(2)):
@@ -600,6 +631,9 @@ def compile_signed_bundle(
     if sql_proof_digest_val is not None:
         receipt_body["sql_proof_digest"] = sql_proof_digest_val
         receipt_body["sql_proof_status"] = sql_proof_status_val
+    if settlement_digest_val is not None:
+        receipt_body["settlement_anchor_digest"] = settlement_digest_val
+        receipt_body["settlement_anchor_status"] = settlement_status_val
     receipt_digest = canonical_digest(receipt_body, domain=RECEIPT_DIGEST_DOMAIN)
     audit_receipt = {
         **receipt_body,
@@ -1366,30 +1400,65 @@ def resolve_typed_holes_and_reseal(
     prior_rev = int(prior_rev_raw) if isinstance(prior_rev_raw, int) and not isinstance(prior_rev_raw, bool) else 1
     prior_payload_digest = str(signatures.get("payload_digest") or prior_audit.payload_digest)
 
-    updated_proposal = ProposedInvestigation.model_validate({
-        "case_id": case_meta["case_id"],
-        "subject_id": case_meta["subject_id"],
-        "disposition": manifest["disposition"],
-        "classification": manifest["classification"],
-        "typologies": case_meta.get("typologies") or [],
-        "proposer_model": case_meta.get("proposer_model", "unknown"),
-        "proposer_prompt_digest": case_meta.get("proposer_prompt_digest"),
-        "declared_window_start_utc": case_meta.get("declared_window_start_utc"),
-        "declared_window_end_utc": case_meta.get("declared_window_end_utc"),
-        "excluded_event_explanations": case_meta.get("excluded_event_explanations") or {},
-        "structured_exclusions": case_meta.get("structured_exclusions") or [],
-        "typed_holes": [h.model_dump() for h in updated_holes],
-        "cited_event_ids": manifest.get("cited_event_ids") or [],
-        "cited_entity_ids": manifest.get("cited_entity_ids") or [],
-        "cited_account_ids": manifest.get("cited_account_ids") or [],
-        "factual_claims": manifest.get("factual_claims") or [],
-        "sections": manifest.get("sections"),
-        "interpretations": manifest.get("analyst_interpretations") or [],
-        "contributors": sorted(contributors),
-        "agent_delegation": case_meta.get("agent_delegation"),
-        "revision_number": prior_rev + 1,
-        "parent_bundle_digest": prior_payload_digest,
-    })
+    raw_claim_ir = manifest.get("claim_ir")
+    if isinstance(raw_claim_ir, Mapping):
+        prior_ir = ClaimIR.model_validate(raw_claim_ir)
+        updated_ir = prior_ir.model_copy(update={"typed_holes": tuple(updated_holes)})
+        effective_ledger_for_ir = (
+            embedded_ledger.as_of(str(cutoff_utc)) if cutoff_utc is not None else embedded_ledger
+        )
+        deleg_obj_rev = (
+            AgentDelegation.model_validate(case_meta["agent_delegation"])
+            if case_meta.get("agent_delegation") is not None
+            else None
+        )
+        from .proposer import AnalystInterpretation
+
+        interp_objs = [
+            AnalystInterpretation.model_validate(it)
+            for it in (manifest.get("analyst_interpretations") or [])
+        ]
+        updated_proposal, _ = compile_claim_ir_to_proposal(
+            updated_ir,
+            effective_ledger_for_ir,
+            disposition=manifest["disposition"],
+            classification=manifest["classification"],
+            typologies=list(case_meta.get("typologies") or []),
+            proposer_model=str(case_meta.get("proposer_model", "unknown")),
+            proposer_prompt_digest=case_meta.get("proposer_prompt_digest"),
+            contributors=sorted(contributors),
+            declared_window_start_utc=case_meta.get("declared_window_start_utc"),
+            declared_window_end_utc=case_meta.get("declared_window_end_utc"),
+            interpretations=interp_objs,
+            agent_delegation=deleg_obj_rev,
+            revision_number=prior_rev + 1,
+            parent_bundle_digest=prior_payload_digest,
+        )
+    else:
+        updated_proposal = ProposedInvestigation.model_validate({
+            "case_id": case_meta["case_id"],
+            "subject_id": case_meta["subject_id"],
+            "disposition": manifest["disposition"],
+            "classification": manifest["classification"],
+            "typologies": case_meta.get("typologies") or [],
+            "proposer_model": case_meta.get("proposer_model", "unknown"),
+            "proposer_prompt_digest": case_meta.get("proposer_prompt_digest"),
+            "declared_window_start_utc": case_meta.get("declared_window_start_utc"),
+            "declared_window_end_utc": case_meta.get("declared_window_end_utc"),
+            "excluded_event_explanations": case_meta.get("excluded_event_explanations") or {},
+            "structured_exclusions": case_meta.get("structured_exclusions") or [],
+            "typed_holes": [h.model_dump() for h in updated_holes],
+            "cited_event_ids": manifest.get("cited_event_ids") or [],
+            "cited_entity_ids": manifest.get("cited_entity_ids") or [],
+            "cited_account_ids": manifest.get("cited_account_ids") or [],
+            "factual_claims": manifest.get("factual_claims") or [],
+            "sections": manifest.get("sections"),
+            "interpretations": manifest.get("analyst_interpretations") or [],
+            "contributors": sorted(contributors),
+            "agent_delegation": case_meta.get("agent_delegation"),
+            "revision_number": prior_rev + 1,
+            "parent_bundle_digest": prior_payload_digest,
+        })
 
     resealed = compile_signed_bundle(
         updated_proposal,
@@ -1442,6 +1511,8 @@ def verify_bundle_files(
     sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,
     sql_public_key_pem: bytes | None = None,
     expected_sql_proof_digest: str | None = None,
+    settlement_public_key_pem: bytes | None = None,
+    expected_settlement_anchor_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
     require_embedded_policy_file: bool = False,
@@ -1953,6 +2024,11 @@ def verify_bundle_files(
     claim_status = "FAILED"
     claims_checked = 0
     rechecked_totals: dict[str, str] | None = None
+    settlement_anchor_digest: str | None = None
+    settlement_anchor_status = "NOT_PINNED"
+    verified_ingestion_contract = "LEGACY_UNTRUSTED_PROSE_V1"
+    verified_claim_ir_digest: str | None = None
+    claim_ir_status = "NOT_PINNED"
     try:
         ledger_hdr = manifest.get("ledger") or {}
         snap = ledger_hdr.get("snapshot") if isinstance(ledger_hdr, dict) else None
@@ -2022,6 +2098,9 @@ def verify_bundle_files(
             "agent_delegation": delegation_raw,
             "revision_number": case_meta.get("revision_number", 1),
             "parent_bundle_digest": case_meta.get("parent_bundle_digest"),
+            "claim_ir": manifest.get("claim_ir"),
+            "claim_ir_proof": manifest.get("claim_ir_proof"),
+            "span_proofs": manifest.get("span_proofs") or [],
         })
 
         manifest_cutoff_raw = ledger_hdr.get("knowledge_cutoff_utc") if isinstance(ledger_hdr, dict) else None
@@ -2088,6 +2167,49 @@ def verify_bundle_files(
         recheck = verify_investigation(proposal, embedded_ledger, policy=recheck_policy)
         claims_checked = recheck.claims_checked
         rechecked_totals = dict(recheck.computed_totals_by_currency) if recheck.passed else None
+        verified_ingestion_contract = recheck.ingestion_contract
+        verified_claim_ir_digest = recheck.claim_ir_digest
+        has_ir_in_manifest = manifest.get("claim_ir") is not None or manifest.get("claim_ir_proof") is not None
+        if has_ir_in_manifest:
+            claim_ir_failed = any(v.code == "CLAIM_IR_COMPILATION_MISMATCH" for v in recheck.violations)
+            claim_ir_status = "FAILED" if claim_ir_failed else "VERIFIED"
+        else:
+            claim_ir_status = "NOT_PINNED"
+        # Verify embedded pi_SETTLE external settlement anchor if present (or expected)
+        raw_settlement = embedded_ledger.reconciliation.get("settlement_anchor")
+        sig_sa_digest = signatures.get("settlement_anchor_digest")
+        if isinstance(raw_settlement, Mapping):
+            try:
+                sa_cert = SettlementAnchorCertificate.from_dict(raw_settlement)
+                settlement_anchor_digest = sa_cert.anchor_digest
+                ok_sa, sa_errs = verify_settlement_anchor_signature(
+                    sa_cert,
+                    public_key_pem=settlement_public_key_pem,
+                )
+                sa_local_errs: list[str] = list(sa_errs)
+                if sa_cert.status != "VERIFIED":
+                    sa_local_errs.append(f"Embedded settlement_anchor status is {sa_cert.status}")
+                if sa_cert.ledger_digest != embedded_ledger.base_ledger_digest():
+                    sa_local_errs.append(
+                        f"Embedded settlement_anchor ledger_digest ({sa_cert.ledger_digest}) != "
+                        f"embedded base_ledger_digest ({embedded_ledger.base_ledger_digest()})"
+                    )
+                if sig_sa_digest is not None and sig_sa_digest != sa_cert.anchor_digest:
+                    sa_local_errs.append("signatures.json settlement_anchor_digest does not match manifest settlement_anchor")
+                if expected_settlement_anchor_digest is not None and sa_cert.anchor_digest != expected_settlement_anchor_digest:
+                    sa_local_errs.append("Embedded settlement_anchor_digest does not match expected_settlement_anchor_digest")
+                if ok_sa and not sa_local_errs:
+                    settlement_anchor_status = "VERIFIED"
+                else:
+                    settlement_anchor_status = "FAILED"
+                    for se in sa_local_errs:
+                        errors.append(f"Settlement anchor verification failed: {se}")
+            except Exception as exc:
+                settlement_anchor_status = "FAILED"
+                errors.append(f"Malformed embedded settlement_anchor: {exc}")
+        elif sig_sa_digest is not None or expected_settlement_anchor_digest is not None:
+            settlement_anchor_status = "FAILED"
+            errors.append("Expected settlement_anchor is missing from embedded ledger reconciliation")
         if recheck.passed:
             if effective_policy_pack is not None and not use_smt_recheck:
                 # 4-dep pure-Python fallback (no z3 installed): evaluate Cedar-DRT-proven exact lattice
@@ -2254,6 +2376,11 @@ def verify_bundle_files(
         policy_status=policy_status,
         sql_proof_digest=manifest_sql_digest,
         sql_proof_status=sql_proof_status,
+        settlement_anchor_digest=settlement_anchor_digest,
+        settlement_anchor_status=settlement_anchor_status,
+        ingestion_contract=verified_ingestion_contract,
+        claim_ir_digest=verified_claim_ir_digest,
+        claim_ir_status=claim_ir_status,
     )
 
 
@@ -2271,6 +2398,8 @@ def verify_bundle_zip(
     sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,
     sql_public_key_pem: bytes | None = None,
     expected_sql_proof_digest: str | None = None,
+    settlement_public_key_pem: bytes | None = None,
+    expected_settlement_anchor_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
     strict_raise: bool = False,
@@ -2347,6 +2476,8 @@ def verify_bundle_zip(
         sql_certificate=sql_certificate,
         sql_public_key_pem=sql_public_key_pem,
         expected_sql_proof_digest=expected_sql_proof_digest,
+        settlement_public_key_pem=settlement_public_key_pem,
+        expected_settlement_anchor_digest=expected_settlement_anchor_digest,
         require_approval=require_approval,
         require_scitt=require_scitt,
         require_embedded_policy_file=True,

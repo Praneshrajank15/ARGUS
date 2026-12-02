@@ -111,6 +111,8 @@ class _DOMSecurityAuditParser(HTMLParser):
 
 def _make_adversarial_structuring_case(
     *,
+    case_id: str = "CASE-L6-001",
+    revision_number: int = 1,
     entity_name: str = "Apex Trading LLC",
     payment_format: str = "Wire",
     with_open_hole: bool = False,
@@ -195,7 +197,7 @@ def _make_adversarial_structuring_case(
         )
     eids = ("TX-L6-01", "TX-L6-02", "TX-L6-03")
     ir = ClaimIR(
-        case_id="CASE-L6-001",
+        case_id=case_id,
         subject_id="ENT-L6-SUBJ",
         event_legs=tuple(EventLegBinding(binding_id=f"LEG-{i}", event_id=e) for i, e in enumerate(eids, 1)),
         aggregates=(
@@ -228,6 +230,7 @@ def _make_adversarial_structuring_case(
         typologies=["STRUCTURING"],
         proposer_model="layer6-test-ir",
         contributors=["agent-l6-proposer"],
+        revision_number=revision_number,
     )
     return ledger, proposal
 
@@ -645,10 +648,9 @@ def test_sidecar_content_negotiation_routes_compile_indexing_and_ring_buffer() -
         assert expected_verdict in rm_neg.text
 
     # 5. POST /v1/compile -> indexed by both bundle_id & case_id; ring buffer evicts oldest beyond max=2
-    ledger, base_prop = _make_adversarial_structuring_case()
     compiled_ids: list[str] = []
     for idx in range(1, 4):
-        prop_i = base_prop.model_copy(update={"case_id": f"CASE-RING-{idx}", "revision_number": idx})
+        ledger, prop_i = _make_adversarial_structuring_case(case_id=f"CASE-RING-{idx}", revision_number=idx)
         resp = client.post("/v1/compile", json={"ledger": ledger.to_dict(), "proposal": prop_i.model_dump()})
         assert resp.status_code == 200
         body = resp.json()
@@ -1281,8 +1283,7 @@ def test_exploit_l6_3_protocol_relative_href_negative_holes_zip_bomb_and_showcas
     assert "VERIFIED_MLRO_APPROVED" not in r_smug.text
 
     # 4. POST /v1/compile with case_id="demo" CANNOT hijack pinned /inspector/demo showcase route
-    ledger, base_prop = _make_adversarial_structuring_case()
-    hijack_prop = base_prop.model_copy(update={"case_id": "demo"})
+    ledger, hijack_prop = _make_adversarial_structuring_case(case_id="demo")
     r_comp = client.post("/v1/compile", json={"ledger": ledger.to_dict(), "proposal": hijack_prop.model_dump()})
     assert r_comp.status_code == 200
     hijack_bid = r_comp.json()["bundle_id"]
@@ -1322,18 +1323,20 @@ def test_trusted_types_sri_sec_fetch_site_camel_commitment_and_poison_proof_llms
     vm_hole = build_inspector_view_model(artifacts["demo-hole-open"])
     vm_bad = build_inspector_view_model(artifacts["demo-tampered"])
 
-    assert len(vm_demo.morphism_chain) == 4
+    assert len(vm_demo.morphism_chain) == 5
     assert {m.morphism_id: m.status for m in vm_demo.morphism_chain} == {
+        "pi_SETTLE": "VERIFIED",
         "pi_SQL": "VERIFIED",
         "pi_Z3": "VERIFIED" if vm_demo.audit_report.policy_status == "VERIFIED" else vm_demo.audit_report.policy_status,
         "pi_IR": "VERIFIED",
         "pi_COSE": "VERIFIED_MLRO_APPROVED",
     }
     hole_chain = {m.morphism_id: m.status for m in vm_hole.morphism_chain}
+    assert hole_chain["pi_SETTLE"] == "VERIFIED"
     assert hole_chain["pi_IR"] == "MLRO_HOLE_OPEN"
     assert hole_chain["pi_COSE"] == "MLRO_APPROVAL_REQUIRED"
     bad_chain = {m.morphism_id: m.status for m in vm_bad.morphism_chain}
-    assert bad_chain["pi_SQL"] == "FAILED" and bad_chain["pi_IR"] == "FAILED" and bad_chain["pi_COSE"] == "FAILED"
+    assert bad_chain["pi_SETTLE"] == "FAILED" and bad_chain["pi_SQL"] == "FAILED" and bad_chain["pi_IR"] == "FAILED" and bad_chain["pi_COSE"] == "FAILED"
 
     # WebCrypto envelope carries live recomputed expected_payload_digest matching compiler sig on clean, mismatching on tampered
     assert vm_demo.webcrypto_envelope.expected_payload_digest == vm_demo.panel_crypto_cose.payload_digest
@@ -1420,8 +1423,10 @@ def test_trusted_types_sri_sec_fetch_site_camel_commitment_and_poison_proof_llms
 
     # 6. Poison-proof GET /llms.txt + static export llms.txt (kills M140)
     # Even after compiling a bundle with adversarial case_id, /llms.txt stays 100% static/unpoisoned!
-    ledger_p, prop_p = _make_adversarial_structuring_case(entity_name="POISON_SENTINEL_XYZ_999")
-    prop_p = prop_p.model_copy(update={"case_id": "CASE-POISON-SENTINEL-999"})
+    ledger_p, prop_p = _make_adversarial_structuring_case(
+        case_id="CASE-POISON-SENTINEL-999",
+        entity_name="POISON_SENTINEL_XYZ_999",
+    )
     assert client.post("/v1/compile", json={"ledger": ledger_p.to_dict(), "proposal": prop_p.model_dump()}).status_code == 200
 
     r_llms = client.get("/llms.txt")

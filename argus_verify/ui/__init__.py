@@ -6,11 +6,13 @@ from __future__ import annotations
 
 from .html_renderer import (
     load_inspector_asset_text,
+    render_canary_workpaper_html,
     render_inspector_html,
     render_inspector_overview_html,
     render_openapi_docs_html,
 )
 from .markdown_renderer import (
+    render_canary_workpaper_markdown,
     render_inspector_markdown,
     render_inspector_overview_markdown,
     render_llms_txt,
@@ -81,6 +83,8 @@ __all__ = [
     "make_safe_dom_id",
     "negotiate_representation",
     "neutralize_invisible_and_bidi_controls",
+    "render_canary_workpaper_html",
+    "render_canary_workpaper_markdown",
     "render_inspector_html",
     "render_inspector_markdown",
     "render_inspector_overview_html",

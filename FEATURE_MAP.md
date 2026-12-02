@@ -1,12 +1,16 @@
-# `FEATURE_MAP.md` — `argus-verify` v2.0 Topological Layer & Module Map
+# `FEATURE_MAP.md` — `argus-verify` v2.1 Topological Layer & Module Map
 
-> Authoritative map of every active module in `argus-verify` ordered by topological dependency layer (`Layers 0–7`). See [SPEC.md](SPEC.md) for wire protocols, domain-separation prefixes, and the Clause-to-Proof Statutory Traceability Matrix.
+> Authoritative map of every active module in `argus-verify` ordered by topological dependency layer (`Layers 0–7` + v2.1 Three Survival Pillars). See [SPEC.md](SPEC.md) for wire protocols, domain-separation prefixes, and the Clause-to-Proof Statutory Traceability Matrix.
 
 ---
 
-## Compositional 4-Morphism Proof Chain
+## Compositional 5-Morphism Proof Chain
 
 ```text
+External Rails (camt.053 / pacs.008 / pacs.004 / Fedwire IMAD / EVM EIP-2718 MPT)
+       │
+  [pi_SETTLE]
+       ▼
 Warehouse ──[pi_SQL]──> CanonicalLedger ──[pi_Z3]──> Bidirectional Disposition
                                                               │
 RFC 9942 COSE SCITT .zip <──[pi_COSE]── ClaimIR + TypedHoles + FinCEN XML <──[pi_IR]──┘
@@ -50,6 +54,8 @@ RFC 9942 COSE SCITT .zip <──[pi_COSE]── ClaimIR + TypedHoles + FinCEN XM
 | Module | Role & Key Public Entrypoints | Cryptographic / Standards Anchor | Primary Test Suites |
 | :--- | :--- | :--- | :--- |
 | `argus_verify/sql_proof.py` | Pure-Python SQL lexer/AST, 5-layer read-only SQLite sandbox (`?mode=ro`, `query_only`, `DEFENSIVE`, C-level authorizer, VDBE step cap), 6 shadow counter-query provers (`LIMIT`, join chasm/fan-out, float drift, 3VL `NULL`, `DISTINCT`/`HAVING`, `"Clean Too Good"`), Ed25519 `SQLCompletenessCertificate`, relational oracle `evaluate_relational_spec_exact`. | `argus.sql.proof.v1`, `argus.sql.resultset.v1`, `SQL-DRT` | `tests/test_sql_proof.py`, `tests/test_sql_drt_theorems.py` |
+| `argus_verify/settlement_anchor.py` | Pure-Python 4-way external multi-rail settlement prover (`pi_SETTLE`): Ethereum Keccak-256 (`0x01` pad), canonical RLP, `EIP-2718` Receipt MPT (`receiptsRoot`) `ERC-20 Transfer` verifier, Fedwire 22-char `IMAD`/`OMAD` sequence continuity (`audit_fedwire_imad_continuity`), ISO 20022 `camt.053`/`pacs.008`/`pacs.004` return-mislabeling & ETL-drop prover (`prove_upstream_settlement_completeness`), Ed25519/Hybrid `SettlementAnchorCertificate`. | `argus.settlement.anchor.v1`, `argus.settlement.anchor.sig.v1`, `EIP-2718`, `ISO 20022` | `tests/test_v21_claim_ir_settlement_canary_ui.py` |
+| `argus_verify/canary.py` | Dual-sided operational false-rejection & adversarial canary telemetry gate (`run_canary_evaluation`, `wilson_score_interval`): 64 live cases across 10 slices (benign messy KYC diacritics/multi-script, US postal homonyms, FinCEN Form 111 citations, ClaimIR compilations, paired adversaries & `pi_SETTLE` attacks) enforcing `FP == 0 & FN == 0` with 95%/99% Wilson Score CIs. | `argus.canary.telemetry.v1` | `tests/test_v21_claim_ir_settlement_canary_ui.py` |
 
 ---
 
@@ -74,7 +80,7 @@ RFC 9942 COSE SCITT .zip <──[pi_COSE]── ClaimIR + TypedHoles + FinCEN XM
 | `argus_verify/cli.py` | 5 visible MECE verbs (`demo`, `verify`, `audit-sql`, `replay`, `serve`), `--schema`, `--version`, positional `verify <file>` auto-detect, bounded `-` stdin, structured `rc=2` errors, + 14 hidden 400-day aliases. | `< 150 ms` `--help`, zero legacy leak, fail-closed `rc=1/2` (`M87`–`M89`, `M97`–`M98`) | `tests/test_layer4_cli_sdk_demo_adapter.py`, `tests/test_amlworld_cli_sidecar.py` |
 | `argus_verify/demo.py` | `<= 2.0s` zero-key live 4-Morphism showcase (`run_demo`, `DemoReport`, `DemoIntegrityError`) running SQLite + Z3/Exact + `ClaimIR` + `TypedHole` ($\square_{\text{MLRO}}$) + FinCEN XML 2.0 + COSE SCITT + `unsigned_payload.exe` tamper check. | Zero canned strings; works with & without Z3 (`M85`–`M86`, `M99`) | `tests/test_layer4_cli_sdk_demo_adapter.py` |
 | `argus_verify/llm_adapter.py` | Pure-stdlib socket-pinned `ProposerAdapter` (`OpenAICompatibleAdapter`, `AnthropicAdapter`, `GeminiAdapter`, `OllamaAdapter`, `CallableProposerAdapter`, `propose_with_repair`). | `0` extra deps, anti-SSRF/IMDS/DNS-rebinding, zero redirects, Slowloris deadline, `<= 256 KiB`, no dup JSON keys, subject-ID binding (`M90`–`M91`, `M93`–`M96`) | `tests/test_layer4_cli_sdk_demo_adapter.py` |
-| `scripts/mutation_gate.py` | Isolated in-memory `MetaPathFinder` compliance mutation gate (`M01`–`M185`, zero disk/`.pyc` writes). | `185 / 185` (`100.0%`) KILLED | `python -B scripts/mutation_gate.py` |
+| `scripts/mutation_gate.py` | Isolated in-memory `MetaPathFinder` compliance mutation gate (`M01`–`M205`, zero disk/`.pyc` writes). | `205 / 205` (`100.0%`) KILLED | `python -B scripts/mutation_gate.py` |
 | `scripts/pre_commit_guard.py` + `.githooks/pre-commit` | Self-enforcing pre-commit guardrail blocking `archive/` resurrection, CRLF/CR, secrets/PEMs/`salts.json`, `unittest.mock` in `tests/`, blanket `# type: ignore`, `CLAUDE.md >= 80L`, 4-dep drift, `ruff`, and `mypy --strict`. | Deterministic `Exit Code 2` on violation (`M100`) | `tests/test_layer4_cli_sdk_demo_adapter.py` |
 | `CLAUDE.md`, `LICENSE`, `COMMERCIAL-LICENSE.md` | Agent constitution (`< 80` lines), Apache-2.0 open-core license, and `tldraw`-style enterprise commercial boundary. | Open protocol + enterprise boundary | `tests/test_layer4_cli_sdk_demo_adapter.py` |
 

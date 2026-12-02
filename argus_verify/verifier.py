@@ -17,6 +17,7 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
 from .canonical import CanonicalError, decimal_string, exact_sum, parse_positive_money, parse_utc_timestamp
+from .claim_ir import verify_claim_ir_compilation_proof
 from .completeness import (
     CompletenessPolicy,
     CompletenessReport,
@@ -172,6 +173,113 @@ def _build_compiled_geo_patterns() -> dict[str, tuple[re.Pattern[str], re.Patter
 
 _COMPILED_GEO_PATTERNS = _build_compiled_geo_patterns()
 
+# US 50-state + DC postal abbreviations and verified US municipal homonyms of foreign countries/cities.
+# Activated strictly when "US" is already in pinned `allowed_geo_codes` to eliminate real-world bank KYC
+# false rejections (e.g. "Scranton, PA", "Wilmington, DE", "Cuba, MO", "Panama City, FL", "Lebanon, PA")
+# while keeping uncontextualized foreign claims ("wired to Panama", "Havana, Cuba", "shell in KY") blocked.
+_US_STATE_ABBR_PAT = (
+    r"AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|"
+    r"OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC"
+)
+_US_MUNICIPAL_HOMONYM_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"Panama\s+City,\s*FL"
+    r"|Cuba,\s*(?:MO|NY|NM|AL|IL|KS)"
+    r"|Lebanon,\s*(?:PA|NH|OH|TN|MO|OR|IN|KY|ME|CT|NJ|VA)"
+    r"|Syria,\s*VA"
+    r"|Moscow,\s*(?:ID|PA|TN|OH|KS|ME|VT)"
+    r"|Paris,\s*(?:TX|KY|TN|IL|ME|MO|AR|ID)"
+    r"|London,\s*(?:KY|OH|AR|WV)"
+    r"|Geneva,\s*(?:IL|NY|OH|AL|FL|NE|IN|PA)"
+    r"|Frankfort,\s*(?:KY|IL|IN|MI|NY)"
+    r"|Dublin,\s*(?:OH|CA|GA|VA|TX|NH|PA)"
+    r"|Athens,\s*(?:GA|OH|AL|TN|TX|NY|PA)"
+    r"|Cairo,\s*(?:IL|GA|NY|OH|MO|NE)"
+    r"|Zurich,\s*(?:KS|MT|NY)"
+    r"|Delaware,\s*(?:OH|OK|IA)"
+    r")(?:\s+[0-9]{5}(?:-[0-9]{4})?)?(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+# Matches ONLY the ", ST" / ", ST 12345" postal suffix after a capitalized US city token,
+# leaving the city word itself unmasked unless matched by `_US_MUNICIPAL_HOMONYM_RE`.
+_US_CITY_STATE_SUFFIX_RE = re.compile(
+    rf"(?<=[A-Za-z])(,\s*(?:{_US_STATE_ABBR_PAT})(?:\s+[0-9]{{5}}(?:-[0-9]{{4}})?)?)(?![A-Za-z0-9_-])"
+)
+
+# Disambiguate FinCEN Suspicious Activity Report noun phrases ("Form 111 SAR", "1 prior SAR",
+# "SAR 20251104") from Saudi Riyal ("SAR") currency extractions when SAR is not a ledger currency.
+_FINCEN_SAR_NOUN_BEFORE_RE = re.compile(
+    r"\b(?:fincen|form|prior|related|continuing|initial|supplemental|filed|draft|suspicious\s+activity)\s*$",
+    re.IGNORECASE,
+)
+_FINCEN_SAR_NOUN_AFTER_RE = re.compile(
+    r"^\s*(?:filing|filings|narrative|narratives|draft|drafts|threshold|report|reports|submitted|filed|case|cases|review)\b",
+    re.IGNORECASE,
+)
+_PAYMENT_VERB_BEFORE_RE = re.compile(
+    r"\b(?:wired|sent|transferred|paid|remitted|routed|disbursed|deposited|withdrew|totaling|totaled|worth|valued\s+at)\s+(?:of\s+)?$",
+    re.IGNORECASE,
+)
+_STATUTORY_THRESHOLD_CTX_RE = re.compile(
+    r"\b(?:31\s*cfr|1020\.320|1022\.320|1010\.410|1010\.311|sar\s+threshold|bsa\s+(?:sar\s+)?threshold|"
+    r"msb\s+(?:sar\s+)?threshold|travel\s+rule|reporting\s+threshold|statutory\s+threshold|statutory\s+floor)\b",
+    re.IGNORECASE,
+)
+_STATUTORY_USD_THRESHOLDS: frozenset[Decimal] = frozenset({
+    Decimal("2000"),
+    Decimal("3000"),
+    Decimal("5000"),
+})
+
+
+def _mask_us_postal_homonyms(text: str) -> str:
+    """Replace verified US municipal homonyms and ', ST' postal suffixes with spaces of equal length."""
+    masked = _US_MUNICIPAL_HOMONYM_RE.sub(lambda m: " " * len(m.group(0)), text)
+    return _US_CITY_STATE_SUFFIX_RE.sub(lambda m: " " * len(m.group(1)), masked)
+
+
+def _is_fincen_sar_form_reference(
+    raw_text: str,
+    occ: NarrativeAmountOccurrence,
+    *,
+    ledger_currencies: set[str],
+) -> bool:
+    """Return True when a 'SAR' regex match is a FinCEN SAR form/count noun rather than Saudi Riyals."""
+    if occ.currency != "SAR" or "SAR" in ledger_currencies:
+        return False
+    start, end = occ.span
+    before = raw_text[max(0, start - 32) : start]
+    after = raw_text[end : min(len(raw_text), end + 32)]
+    if _PAYMENT_VERB_BEFORE_RE.search(before):
+        return False
+    # Suffix form: "Form 111 SAR", "1 prior SAR", "2 SARs"
+    if occ.raw_text.upper().endswith("SAR"):
+        if "." in occ.raw_text or "," in occ.raw_text:
+            return False
+        if _FINCEN_SAR_NOUN_BEFORE_RE.search(before) or _FINCEN_SAR_NOUN_AFTER_RE.search(after):
+            return True
+        if occ.amount == occ.amount.to_integral_value() and occ.amount <= Decimal("10"):
+            return True
+    # Prefix form: "SAR 20251104" / "SAR 111" when preceded by FinCEN/Form/Prior or followed by filing/report
+    if occ.raw_text.upper().startswith("SAR"):
+        if "." in occ.raw_text or "," in occ.raw_text:
+            return False
+        if _FINCEN_SAR_NOUN_BEFORE_RE.search(before) or _FINCEN_SAR_NOUN_AFTER_RE.search(after):
+            return True
+    return False
+
+
+def _is_statutory_usd_threshold_citation(raw_text: str, occ: NarrativeAmountOccurrence) -> bool:
+    """Return True when $2,000 / $3,000 / $5,000 appears strictly as a BSA/FinCEN statutory threshold citation."""
+    if occ.currency != "USD" or occ.amount not in _STATUTORY_USD_THRESHOLDS:
+        return False
+    start, end = occ.span
+    before = raw_text[max(0, start - 40) : start]
+    if _PAYMENT_VERB_BEFORE_RE.search(before):
+        return False
+    window = raw_text[max(0, start - 72) : min(len(raw_text), end + 72)]
+    return bool(_STATUTORY_THRESHOLD_CTX_RE.search(window))
+
 
 @dataclass(frozen=True)
 class VerificationPolicy:
@@ -181,6 +289,7 @@ class VerificationPolicy:
     strict_geography_audit: bool = True
     strict_semantic_prose_audit: bool = True  # spelled amounts, prose counts, prose dates, direction swaps, Unicode
     require_at_least_one_claim: bool = True
+    require_structural_claim_ir: bool = False  # Opt-in production lock: forbid uncompiled free-form prose
     completeness: CompletenessPolicy = field(default_factory=CompletenessPolicy)
     counterfactual: CounterfactualPolicy = field(default_factory=CounterfactualPolicy)
     bank_policy_pack: BankPolicyPack | None = None
@@ -249,12 +358,16 @@ class VerificationResult:
     smt_unsat_core: list[str] = field(default_factory=list)
     smt_witness_event_ids: list[str] = field(default_factory=list)
     smt_triggered_rule_ids: list[str] = field(default_factory=list)
+    ingestion_contract: str = "LEGACY_UNTRUSTED_PROSE_V1"
+    claim_ir_digest: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "passed": self.passed,
             "status": self.status,
             "verifier_version": self.verifier_version,
+            "ingestion_contract": self.ingestion_contract,
+            "claim_ir_digest": self.claim_ir_digest,
             "ledger_digest": self.ledger_digest,
             "policy_digest": self.policy_digest,
             "smt_status": self.smt_status,
@@ -367,10 +480,58 @@ def verify_investigation(
     violations: list[Violation] = []
     ledger_digest = ledger.ledger_digest()
 
+    # Collect ledger-pinned entity & institution names for clean multi-script KYC Unicode tolerance (F3)
+    pinned_kyc_names: list[str] = []
+    for kyc_ent in ledger.entities.values():
+        if kyc_ent.name and len(kyc_ent.name.strip()) >= 3:
+            pinned_kyc_names.append(kyc_ent.name.strip())
+    for kyc_acct in ledger.accounts.values():
+        if kyc_acct.institution_name and len(kyc_acct.institution_name.strip()) >= 3:
+            pinned_kyc_names.append(kyc_acct.institution_name.strip())
+
+    ledger_currencies: set[str] = {tx.currency for tx in ledger.transactions.values()}
+    for tx in ledger.transactions.values():
+        if tx.fx_counter_currency:
+            ledger_currencies.add(tx.fx_counter_currency)
+
+    # ── 0a. Structural ClaimIR Ingestion Contract Verification (Pillar 1) ───────
+    verified_ingestion_contract = "LEGACY_UNTRUSTED_PROSE_V1"
+    verified_claim_ir_digest: str | None = None
+    has_claim_ir_material = (proposal.claim_ir is not None) or (proposal.claim_ir_proof is not None)
+    if has_claim_ir_material:
+        ok_ir, ir_errors = verify_claim_ir_compilation_proof(proposal, ledger)
+        if ok_ir and proposal.claim_ir is not None and proposal.claim_ir_proof is not None:
+            verified_ingestion_contract = "STRUCTURAL_CLAIM_IR_V1"
+            verified_claim_ir_digest = proposal.claim_ir_proof.claim_ir_digest
+        else:
+            for ir_err in ir_errors:
+                violations.append(
+                    Violation(
+                        code="CLAIM_IR_COMPILATION_MISMATCH",
+                        field="claim_ir_proof",
+                        message=ir_err,
+                        expected="Exact deterministic ClaimIR compilation match against pinned ledger",
+                        observed=proposal.claim_ir_proof.proof_digest if proposal.claim_ir_proof else "MISSING",
+                    )
+                )
+    elif pol.require_structural_claim_ir:
+        violations.append(
+            Violation(
+                code="UNTRUSTED_FREEFORM_PROSE_BLOCKED",
+                field="claim_ir",
+                message=(
+                    "VerificationPolicy.require_structural_claim_ir=True forbids uncompiled free-form "
+                    "proposals; compile from typed ClaimIR bindings via compile_claim_ir_to_proposal"
+                ),
+                expected="STRUCTURAL_CLAIM_IR_V1",
+                observed="LEGACY_UNTRUSTED_PROSE_V1",
+            )
+        )
+
     # ── 0. Typed Verification Holes (Cyrus Omar MLRO Holes) & Auxiliary Prose Gate ──
     def _audit_auxiliary_text(field_label: str, raw_text: str) -> None:
         if pol.strict_narrative_audit and pol.strict_semantic_prose_audit:
-            for ud in scan_unicode_smuggling(field_label, raw_text):
+            for ud in scan_unicode_smuggling(field_label, raw_text, pinned_clean_names=pinned_kyc_names):
                 violations.append(
                     Violation(
                         code=ud.code,
@@ -930,6 +1091,19 @@ def verify_investigation(
                     for tobj in ledger.transactions.values():
                         if tobj.event_type == "REVERSAL" and tobj.related_event_id == rid:
                             allowed_date_bounds.append(parse_utc_timestamp(tobj.event_at).date())
+        elif isinstance(claim, NoThresholdBreachClaim):
+            try:
+                allowed_date_bounds.append(parse_utc_timestamp(claim.window_start_utc).date())
+                allowed_date_bounds.append(parse_utc_timestamp(claim.window_end_utc).date())
+            except CanonicalError:
+                pass
+            if not any(v.code == "COUNTERFACTUAL_VOLUME_CAP_BREACH" for v in violations):
+                try:
+                    ntb_vol = Decimal(claim.max_claimed_volume)
+                    if ntb_vol.is_finite() and ntb_vol >= 0:
+                        verified_totals_by_currency.setdefault(claim.currency, set()).add(ntb_vol)
+                except InvalidOperation:
+                    pass
         elif isinstance(claim, TemporalOwnershipClaim) and claim.at_utc is not None:
             if claim.account_id in ledger.accounts and claim.entity_id in ledger.entities:
                 try:
@@ -1011,7 +1185,7 @@ def verify_investigation(
             if run_safety_checks:
                 # 4a. Unicode zero-width / BiDi / Tag / Variation-Selector / confusable smuggling defense
                 if pol.strict_semantic_prose_audit:
-                    for ud in scan_unicode_smuggling(block_label, raw_text):
+                    for ud in scan_unicode_smuggling(block_label, raw_text, pinned_clean_names=pinned_kyc_names):
                         violations.append(Violation(
                             code=ud.code, field=field_label, message=ud.message,
                             expected=ud.expected, observed=ud.observed, span=ud.span,
@@ -1123,9 +1297,13 @@ def verify_investigation(
                             span=m.span(),
                         ))
 
-            # 4f. Numeric monetary figures in prose
+            # 4f. Numeric monetary figures in prose (with FinCEN Form 111 SAR & statutory threshold disambiguation)
             for occ in extract_narrative_amounts(block_label, raw_text):
+                if _is_fincen_sar_form_reference(raw_text, occ, ledger_currencies=ledger_currencies):
+                    continue
                 narrative_amounts_checked += 1
+                if _is_statutory_usd_threshold_citation(raw_text, occ):
+                    continue
                 allowed_vals = _allowed_amounts_for(occ.currency) | excl_extra_amts_by_cur.get(occ.currency, set())
                 if occ.amount not in allowed_vals:
                     verified_str = ", ".join(
@@ -1215,6 +1393,8 @@ def verify_investigation(
                 for exempt_nm in pinned_geo_exempt_names:
                     if exempt_nm in geo_scan_block:
                         geo_scan_block = geo_scan_block.replace(exempt_nm, " " * len(exempt_nm))
+                if "US" in allowed_geo_codes:
+                    geo_scan_block = _mask_us_postal_homonyms(geo_scan_block)
                 sec_lower = geo_scan_block.lower()
                 for geo_code, (long_pat, short_where_pat, short_other_pat) in _COMPILED_GEO_PATTERNS.items():
                     if geo_code in allowed_geo_codes:
@@ -1327,4 +1507,6 @@ def verify_investigation(
         smt_unsat_core=smt_unsat_core,
         smt_witness_event_ids=smt_witness_event_ids,
         smt_triggered_rule_ids=smt_triggered_rule_ids,
+        ingestion_contract=verified_ingestion_contract,
+        claim_ir_digest=verified_claim_ir_digest,
     )

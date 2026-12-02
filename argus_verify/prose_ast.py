@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -214,7 +215,32 @@ def strip_invisible_and_normalize_for_audit(text: str) -> str:
     return unicodedata.normalize("NFKC", "".join(cleaned))
 
 
-def find_unicode_smuggling_issues(text: str) -> list[tuple[str, str, tuple[int, int]]]:
+def _is_clean_pinned_kyc_name(name: str) -> bool:
+    """Return True if a ledger-pinned KYC legal name has zero invisible/control smuggling and zero mixed-script spoofing."""
+    stripped = name.strip()
+    if len(stripped) < 3:
+        return False
+    for ch in stripped:
+        cp = ord(ch)
+        cat = unicodedata.category(ch)
+        if cat == "Cf" or _VARIATION_SELECTOR_RE.match(ch) or cp in _INVISIBLE_FILLER_CODEPOINTS:
+            return False
+        if cat in ("Cc", "Cs", "Co") and ch not in ("\n", "\r", "\t"):
+            return False
+    # Never allow a single word mixing Latin/digits with Cyrillic/Greek/Armenian/Cherokee (e.g. "РayPal")
+    for m in re.finditer(r"\S+", stripped):
+        tok = m.group(0)
+        has_confusable = bool(_CYRILLIC_OR_GREEK_RE.search(tok) or _EXTENDED_CONFUSABLE_SCRIPT_RE.search(tok))
+        if has_confusable and _LATIN_OR_DIGIT_RE.search(tok):
+            return False
+    return True
+
+
+def find_unicode_smuggling_issues(
+    text: str,
+    *,
+    pinned_clean_names: Sequence[str] = (),
+) -> list[tuple[str, str, tuple[int, int]]]:
     """UTS #39 Unicode smuggling scanner returning `(observed, message, (start, end))` tuples.
 
     Blocks:
@@ -224,7 +250,8 @@ def find_unicode_smuggling_issues(text: str) -> list[tuple[str, str, tuple[int, 
         U+1160, U+2800, U+3164, U+FFA0).
       - Disallowed `Cc`/`Cs`/`Co` control/surrogate/private-use chars (excluding `\\n`, `\\r`, `\\t`).
       - BOTH mixed-script AND whole-token Cyrillic, Greek, Armenian, Cherokee, Fullwidth, and
-        Mathematical Alphanumeric confusables (blocks whole-token Cyrillic "КР" impersonating "KP").
+        Mathematical Alphanumeric confusables (blocks whole-token Cyrillic "КР" impersonating "KP"),
+        while permitting exact clean multi-script KYC legal names verbatim-pinned in `CanonicalLedger`.
     """
     issues: list[tuple[str, str, tuple[int, int]]] = []
     for idx, ch in enumerate(text):
@@ -251,7 +278,18 @@ def find_unicode_smuggling_issues(text: str) -> list[tuple[str, str, tuple[int, 
                 (label, f"Disallowed Unicode control/private character {label} (category {cat}) detected", (idx, idx + 1))
             )
 
-    for m in re.finditer(r"\S+", text):
+    script_scan_text = text
+    if pinned_clean_names:
+        clean_pinned = sorted(
+            {nm.strip() for nm in pinned_clean_names if _is_clean_pinned_kyc_name(nm)},
+            key=len,
+            reverse=True,
+        )
+        for nm in clean_pinned:
+            if nm in script_scan_text:
+                script_scan_text = script_scan_text.replace(nm, " " * len(nm))
+
+    for m in re.finditer(r"\S+", script_scan_text):
         token = m.group(0)
         has_confusable_script = bool(_CYRILLIC_OR_GREEK_RE.search(token) or _EXTENDED_CONFUSABLE_SCRIPT_RE.search(token))
         if has_confusable_script:
@@ -274,11 +312,16 @@ def find_unicode_smuggling_issues(text: str) -> list[tuple[str, str, tuple[int, 
     return issues
 
 
-def scan_unicode_smuggling(section_name: str, text: str) -> list[ProseDiagnostic]:
+def scan_unicode_smuggling(
+    section_name: str,
+    text: str,
+    *,
+    pinned_clean_names: Sequence[str] = (),
+) -> list[ProseDiagnostic]:
     """Detect Unicode `Cf`/Tag/BiDi/Variation-Selector smuggling and whole/mixed-script confusables."""
     diags: list[ProseDiagnostic] = []
     field_name = f"sections.{section_name.lower()}"
-    for observed, msg, span in find_unicode_smuggling_issues(text):
+    for observed, msg, span in find_unicode_smuggling_issues(text, pinned_clean_names=pinned_clean_names):
         diags.append(
             ProseDiagnostic(
                 code="UNICODE_SMUGGLING_DETECTED",

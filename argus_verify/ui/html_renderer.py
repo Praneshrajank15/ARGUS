@@ -11,10 +11,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from importlib import resources
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .security import HTML_META_CSP, compute_sri_sha384, dumps_html_safe_json, escape_html_text
 from .view_model import InspectorViewModel
+
+if TYPE_CHECKING:
+    from ..canary import CanaryEvaluationReport
 
 _ASSET_PACKAGE = "argus_verify.ui"
 
@@ -63,6 +66,19 @@ def _short_digest(digest: str | None) -> str:
     return digest if len(digest) <= 24 else f"{digest[:16]}...{digest[-8:]}"
 
 
+def _classify_span_group(source_kind: str, hole_id: str | None) -> str:
+    if hole_id is not None or "hole" in source_kind.lower():
+        return "TYPED_HOLE"
+    sk = source_kind.lower()
+    if any(k in sk for k in ("sum", "count", "window", "no_breach", "flow", "aggregate")):
+        return "AGGREGATE"
+    if any(k in sk for k in ("event_leg", "transaction", "reversal")):
+        return "EVENT_LEG"
+    if any(k in sk for k in ("owner", "entity", "geo")):
+        return "OWNERSHIP"
+    return "OTHER"
+
+
 def render_inspector_html(
     vm: InspectorViewModel,
     *,
@@ -83,13 +99,14 @@ def render_inspector_html(
     js_href = _safe_relative_href(f"{asset_prefix.rstrip('/')}/inspector.js")
     safe_home = _safe_relative_href(home_href)
 
-    # Contrastive 3-Case Switcher
+    # Contrastive 3-Case Switcher + Canary Telemetry Workpaper link
     if case_links is None:
         slug = vm.showcase_slug
         default_links: list[tuple[str, str, bool]] = [
             ("demo [APPROVED]", "/inspector/demo", slug == "demo"),
             ("demo-hole-open [MLRO HOLE]", "/inspector/demo-hole-open", slug == "demo-hole-open"),
             ("demo-tampered [CAUGHT BREAK]", "/inspector/demo-tampered", slug == "demo-tampered"),
+            ("canary [FP=0 GATE]", "/inspector/canary", False),
         ]
         effective_links: Sequence[tuple[str, str, bool]] = default_links
     else:
@@ -138,7 +155,8 @@ def render_inspector_html(
         if tx.fx_counter_currency and tx.fx_counter_amount:
             rail_txt = f"{rail_txt} / FX->{tx.fx_counter_currency} {tx.fx_counter_amount}"
         tx_rows_html_parts.append(
-            f'<tr id="{esc(tx.dom_id)}" class="reverse-link-target" tabindex="0" data-tx-id="{esc(tx.tx_id)}">'
+            f'<tr id="{esc(tx.dom_id)}" class="reverse-link-target" tabindex="0" data-tx-id="{esc(tx.tx_id)}" '
+            f'data-tx-scope="{esc(cited_txt)}" data-tx-elig="{"ELIGIBLE" if tx.eligible else "INELIGIBLE"}">'
             f'<td class="mono">{esc(tx.tx_id)}</td>'
             f'<td class="timestamp">{esc(tx.event_at)}</td>'
             f'<td class="mono">{esc(tx.source_account_id or "EXT")} -&gt; {esc(tx.target_account_id or "EXT")}'
@@ -283,10 +301,11 @@ def render_inspector_html(
                         sp_cls = "proof-span proof-span-hole"
                     else:
                         sp_cls = "proof-span"
+                    sp_group = _classify_span_group(sp.source_kind, sp.hole_id)
                     seg_html_parts.append(
                         f'<a href="#{esc(sp.primary_anchor_id)}" class="{sp_cls}" role="button" '
                         f'aria-pressed="false" aria-describedby="defractor-drawer" '
-                        f'data-span-id="{esc(sp.span_id)}" '
+                        f'data-span-id="{esc(sp.span_id)}" data-span-class="{esc(sp_group)}" '
                         f'title="{esc(sp.summary_label)} [{sp.span_start}..{sp.span_end})">'
                         f"{esc(seg.text)}</a>"
                     )
@@ -369,7 +388,7 @@ def render_inspector_html(
         '  <header class="masthead">\n'
         '    <div class="masthead-top">\n'
         "      <div>\n"
-        "        <h1>ARGUS-VERIFY GLASS PROOF INSPECTOR (4-MORPHISM WORKPAPER)</h1>\n"
+        "        <h1>ARGUS-VERIFY GLASS PROOF INSPECTOR (5-MORPHISM WORKPAPER)</h1>\n"
         f'        <p class="masthead-subtitle mono">Case: {esc(p5.case_id)} | Bundle UUIDv7: {esc(p5.bundle_id)} | Subject: {esc(subject_display)} | Rev {p5.revision_number}</p>\n'
         "      </div>\n"
         f'      <div class="mono panel-kicker">Filing Status: {esc(p5.filing_status)} | Zero-LLM Deterministic Verifier</div>\n'
@@ -387,7 +406,7 @@ def render_inspector_html(
         f'    <p class="verdict-guidance">{esc(vm.verdict_guidance)}</p>\n'
         f"    {errors_html}\n"
         "  </section>\n"
-        '  <nav class="morphism-strip" aria-label="Compositional 4-Morphism proof chain">\n'
+        '  <nav class="morphism-strip" aria-label="Compositional 5-Morphism proof chain">\n'
         f"    {''.join(morphism_cards_parts)}\n"
         "  </nav>\n"
         '  <main id="main-workpaper" class="bento-grid">\n'
@@ -396,6 +415,19 @@ def render_inspector_html(
         '      <div class="panel-head">\n'
         '        <h2 id="h-panel-4">Panel 4 — Defractor Click-to-Source Narrative Proof Tour (pi_IR)</h2>\n'
         f'        <span class="panel-kicker">Verified Totals: {esc(totals_str)} | Bound Spans: {len(p4.all_spans)}</span>\n'
+        "      </div>\n"
+        '      <div class="provenance-bar" aria-label="ClaimIR structural provenance">\n'
+        f'        <span>Ingestion Contract: {_render_state_badge("VERIFIED" if p3.ingestion_contract == "STRUCTURAL_CLAIM_IR_V1" else "UNVERIFIED", prefix=f"{p3.ingestion_contract}:")} {_render_state_badge(p3.claim_ir_status, prefix="CLAIM_IR_PROOF:")}</span>\n'
+        f'        <span title="{esc(p3.claim_ir_digest or "")}">ClaimIR Digest: {esc(_short_digest(p3.claim_ir_digest))} | Bindings: {esc(", ".join(f"{k}={v}" for k, v in p3.claim_ir_binding_counts) if p3.claim_ir_binding_counts else "LEGACY_PROSE")}</span>\n'
+        "      </div>\n"
+        '      <div class="filter-bar" role="group" aria-label="Filter narrative proof spans by ClaimIR binding class">\n'
+        '        <span class="switcher-label">Span Filter:</span>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="spans" data-filter-value="ALL" aria-pressed="true">ALL</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="spans" data-filter-value="AGGREGATE" aria-pressed="false">AGGREGATE</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="spans" data-filter-value="EVENT_LEG" aria-pressed="false">EVENT_LEG</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="spans" data-filter-value="OWNERSHIP" aria-pressed="false">OWNERSHIP</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="spans" data-filter-value="TYPED_HOLE" aria-pressed="false">TYPED_HOLE</button>\n'
+        f'        <span id="span-filter-count" class="panel-kicker">{len(p4.all_spans)}/{len(p4.all_spans)} shown</span>\n'
         "      </div>\n"
         '      <div class="defractor-toolbar">\n'
         '        <span class="mono">Click or press Enter on any underlined span to illuminate backing ledger rows, claims, and statutory rules (works without JS via fragment anchors).</span>\n'
@@ -412,11 +444,16 @@ def render_inspector_html(
         f"        {''.join(section_cards_parts)}\n"
         "      </div>\n"
         "    </section>\n"
-        # Panel 1: pi_SQL -> Ledger
+        # Panel 1: pi_SETTLE + pi_SQL -> Ledger
         '    <section id="panel-1-ledger" class="panel panel-span-12" aria-labelledby="h-panel-1">\n'
         '      <div class="panel-head">\n'
-        '        <h2 id="h-panel-1">Panel 1 — pi_SQL Warehouse Completeness &amp; Bi-Temporal Canonical Ledger</h2>\n'
-        f'        <span>{_render_state_badge(p1.sql_proof_status, prefix="SQL:")} {_render_state_badge(p1.reconciliation_status, prefix="RECON:")}</span>\n'
+        '        <h2 id="h-panel-1">Panel 1 — pi_SETTLE Multi-Rail Anchor, pi_SQL Warehouse Completeness &amp; Bi-Temporal Ledger</h2>\n'
+        f'        <span>{_render_state_badge(p1.settlement_anchor_status, prefix="SETTLE:")} {_render_state_badge(p1.sql_proof_status, prefix="SQL:")} {_render_state_badge(p1.reconciliation_status, prefix="RECON:")}</span>\n'
+        "      </div>\n"
+        '      <div class="conservation-strip" aria-label="pi_SETTLE upstream multi-rail settlement conservation waterfall">\n'
+        f'        <span>pi_SETTLE Rails: {esc(", ".join(p1.settlement_rails) if p1.settlement_rails else "NOT_PINNED")} | Anchor: {esc(_short_digest(p1.settlement_anchor_digest))}</span>\n'
+        f'        <span>camt.053 Conservation: {esc(p1.camt053_conservation or "N/A")}</span>\n'
+        f'        <span>Fedwire IMAD: {esc(p1.fedwire_imad_range or "N/A")} (gaps={p1.fedwire_gap_count if p1.fedwire_gap_count is not None else "N/A"}) | EVM EIP-2718 MPT Receipts: {p1.evm_verified_receipts} | Breaks: {esc(", ".join(p1.settlement_violation_codes) if p1.settlement_violation_codes else "NONE")}</span>\n'
         "      </div>\n"
         '      <dl class="kv-grid">\n'
         f'        <div class="kv-item"><dt>SQL Certificate Digest</dt><dd title="{esc(p1.sql_proof_digest or "")}">{esc(_short_digest(p1.sql_proof_digest))}</dd></div>\n'
@@ -425,6 +462,13 @@ def render_inspector_html(
         f'        <div class="kv-item"><dt>SQL Violation Codes</dt><dd>{esc(sql_viol_str)}</dd></div>\n'
         f'        <div class="kv-item"><dt>Pinned Ledger Digest ({esc(p1.ledger_namespace)})</dt><dd title="{esc(p1.ledger_digest)}">{esc(_short_digest(p1.ledger_digest))}</dd></div>\n'
         "      </dl>\n"
+        '      <div class="filter-bar" role="group" aria-label="Filter ledger transactions">\n'
+        '        <span class="switcher-label">Ledger Filter:</span>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="ledger" data-filter-value="ALL" aria-pressed="true">ALL</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="ledger" data-filter-value="CITED" aria-pressed="false">CITED</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="ledger" data-filter-value="INELIGIBLE" aria-pressed="false">INELIGIBLE</button>\n'
+        f'        <span id="ledger-filter-count" class="panel-kicker">{len(p1.transactions)}/{len(p1.transactions)} rows</span>\n'
+        "      </div>\n"
         f'      <p class="mono panel-kicker">Entities in Snapshot: {ent_summary_html}</p>\n'
         '      <div class="table-scroll">\n'
         '        <table class="forensic-table">\n'
@@ -510,7 +554,7 @@ def render_inspector_html(
         f'        <div class="kv-item"><dt>AgentDelegation (AI-Agent-ID)</dt><dd>{esc(deleg_summary)}</dd></div>\n'
         f'        <div class="kv-item"><dt>31 U.S.C. § 5318(g)(2) Tipping-Off Isolation</dt><dd>bsa_tipping_off_redacted={str(p5.bsa_tipping_off_redacted)} | salts_in_view=0 | committed_fields={p5.total_committed_fields if p5.total_committed_fields is not None else "N/A"} | merkle_root={esc(_short_digest(p5.field_merkle_root))}</dd></div>\n'
         f'        <div class="kv-item"><dt>CaMeL Verdict Commitment (argus.inspector.verdict.v1)</dt><dd title="{esc(vm.trusted_verdict_commitment_sha256)}">{esc(_short_digest(vm.trusted_verdict_commitment_sha256))}</dd></div>\n'
-        '        <div class="kv-item"><dt>Browser Zero-Trust WebCrypto Ed25519 Re-Audit</dt><dd><span id="webcrypto-audit-status" class="state-token state-neutral" data-webcrypto-state="SERVER_VERIFIED_NO_JS">WEBCRYPTO_CLIENT_AUDIT: SERVER_VERIFIED_NO_JS</span></dd></div>\n'
+        '        <div class="kv-item"><dt>Browser Zero-Trust 5-Domain WebCrypto Ed25519 Re-Audit</dt><dd><span id="webcrypto-audit-status" class="state-token state-neutral" data-webcrypto-state="SERVER_VERIFIED_NO_JS">WEBCRYPTO_CLIENT_AUDIT: SERVER_VERIFIED_NO_JS</span></dd></div>\n'
         "      </dl>\n"
         "    </section>\n"
         "  </main>\n"
@@ -585,8 +629,8 @@ def render_inspector_overview_html(
         '  <header class="masthead">\n'
         '    <div class="masthead-top">\n'
         "      <div>\n"
-        "        <h1>ARGUS-VERIFY v2.0 — HUMAN &amp; AGENT GLASS PROOF INSPECTOR</h1>\n"
-        '        <p class="masthead-subtitle mono">Zero-LLM Compositional 4-Morphism Verification Firewall (pi_SQL -&gt; pi_Z3 -&gt; pi_IR -&gt; pi_COSE) | Zero CDNs | Zero Salts</p>\n'
+        "        <h1>ARGUS-VERIFY v2.0 / v2.1 — HUMAN &amp; AGENT GLASS PROOF INSPECTOR</h1>\n"
+        '        <p class="masthead-subtitle mono">Zero-LLM Compositional 5-Morphism Verification Firewall (pi_SETTLE -&gt; pi_SQL -&gt; pi_Z3 -&gt; pi_IR -&gt; pi_COSE) | Zero CDNs | Zero Salts</p>\n'
         "      </div>\n"
         '      <div class="mono panel-kicker">31 U.S.C. § 5318(g)(2) · SR 26-2 Fn. 3 · RFC 9942 COSE SCITT</div>\n'
         "    </div>\n"
@@ -603,6 +647,15 @@ def render_inspector_overview_html(
         f"          <tbody>{''.join(rows)}</tbody>\n"
         "        </table>\n"
         "      </div>\n"
+        "    </section>\n"
+        '    <section class="panel panel-span-12">\n'
+        '      <div class="panel-head">\n'
+        "        <h2>Operational Precision Counterweight — False-Rejection &amp; Adversarial Canary Gate</h2>\n"
+        '        <span class="panel-kicker">64 Live Cases · 10 Slices · 95%/99% Wilson Score CIs · FP == 0 &amp; FN == 0 CI Gate</span>\n'
+        "      </div>\n"
+        '      <p class="mono">Inspect benign messy KYC names (diacritics, multi-script, US postal homonyms, FinCEN Form 111 citations) paired with adversarial &amp; pi_SETTLE attacks: '
+        f'<a href="{_safe_relative_href(f"{base}/canary/index.html" if static_mode else f"{base}/canary")}">HTML Canary Workpaper</a> | '
+        f'<a href="{_safe_relative_href(f"{base}/canary/index.md" if static_mode else f"{base}/canary/md")}">/md Agent Surface</a></p>\n'
         "    </section>\n"
         "  </main>\n"
         '  <footer class="workpaper-footer">\n'
@@ -687,6 +740,218 @@ def render_openapi_docs_html(
         "    </section>\n"
         "  </main>\n"
         "</div>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def render_canary_workpaper_html(
+    report: CanaryEvaluationReport,
+    *,
+    asset_prefix: str = "/inspector/assets",
+    case_links: Sequence[tuple[str, str, bool]] | None = None,
+    md_href: str = "/inspector/canary/md",
+    home_href: str = "/",
+) -> str:
+    """Render the Dual-Surface Canary & Confusion-Matrix Workpaper HTML (zero slop, strict CSP + SRI)."""
+    esc = escape_html_text
+    css_href = _safe_relative_href(f"{asset_prefix.rstrip('/')}/inspector.css")
+    js_href = _safe_relative_href(f"{asset_prefix.rstrip('/')}/inspector.js")
+    css_sri = _asset_sri("inspector.css")
+    js_sri = _asset_sri("inspector.js")
+    safe_home = _safe_relative_href(home_href)
+
+    if case_links is None:
+        effective_links: Sequence[tuple[str, str, bool]] = (
+            ("demo [APPROVED]", "/inspector/demo", False),
+            ("demo-hole-open [MLRO HOLE]", "/inspector/demo-hole-open", False),
+            ("demo-tampered [CAUGHT BREAK]", "/inspector/demo-tampered", False),
+            ("canary [FP=0 GATE]", "/inspector/canary", True),
+        )
+    else:
+        effective_links = case_links
+
+    switcher_items: list[str] = [f'<a class="case-tab" href="{safe_home}">INDEX</a>']
+    for label, href, is_current in effective_links:
+        cur_attr = ' aria-current="page"' if is_current else ""
+        switcher_items.append(
+            f'<a class="case-tab" href="{_safe_relative_href(href)}"{cur_attr}>{esc(label)}</a>'
+        )
+    if md_href:
+        switcher_items.append(
+            f'<a class="case-tab case-tab-md" href="{_safe_relative_href(md_href)}">AGENT /MD SURFACE</a>'
+        )
+
+    banner_cls = "verdict-approved" if report.gate_passed else "verdict-tampered"
+    banner_token = (
+        "[ZERO-FP & ZERO-FN GATE PASSED // CANARY_TELEMETRY_VERIFIED]"
+        if report.gate_passed
+        else "[PRECISION OR RECALL REGRESSION // CANARY_GATE_FAILED]"
+    )
+    banner_role = "status" if report.gate_passed else "alert"
+
+    contract_rows = "".join(
+        "<tr>"
+        f'<td class="mono">{esc(c.slice_name)}</td>'
+        f'<td class="num">{c.total_cases}</td>'
+        f'<td class="num">{c.true_negatives}/{c.benign_cases}</td>'
+        f'<td class="num">{c.true_positives}/{c.adversarial_cases}</td>'
+        f'<td class="num">{c.false_rejections}</td>'
+        f'<td class="num">{c.false_acceptances}</td>'
+        f'<td class="mono">[{esc(c.frr_wilson_95[0])}, {esc(c.frr_wilson_95[1])}]</td>'
+        f'<td class="mono">[{esc(c.far_wilson_95[0])}, {esc(c.far_wilson_95[1])}]</td>'
+        "</tr>"
+        for c in report.contract_summaries
+    )
+
+    slice_rows = "".join(
+        "<tr>"
+        f'<td class="mono">{esc(s.slice_name)}</td>'
+        f'<td class="num">{s.total_cases}</td>'
+        f'<td class="num">{s.benign_cases}</td>'
+        f'<td class="num">{s.adversarial_cases}</td>'
+        f'<td class="num">{s.true_negatives}</td>'
+        f'<td class="num">{s.true_positives}</td>'
+        f'<td class="num">{s.false_rejections}</td>'
+        f'<td class="num">{s.false_acceptances}</td>'
+        f'<td class="mono">[{esc(s.frr_wilson_95[0])}, {esc(s.frr_wilson_95[1])}]</td>'
+        f'<td class="mono">[{esc(s.far_wilson_95[0])}, {esc(s.far_wilson_95[1])}]</td>'
+        "</tr>"
+        for s in report.slice_summaries
+    )
+
+    case_rows: list[str] = []
+    for item in report.case_results:
+        cls_badge = (
+            _render_state_badge(item.classification)
+            if item.correct
+            else _render_state_badge(f"FAIL:{item.classification}")
+        )
+        viols_txt = ", ".join(item.violation_codes) if item.violation_codes else "NONE"
+        case_rows.append(
+            f'<tr data-canary-class="{esc(item.classification)}" data-canary-contract="{esc(item.ingestion_contract)}">'
+            f'<td class="mono">{esc(item.case_id)}</td>'
+            f'<td class="mono">{esc(item.slice_name)}</td>'
+            f'<td class="mono">{esc(item.ingestion_contract)}</td>'
+            f'<td class="mono">{esc(item.expected)}</td>'
+            f"<td>{cls_badge}</td>"
+            f"<td>{esc(item.description)}</td>"
+            f'<td class="mono">{esc(viols_txt)}</td>'
+            "</tr>"
+        )
+
+    embedded_json = dumps_html_safe_json(report.to_dict())
+
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="utf-8">\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f'  <meta http-equiv="Content-Security-Policy" content="{esc(HTML_META_CSP)}">\n'
+        f"  <title>argus-verify Operational Canary Gate | {report.total_cases} Cases | FP={report.false_rejections} FN={report.false_acceptances}</title>\n"
+        f'  <link rel="stylesheet" href="{css_href}" integrity="{esc(css_sri)}">\n'
+        "</head>\n"
+        "<body>\n"
+        '<a class="skip-link" href="#canary-workpaper">Skip to canary telemetry workpaper</a>\n'
+        '<div class="page-shell">\n'
+        '  <header class="masthead">\n'
+        '    <div class="masthead-top">\n'
+        "      <div>\n"
+        "        <h1>ARGUS-VERIFY OPERATIONAL CANARY &amp; CONFUSION-MATRIX WORKPAPER</h1>\n"
+        f'        <p class="masthead-subtitle mono">Suite: {esc(report.report_version)} | Digest (argus.canary.telemetry.v1): {esc(_short_digest(report.report_digest))} | Runtime: {report.elapsed_ms:.1f} ms</p>\n'
+        "      </div>\n"
+        '      <div class="mono panel-kicker">Benign Messy KYC + Paired Adversarial Gate · Zero LLM</div>\n'
+        "    </div>\n"
+        '    <nav class="case-switcher" aria-label="Contrastive proof cases and canary workpaper">\n'
+        '      <span class="switcher-label">Showcase / Surface:</span>\n'
+        f"      {''.join(switcher_items)}\n"
+        "    </nav>\n"
+        "  </header>\n"
+        f'  <section id="verdict-banner" class="verdict-banner {banner_cls}" role="{banner_role}" aria-label="Canary gate status">\n'
+        '    <div class="verdict-header">\n'
+        f'      <span id="verdict-token" class="verdict-token">{esc(banner_token)}</span>\n'
+        f'      <span class="verdict-meta">Total: {report.total_cases} | MCC: {esc(report.matthews_corrcoef)} | FRR 95% Wilson: [{esc(report.frr_wilson_95[0])}, {esc(report.frr_wilson_95[1])}] | FAR 95% Wilson: [{esc(report.far_wilson_95[0])}, {esc(report.far_wilson_95[1])}]</span>\n'
+        "    </div>\n"
+        '    <p class="verdict-guidance">Operational counterweight to scripts/mutation_gate.py: proves every new security tightening passes honest compliance officers, messy multi-script KYC names, US postal homonyms, FinCEN Form 111 citations, and ClaimIR compilations with zero false rejections while rejecting paired adversaries fail-closed.</p>\n'
+        "  </section>\n"
+        '  <section class="confusion-grid" aria-label="2x2 operational confusion matrix">\n'
+        '    <article class="confusion-cell verdict-approved">\n'
+        "      <h3>TRUE NEGATIVES (TN — HONEST ACCEPTED)</h3>\n"
+        f'      <p class="confusion-value">{report.true_negatives} / {report.benign_total}</p>\n'
+        '      <p class="confusion-meta">Benign messy KYC, analyst notes &amp; ClaimIR</p>\n'
+        "    </article>\n"
+        '    <article class="confusion-cell verdict-approved">\n'
+        "      <h3>TRUE POSITIVES (TP — ATTACKS CAUGHT)</h3>\n"
+        f'      <p class="confusion-value">{report.true_positives} / {report.adversarial_total}</p>\n'
+        '      <p class="confusion-meta">Paired adversarial &amp; pi_SETTLE attacks</p>\n'
+        "    </article>\n"
+        f'    <article class="confusion-cell {"verdict-approved" if report.false_rejections == 0 else "verdict-tampered"}">\n'
+        "      <h3>FALSE REJECTIONS (FP — MUST BE 0)</h3>\n"
+        f'      <p class="confusion-value">{report.false_rejections} (FRR={esc(report.false_rejection_rate)})</p>\n'
+        f'      <p class="confusion-meta">95% CI [{esc(report.frr_wilson_95[0])}, {esc(report.frr_wilson_95[1])}] · 99% [{esc(report.frr_wilson_99[0])}, {esc(report.frr_wilson_99[1])}]</p>\n'
+        "    </article>\n"
+        f'    <article class="confusion-cell {"verdict-approved" if report.false_acceptances == 0 else "verdict-tampered"}">\n'
+        "      <h3>FALSE ACCEPTANCES (FN — MUST BE 0)</h3>\n"
+        f'      <p class="confusion-value">{report.false_acceptances} (FAR={esc(report.false_acceptance_rate)})</p>\n'
+        f'      <p class="confusion-meta">95% CI [{esc(report.far_wilson_95[0])}, {esc(report.far_wilson_95[1])}] · 99% [{esc(report.far_wilson_99[0])}, {esc(report.far_wilson_99[1])}]</p>\n'
+        "    </article>\n"
+        "  </section>\n"
+        '  <main id="canary-workpaper" class="bento-grid">\n'
+        '    <section class="panel panel-span-12">\n'
+        '      <div class="panel-head">\n'
+        "        <h2>Ingestion Contract Stratification (ClaimIR vs. Legacy Prose vs. pi_SETTLE)</h2>\n"
+        '        <span class="panel-kicker">Closed-Form Binomial Wilson Score Intervals</span>\n'
+        "      </div>\n"
+        '      <div class="table-scroll">\n'
+        '        <table class="forensic-table">\n'
+        '          <thead><tr><th>Contract</th><th class="num">Total</th><th class="num">TN / Benign</th><th class="num">TP / Adv</th><th class="num">FP</th><th class="num">FN</th><th>FRR 95% Wilson</th><th>FAR 95% Wilson</th></tr></thead>\n'
+        f"          <tbody>{contract_rows}</tbody>\n"
+        "        </table>\n"
+        "      </div>\n"
+        "    </section>\n"
+        '    <section class="panel panel-span-12">\n'
+        '      <div class="panel-head">\n'
+        "        <h2>10-Slice Operational Corpus Breakdown</h2>\n"
+        '        <span class="panel-kicker">Benign Precision + Adversarial Recall Across All 10 Slices</span>\n'
+        "      </div>\n"
+        '      <div class="table-scroll">\n'
+        '        <table class="forensic-table">\n'
+        '          <thead><tr><th>Slice</th><th class="num">Total</th><th class="num">Benign</th><th class="num">Adv</th><th class="num">TN</th><th class="num">TP</th><th class="num">FP</th><th class="num">FN</th><th>FRR 95% Wilson</th><th>FAR 95% Wilson</th></tr></thead>\n'
+        f"          <tbody>{slice_rows}</tbody>\n"
+        "        </table>\n"
+        "      </div>\n"
+        "    </section>\n"
+        '    <section class="panel panel-span-12">\n'
+        '      <div class="panel-head">\n'
+        f"        <h2>Forensic Canary Case Ledger ({report.total_cases} Deterministic Cases)</h2>\n"
+        '        <span class="panel-kicker">Filterable Zero-Eval Matrix · Works Without JS</span>\n'
+        "      </div>\n"
+        '      <div class="filter-bar" role="group" aria-label="Filter canary evaluation cases">\n'
+        '        <span class="switcher-label">Case Filter:</span>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="canary" data-filter-value="ALL" aria-pressed="true">ALL</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="canary" data-filter-value="TN" aria-pressed="false">BENIGN (TN)</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="canary" data-filter-value="TP" aria-pressed="false">ADVERSARIAL (TP)</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="canary" data-filter-value="FAILURES" aria-pressed="false">FAILURES (FP/FN)</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="canary" data-filter-value="STRUCTURAL_CLAIM_IR_V1" aria-pressed="false">CLAIM_IR</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="canary" data-filter-value="LEGACY_UNTRUSTED_PROSE_V1" aria-pressed="false">LEGACY_PROSE</button>\n'
+        '        <button type="button" class="filter-btn" data-filter-group="canary" data-filter-value="SETTLEMENT_ANCHOR_PI_SETTLE" aria-pressed="false">PI_SETTLE</button>\n'
+        f'        <span id="canary-filter-count" class="panel-kicker">{report.total_cases}/{report.total_cases} cases</span>\n'
+        "      </div>\n"
+        '      <div class="table-scroll">\n'
+        '        <table class="forensic-table">\n'
+        "          <thead><tr><th>Case ID</th><th>Slice</th><th>Contract</th><th>Expected</th><th>Class</th><th>Scenario Description</th><th>Observed Violation Codes</th></tr></thead>\n"
+        f"          <tbody>{''.join(case_rows)}</tbody>\n"
+        "        </table>\n"
+        "      </div>\n"
+        "    </section>\n"
+        "  </main>\n"
+        '  <footer class="workpaper-footer">\n'
+        f'    <p class="mono">Sealed Digest: {esc(report.report_digest)} | CLI: argus verify --canary --format json | API: GET /v1/telemetry/canary</p>\n'
+        "  </footer>\n"
+        "</div>\n"
+        f'<script id="argus-canary-data" type="application/json">{embedded_json}</script>\n'
+        f'<script src="{js_href}" integrity="{esc(js_sri)}" defer></script>\n'
         "</body>\n"
         "</html>\n"
     )

@@ -21,6 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
+from .canary import Z_95, wilson_score_interval
 from .canonical import (
     canonical_digest,
     decimal_string,
@@ -206,6 +207,11 @@ class CohortReplayReport:
     case_outcomes: list[CaseReplayOutcome]
     report_digest: str
     elapsed_ms: float = 0.0
+    grounding_defect_rate: str = "0"
+    false_dismissal_wilson_95: tuple[str, str] = ("0.0000", "0.0000")
+    defensive_sar_wilson_95: tuple[str, str] = ("0.0000", "0.0000")
+    grounding_defect_wilson_95: tuple[str, str] = ("0.0000", "0.0000")
+    ingestion_contract_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -218,6 +224,11 @@ class CohortReplayReport:
             "counts_by_category": dict(self.counts_by_category),
             "false_dismissal_rate": self.false_dismissal_rate,
             "defensive_sar_rate": self.defensive_sar_rate,
+            "grounding_defect_rate": self.grounding_defect_rate,
+            "false_dismissal_wilson_95": list(self.false_dismissal_wilson_95),
+            "defensive_sar_wilson_95": list(self.defensive_sar_wilson_95),
+            "grounding_defect_wilson_95": list(self.grounding_defect_wilson_95),
+            "ingestion_contract_counts": dict(self.ingestion_contract_counts),
             "policy_digest": self.policy_digest,
             "report_digest": self.report_digest,
             "case_outcomes": [o.to_dict() for o in self.case_outcomes],
@@ -481,7 +492,12 @@ def _synthesize_proposal_from_ledger(
     )
     if invalid_or_ineligible_cited:
         prop = prop.model_copy(
-            update={"cited_event_ids": [*prop.cited_event_ids, *invalid_or_ineligible_cited]}
+            update={
+                "cited_event_ids": [*prop.cited_event_ids, *invalid_or_ineligible_cited],
+                "claim_ir": None,
+                "claim_ir_proof": None,
+                "span_proofs": [],
+            }
         )
     return prop
 
@@ -528,6 +544,10 @@ def replay_historical_cohort(
     outcomes: list[CaseReplayOutcome] = []
     legacy_no_sar_total = 0
     legacy_file_sar_total = 0
+    contract_counts: dict[str, int] = {
+        "STRUCTURAL_CLAIM_IR_V1": 0,
+        "LEGACY_UNTRUSTED_PROSE_V1": 0,
+    }
 
     for item in cases:
         if item.ledger is not None:
@@ -565,6 +585,7 @@ def replay_historical_cohort(
                 sql_status = str(raw_sp["status"])
 
         ver = verify_investigation(proposal, case_ledger, policy=ver_policy)
+        contract_counts[ver.ingestion_contract] = contract_counts.get(ver.ingestion_contract, 0) + 1
         cat = _classify_replay_outcome(item.legacy_disposition, proposal, ver, sql_status)
         counts[cat] += 1
         if item.legacy_disposition == "NO_SAR":
@@ -597,6 +618,10 @@ def replay_historical_cohort(
     divergences = total - confirmed
     fd_rate = _format_rate(counts["FALSE_DISMISSAL_CAUGHT"], legacy_no_sar_total)
     ds_rate = _format_rate(counts["DEFENSIVE_SAR_CAUGHT"], legacy_file_sar_total)
+    gd_rate = _format_rate(counts["GROUNDING_DEFECT_CAUGHT"], total)
+    fd_w95 = wilson_score_interval(counts["FALSE_DISMISSAL_CAUGHT"], legacy_no_sar_total, z=Z_95) if legacy_no_sar_total > 0 else ("0.0000", "0.0000")
+    ds_w95 = wilson_score_interval(counts["DEFENSIVE_SAR_CAUGHT"], legacy_file_sar_total, z=Z_95) if legacy_file_sar_total > 0 else ("0.0000", "0.0000")
+    gd_w95 = wilson_score_interval(counts["GROUNDING_DEFECT_CAUGHT"], total, z=Z_95) if total > 0 else ("0.0000", "0.0000")
     policy_digest = policy_pack.policy_digest() if policy_pack is not None else None
 
     canonical_body = {
@@ -608,6 +633,11 @@ def replay_historical_cohort(
         "counts_by_category": dict(counts),
         "false_dismissal_rate": fd_rate,
         "defensive_sar_rate": ds_rate,
+        "grounding_defect_rate": gd_rate,
+        "false_dismissal_wilson_95": list(fd_w95),
+        "defensive_sar_wilson_95": list(ds_w95),
+        "grounding_defect_wilson_95": list(gd_w95),
+        "ingestion_contract_counts": dict(contract_counts),
         "policy_digest": policy_digest,
         "case_outcomes": [o.to_dict() for o in outcomes],
     }
@@ -629,6 +659,11 @@ def replay_historical_cohort(
         case_outcomes=outcomes,
         report_digest=report_digest,
         elapsed_ms=elapsed_ms,
+        grounding_defect_rate=gd_rate,
+        false_dismissal_wilson_95=fd_w95,
+        defensive_sar_wilson_95=ds_w95,
+        grounding_defect_wilson_95=gd_w95,
+        ingestion_contract_counts=contract_counts,
     )
 
 

@@ -175,6 +175,7 @@ def parse_iso20022_pacs008(
         observed_dts.append(parse_utc_timestamp(_normalize_iso_dt(hdr_sttlm_dt)))
     transactions: list[TransactionRecord] = []
     provenance: dict[tuple[str, str], RecordProvenance] = {}
+    fedwire_imads: dict[str, str] = {}
 
     def _upsert_entity(ent_id: str, name: str, country: str | None, is_org: bool, row_num: int) -> None:
         existing = entities.get(ent_id)
@@ -225,6 +226,9 @@ def parse_iso20022_pacs008(
             or _text(pmt_id, "InstrId")
             or f"{msg_id}-TX-{idx:04d}"
         )
+        clr_sys_ref = _text(pmt_id, "ClrSysRef")
+        if clr_sys_ref:
+            fedwire_imads[tx_id] = clr_sys_ref
 
         amt_node = _find(node, "IntrBkSttlmAmt")
         if amt_node is None or not amt_node.text:
@@ -305,7 +309,7 @@ def parse_iso20022_pacs008(
             record_digest=canonical_digest(rel_rec.model_dump(exclude={"supersedes_hash"})),
         )
 
-    return CanonicalLedger.build(
+    ledger = CanonicalLedger.build(
         namespace=namespace,
         entities=list(entities.values()),
         accounts=list(accounts.values()),
@@ -313,6 +317,140 @@ def parse_iso20022_pacs008(
         transactions=transactions,
         source_files=[source_meta],
         provenance=provenance,
+    )
+    if fedwire_imads:
+        ledger.reconciliation["fedwire_imads"] = dict(sorted(fedwire_imads.items()))
+    return ledger
+
+
+@dataclass(frozen=True)
+class Pacs004Return:
+    """Single ISO 20022 `pacs.004` (`<PmtRtr>/<TxInf>`) settled payment return."""
+
+    return_index: int
+    return_id: str
+    original_reference_id: str
+    original_uetr: str | None
+    original_tx_id: str | None
+    original_end_to_end_id: str | None
+    returned_amount: str
+    currency: str
+    settlement_datetime_utc: str
+    clearing_system_ref: str | None = None
+    return_reason_code: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "return_index": self.return_index,
+            "return_id": self.return_id,
+            "original_reference_id": self.original_reference_id,
+            "original_uetr": self.original_uetr,
+            "original_tx_id": self.original_tx_id,
+            "original_end_to_end_id": self.original_end_to_end_id,
+            "returned_amount": self.returned_amount,
+            "currency": self.currency,
+            "settlement_datetime_utc": self.settlement_datetime_utc,
+            "clearing_system_ref": self.clearing_system_ref,
+            "return_reason_code": self.return_reason_code,
+        }
+
+
+@dataclass(frozen=True)
+class Pacs004Batch:
+    """Parsed ISO 20022 `pacs.004.001.*` PaymentReturn batch with SHA-256 fingerprint."""
+
+    message_id: str
+    creation_datetime_utc: str
+    returns: list[Pacs004Return]
+    message_sha256: str
+    filename: str = "pacs004.xml"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "message_id": self.message_id,
+            "creation_datetime_utc": self.creation_datetime_utc,
+            "returns": [r.to_dict() for r in self.returns],
+            "message_sha256": self.message_sha256,
+            "filename": self.filename,
+        }
+
+
+def parse_iso20022_pacs004(
+    xml_bytes: bytes,
+    *,
+    filename: str = "pacs004.xml",
+) -> Pacs004Batch:
+    """Parse an ISO 20022 `pacs.004.001.*` (`<PmtRtr>`) Payment Return XML message (XXE-safe)."""
+    root = _parse_safe_xml(xml_bytes)
+    body = root if _local(root.tag) == "PmtRtr" else _find(root, "PmtRtr")
+    if body is None:
+        raise ISO20022Error("Expected ISO 20022 <PmtRtr> root element for pacs.004")
+
+    grp_hdr = _find(body, "GrpHdr")
+    msg_id = _text(grp_hdr, "MsgId") or "PACS004-MSG"
+    hdr_cre_dt = _text(grp_hdr, "CreDtTm")
+    hdr_sttlm_dt = _text(grp_hdr, "IntrBkSttlmDt")
+
+    tx_nodes = _findall(body, "TxInf")
+    if not tx_nodes:
+        raise ISO20022Error("pacs.004 message contains zero <TxInf> payment return entries")
+
+    returns: list[Pacs004Return] = []
+    for idx, node in enumerate(tx_nodes, 1):
+        rtr_id = _text(node, "RtrId") or f"{msg_id}-RTR-{idx:04d}"
+        org_uetr = _text(node, "OrgnlUETR")
+        org_tx_id = _text(node, "OrgnlTxId")
+        org_e2e = _text(node, "OrgnlEndToEndId")
+        org_ref = org_uetr or org_tx_id or org_e2e
+        if not org_ref:
+            raise ISO20022Error(
+                f"pacs.004 return #{idx} ({rtr_id}) missing <OrgnlUETR>, <OrgnlTxId>, or <OrgnlEndToEndId>"
+            )
+
+        amt_node = _find(node, "RtrdIntrBkSttlmAmt")
+        if amt_node is None or not amt_node.text:
+            raise ISO20022Error(f"pacs.004 return #{idx} ({rtr_id}) missing <RtrdIntrBkSttlmAmt>")
+        ccy = (amt_node.attrib.get("Ccy") or "").strip().upper()
+        if not ccy:
+            raise ISO20022Error(
+                f"pacs.004 return #{idx} ({rtr_id}) missing Ccy attribute on <RtrdIntrBkSttlmAmt>"
+            )
+        amt_str = decimal_string(parse_positive_money(amt_node.text.strip()))
+
+        sttlm_raw = (
+            _text(node, "SttlmTmIndctn", "CdtDtTm")
+            or _text(node, "SttlmTmIndctn", "DbtDtTm")
+            or _text(node, "IntrBkSttlmDt")
+            or hdr_sttlm_dt
+            or hdr_cre_dt
+        )
+        sttlm_utc = _normalize_iso_dt(sttlm_raw)
+        clr_ref = _text(node, "ClrSysRef") or _text(node, "OrgnlClrSysRef")
+        rsn_cd = _text(node, "RtrRsnInf", "Rsn", "Cd") or _text(node, "RtrRsnInf", "Rsn", "Prtry")
+
+        returns.append(
+            Pacs004Return(
+                return_index=idx,
+                return_id=rtr_id,
+                original_reference_id=org_ref,
+                original_uetr=org_uetr,
+                original_tx_id=org_tx_id,
+                original_end_to_end_id=org_e2e,
+                returned_amount=amt_str,
+                currency=ccy,
+                settlement_datetime_utc=sttlm_utc,
+                clearing_system_ref=clr_ref,
+                return_reason_code=rsn_cd,
+            )
+        )
+
+    cre_dt = _normalize_iso_dt(hdr_cre_dt or returns[0].settlement_datetime_utc)
+    return Pacs004Batch(
+        message_id=msg_id,
+        creation_datetime_utc=cre_dt,
+        returns=returns,
+        message_sha256=sha256_hex(xml_bytes),
+        filename=filename,
     )
 
 
@@ -329,9 +467,12 @@ class Camt053Entry:
     booking_date: str | None
     value_date: str | None
     counterparty_name: str | None = None
+    clearing_system_ref: str | None = None
+    uetr: str | None = None
+    end_to_end_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "entry_index": self.entry_index,
             "reference_id": self.reference_id,
             "amount": self.amount,
@@ -342,6 +483,13 @@ class Camt053Entry:
             "value_date": self.value_date,
             "counterparty_name": self.counterparty_name,
         }
+        if self.clearing_system_ref is not None:
+            out["clearing_system_ref"] = self.clearing_system_ref
+        if self.uetr is not None:
+            out["uetr"] = self.uetr
+        if self.end_to_end_id is not None:
+            out["end_to_end_id"] = self.end_to_end_id
+        return out
 
 
 @dataclass(frozen=True)
@@ -462,12 +610,14 @@ def parse_iso20022_camt053(
 
         tx_dtls = _find(ntry, "NtryDtls", "TxDtls")
         refs = _find(tx_dtls, "Refs")
+        uetr = _text(refs, "UETR")
+        e2e_id = _text(refs, "EndToEndId")
+        clr_sys_ref = _text(refs, "ClrSysRef") or _text(refs, "AcctSvcrRef") or _text(ntry, "AcctSvcrRef")
         ref_id = (
-            _text(refs, "UETR")
+            uetr
             or _text(refs, "TxId")
-            or _text(refs, "EndToEndId")
-            or _text(refs, "AcctSvcrRef")
-            or _text(ntry, "AcctSvcrRef")
+            or e2e_id
+            or clr_sys_ref
             or _text(ntry, "NtryRef")
         )
         rltd = _find(tx_dtls, "RltdPties")
@@ -484,6 +634,9 @@ def parse_iso20022_camt053(
                 booking_date=bk_dt,
                 value_date=val_dt,
                 counterparty_name=cpty_name,
+                clearing_system_ref=clr_sys_ref,
+                uetr=uetr,
+                end_to_end_id=e2e_id,
             )
         )
         if status == "BOOK" and ccy == currency:

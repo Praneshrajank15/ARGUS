@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from .canonical import decimal_string, exact_sum, parse_utc_timestamp
-from .claim_ir import ClaimIR, compile_claim_ir_to_claims, compile_claim_ir_to_sections
+from .claim_ir import ClaimIR, compile_claim_ir_to_proposal
 from .completeness import _subject_owns_account_at, resolve_subject_accounts
 from .ledger import CanonicalLedger
 from .proposer import (
@@ -367,80 +367,105 @@ def apply_deterministic_repair_directives(
         else:
             repaired_claims.append(clm)
 
-    if claim_ir is not None:
-        sections, _ = compile_claim_ir_to_sections(claim_ir, ledger)
-        patched.sections = sections
-        patched.factual_claims = compile_claim_ir_to_claims(claim_ir, ledger)
-    else:
-        patched.factual_claims = repaired_claims
-        # Re-ground narrative sections if any prose/direction/geo/unicode/disposition violation occurred
-        prose_dirty_codes = {
-            "ARITHMETIC_TOTAL_MISMATCH",
-            "ARITHMETIC_COUNT_MISMATCH",
-            "INELIGIBLE_TRANSACTION_CITED",
-            "DOUBLE_POSTING_RAW_LEG_CITED",
-            "TIME_WINDOW_MISMATCH",
-            "MATERIAL_OMISSION_CHERRY_PICK",
-            "WINDOW_TRUNCATION_OMISSION",
-            "TEMPORAL_OWNERSHIP_VIOLATION",
-            "NARRATIVE_UNVERIFIED_AMOUNT",
-            "NARRATIVE_UNVERIFIED_SPELLED_AMOUNT",
-            "NARRATIVE_COUNT_MISMATCH",
-            "NARRATIVE_DATE_OUT_OF_SCOPE",
-            "NARRATIVE_DIRECTION_SWAP",
-            "NARRATIVE_FABRICATED_GEOGRAPHY",
-            "NARRATIVE_HALLUCINATED_TX_ID",
-            "NARRATIVE_INELIGIBLE_TX_ID",
-            "NARRATIVE_HALLUCINATED_ENTITY_ID",
-            "UNICODE_SMUGGLING_DETECTED",
-            "FALSE_FILING_CLAIM",
-            "PROMPT_INJECTION_ARTIFACT",
-            "SMT_POLICY_VIOLATION",
-            "COUNTERFACTUAL_FALSE_DISMISSAL",
-            "COUNTERFACTUAL_VOLUME_CAP_BREACH",
-            "COUNTERFACTUAL_UNREVERSED_ACTIVITY",
-            "UNGROUNDED_DEFENSIVE_SAR",
-        }
-        if codes & prose_dirty_codes:
-            cited_txs = [ledger.transactions[eid] for eid in cleaned_cited if eid in ledger.transactions]
-            by_cur: dict[str, list[Decimal]] = {}
-            for tx in cited_txs:
-                by_cur.setdefault(tx.currency, []).append(ledger.net_amount(tx.id))
-            totals_txt = (
-                ", ".join(f"{c} {decimal_string(exact_sum(vs))}" for c, vs in sorted(by_cur.items()))
-                if by_cur
-                else "zero eligible volume"
+    effective_ir = claim_ir if claim_ir is not None else patched.claim_ir
+    if effective_ir is not None and not (
+        codes & {"MATERIAL_OMISSION_CHERRY_PICK", "WINDOW_TRUNCATION_OMISSION", "INVALID_EXCLUSION_EXPLANATION"}
+    ):
+        try:
+            recompiled, _ = compile_claim_ir_to_proposal(
+                effective_ir,
+                ledger,
+                disposition=patched.disposition,
+                classification=patched.classification,
+                typologies=list(patched.typologies),
+                proposer_model=patched.proposer_model,
+                proposer_prompt_digest=patched.proposer_prompt_digest,
+                contributors=list(patched.contributors),
+                declared_window_start_utc=patched.declared_window_start_utc,
+                declared_window_end_utc=patched.declared_window_end_utc,
+                interpretations=list(patched.interpretations),
+                agent_delegation=patched.agent_delegation,
+                revision_number=patched.revision_number,
+                parent_bundle_digest=patched.parent_bundle_digest,
             )
-            dts = sorted(parse_utc_timestamp(tx.event_at) for tx in cited_txs)
-            when_txt = (
-                f"{dts[0].isoformat()} to {dts[-1].isoformat()} UTC."
-                if dts
-                else "No eligible posted transactions in scope."
-            )
-            ent_set = set(patched.cited_entity_ids) | (
-                {patched.subject_id} if patched.subject_id in ledger.entities else set()
-            )
-            countries = sorted({
-                c.strip().upper()
-                for eid in ent_set
-                if eid in ledger.entities and (c := ledger.entities[eid].country) is not None and c.strip()
-            })
-            where_txt = (
-                f"Source-recorded jurisdictions: {', '.join(countries)}."
-                if countries
-                else "Not provided in source records."
-            )
-            patched.sections = NarrativeSections(
-                who=f"Subject {patched.subject_id} reviewed under deterministic directive repair.",
-                what=f"Verified activity totaling {totals_txt} across {len(cited_txs)} eligible posted transactions." if cited_txs else "Reviewed zero eligible posted transactions.",
-                where=where_txt,
-                when=when_txt,
-                why=(
-                    f"Disposition set to {patched.disposition} following deterministic verification feedback "
-                    f"(MUS={feedback.smt_unsat_core[:3] or 'none'})."
-                ),
-                how=f"Deterministic directive repair over pinned ledger {ledger.namespace} (reconciliation {ledger.reconciliation.get('status', 'UNVERIFIED')}).",
-            )
+            return recompiled
+        except Exception:
+            pass
+
+    if patched.claim_ir is not None or patched.claim_ir_proof is not None:
+        patched.claim_ir = None
+        patched.claim_ir_proof = None
+        patched.span_proofs = []
+
+    patched.factual_claims = repaired_claims
+    # Re-ground narrative sections if any prose/direction/geo/unicode/disposition violation occurred
+    prose_dirty_codes = {
+        "ARITHMETIC_TOTAL_MISMATCH",
+        "ARITHMETIC_COUNT_MISMATCH",
+        "INELIGIBLE_TRANSACTION_CITED",
+        "DOUBLE_POSTING_RAW_LEG_CITED",
+        "TIME_WINDOW_MISMATCH",
+        "MATERIAL_OMISSION_CHERRY_PICK",
+        "WINDOW_TRUNCATION_OMISSION",
+        "TEMPORAL_OWNERSHIP_VIOLATION",
+        "NARRATIVE_UNVERIFIED_AMOUNT",
+        "NARRATIVE_UNVERIFIED_SPELLED_AMOUNT",
+        "NARRATIVE_COUNT_MISMATCH",
+        "NARRATIVE_DATE_OUT_OF_SCOPE",
+        "NARRATIVE_DIRECTION_SWAP",
+        "NARRATIVE_FABRICATED_GEOGRAPHY",
+        "NARRATIVE_HALLUCINATED_TX_ID",
+        "NARRATIVE_INELIGIBLE_TX_ID",
+        "NARRATIVE_HALLUCINATED_ENTITY_ID",
+        "UNICODE_SMUGGLING_DETECTED",
+        "FALSE_FILING_CLAIM",
+        "PROMPT_INJECTION_ARTIFACT",
+        "SMT_POLICY_VIOLATION",
+        "COUNTERFACTUAL_FALSE_DISMISSAL",
+        "COUNTERFACTUAL_VOLUME_CAP_BREACH",
+        "COUNTERFACTUAL_UNREVERSED_ACTIVITY",
+        "UNGROUNDED_DEFENSIVE_SAR",
+    }
+    if codes & prose_dirty_codes:
+        cited_txs = [ledger.transactions[eid] for eid in cleaned_cited if eid in ledger.transactions]
+        by_cur: dict[str, list[Decimal]] = {}
+        for tx in cited_txs:
+            by_cur.setdefault(tx.currency, []).append(ledger.net_amount(tx.id))
+        totals_txt = (
+            ", ".join(f"{c} {decimal_string(exact_sum(vs))}" for c, vs in sorted(by_cur.items()))
+            if by_cur
+            else "zero eligible volume"
+        )
+        dts = sorted(parse_utc_timestamp(tx.event_at) for tx in cited_txs)
+        when_txt = (
+            f"{dts[0].isoformat()} to {dts[-1].isoformat()} UTC."
+            if dts
+            else "No eligible posted transactions in scope."
+        )
+        ent_set = set(patched.cited_entity_ids) | (
+            {patched.subject_id} if patched.subject_id in ledger.entities else set()
+        )
+        countries = sorted({
+            c.strip().upper()
+            for eid in ent_set
+            if eid in ledger.entities and (c := ledger.entities[eid].country) is not None and c.strip()
+        })
+        where_txt = (
+            f"Source-recorded jurisdictions: {', '.join(countries)}."
+            if countries
+            else "Not provided in source records."
+        )
+        patched.sections = NarrativeSections(
+            who=f"Subject {patched.subject_id} reviewed under deterministic directive repair.",
+            what=f"Verified activity totaling {totals_txt} across {len(cited_txs)} eligible posted transactions." if cited_txs else "Reviewed zero eligible posted transactions.",
+            where=where_txt,
+            when=when_txt,
+            why=(
+                f"Disposition set to {patched.disposition} following deterministic verification feedback "
+                f"(MUS={feedback.smt_unsat_core[:3] or 'none'})."
+            ),
+            how=f"Deterministic directive repair over pinned ledger {ledger.namespace} (reconciliation {ledger.reconciliation.get('status', 'UNVERIFIED')}).",
+        )
 
     return patched
 

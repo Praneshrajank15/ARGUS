@@ -19,7 +19,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ..adapters.iso20022 import parse_iso20022_camt053
 from ..bundle import compile_signed_bundle, sign_approval_envelope, write_bundle_zip
+from ..canary import run_canary_evaluation
 from ..canonical import canonical_json, sha256_hex
 from ..claim_ir import (
     AggregateMetricBinding,
@@ -33,16 +35,29 @@ from ..crypto import Ed25519Signer
 from ..ledger import CanonicalLedger
 from ..policy import us_bsa_institutional_policy_pack
 from ..proposer import AgentDelegation
+from ..settlement_anchor import (
+    EvmBlockAnchor,
+    EvmReceiptInclusionProof,
+    FedwireSequenceWindow,
+    build_evm_receipt_mpt_and_proof,
+    encode_eip2718_erc20_transfer_receipt,
+    prove_upstream_settlement_completeness,
+)
 from ..smt_policy import is_smt_available
 from ..sql_proof import audit_sql_query, load_csv_tables_to_readonly_sqlite
 from ..transparency import TransparencyLog
 from ..verifier import VerificationPolicy
 from .html_renderer import (
     load_inspector_asset_text,
+    render_canary_workpaper_html,
     render_inspector_html,
     render_inspector_overview_html,
 )
-from .markdown_renderer import render_inspector_markdown, render_llms_txt
+from .markdown_renderer import (
+    render_canary_workpaper_markdown,
+    render_inspector_markdown,
+    render_llms_txt,
+)
 from .security import SIDECAR_STRICT_CSP
 from .view_model import (
     SealedInspectorArtifact,
@@ -123,8 +138,35 @@ def _structuring_csv_and_txs() -> tuple[bytes, list[dict[str, Any]]]:
     return ("\n".join(rows) + "\n").encode("utf-8"), txs
 
 
+def _demo_camt053_xml() -> bytes:
+    entries = "".join(
+        f'<Ntry><Amt Ccy="USD">{amt}</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts>'
+        f"<BookgDt><Dt>2026-06-15</Dt></BookgDt>"
+        f"<NtryDtls><TxDtls><Refs><TxId>{tx_id}</TxId><ClrSysRef>{imad}</ClrSysRef></Refs></TxDtls></NtryDtls>"
+        f"</Ntry>"
+        for tx_id, amt, imad in (
+            ("TX-DEMO-01", "400.00", "20260615B1Q8011C000001"),
+            ("TX-DEMO-02", "600.00", "20260615B1Q8011C000002"),
+            ("TX-DEMO-03", "9500.00", "20260615B1Q8011C000003"),
+            ("TX-DEMO-04", "9500.00", "20260615B1Q8011C000004"),
+            ("TX-DEMO-05", "9500.00", "20260615B1Q8011C000005"),
+        )
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"><BkToCstmrStmt>'
+        "<GrpHdr><MsgId>STMT-DEMO-20260615</MsgId><CreDtTm>2026-06-15T18:00:00Z</CreDtTm></GrpHdr>"
+        "<Stmt><Id>STMT-DEMO-01</Id><CreDtTm>2026-06-15T18:00:00Z</CreDtTm>"
+        "<Acct><Id><Othr><Id>ACCT-SMURF-01</Id></Othr></Id><Ccy>USD</Ccy></Acct>"
+        '<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">50000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        '<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">20500.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        f"{entries}</Stmt></BkToCstmrStmt></Document>"
+    ).encode()
+
+
 def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
     """Compile and verify all 3 live contrastive showcase artifacts (zero salts, zero canned strings)."""
+    settlement_signer = Ed25519Signer.generate()
     sql_signer = Ed25519Signer.generate()
     compiler_signer = Ed25519Signer.generate()
     reviewer_signer = Ed25519Signer.generate()
@@ -134,7 +176,7 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
     pack = us_bsa_institutional_policy_pack()
     ver_policy = VerificationPolicy(bank_policy_pack=pack) if is_smt_available() else None
 
-    # ── Case 1: `demo` -> VERIFIED_MLRO_APPROVED ─────────────────────────────
+    # ── Case 1: `demo` -> VERIFIED_MLRO_APPROVED (5-Morphism: pi_SETTLE + pi_SQL + pi_Z3 + pi_IR + pi_COSE) ─
     csv_bytes, demo_txs = _structuring_csv_and_txs()
     conn = load_csv_tables_to_readonly_sqlite({"transactions": csv_bytes})
     try:
@@ -144,41 +186,62 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
             conn,
             signer=sql_signer,
         )
+        structuring_ledger = CanonicalLedger.build(
+            namespace="argus_showcase_structuring",
+            entities=[
+                {"id": "ENT-APEX-TRADING", "entity_type": "BUSINESS", "name": "Apex Trading LLC", "country": "US"},
+                {"id": "ENT-OFFSHORE-SHELL", "entity_type": "BUSINESS", "name": "Offshore Clearing Ltd", "country": "KY"},
+            ],
+            accounts=[
+                {"id": "ACCT-SMURF-01", "account_type": "CHECKING", "currency": "USD"},
+                {"id": "ACCT-OFFSHORE-01", "account_type": "CHECKING", "currency": "USD"},
+            ],
+            relationships=[
+                {
+                    "id": "REL-SHOW-1",
+                    "entity_id": "ENT-APEX-TRADING",
+                    "account_id": "ACCT-SMURF-01",
+                    "role": "OWNER",
+                    "valid_from": "2025-01-01T00:00:00Z",
+                },
+                {
+                    "id": "REL-SHOW-2",
+                    "entity_id": "ENT-OFFSHORE-SHELL",
+                    "account_id": "ACCT-OFFSHORE-01",
+                    "role": "OWNER",
+                    "valid_from": "2025-01-01T00:00:00Z",
+                },
+            ],
+            transactions=demo_txs,
+            sql_certificate=clean_sql_cert,
+            sql_public_key_pem=sql_signer.public_key_pem(),
+            require_passed_sql_proof=True,
+            verify_sql_ledger_parity=True,
+        )
+        demo_camt = parse_iso20022_camt053(_demo_camt053_xml(), filename="demo_camt053.xml")
+        demo_settle_cert = prove_upstream_settlement_completeness(
+            structuring_ledger,
+            camt053_statements=(demo_camt,),
+            fedwire_expected_windows=(
+                FedwireSequenceWindow(
+                    cycle_date_yyyymmdd="20260615",
+                    endpoint_id="B1Q8011C",
+                    start_seq=1,
+                    end_seq=5,
+                ),
+            ),
+            warehouse_conn=conn,
+            require_no_unanchored_ledger_rows=True,
+            signer=settlement_signer,
+            anchored_at_utc=_DEMO_COMPILED_AT,
+        )
+        structuring_ledger.bind_settlement_anchor(
+            demo_settle_cert,
+            public_key_pem=settlement_signer.public_key_pem(),
+            require_passed=True,
+        )
     finally:
         conn.close()
-
-    structuring_ledger = CanonicalLedger.build(
-        namespace="argus_showcase_structuring",
-        entities=[
-            {"id": "ENT-APEX-TRADING", "entity_type": "BUSINESS", "name": "Apex Trading LLC", "country": "US"},
-            {"id": "ENT-OFFSHORE-SHELL", "entity_type": "BUSINESS", "name": "Offshore Clearing Ltd", "country": "KY"},
-        ],
-        accounts=[
-            {"id": "ACCT-SMURF-01", "account_type": "CHECKING", "currency": "USD"},
-            {"id": "ACCT-OFFSHORE-01", "account_type": "CHECKING", "currency": "USD"},
-        ],
-        relationships=[
-            {
-                "id": "REL-SHOW-1",
-                "entity_id": "ENT-APEX-TRADING",
-                "account_id": "ACCT-SMURF-01",
-                "role": "OWNER",
-                "valid_from": "2025-01-01T00:00:00Z",
-            },
-            {
-                "id": "REL-SHOW-2",
-                "entity_id": "ENT-OFFSHORE-SHELL",
-                "account_id": "ACCT-OFFSHORE-01",
-                "role": "OWNER",
-                "valid_from": "2025-01-01T00:00:00Z",
-            },
-        ],
-        transactions=demo_txs,
-        sql_certificate=clean_sql_cert,
-        sql_public_key_pem=sql_signer.public_key_pem(),
-        require_passed_sql_proof=True,
-        verify_sql_ledger_parity=True,
-    )
 
     eids = ["TX-DEMO-01", "TX-DEMO-02", "TX-DEMO-03", "TX-DEMO-04", "TX-DEMO-05"]
     resolved_hole = TypedHole(
@@ -231,17 +294,13 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
         typologies=["STRUCTURING"],
         proposer_model="argus-showcase-claim-ir-v2",
         contributors=["agent-triage-v2"],
-    )
-    clean_prop = clean_prop.model_copy(
-        update={
-            "agent_delegation": AgentDelegation(
-                agent_id="agent-triage-v2",
-                delegator_principal_id="svc-aml-intake",
-                allowed_scopes=["DRAFT_INVESTIGATION", "COMPILE_CLAIM_IR"],
-                session_id="sess-showcase-01",
-                expires_at_utc="2026-06-16T00:00:00Z",
-            )
-        }
+        agent_delegation=AgentDelegation(
+            agent_id="agent-triage-v2",
+            delegator_principal_id="svc-aml-intake",
+            allowed_scopes=["DRAFT_INVESTIGATION", "COMPILE_CLAIM_IR"],
+            session_id="sess-showcase-01",
+            expires_at_utc="2026-06-16T00:00:00Z",
+        ),
     )
     clean_bundle = compile_signed_bundle(
         clean_prop,
@@ -272,6 +331,7 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
         reviewer_public_key_pem=reviewer_signer.public_key_pem(),
         log_public_key_pem=log_signer.public_key_pem(),
         sql_public_key_pem=sql_signer.public_key_pem(),
+        settlement_public_key_pem=settlement_signer.public_key_pem(),
         require_approval=True,
         require_scitt=True,
         showcase_slug="demo",
@@ -338,6 +398,47 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
         require_passed_sql_proof=True,
         verify_sql_ledger_parity=True,
     )
+    usdc_contract = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+    rcpt_314a = encode_eip2718_erc20_transfer_receipt(
+        tx_type=2,
+        status=1,
+        token_contract=usdc_contract,
+        from_address="0x1111111111111111111111111111111111111111",
+        to_address="0x2222222222222222222222222222222222222222",
+        raw_token_units=2_400_123_456,
+    )
+    evm_root_hex, evm_proof_nodes = build_evm_receipt_mpt_and_proof({0: rcpt_314a}, target_tx_index=0)
+    hole_settle_cert = prove_upstream_settlement_completeness(
+        hole_ledger,
+        evm_anchors=(
+            (
+                EvmBlockAnchor(
+                    chain_id=1,
+                    block_number=22_500_314,
+                    block_hash="0x" + "ab" * 32,
+                    receipts_root=evm_root_hex,
+                    block_timestamp_utc="2026-06-15T10:15:00Z",
+                ),
+                EvmReceiptInclusionProof(
+                    ledger_tx_id="TX-314A-01",
+                    tx_index=0,
+                    raw_receipt_hex="0x" + rcpt_314a.hex(),
+                    mpt_proof_nodes_hex=evm_proof_nodes,
+                    expected_token_contract=usdc_contract,
+                    currency_symbol="USDC",
+                    token_decimals=6,
+                ),
+            ),
+        ),
+        require_no_unanchored_ledger_rows=True,
+        signer=settlement_signer,
+        anchored_at_utc=_DEMO_COMPILED_AT,
+    )
+    hole_ledger.bind_settlement_anchor(
+        hole_settle_cert,
+        public_key_pem=settlement_signer.public_key_pem(),
+        require_passed=True,
+    )
     open_314a_hole = TypedHole(
         hole_id="HOLE-314A-OPEN-01",
         hole_kind="EXTERNAL_LAW_ENFORCEMENT_REFERRAL",
@@ -399,6 +500,7 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
         reviewer_public_key_pem=None,
         log_public_key_pem=log_signer.public_key_pem(),
         sql_public_key_pem=sql_signer.public_key_pem(),
+        settlement_public_key_pem=settlement_signer.public_key_pem(),
         require_approval=False,
         require_scitt=True,
         showcase_slug="demo-hole-open",
@@ -406,7 +508,7 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
     )
 
     # ── Case 3: `demo-tampered` -> TAMPERED_OR_FAILED ────────────────────────
-    # Corrupt narrative amount + alter manifest wire amount & SQL status post-seal so live audit catches all breaks.
+    # Corrupt narrative amount + alter manifest wire amount, SQL & settlement anchor post-seal so live audit catches all breaks.
     tampered_manifest = json.loads(clean_bundle.manifest_bytes.decode("utf-8"))
     tampered_manifest["case"]["case_id"] = "CASE-SHOW-TAMPER-03"
     tampered_manifest["ledger"]["snapshot"]["transactions"][2]["amount"] = "950.00"
@@ -414,6 +516,8 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
         tampered_manifest["ledger"]["reconciliation"]["sql_proof"]["status"] = "FAILED"
         tampered_manifest["ledger"]["reconciliation"]["sql_proof"]["omitted_row_count"] = 3
         tampered_manifest["ledger"]["reconciliation"]["sql_proof"]["violation_codes"] = ["SQL_LIMIT_TRUNCATION"]
+    if isinstance(tampered_manifest.get("ledger", {}).get("reconciliation", {}).get("settlement_anchor"), dict):
+        tampered_manifest["ledger"]["reconciliation"]["settlement_anchor"]["status"] = "FAILED"
     tampered_manifest_bytes = canonical_json(tampered_manifest)
     tampered_narrative_bytes = clean_bundle.narrative_bytes.replace(b"29500", b"2950")
 
@@ -435,10 +539,11 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
         reviewer_public_key_pem=reviewer_signer.public_key_pem(),
         log_public_key_pem=log_signer.public_key_pem(),
         sql_public_key_pem=sql_signer.public_key_pem(),
+        settlement_public_key_pem=settlement_signer.public_key_pem(),
         require_approval=True,
         require_scitt=True,
         showcase_slug="demo-tampered",
-        showcase_label="Caught Tampered Bundle (Signature, Ledger Digest & SQL Break)",
+        showcase_label="Caught Tampered Bundle (Signature, Ledger Digest, Settlement & SQL Break)",
     )
 
     # Confirm via a temporary hardened .zip round-trip that demo_artifact verifies identically from disk .zip
@@ -450,6 +555,7 @@ def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
             reviewer_public_key_pem=reviewer_signer.public_key_pem(),
             log_public_key_pem=log_signer.public_key_pem(),
             sql_public_key_pem=sql_signer.public_key_pem(),
+            settlement_public_key_pem=settlement_signer.public_key_pem(),
             require_approval=True,
             require_scitt=True,
         )
@@ -513,6 +619,7 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
             ("demo [APPROVED]", "../demo/index.html", slug == "demo"),
             ("demo-hole-open [MLRO HOLE]", "../demo-hole-open/index.html", slug == "demo-hole-open"),
             ("demo-tampered [CAUGHT BREAK]", "../demo-tampered/index.html", slug == "demo-tampered"),
+            ("canary [FP=0 GATE]", "../canary/index.html", False),
         ]
         html_doc = render_inspector_html(
             vm,
@@ -528,6 +635,32 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
             f"inspector/{slug}/index.html",
             f"inspector/{slug}/index.md",
         ])
+
+    canary_report = run_canary_evaluation()
+    canary_links: list[tuple[str, str, bool]] = [
+        ("demo [APPROVED]", "../demo/index.html", False),
+        ("demo-hole-open [MLRO HOLE]", "../demo-hole-open/index.html", False),
+        ("demo-tampered [CAUGHT BREAK]", "../demo-tampered/index.html", False),
+        ("canary [FP=0 GATE]", "../canary/index.html", True),
+    ]
+    _write_lf_text(
+        out_root / "inspector" / "canary" / "index.html",
+        render_canary_workpaper_html(
+            canary_report,
+            asset_prefix="../assets",
+            case_links=canary_links,
+            md_href="../canary/index.md",
+            home_href="../../index.html",
+        ),
+    )
+    _write_lf_text(
+        out_root / "inspector" / "canary" / "index.md",
+        render_canary_workpaper_markdown(canary_report),
+    )
+    files_written.extend([
+        "inspector/canary/index.html",
+        "inspector/canary/index.md",
+    ])
 
     root_overview = render_inspector_overview_html(
         entries,
@@ -639,6 +772,15 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
             {"route": "/demo-hole-open/index.html", "rewrite": "/inspector/demo-hole-open/index.html"},
             {"route": "/demo-tampered/index.html", "rewrite": "/inspector/demo-tampered/index.html"},
             {"route": "/inspector", "rewrite": "/inspector/index.html"},
+            {"route": "/inspector/canary", "rewrite": "/inspector/canary/index.html"},
+            {
+                "route": "/inspector/canary/md",
+                "rewrite": "/inspector/canary/index.md",
+                "headers": {
+                    "Content-Type": "text/markdown; charset=utf-8",
+                    "Content-Signal": "ai-train=no, search=no, ai-input=yes",
+                },
+            },
             {"route": "/inspector/demo", "rewrite": "/inspector/demo/index.html"},
             {"route": "/inspector/demo-hole-open", "rewrite": "/inspector/demo-hole-open/index.html"},
             {"route": "/inspector/demo-tampered", "rewrite": "/inspector/demo-tampered/index.html"},
@@ -655,6 +797,16 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
         "export_version": "argus-static-inspector-v1",
         "zero_salts_verified": True,
         "cases": entries,
+        "canary_telemetry": {
+            "gate_passed": canary_report.gate_passed,
+            "total_cases": canary_report.total_cases,
+            "true_negatives": canary_report.true_negatives,
+            "true_positives": canary_report.true_positives,
+            "false_rejections": canary_report.false_rejections,
+            "false_acceptances": canary_report.false_acceptances,
+            "matthews_corrcoef": canary_report.matthews_corrcoef,
+            "report_digest": canary_report.report_digest,
+        },
         "files": file_hashes,
     }
     _write_lf_text(out_root / "manifest.json", json.dumps(manifest_summary, indent=2, sort_keys=True) + "\n")

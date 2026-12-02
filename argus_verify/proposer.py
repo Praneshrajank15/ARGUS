@@ -7,12 +7,12 @@ Supports BOTH high-value compliance workflows:
 """
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .canonical import parse_utc_timestamp
-from .claim_ir import StructuredExclusion, TypedHole
+from .claim_ir import ClaimIR, ClaimIRCompilationProof, StructuredExclusion, TypedHole
 
 FORBIDDEN_AGENT_DELEGATION_SCOPES: frozenset[str] = frozenset({
     "SIGN_FILING",
@@ -214,6 +214,16 @@ class ProposedInvestigation(BaseModel):
     agent_delegation: AgentDelegation | None = None
     revision_number: int = Field(default=1, ge=1)
     parent_bundle_digest: str | None = Field(default=None, max_length=64)
+    claim_ir: ClaimIR | None = None
+    claim_ir_proof: ClaimIRCompilationProof | None = None
+    span_proofs: list[dict[str, Any]] = Field(default_factory=list)
+
+    @property
+    def ingestion_contract(self) -> Literal["STRUCTURAL_CLAIM_IR_V1", "LEGACY_UNTRUSTED_PROSE_V1"]:
+        """Return whether this proposal claims structural ClaimIR compilation vs legacy free-form prose."""
+        if self.claim_ir is not None and self.claim_ir_proof is not None:
+            return "STRUCTURAL_CLAIM_IR_V1"
+        return "LEGACY_UNTRUSTED_PROSE_V1"
 
     @model_validator(mode="after")
     def _validate_unique_holes_and_exclusions(self) -> ProposedInvestigation:
@@ -228,3 +238,31 @@ class ProposedInvestigation(BaseModel):
                 raise ValueError(f"Duplicate structured_exclusions event_id '{ex.event_id}' in ProposedInvestigation")
             seen_excl.add(ex.event_id)
         return self
+
+
+class ClaimIRSubmission(BaseModel):
+    """Primary production ClaimIR ingestion envelope replacing free-form LLM prose generation.
+
+    Untrusted proposers emit ONLY typed ledger bindings (`claim_ir`), disposition metadata,
+    optional `TypedHole`s, and quarantined `AnalystInterpretation`s. All arithmetic, event counts,
+    dates, transfer directions, and grounded narrative sections are deterministically synthesized
+    from the pinned `CanonicalLedger` by `compile_claim_ir_submission_to_proposal`.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    claim_ir: ClaimIR
+    disposition: Literal[
+        "SAR_ESCALATION_DRAFT",
+        "AUTO_DISPOSITION_NO_SAR",
+        "ESCALATE_HUMAN_REVIEW",
+    ] = "ESCALATE_HUMAN_REVIEW"
+    classification: Literal["PRE_SAR_INVESTIGATION", "BSA_PRIVILEGED_SAR_DRAFT"] | None = None
+    typologies: tuple[str, ...] = ()
+    proposer_model: str = Field(default="claim-ir-proposer", min_length=1, max_length=128)
+    proposer_prompt_digest: str | None = Field(default=None, max_length=64)
+    declared_window_start_utc: str | None = Field(default=None, max_length=64)
+    declared_window_end_utc: str | None = Field(default=None, max_length=64)
+    interpretations: tuple[AnalystInterpretation, ...] = ()
+    contributors: tuple[str, ...] = ()
+    agent_delegation: AgentDelegation | None = None

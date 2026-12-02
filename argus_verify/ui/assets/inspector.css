@@ -284,22 +284,22 @@ dd {
   margin-bottom: 0.2rem;
 }
 
-/* ── Compositional 4-Morphism Proof Chain Strip (pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE) */
+/* ── Compositional 5-Morphism Proof Chain Strip (pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE) */
 
 .morphism-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.6rem;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.55rem;
   margin-bottom: 0.75rem;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 1120px) {
   .morphism-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 640px) {
   .morphism-strip {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -644,6 +644,94 @@ dd {
   outline-offset: 1px;
 }
 
+.span-dimmed {
+  opacity: 0.35;
+}
+
+.row-hidden {
+  display: none;
+}
+
+/* ── v2.1 Swiss-Ledger Provenance, Settlement Waterfall, Filters & Canary Matrix ─ */
+
+.provenance-bar,
+.conservation-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.85rem;
+  padding: 0.45rem 0.65rem;
+  margin-bottom: 0.65rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-bottom: 0.6rem;
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+}
+
+.filter-btn {
+  appearance: none;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-hairline);
+  padding: 0.18rem 0.5rem;
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  font-weight: var(--weight-regular);
+  cursor: pointer;
+}
+
+.filter-btn[aria-pressed="true"] {
+  background: var(--ink-primary);
+  color: var(--bg-surface);
+  border-color: var(--border-strong);
+  font-weight: var(--weight-medium);
+}
+
+.confusion-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin-bottom: 0.75rem;
+}
+
+@media (max-width: 960px) {
+  .confusion-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.confusion-cell {
+  padding: 0.65rem 0.75rem;
+  background: var(--bg-paper);
+  border: 1px solid var(--border-hairline);
+  font-variant-numeric: tabular-nums;
+}
+
+.confusion-value {
+  font-family: var(--font-mono);
+  font-size: var(--font-lg);
+  font-weight: var(--weight-medium);
+  margin: 0.15rem 0;
+}
+
+.confusion-meta {
+  font-family: var(--font-mono);
+  font-size: var(--font-sm);
+  color: var(--ink-secondary);
+  margin: 0;
+}
+
 .workpaper-footer {
   margin-top: 0.85rem;
   padding: 0.65rem 0.85rem;
@@ -665,6 +753,8 @@ dd {
   .morphism-card,
   .panel,
   .hole-card,
+  .confusion-cell,
+  .filter-btn,
   .state-token {
     forced-color-adjust: auto;
     border-color: CanvasText;
@@ -684,6 +774,7 @@ dd {
   }
   .case-switcher,
   .defractor-controls,
+  .filter-bar,
   .skip-link {
     display: none;
   }
@@ -692,6 +783,7 @@ dd {
   }
   .panel,
   .morphism-card,
+  .confusion-cell,
   .hole-card {
     break-inside: avoid;
   }

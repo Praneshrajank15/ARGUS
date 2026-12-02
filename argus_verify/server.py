@@ -36,18 +36,25 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
+from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs004, parse_iso20022_pacs008
 from .bundle import (
     VerificationFailedError,
     compile_signed_bundle,
     verify_bundle_files,
+)
+from .canary import run_canary_evaluation
+from .claim_ir import (
+    ClaimIR,
+    build_claim_ir_json_schema,
+    compile_claim_ir_submission_to_proposal,
+    compile_claim_ir_to_proposal,
 )
 from .crypto import Ed25519Signer
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .ledger import CanonicalLedger
 from .policy import BankPolicyPack
 from .policy_compiler import compile_sop_policy
-from .proposer import ProposedInvestigation
+from .proposer import ClaimIRSubmission, ProposedInvestigation
 from .reconciliation import reconcile_custodial_fbo
 from .repair import build_repair_feedback
 from .replay import (
@@ -57,6 +64,12 @@ from .replay import (
     replay_historical_cohort,
 )
 from .selective_disclosure import SaltedClaimTree, create_selective_disclosure
+from .settlement_anchor import (
+    EvmBlockAnchor,
+    EvmReceiptInclusionProof,
+    FedwireSequenceWindow,
+    prove_upstream_settlement_completeness,
+)
 from .smt_policy import (
     SMTConfig,
     SMTUnavailableError,
@@ -73,6 +86,8 @@ from .ui import (
     estimate_markdown_tokens,
     load_inspector_asset_text,
     negotiate_representation,
+    render_canary_workpaper_html,
+    render_canary_workpaper_markdown,
     render_inspector_html,
     render_inspector_markdown,
     render_inspector_overview_html,
@@ -298,9 +313,11 @@ class VerifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ledger: dict[str, Any]
-    proposal: dict[str, Any]
+    proposal: dict[str, Any] | None = None
+    claim_ir: dict[str, Any] | None = None
     strict_narrative_audit: bool = True
     strict_geography_audit: bool = True
+    require_structural_claim_ir: bool = False
     policy_pack: dict[str, Any] | None = None
     knowledge_cutoff_utc: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
@@ -324,7 +341,9 @@ class CompileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ledger: dict[str, Any]
-    proposal: dict[str, Any]
+    proposal: dict[str, Any] | None = None
+    claim_ir: dict[str, Any] | None = None
+    require_structural_claim_ir: bool = False
     include_fincen_xml: bool = True
     log_to_scitt: bool = True
     institution: dict[str, Any] | None = None
@@ -332,6 +351,30 @@ class CompileRequest(BaseModel):
     knowledge_cutoff_utc: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
+
+
+class ClaimIRCompileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ledger: dict[str, Any]
+    claim_ir: dict[str, Any]
+    include_schema: bool = False
+
+
+class SettlementProveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ledger: dict[str, Any]
+    camt053_xml: str | None = None
+    pacs008_xml: str | None = None
+    pacs004_xml: str | None = None
+    fedwire_imads: list[str] = Field(default_factory=list)
+    fedwire_expected_windows: list[dict[str, Any]] = Field(default_factory=list)
+    evm_anchors: list[dict[str, Any]] = Field(default_factory=list)
+    max_clock_skew_seconds: int = Field(default=86_400, ge=0, le=31_536_000)
+    require_no_unanchored_ledger_rows: bool = False
+    check_relationship_valid_from: bool = True
+    sign: bool = True
 
 
 class VerifyXMLRequest(BaseModel):
@@ -356,6 +399,8 @@ class VerifyBundleRequest(BaseModel):
     compiler_public_key_pem: str | None = None
     reviewer_public_key_pem: str | None = None
     log_public_key_pem: str | None = None
+    sql_public_key_pem: str | None = None
+    settlement_public_key_pem: str | None = None
     expected_log_id: str | None = None
     policy_pack: dict[str, Any] | None = None
     expected_policy_digest: str | None = None
@@ -557,6 +602,30 @@ def _load_signer_from_env(env_var: str) -> Ed25519Signer | None:
     raise ValueError(f"Environment variable {env_var} is neither valid inline PEM nor an existing file path")
 
 
+def _resolve_sidecar_proposal(
+    ledger: CanonicalLedger,
+    proposal_raw: dict[str, Any] | None,
+    claim_ir_raw: dict[str, Any] | None,
+) -> ProposedInvestigation:
+    """Resolve either a structural ClaimIRSubmission/ClaimIR or legacy ProposedInvestigation."""
+    if (proposal_raw is None) == (claim_ir_raw is None):
+        raise ValueError("Provide exactly one of 'proposal' or 'claim_ir'")
+    if claim_ir_raw is not None:
+        if "claim_ir" in claim_ir_raw:
+            sub = ClaimIRSubmission.model_validate(claim_ir_raw)
+            compiled, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+            return compiled
+        ir = ClaimIR.model_validate(claim_ir_raw)
+        compiled, _ = compile_claim_ir_to_proposal(ir, ledger)
+        return compiled
+    assert proposal_raw is not None
+    if "claim_ir" in proposal_raw and "sections" not in proposal_raw:
+        sub = ClaimIRSubmission.model_validate(proposal_raw)
+        compiled, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+        return compiled
+    return ProposedInvestigation.model_validate(proposal_raw)
+
+
 def _markdown_response(markdown_text: str) -> Response:
     return Response(
         content=markdown_text,
@@ -669,11 +738,16 @@ def create_sidecar_app(
                 "GET /docs",
                 "GET /llms.txt",
                 "GET /inspector",
+                "GET /inspector/canary",
+                "GET /inspector/canary/md",
                 "GET /inspector/{bundle_id}",
                 "GET /inspector/{bundle_id}/md",
                 "GET /inspector/assets/inspector.css",
                 "GET /inspector/assets/inspector.js",
                 "GET /v1/public-key",
+                "POST /v1/claim-ir/compile",
+                "POST /v1/settlement/prove",
+                "GET /v1/telemetry/canary",
                 "POST /v1/policy/check",
                 "POST /v1/sql/audit",
                 "POST /v1/replay",
@@ -739,6 +813,28 @@ def create_sidecar_app(
         if chosen == "application/json":
             return JSONResponse(content={"entries": entries}, headers={"Vary": "Accept"})
         return HTMLResponse(content=render_inspector_overview_html(entries), headers={"Vary": "Accept"})
+
+    @app.get("/inspector/canary/md", response_model=None)
+    def inspector_canary_markdown_endpoint() -> Response:
+        rep = run_canary_evaluation()
+        return _markdown_response(render_canary_workpaper_markdown(rep))
+
+    @app.get("/inspector/canary", response_model=None)
+    def inspector_canary_endpoint(request: Request) -> Response:
+        rep = run_canary_evaluation()
+        chosen = negotiate_representation(
+            request.headers.get("accept"),
+            supported=("text/html", "text/markdown", "application/json"),
+            default="text/html",
+        )
+        if chosen == "text/markdown":
+            return _markdown_response(render_canary_workpaper_markdown(rep))
+        if chosen == "application/json":
+            return JSONResponse(content=rep.to_dict(), headers={"Vary": "Accept"})
+        return HTMLResponse(
+            content=render_canary_workpaper_html(rep, md_href="/inspector/canary/md"),
+            headers={"Vary": "Accept"},
+        )
 
     @app.get("/inspector/{target_id}/md", response_model=None)
     def inspector_markdown_endpoint(target_id: str) -> Response:
@@ -818,18 +914,98 @@ def create_sidecar_app(
         except SMTUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
 
+    @app.post("/v1/claim-ir/compile")
+    def claim_ir_compile_endpoint(req: ClaimIRCompileRequest) -> dict[str, Any]:
+        """Compile a structural ClaimIRSubmission or ClaimIR deterministically against a pinned ledger."""
+        try:
+            ledger = CanonicalLedger.from_dict(req.ledger)
+            proposal = _resolve_sidecar_proposal(ledger, None, req.claim_ir)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid ClaimIR compilation payload: {exc}") from None
+        out: dict[str, Any] = {
+            "ingestion_contract": proposal.ingestion_contract,
+            "proposal": proposal.model_dump(mode="json"),
+            "claim_ir_proof": proposal.claim_ir_proof.model_dump(mode="json") if proposal.claim_ir_proof else None,
+            "span_proofs": list(proposal.span_proofs),
+        }
+        if req.include_schema:
+            out["json_schema"] = build_claim_ir_json_schema()
+        return out
+
+    @app.post("/v1/settlement/prove")
+    def settlement_prove_endpoint(req: SettlementProveRequest) -> dict[str, Any]:
+        """Prove upstream 4-way settlement completeness (ISO 20022 camt.053/pacs.008/pacs.004, Fedwire IMAD, EVM MPT)."""
+        try:
+            ledger = CanonicalLedger.from_dict(req.ledger)
+            camt_list = [parse_iso20022_camt053(req.camt053_xml.encode("utf-8"))] if req.camt053_xml else []
+            pacs008_list = [parse_iso20022_pacs008(req.pacs008_xml.encode("utf-8"))] if req.pacs008_xml else []
+            pacs004_list = [parse_iso20022_pacs004(req.pacs004_xml.encode("utf-8"))] if req.pacs004_xml else []
+            fw_windows = [
+                FedwireSequenceWindow(
+                    cycle_date_yyyymmdd=str(w["cycle_date_yyyymmdd"]),
+                    endpoint_id=str(w["endpoint_id"]),
+                    start_seq=int(w["start_seq"]),
+                    end_seq=int(w["end_seq"]),
+                )
+                for w in req.fedwire_expected_windows
+            ]
+            evm_pairs: list[tuple[EvmBlockAnchor, EvmReceiptInclusionProof]] = []
+            for item in req.evm_anchors:
+                blk = item["block_anchor"]
+                prf = item["receipt_proof"]
+                evm_pairs.append((
+                    EvmBlockAnchor(
+                        chain_id=int(blk["chain_id"]),
+                        block_number=int(blk["block_number"]),
+                        block_hash=str(blk["block_hash"]),
+                        receipts_root=str(blk["receipts_root"]),
+                        block_timestamp_utc=str(blk["block_timestamp_utc"]),
+                    ),
+                    EvmReceiptInclusionProof(
+                        ledger_tx_id=str(prf["ledger_tx_id"]),
+                        tx_index=int(prf["tx_index"]),
+                        raw_receipt_hex=str(prf["raw_receipt_hex"]),
+                        mpt_proof_nodes_hex=tuple(str(n) for n in prf["mpt_proof_nodes_hex"]),
+                        expected_token_contract=str(prf["expected_token_contract"]),
+                        token_decimals=int(prf.get("token_decimals", 6)),
+                        currency_symbol=str(prf.get("currency_symbol", "USDC")),
+                    ),
+                ))
+            cert = prove_upstream_settlement_completeness(
+                ledger,
+                camt053_statements=camt_list,
+                pacs008_ledgers=pacs008_list,
+                pacs004_batches=pacs004_list,
+                fedwire_imads=req.fedwire_imads,
+                fedwire_expected_windows=fw_windows,
+                evm_anchors=evm_pairs,
+                max_clock_skew_seconds=req.max_clock_skew_seconds,
+                require_no_unanchored_ledger_rows=req.require_no_unanchored_ledger_rows,
+                check_relationship_valid_from=req.check_relationship_valid_from,
+                signer=signer if req.sign else None,
+            )
+            return cert.to_dict()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid settlement anchor payload: {exc}") from None
+
+    @app.get("/v1/telemetry/canary")
+    def canary_telemetry_endpoint() -> dict[str, Any]:
+        """Execute the deterministic 64-case Benign Messy KYC + Paired Adversarial Canary Gate."""
+        return run_canary_evaluation().to_dict()
+
     @app.post("/v1/verify")
     def verify_endpoint(req: VerifyRequest) -> dict[str, Any]:
         try:
             ledger = CanonicalLedger.from_dict(req.ledger)
-            proposal = ProposedInvestigation.model_validate(req.proposal)
+            proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid ledger, proposal, or policy pack schema: {exc}") from None
+            raise HTTPException(status_code=400, detail=f"Invalid ledger, proposal, ClaimIR, or policy pack schema: {exc}") from None
         pol = VerificationPolicy(
             strict_narrative_audit=req.strict_narrative_audit,
             strict_geography_audit=req.strict_geography_audit,
+            require_structural_claim_ir=req.require_structural_claim_ir,
             bank_policy_pack=pack,
             smt_config=smt_cfg,
             knowledge_cutoff_utc=req.knowledge_cutoff_utc,
@@ -845,14 +1021,15 @@ def create_sidecar_app(
         """Verify an AI investigation or autonomous No-SAR disposition and emit repair directives if rejected."""
         try:
             ledger = CanonicalLedger.from_dict(req.ledger)
-            proposal = ProposedInvestigation.model_validate(req.proposal)
+            proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid ledger, proposal, or policy pack schema: {exc}") from None
+            raise HTTPException(status_code=400, detail=f"Invalid ledger, proposal, ClaimIR, or policy pack schema: {exc}") from None
         pol = VerificationPolicy(
             strict_narrative_audit=req.strict_narrative_audit,
             strict_geography_audit=req.strict_geography_audit,
+            require_structural_claim_ir=req.require_structural_claim_ir,
             bank_policy_pack=pack,
             smt_config=smt_cfg,
             knowledge_cutoff_utc=req.knowledge_cutoff_utc,
@@ -874,7 +1051,7 @@ def create_sidecar_app(
     def compile_endpoint(req: CompileRequest) -> dict[str, Any]:
         try:
             ledger = CanonicalLedger.from_dict(req.ledger)
-            proposal = ProposedInvestigation.model_validate(req.proposal)
+            proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             inst = FilingInstitutionConfig(**req.institution) if req.institution else None
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
@@ -883,11 +1060,12 @@ def create_sidecar_app(
 
         pol = (
             VerificationPolicy(
+                require_structural_claim_ir=req.require_structural_claim_ir,
                 bank_policy_pack=pack,
                 smt_config=smt_cfg,
                 knowledge_cutoff_utc=req.knowledge_cutoff_utc,
             )
-            if (pack is not None or req.knowledge_cutoff_utc is not None)
+            if (pack is not None or req.knowledge_cutoff_utc is not None or req.require_structural_claim_ir)
             else None
         )
         try:
@@ -964,6 +1142,8 @@ def create_sidecar_app(
         try:
             pub_pem = req.compiler_public_key_pem.encode("utf-8") if req.compiler_public_key_pem else signer.public_key_pem()
             rev_pem = req.reviewer_public_key_pem.encode("utf-8") if req.reviewer_public_key_pem else None
+            sql_pem = req.sql_public_key_pem.encode("utf-8") if req.sql_public_key_pem else None
+            settle_pem = req.settlement_public_key_pem.encode("utf-8") if req.settlement_public_key_pem else None
             log_pem = (
                 req.log_public_key_pem.encode("utf-8")
                 if req.log_public_key_pem
@@ -988,6 +1168,8 @@ def create_sidecar_app(
                 compiler_public_key_pem=pub_pem,
                 reviewer_public_key_pem=rev_pem,
                 log_public_key_pem=log_pem,
+                sql_public_key_pem=sql_pem,
+                settlement_public_key_pem=settle_pem,
                 expected_log_id=req.expected_log_id,
                 policy_pack=pack,
                 expected_policy_digest=req.expected_policy_digest,

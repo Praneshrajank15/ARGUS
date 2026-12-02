@@ -70,7 +70,16 @@ if TYPE_CHECKING:
         ISO20022Error as ISO20022Error,
     )
     from .adapters.iso20022 import (
+        Pacs004Batch as Pacs004Batch,
+    )
+    from .adapters.iso20022 import (
+        Pacs004Return as Pacs004Return,
+    )
+    from .adapters.iso20022 import (
         parse_iso20022_camt053 as parse_iso20022_camt053,
+    )
+    from .adapters.iso20022 import (
+        parse_iso20022_pacs004 as parse_iso20022_pacs004,
     )
     from .adapters.iso20022 import (
         parse_iso20022_pacs008 as parse_iso20022_pacs008,
@@ -141,6 +150,27 @@ if TYPE_CHECKING:
     from .bundle import (
         write_bundle_zip as write_bundle_zip,
     )
+    from .canary import (
+        CANARY_REPORT_DOMAIN as CANARY_REPORT_DOMAIN,
+    )
+    from .canary import (
+        CANARY_REPORT_VERSION as CANARY_REPORT_VERSION,
+    )
+    from .canary import (
+        CanaryCaseResult as CanaryCaseResult,
+    )
+    from .canary import (
+        CanaryEvaluationReport as CanaryEvaluationReport,
+    )
+    from .canary import (
+        CanarySliceSummary as CanarySliceSummary,
+    )
+    from .canary import (
+        run_canary_evaluation as run_canary_evaluation,
+    )
+    from .canary import (
+        wilson_score_interval as wilson_score_interval,
+    )
     from .canonical import (
         CanonicalError as CanonicalError,
     )
@@ -178,6 +208,15 @@ if TYPE_CHECKING:
         uuid7_from_digest as uuid7_from_digest,
     )
     from .claim_ir import (
+        CLAIM_IR_AST_DOMAIN as CLAIM_IR_AST_DOMAIN,
+    )
+    from .claim_ir import (
+        CLAIM_IR_COMPILER_VERSION as CLAIM_IR_COMPILER_VERSION,
+    )
+    from .claim_ir import (
+        CLAIM_IR_PROOF_DOMAIN as CLAIM_IR_PROOF_DOMAIN,
+    )
+    from .claim_ir import (
         EXCLUSION_REASON_CODES as EXCLUSION_REASON_CODES,
     )
     from .claim_ir import (
@@ -188,6 +227,9 @@ if TYPE_CHECKING:
     )
     from .claim_ir import (
         ClaimIR as ClaimIR,
+    )
+    from .claim_ir import (
+        ClaimIRCompilationProof as ClaimIRCompilationProof,
     )
     from .claim_ir import (
         ClaimIRError as ClaimIRError,
@@ -202,6 +244,12 @@ if TYPE_CHECKING:
         FlowChainBinding as FlowChainBinding,
     )
     from .claim_ir import (
+        NoThresholdBreachBinding as NoThresholdBreachBinding,
+    )
+    from .claim_ir import (
+        ReversalClearanceBinding as ReversalClearanceBinding,
+    )
+    from .claim_ir import (
         StructuredExclusion as StructuredExclusion,
     )
     from .claim_ir import (
@@ -214,6 +262,12 @@ if TYPE_CHECKING:
         TypedHoleKind as TypedHoleKind,
     )
     from .claim_ir import (
+        build_claim_ir_json_schema as build_claim_ir_json_schema,
+    )
+    from .claim_ir import (
+        compile_claim_ir_submission_to_proposal as compile_claim_ir_submission_to_proposal,
+    )
+    from .claim_ir import (
         compile_claim_ir_to_claims as compile_claim_ir_to_claims,
     )
     from .claim_ir import (
@@ -223,7 +277,13 @@ if TYPE_CHECKING:
         compile_claim_ir_to_sections as compile_claim_ir_to_sections,
     )
     from .claim_ir import (
+        compute_claim_ir_compilation_proof as compute_claim_ir_compilation_proof,
+    )
+    from .claim_ir import (
         validate_exclusion_explanation as validate_exclusion_explanation,
+    )
+    from .claim_ir import (
+        verify_claim_ir_compilation_proof as verify_claim_ir_compilation_proof,
     )
     from .completeness import (
         DEFAULT_FX_RATES_TO_USD as DEFAULT_FX_RATES_TO_USD,
@@ -481,10 +541,19 @@ if TYPE_CHECKING:
         ProposerAdapter as ProposerAdapter,
     )
     from .llm_adapter import (
+        build_claim_ir_prompt as build_claim_ir_prompt,
+    )
+    from .llm_adapter import (
         build_proposer_prompt as build_proposer_prompt,
     )
     from .llm_adapter import (
+        parse_and_validate_claim_ir as parse_and_validate_claim_ir,
+    )
+    from .llm_adapter import (
         parse_and_validate_proposal as parse_and_validate_proposal,
+    )
+    from .llm_adapter import (
+        propose_claim_ir_with_repair as propose_claim_ir_with_repair,
     )
     from .llm_adapter import (
         propose_with_repair as propose_with_repair,
@@ -614,6 +683,9 @@ if TYPE_CHECKING:
     )
     from .proposer import (
         AnalystInterpretation as AnalystInterpretation,
+    )
+    from .proposer import (
+        ClaimIRSubmission as ClaimIRSubmission,
     )
     from .proposer import (
         CountEventsClaim as CountEventsClaim,
@@ -810,6 +882,69 @@ if TYPE_CHECKING:
     from .server import (
         create_sidecar_app as create_sidecar_app,
     )
+    from .settlement_anchor import (
+        ERC20_TRANSFER_TOPIC0 as ERC20_TRANSFER_TOPIC0,
+    )
+    from .settlement_anchor import (
+        SETTLEMENT_ANCHOR_DIGEST_DOMAIN as SETTLEMENT_ANCHOR_DIGEST_DOMAIN,
+    )
+    from .settlement_anchor import (
+        SETTLEMENT_ANCHOR_SIG_DOMAIN as SETTLEMENT_ANCHOR_SIG_DOMAIN,
+    )
+    from .settlement_anchor import (
+        SETTLEMENT_ANCHOR_VERSION as SETTLEMENT_ANCHOR_VERSION,
+    )
+    from .settlement_anchor import (
+        EvmBlockAnchor as EvmBlockAnchor,
+    )
+    from .settlement_anchor import (
+        EvmReceiptInclusionProof as EvmReceiptInclusionProof,
+    )
+    from .settlement_anchor import (
+        FedwireContinuityReport as FedwireContinuityReport,
+    )
+    from .settlement_anchor import (
+        FedwireSequenceWindow as FedwireSequenceWindow,
+    )
+    from .settlement_anchor import (
+        SettlementAnchorCertificate as SettlementAnchorCertificate,
+    )
+    from .settlement_anchor import (
+        SettlementAnchorError as SettlementAnchorError,
+    )
+    from .settlement_anchor import (
+        SettlementViolation as SettlementViolation,
+    )
+    from .settlement_anchor import (
+        VerifiedEvmTransferReceipt as VerifiedEvmTransferReceipt,
+    )
+    from .settlement_anchor import (
+        audit_fedwire_imad_continuity as audit_fedwire_imad_continuity,
+    )
+    from .settlement_anchor import (
+        build_evm_receipt_mpt_and_proof as build_evm_receipt_mpt_and_proof,
+    )
+    from .settlement_anchor import (
+        encode_eip2718_erc20_transfer_receipt as encode_eip2718_erc20_transfer_receipt,
+    )
+    from .settlement_anchor import (
+        keccak256 as keccak256,
+    )
+    from .settlement_anchor import (
+        prove_upstream_settlement_completeness as prove_upstream_settlement_completeness,
+    )
+    from .settlement_anchor import (
+        rlp_decode as rlp_decode,
+    )
+    from .settlement_anchor import (
+        rlp_encode as rlp_encode,
+    )
+    from .settlement_anchor import (
+        verify_evm_receipt_mpt_proof as verify_evm_receipt_mpt_proof,
+    )
+    from .settlement_anchor import (
+        verify_settlement_anchor_signature as verify_settlement_anchor_signature,
+    )
     from .smt_policy import (
         PolicyRegressionReport as PolicyRegressionReport,
     )
@@ -964,6 +1099,12 @@ if TYPE_CHECKING:
         export_static_inspector_bundle as export_static_inspector_bundle,
     )
     from .ui import (
+        render_canary_workpaper_html as render_canary_workpaper_html,
+    )
+    from .ui import (
+        render_canary_workpaper_markdown as render_canary_workpaper_markdown,
+    )
+    from .ui import (
         render_inspector_html as render_inspector_html,
     )
     from .ui import (
@@ -1023,23 +1164,70 @@ def _coerce_ledger(
 
 
 def _coerce_proposal(
-    proposal: ProposedInvestigation | Mapping[str, Any] | Path | str,
+    proposal: ProposedInvestigation | ClaimIRSubmission | ClaimIR | Mapping[str, Any] | Path | str,
+    *,
+    ledger: CanonicalLedger | None = None,
 ) -> ProposedInvestigation:
+    import json
     from pathlib import Path
 
+    from .claim_ir import (
+        ClaimIR,
+        compile_claim_ir_submission_to_proposal,
+        compile_claim_ir_to_proposal,
+    )
     from .ledger import CanonicalLedger
-    from .proposer import ProposedInvestigation
+    from .proposer import ClaimIRSubmission, ProposedInvestigation
 
     if isinstance(proposal, CanonicalLedger):
         raise TypeError(
-            "Expected ProposedInvestigation as second argument (ledger, proposal); "
-            "got CanonicalLedger instead"
+            "Expected ProposedInvestigation, ClaimIRSubmission, or ClaimIR as second argument "
+            "(ledger, proposal); got CanonicalLedger instead"
         )
     if isinstance(proposal, ProposedInvestigation):
         return proposal
-    if isinstance(proposal, (str, Path)):
-        return ProposedInvestigation.model_validate_json(Path(proposal).read_text(encoding="utf-8"))
-    return ProposedInvestigation.model_validate(proposal)
+    if isinstance(proposal, ClaimIRSubmission):
+        if ledger is None:
+            raise TypeError("Compiling a ClaimIRSubmission requires a pinned CanonicalLedger")
+        compiled, _ = compile_claim_ir_submission_to_proposal(proposal, ledger)
+        return compiled
+    if isinstance(proposal, ClaimIR):
+        if ledger is None:
+            raise TypeError("Compiling a ClaimIR requires a pinned CanonicalLedger")
+        compiled, _ = compile_claim_ir_to_proposal(proposal, ledger)
+        return compiled
+
+    raw_obj: Any = (
+        json.loads(Path(proposal).read_text(encoding="utf-8"))
+        if isinstance(proposal, (str, Path))
+        else dict(proposal)
+    )
+    if isinstance(raw_obj, dict) and "sections" not in raw_obj:
+        if "claim_ir" in raw_obj:
+            if ledger is None:
+                raise TypeError("Compiling a ClaimIRSubmission payload requires a pinned CanonicalLedger")
+            sub = ClaimIRSubmission.model_validate(raw_obj)
+            compiled, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+            return compiled
+        if "case_id" in raw_obj and "subject_id" in raw_obj and any(
+            k in raw_obj
+            for k in (
+                "aggregates",
+                "event_legs",
+                "ownerships",
+                "flow_chains",
+                "no_threshold_breaches",
+                "reversal_clearances",
+                "exclusions",
+                "methodology_note",
+            )
+        ):
+            if ledger is None:
+                raise TypeError("Compiling a ClaimIR payload requires a pinned CanonicalLedger")
+            ir = ClaimIR.model_validate(raw_obj)
+            compiled, _ = compile_claim_ir_to_proposal(ir, ledger)
+            return compiled
+    return ProposedInvestigation.model_validate(raw_obj)
 
 
 def _safe_existing_file(source: Path | str) -> Path | None:
@@ -1096,16 +1284,16 @@ def _coerce_verification_policy(
 
 def verify(
     ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
-    proposal: ProposedInvestigation | Mapping[str, Any] | Path | str,
+    proposal: ProposedInvestigation | ClaimIRSubmission | ClaimIR | Mapping[str, Any] | Path | str,
     *,
     policy: VerificationPolicy | BankPolicyPack | Path | str | None = None,
     namespace: str = "sdk_ledger",
 ) -> VerificationResult:
-    """Deterministically verify an untrusted proposal against a pinned CanonicalLedger."""
+    """Deterministically verify an untrusted proposal or structural ClaimIR against a pinned CanonicalLedger."""
     from .verifier import verify_investigation
 
     led = _coerce_ledger(ledger, namespace=namespace)
-    prop = _coerce_proposal(proposal)
+    prop = _coerce_proposal(proposal, ledger=led)
     ver_pol = _coerce_verification_policy(policy)
     return verify_investigation(prop, led, policy=ver_pol)
 
@@ -1182,7 +1370,7 @@ def compile_policy(
 
 def seal(
     ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
-    proposal: ProposedInvestigation | Mapping[str, Any] | Path | str,
+    proposal: ProposedInvestigation | ClaimIRSubmission | ClaimIR | Mapping[str, Any] | Path | str,
     *,
     signer: Signer | None = None,
     policy: VerificationPolicy | BankPolicyPack | Path | str | None = None,
@@ -1199,7 +1387,7 @@ def seal(
     from .crypto import Ed25519Signer
 
     led = _coerce_ledger(ledger, namespace=namespace)
-    prop = _coerce_proposal(proposal)
+    prop = _coerce_proposal(proposal, ledger=led)
     ver_pol = _coerce_verification_policy(policy)
     eff_signer = signer if signer is not None else Ed25519Signer.generate()
     bundle = compile_signed_bundle(
@@ -1292,7 +1480,10 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "Camt053Entry",
         "Camt053Statement",
         "ISO20022Error",
+        "Pacs004Batch",
+        "Pacs004Return",
         "parse_iso20022_camt053",
+        "parse_iso20022_pacs004",
         "parse_iso20022_pacs008",
     ),
     ".bundle": (
@@ -1319,6 +1510,15 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "verify_bundle_zip",
         "write_bundle_zip",
     ),
+    ".canary": (
+        "CANARY_REPORT_DOMAIN",
+        "CANARY_REPORT_VERSION",
+        "CanaryCaseResult",
+        "CanaryEvaluationReport",
+        "CanarySliceSummary",
+        "run_canary_evaluation",
+        "wilson_score_interval",
+    ),
     ".canonical": (
         "CanonicalError",
         "canonical_digest",
@@ -1334,22 +1534,32 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "uuid7_from_digest",
     ),
     ".claim_ir": (
+        "CLAIM_IR_AST_DOMAIN",
+        "CLAIM_IR_COMPILER_VERSION",
+        "CLAIM_IR_PROOF_DOMAIN",
         "EXCLUSION_REASON_CODES",
         "QUALITATIVE_OVERRIDE_HOLE_KINDS",
         "AggregateMetricBinding",
         "ClaimIR",
+        "ClaimIRCompilationProof",
         "ClaimIRError",
         "EventLegBinding",
         "ExclusionReasonCode",
         "FlowChainBinding",
+        "NoThresholdBreachBinding",
+        "ReversalClearanceBinding",
         "StructuredExclusion",
         "TemporalOwnershipBinding",
         "TypedHole",
         "TypedHoleKind",
+        "build_claim_ir_json_schema",
+        "compile_claim_ir_submission_to_proposal",
         "compile_claim_ir_to_claims",
         "compile_claim_ir_to_proposal",
         "compile_claim_ir_to_sections",
+        "compute_claim_ir_compilation_proof",
         "validate_exclusion_explanation",
+        "verify_claim_ir_compilation_proof",
     ),
     ".completeness": (
         "DEFAULT_FX_RATES_TO_USD",
@@ -1449,8 +1659,11 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "OllamaAdapter",
         "OpenAICompatibleAdapter",
         "ProposerAdapter",
+        "build_claim_ir_prompt",
         "build_proposer_prompt",
+        "parse_and_validate_claim_ir",
         "parse_and_validate_proposal",
+        "propose_claim_ir_with_repair",
         "propose_with_repair",
         "strip_markdown_fences",
     ),
@@ -1500,6 +1713,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "FORBIDDEN_AGENT_DELEGATION_SCOPES",
         "AgentDelegation",
         "AnalystInterpretation",
+        "ClaimIRSubmission",
         "CountEventsClaim",
         "FactualClaim",
         "FlowPathClaim",
@@ -1578,6 +1792,29 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ".server": (
         "create_sidecar_app",
     ),
+    ".settlement_anchor": (
+        "ERC20_TRANSFER_TOPIC0",
+        "SETTLEMENT_ANCHOR_DIGEST_DOMAIN",
+        "SETTLEMENT_ANCHOR_SIG_DOMAIN",
+        "SETTLEMENT_ANCHOR_VERSION",
+        "EvmBlockAnchor",
+        "EvmReceiptInclusionProof",
+        "FedwireContinuityReport",
+        "FedwireSequenceWindow",
+        "SettlementAnchorCertificate",
+        "SettlementAnchorError",
+        "SettlementViolation",
+        "VerifiedEvmTransferReceipt",
+        "audit_fedwire_imad_continuity",
+        "build_evm_receipt_mpt_and_proof",
+        "encode_eip2718_erc20_transfer_receipt",
+        "keccak256",
+        "prove_upstream_settlement_completeness",
+        "rlp_decode",
+        "rlp_encode",
+        "verify_evm_receipt_mpt_proof",
+        "verify_settlement_anchor_signature",
+    ),
     ".smt_policy": (
         "PolicyRegressionReport",
         "SMTConfig",
@@ -1636,6 +1873,8 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "build_inspector_view_model_from_zip",
         "compute_sri_sha384",
         "export_static_inspector_bundle",
+        "render_canary_workpaper_html",
+        "render_canary_workpaper_markdown",
         "render_inspector_html",
         "render_inspector_markdown",
         "render_llms_txt",

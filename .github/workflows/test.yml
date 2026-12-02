@@ -39,8 +39,12 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ -v
-      - name: Run zero-key 4-Morphism argus demo & static UI export (pure-Python core)
+      - name: Run zero-key 5-Morphism argus demo & static UI export (pure-Python core)
         run: argus demo --export-ui /tmp/argus_swa_dist --format json
+      - name: Run 64-case Operational Canary Gate (FP==0 & FN==0, pure-Python core)
+        env:
+          PYTHONHASHSEED: "0"
+        run: argus verify --canary --format json
       - name: Run FinBench-AML-Verify anti-Goodhart RLVR suite (pure-Python core)
         env:
           PYTHONHASHSEED: "0"
@@ -76,12 +80,16 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
-      - name: Run 159-mutant source-level compliance mutation gate (100% kill required)
+      - name: Run 205-mutant source-level compliance mutation gate (100% kill required)
         env:
           PYTHONHASHSEED: "0"
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B scripts/mutation_gate.py
-      - name: Run zero-key 4-Morphism argus demo (Z3 SMT)
+      - name: Run 64-case Operational Canary Gate (FP==0 & FN==0, Z3 SMT)
+        env:
+          PYTHONHASHSEED: "0"
+        run: argus verify --canary --format json
+      - name: Run zero-key 5-Morphism argus demo (Z3 SMT)
         run: argus demo --format json
       - name: Run FinBench-AML-Verify anti-Goodhart RLVR suite (Z3 SMT)
         env:

@@ -18,7 +18,7 @@ import re
 import unicodedata
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -26,8 +26,19 @@ from .canonical import canonical_digest, decimal_string, exact_sum, parse_utc_ti
 from .ledger import CanonicalLedger
 
 if TYPE_CHECKING:
-    from .proposer import FactualClaim, NarrativeSections, ProposedInvestigation
+    from .proposer import (
+        AgentDelegation,
+        AnalystInterpretation,
+        ClaimIRSubmission,
+        FactualClaim,
+        NarrativeSections,
+        ProposedInvestigation,
+    )
     from .prose_ast import GroundedSpanProof
+
+CLAIM_IR_COMPILER_VERSION = "argus-claim-ir-v2.1"
+CLAIM_IR_AST_DOMAIN = b"argus.claim_ir.ast.v1"
+CLAIM_IR_PROOF_DOMAIN = b"argus.claim_ir.proof.v1"
 
 ExclusionReasonCode = Literal[
     "DUPLICATE_SETTLEMENT_TRACE",
@@ -399,6 +410,95 @@ class TemporalOwnershipBinding(BaseModel):
         return self
 
 
+class NoThresholdBreachBinding(BaseModel):
+    """Exact ledger-derived volume cap binding for autonomous AUTO_DISPOSITION_NO_SAR proofs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    binding_id: str = Field(min_length=1, max_length=64)
+    section: NarrativeSectionName = "WHY"
+    account_ids: tuple[str, ...] = Field(min_length=1)
+    currency: str = Field(pattern=r"^[A-Z]{3,5}$")
+    window_start_utc: str = Field(min_length=1, max_length=64)
+    window_end_utc: str = Field(min_length=1, max_length=64)
+    claim_id: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _check_window_and_accounts(self) -> NoThresholdBreachBinding:
+        if len(self.account_ids) != len(set(self.account_ids)):
+            raise ValueError(f"NoThresholdBreachBinding '{self.binding_id}' contains duplicate account_ids")
+        w_start = parse_utc_timestamp(self.window_start_utc)
+        w_end = parse_utc_timestamp(self.window_end_utc)
+        if w_end < w_start:
+            raise ValueError(
+                f"NoThresholdBreachBinding '{self.binding_id}' window_end_utc precedes window_start_utc"
+            )
+        return self
+
+
+class ReversalClearanceBinding(BaseModel):
+    """Exact binding proving cited original events were cleared by POSTED REVERSAL events."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    binding_id: str = Field(min_length=1, max_length=64)
+    section: NarrativeSectionName = "WHY"
+    reversed_event_ids: tuple[str, ...] = Field(min_length=1)
+    claim_id: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _check_unique_reversed(self) -> ReversalClearanceBinding:
+        if len(self.reversed_event_ids) != len(set(self.reversed_event_ids)):
+            raise ValueError(
+                f"ReversalClearanceBinding '{self.binding_id}' contains duplicate reversed_event_ids"
+            )
+        return self
+
+
+class ClaimIRCompilationProof(BaseModel):
+    """Deterministic cryptographic proof binding a compiled ProposedInvestigation to its ClaimIR AST."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    compiler_version: str = Field(default=CLAIM_IR_COMPILER_VERSION, min_length=1, max_length=64)
+    claim_ir_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    ledger_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sections_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    claims_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    span_proofs_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    proof_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def compute_claim_ir_compilation_proof(
+    *,
+    claim_ir_digest: str,
+    ledger_digest: str,
+    sections_digest: str,
+    claims_digest: str,
+    span_proofs_digest: str,
+    compiler_version: str = CLAIM_IR_COMPILER_VERSION,
+) -> ClaimIRCompilationProof:
+    """Compute a deterministic domain-separated ClaimIRCompilationProof (`argus.claim_ir.proof.v1`)."""
+    body = {
+        "compiler_version": compiler_version,
+        "claim_ir_digest": claim_ir_digest,
+        "ledger_digest": ledger_digest,
+        "sections_digest": sections_digest,
+        "claims_digest": claims_digest,
+        "span_proofs_digest": span_proofs_digest,
+    }
+    proof_digest = canonical_digest(body, domain=CLAIM_IR_PROOF_DOMAIN)
+    return ClaimIRCompilationProof(
+        compiler_version=compiler_version,
+        claim_ir_digest=claim_ir_digest,
+        ledger_digest=ledger_digest,
+        sections_digest=sections_digest,
+        claims_digest=claims_digest,
+        span_proofs_digest=span_proofs_digest,
+        proof_digest=proof_digest,
+    )
+
+
 class ClaimIR(BaseModel):
     """Hallucination-impossible intermediate representation compiled strictly from CanonicalLedger."""
 
@@ -410,6 +510,8 @@ class ClaimIR(BaseModel):
     aggregates: tuple[AggregateMetricBinding, ...] = ()
     flow_chains: tuple[FlowChainBinding, ...] = ()
     ownerships: tuple[TemporalOwnershipBinding, ...] = ()
+    no_threshold_breaches: tuple[NoThresholdBreachBinding, ...] = ()
+    reversal_clearances: tuple[ReversalClearanceBinding, ...] = ()
     exclusions: tuple[StructuredExclusion, ...] = ()
     typed_holes: tuple[TypedHole, ...] = ()
     methodology_note: str = Field(
@@ -426,6 +528,8 @@ class ClaimIR(BaseModel):
             + [b.binding_id for b in self.aggregates]
             + [b.binding_id for b in self.flow_chains]
             + [b.binding_id for b in self.ownerships]
+            + [b.binding_id for b in self.no_threshold_breaches]
+            + [b.binding_id for b in self.reversal_clearances]
         ):
             if b_id in binding_ids:
                 raise ValueError(f"Duplicate ClaimIR binding_id {b_id!r}")
@@ -439,6 +543,23 @@ class ClaimIR(BaseModel):
         if uni_err is not None:
             raise ValueError(f"ClaimIR.methodology_note failed Unicode security check: {uni_err}")
         return self
+
+    def claim_ir_digest(self) -> str:
+        """Deterministic RFC-8785 domain-separated digest of the typed ClaimIR AST."""
+        return canonical_digest(self.model_dump(mode="json"), domain=CLAIM_IR_AST_DOMAIN)
+
+    def binding_counts(self) -> dict[str, int]:
+        """Return deterministic counts of all typed structural bindings in this ClaimIR."""
+        return {
+            "event_legs": len(self.event_legs),
+            "aggregates": len(self.aggregates),
+            "flow_chains": len(self.flow_chains),
+            "ownerships": len(self.ownerships),
+            "no_threshold_breaches": len(self.no_threshold_breaches),
+            "reversal_clearances": len(self.reversal_clearances),
+            "exclusions": len(self.exclusions),
+            "typed_holes": len(self.typed_holes),
+        }
 
 
 def _leg_currency_and_net_amount(
@@ -475,12 +596,80 @@ def _leg_currency_and_net_amount(
     return tx.currency, ledger.net_amount(event_id)
 
 
+def _compute_no_threshold_breach_volume(
+    ledger: CanonicalLedger,
+    ntb: NoThresholdBreachBinding,
+) -> tuple[Decimal, list[str]]:
+    """Compute exact eligible volume across bound accounts in [window_start_utc, window_end_utc]."""
+    for aid in ntb.account_ids:
+        if aid not in ledger.accounts:
+            raise ClaimIRError(
+                f"NoThresholdBreachBinding '{ntb.binding_id}' references unknown account '{aid}'"
+            )
+    acct_set = set(ntb.account_ids)
+    w_start = parse_utc_timestamp(ntb.window_start_utc)
+    w_end = parse_utc_timestamp(ntb.window_end_utc)
+    matched_amts: list[Decimal] = []
+    matched_ids: list[str] = []
+    for tx_id in sorted(ledger.transactions):
+        elig, _ = ledger.eligibility(tx_id)
+        if not elig:
+            continue
+        tx = ledger.transactions[tx_id]
+        if tx.source_account_id not in acct_set and tx.target_account_id not in acct_set:
+            continue
+        ev_dt = parse_utc_timestamp(tx.event_at)
+        if ev_dt < w_start or ev_dt > w_end:
+            continue
+        if tx.currency == ntb.currency:
+            matched_amts.append(ledger.net_amount(tx_id))
+            matched_ids.append(tx.id)
+        elif (
+            tx.event_type == "FX_CONVERSION"
+            and tx.fx_counter_currency == ntb.currency
+            and tx.target_account_id in acct_set
+        ):
+            c_amt = ledger.net_counter_amount(tx_id)
+            if c_amt is not None:
+                matched_amts.append(c_amt)
+                matched_ids.append(tx.id)
+    return exact_sum(matched_amts), matched_ids
+
+
+def _validate_reversal_clearance_binding(
+    ledger: CanonicalLedger,
+    rc: ReversalClearanceBinding,
+) -> list[tuple[str, str]]:
+    """Verify every reversed_event_id is cleared by a POSTED REVERSAL and return (orig_id, rev_id) pairs."""
+    pairs: list[tuple[str, str]] = []
+    for rid in rc.reversed_event_ids:
+        elig, reason = ledger.eligibility(rid)
+        if reason != "REVERSED_ORIGINAL_EVENT":
+            raise ClaimIRError(
+                f"ReversalClearanceBinding '{rc.binding_id}' failed: event '{rid}' is not cleared by a "
+                f"POSTED REVERSAL (actual status: {'ELIGIBLE_POSTED' if elig else reason})"
+            )
+        rev_ids = sorted(
+            tid
+            for tid, tobj in ledger.transactions.items()
+            if tobj.event_type == "REVERSAL" and tobj.status == "POSTED" and tobj.related_event_id == rid
+        )
+        if not rev_ids:
+            raise ClaimIRError(
+                f"ReversalClearanceBinding '{rc.binding_id}' failed: no POSTED REVERSAL links to '{rid}'"
+            )
+        pairs.append((rid, rev_ids[0]))
+    return pairs
+
+
 def compile_claim_ir_to_claims(ir: ClaimIR, ledger: CanonicalLedger) -> list[FactualClaim]:
     """Compile verified ClaimIR bindings into exact structured FactualClaim objects."""
     from .proposer import (
         CountEventsClaim,
         FlowPathClaim,
+        NoThresholdBreachClaim,
         ReconciliationStatusClaim,
+        ReversalClearanceClaim,
         SumByCurrencyClaim,
         TemporalOwnershipClaim,
         TimeWindowClaim,
@@ -595,6 +784,41 @@ def compile_claim_ir_to_claims(ir: ClaimIR, ledger: CanonicalLedger) -> list[Fac
                 entity_id=own.entity_id,
                 event_id=own.event_id,
                 at_utc=own.at_utc,
+            )
+        )
+
+    for ntb in ir.no_threshold_breaches:
+        cid = ntb.claim_id or f"CLM-{ntb.binding_id}"
+        vol_dec, matched_ids = _compute_no_threshold_breach_volume(ledger, ntb)
+        vol_str = decimal_string(vol_dec)
+        w_start_iso = parse_utc_timestamp(ntb.window_start_utc).isoformat()
+        w_end_iso = parse_utc_timestamp(ntb.window_end_utc).isoformat()
+        claims.append(
+            NoThresholdBreachClaim(
+                claim_id=cid,
+                section=ntb.section,
+                statement=(
+                    f"Verified {ntb.currency} window volume {vol_str} across {len(ntb.account_ids)} "
+                    f"account(s) ({len(matched_ids)} eligible event(s)) from {w_start_iso} to {w_end_iso}."
+                ),
+                account_ids=list(ntb.account_ids),
+                currency=ntb.currency,
+                window_start_utc=w_start_iso,
+                window_end_utc=w_end_iso,
+                max_claimed_volume=vol_str,
+            )
+        )
+
+    for rc in ir.reversal_clearances:
+        cid = rc.claim_id or f"CLM-{rc.binding_id}"
+        pairs = _validate_reversal_clearance_binding(ledger, rc)
+        pair_desc = ", ".join(f"{orig}->{rev}" for orig, rev in pairs)
+        claims.append(
+            ReversalClearanceClaim(
+                claim_id=cid,
+                section=rc.section,
+                statement=f"Verified POSTED reversal clearance for {pair_desc}.",
+                reversed_event_ids=list(rc.reversed_event_ids),
             )
         )
 
@@ -766,6 +990,49 @@ def compile_claim_ir_to_sections(
         })
         sec_chunks[fc.section].append(("Verified ", rendered, ".", "claim_ir_flow_chain", fc.binding_id, digest))
 
+    for ntb in ir.no_threshold_breaches:
+        vol_dec, matched_ids = _compute_no_threshold_breach_volume(ledger, ntb)
+        vol_str = decimal_string(vol_dec)
+        w_start_iso = parse_utc_timestamp(ntb.window_start_utc).isoformat()
+        w_end_iso = parse_utc_timestamp(ntb.window_end_utc).isoformat()
+        rendered = (
+            f"{ntb.currency} {vol_str} across {', '.join(ntb.account_ids)} "
+            f"({w_start_iso} to {w_end_iso})"
+        )
+        digest = canonical_digest({
+            "binding_id": ntb.binding_id,
+            "account_ids": list(ntb.account_ids),
+            "currency": ntb.currency,
+            "window_start_utc": w_start_iso,
+            "window_end_utc": w_end_iso,
+            "volume": vol_str,
+            "matched_event_ids": matched_ids,
+        })
+        sec_chunks[ntb.section].append((
+            "Verified no-breach window volume ",
+            rendered,
+            ".",
+            "claim_ir_no_breach",
+            ntb.binding_id,
+            digest,
+        ))
+
+    for rc in ir.reversal_clearances:
+        pairs = _validate_reversal_clearance_binding(ledger, rc)
+        rendered = ", ".join(f"{orig} cleared by POSTED reversal {rev}" for orig, rev in pairs)
+        digest = canonical_digest({
+            "binding_id": rc.binding_id,
+            "pairs": [[o, r] for o, r in pairs],
+        })
+        sec_chunks[rc.section].append((
+            "Verified reversal clearance: ",
+            rendered,
+            ".",
+            "claim_ir_reversal_clearance",
+            rc.binding_id,
+            digest,
+        ))
+
     for hole in ir.typed_holes:
         status_tag = f"RESOLVED:{hole.resolved_by}" if hole.is_resolved else f"UNRESOLVED:{hole.required_approver_role}"
         rendered = f"[TYPED_HOLE:{hole.hole_id}:{hole.hole_kind}:{status_tag}] {hole.summary}"
@@ -854,12 +1121,17 @@ def compile_claim_ir_to_proposal(
     contributors: list[str] | None = None,
     declared_window_start_utc: str | None = None,
     declared_window_end_utc: str | None = None,
+    interpretations: list[AnalystInterpretation] | None = None,
+    agent_delegation: AgentDelegation | None = None,
+    proposer_prompt_digest: str | None = None,
+    revision_number: int = 1,
+    parent_bundle_digest: str | None = None,
 ) -> tuple[ProposedInvestigation, list[GroundedSpanProof]]:
     """Compile a strictly typed `ClaimIR` directly into a complete `ProposedInvestigation` + span proofs.
 
     Guarantees by construction that `cited_event_ids`, temporally active `cited_entity_ids`,
-    `cited_account_ids`, `factual_claims`, `structured_exclusions`, `typed_holes`, and `sections`
-    are mutually consistent with the pinned `CanonicalLedger`.
+    `cited_account_ids`, `factual_claims`, `structured_exclusions`, `typed_holes`, `sections`,
+    `span_proofs`, and cryptographic `claim_ir_proof` are mutually consistent with the pinned `CanonicalLedger`.
     """
     from .proposer import ProposedInvestigation
 
@@ -888,6 +1160,9 @@ def compile_claim_ir_to_proposal(
         cited_entities_set.add(own.entity_id)
         cited_accounts_set.add(own.account_id)
 
+    for ntb in ir.no_threshold_breaches:
+        cited_accounts_set.update(ntb.account_ids)
+
     for eid in sorted(cited_events_set):
         tx = ledger.transactions[eid]
         ev_dt = parse_utc_timestamp(tx.event_at)
@@ -902,6 +1177,15 @@ def compile_claim_ir_to_proposal(
         else ("BSA_PRIVILEGED_SAR_DRAFT" if disposition == "SAR_ESCALATION_DRAFT" else "PRE_SAR_INVESTIGATION")
     )
 
+    span_dicts = [p.to_dict() for p in proofs]
+    compilation_proof = compute_claim_ir_compilation_proof(
+        claim_ir_digest=ir.claim_ir_digest(),
+        ledger_digest=ledger.ledger_digest(),
+        sections_digest=canonical_digest(sections.model_dump(mode="json")),
+        claims_digest=canonical_digest([c.model_dump(mode="json") for c in claims]),
+        span_proofs_digest=canonical_digest(span_dicts),
+    )
+
     proposal = ProposedInvestigation(
         case_id=ir.case_id,
         subject_id=ir.subject_id,
@@ -909,7 +1193,11 @@ def compile_claim_ir_to_proposal(
         classification=resolved_cls,
         typologies=list(typologies) if typologies is not None else [],
         proposer_model=proposer_model,
+        proposer_prompt_digest=proposer_prompt_digest,
         contributors=list(contributors) if contributors is not None else [],
+        agent_delegation=agent_delegation,
+        revision_number=revision_number,
+        parent_bundle_digest=parent_bundle_digest,
         cited_event_ids=sorted(cited_events_set),
         cited_entity_ids=sorted(cited_entities_set),
         cited_account_ids=sorted(cited_accounts_set),
@@ -919,5 +1207,121 @@ def compile_claim_ir_to_proposal(
         typed_holes=list(ir.typed_holes),
         factual_claims=claims,
         sections=sections,
+        interpretations=list(interpretations) if interpretations is not None else [],
+        claim_ir=ir,
+        claim_ir_proof=compilation_proof,
+        span_proofs=span_dicts,
     )
     return proposal, proofs
+
+
+def compile_claim_ir_submission_to_proposal(
+    submission: ClaimIRSubmission,
+    ledger: CanonicalLedger,
+    *,
+    proposer_model_override: str | None = None,
+    proposer_prompt_digest: str | None = None,
+) -> tuple[ProposedInvestigation, list[GroundedSpanProof]]:
+    """Compile a full `ClaimIRSubmission` envelope into a proof-carrying `ProposedInvestigation`."""
+    return compile_claim_ir_to_proposal(
+        submission.claim_ir,
+        ledger,
+        disposition=submission.disposition,
+        classification=submission.classification,
+        typologies=list(submission.typologies),
+        proposer_model=proposer_model_override or submission.proposer_model,
+        proposer_prompt_digest=proposer_prompt_digest or submission.proposer_prompt_digest,
+        contributors=list(submission.contributors),
+        declared_window_start_utc=submission.declared_window_start_utc,
+        declared_window_end_utc=submission.declared_window_end_utc,
+        interpretations=list(submission.interpretations),
+        agent_delegation=submission.agent_delegation,
+    )
+
+
+def verify_claim_ir_compilation_proof(
+    proposal: ProposedInvestigation,
+    ledger: CanonicalLedger,
+) -> tuple[bool, list[str]]:
+    """Deterministically re-compile `proposal.claim_ir` against `ledger` and reject any tampering fail-closed."""
+    errors: list[str] = []
+    if proposal.claim_ir is None and proposal.claim_ir_proof is None:
+        return False, ["Proposal does not carry a ClaimIR AST or ClaimIRCompilationProof"]
+    if proposal.claim_ir is None:
+        return False, ["CLAIM_IR_PROOF_WITHOUT_AST: claim_ir_proof supplied without backing claim_ir AST"]
+    if proposal.claim_ir_proof is None:
+        return False, ["CLAIM_IR_MISSING_COMPILATION_PROOF: claim_ir supplied without claim_ir_proof"]
+
+    try:
+        recompiled, _ = compile_claim_ir_to_proposal(
+            proposal.claim_ir,
+            ledger,
+            disposition=proposal.disposition,
+            classification=proposal.classification,
+            typologies=list(proposal.typologies),
+            proposer_model=proposal.proposer_model,
+            proposer_prompt_digest=proposal.proposer_prompt_digest,
+            contributors=list(proposal.contributors),
+            declared_window_start_utc=proposal.declared_window_start_utc,
+            declared_window_end_utc=proposal.declared_window_end_utc,
+            interpretations=list(proposal.interpretations),
+            agent_delegation=proposal.agent_delegation,
+            revision_number=proposal.revision_number,
+            parent_bundle_digest=proposal.parent_bundle_digest,
+        )
+    except (ClaimIRError, ValueError) as exc:
+        return False, [f"CLAIM_IR_RECOMPILATION_FAILED: {exc}"]
+
+    if proposal.case_id != recompiled.case_id or proposal.subject_id != recompiled.subject_id:
+        errors.append(
+            f"ClaimIR target mismatch: proposal=({proposal.case_id}, {proposal.subject_id}) "
+            f"!= claim_ir=({recompiled.case_id}, {recompiled.subject_id})"
+        )
+    if proposal.sections != recompiled.sections:
+        errors.append("Post-compilation narrative section tampering detected against ClaimIR output")
+    if proposal.factual_claims != recompiled.factual_claims:
+        errors.append("Post-compilation factual_claims tampering detected against ClaimIR output")
+    if proposal.cited_event_ids != recompiled.cited_event_ids:
+        errors.append("Post-compilation cited_event_ids tampering detected against ClaimIR output")
+    if proposal.cited_entity_ids != recompiled.cited_entity_ids:
+        errors.append("Post-compilation cited_entity_ids tampering detected against ClaimIR output")
+    if proposal.cited_account_ids != recompiled.cited_account_ids:
+        errors.append("Post-compilation cited_account_ids tampering detected against ClaimIR output")
+    if proposal.structured_exclusions != recompiled.structured_exclusions:
+        errors.append("Post-compilation structured_exclusions tampering detected against ClaimIR output")
+    if proposal.typed_holes != recompiled.typed_holes:
+        errors.append("Post-compilation typed_holes tampering detected against ClaimIR output")
+    if proposal.excluded_event_explanations:
+        errors.append("Uncompiled legacy excluded_event_explanations forbidden on ClaimIR-compiled proposal")
+    if proposal.span_proofs != recompiled.span_proofs:
+        errors.append("Post-compilation span_proofs tampering detected against ClaimIR output")
+    if proposal.claim_ir_proof != recompiled.claim_ir_proof:
+        errors.append(
+            f"ClaimIRCompilationProof digest mismatch: observed={proposal.claim_ir_proof.proof_digest}, "
+            f"expected={recompiled.claim_ir_proof.proof_digest if recompiled.claim_ir_proof else 'NONE'}"
+        )
+    return len(errors) == 0, errors
+
+
+def _enforce_strict_json_schema_node(node: Any) -> Any:
+    """Recursively enforce `additionalProperties: false` on every JSON Schema object node."""
+    if isinstance(node, dict):
+        out = {k: _enforce_strict_json_schema_node(v) for k, v in node.items()}
+        if out.get("type") == "object" or "properties" in out:
+            out["additionalProperties"] = False
+        return out
+    if isinstance(node, list):
+        return [_enforce_strict_json_schema_node(item) for item in node]
+    return node
+
+
+def build_claim_ir_json_schema() -> dict[str, Any]:
+    """Return a strict JSON Schema (`additionalProperties: false`) for grammar-constrained ClaimIR decoding."""
+    from .proposer import ClaimIRSubmission
+
+    raw_schema = ClaimIRSubmission.model_json_schema()
+    strict_schema: dict[str, Any] = _enforce_strict_json_schema_node(raw_schema)
+    strict_schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    strict_schema["x-argus-contract"] = "STRUCTURAL_CLAIM_IR_V1"
+    strict_schema["x-argus-compiler-version"] = CLAIM_IR_COMPILER_VERSION
+    return strict_schema

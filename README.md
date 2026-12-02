@@ -1,9 +1,9 @@
-# `argus-verify` v2.0 — Proof-Carrying Financial Compliance Verification Protocol
+# `argus-verify` v2.1 — Proof-Carrying Financial Compliance Verification Protocol
 
-**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface WebCrypto + CaMeL`), anti-Goodhart `FinBench-AML-Verify` RLVR (`Engine 2`), ISO 20022 / Proposed FDIC Part 375 custodial FBO & enacted `GENIUS Act` (`Pub. L. 119-27`) 6-decimal stablecoin reserve reconciliation, FinCEN SAR XML 2.0 compilation, native NIST `FIPS 204` Hybrid `Ed25519 + ML-DSA-65` (`Q=3`) bundle/approval/browser signatures, AST-locked CycloneDX `1.6` `SBOM + CBOM`, self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `185/185` compliance mutants killed).**
+**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface 5-Domain WebCrypto + CaMeL`), structural `ClaimIR`-first production ingestion (`ClaimIRSubmission` + deterministic re-compilation proofs + strict JSON Schema), external 4-way multi-rail settlement anchoring (`ISO 20022 camt.053/pacs.008/pacs.004`, Fedwire 22-char `IMAD`/`OMAD`, pure-Python Keccak-256 + `EIP-2718` Ethereum Receipt MPT), 64-case zero-false-rejection Benign Messy KYC & Adversarial Canary CI Gate (`FP == 0 & FN == 0`, 95%/99% Wilson Score CIs), anti-Goodhart `FinBench-AML-Verify` RLVR (`Engine 2`), FinCEN SAR XML 2.0 compilation, native NIST `FIPS 204` Hybrid `Ed25519 + ML-DSA-65` (`Q=3`) signatures, AST-locked CycloneDX `1.6` `SBOM + CBOM`, self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `205/205` compliance mutants).**
 
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](#installation)
-[![Release Architecture](https://img.shields.io/badge/architecture-v2.0%20(Layers%200--7)-indigo.svg)](CHANGELOG.md)
+[![Release Architecture](https://img.shields.io/badge/architecture-v2.1%20(5--Morphism%20%2B%20Canary)-indigo.svg)](CHANGELOG.md)
 [![Wire Protocol](https://img.shields.io/badge/wire%20semver-1.1.0%20(argus--pc--sar--v1.1)-emerald.svg)](SPEC.md)
 [![SBOM + CBOM](https://img.shields.io/badge/CycloneDX-1.6%20SBOM%2BCBOM-0f766e.svg)](sbom.cdx.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
@@ -83,9 +83,11 @@ assert run.succeeded and run.proposal is not None
 ### 4. Production Agent-First CLI Surface — 5 MECE Verbs (`< 150 ms` `--help`, `--schema`, `--format json`)
 
 ```bash
-argus demo                                                                       # <=2.0s zero-key 4-Morphism demo
-argus --schema                                                                   # machine-readable JSON CLI & proposal schema
-argus verify ./case_sealed.zip --compiler-pub ./compiler.pub.pem --require-scitt # positional auto-detection (.zip/.xml/.yaml/.json)
+argus demo                                                                       # <=2.0s zero-key 5-Morphism demo
+argus --schema                                                                   # machine-readable JSON CLI, proposal & ClaimIR schema
+argus verify --canary --format json                                              # 64-case Benign Messy KYC + Adversarial CI gate (FP=0, FN=0)
+argus verify --ledger ./ledger.json --claim-ir ./ir.json --require-claim-ir      # primary structural ClaimIR ingestion contract
+argus verify ./case_sealed.zip --compiler-pub ./compiler.pub.pem --settlement-pub ./settle.pub.pem --require-scitt
 argus verify --ledger ./ledger.json --proposal - --seal ./out.zip --key ./k.pem  # bounded stdin pipe ('-') for agents
 argus verify --policy-pack ./bank_sop.yaml --diff-against ./baseline_sop.json    # Z3 static audit & regression diff
 argus audit-sql --sql "SELECT * FROM transactions" --warehouse ./warehouse.db    # anti-LIMIT / fan-out / float proof
@@ -104,17 +106,19 @@ argus serve --host 127.0.0.1 --port 8080                                        
 argus serve --host 127.0.0.1 --port 8080
 
 # Browse live-audited contrastive workpapers (HTML) or fetch Spotlighting Markdown for agents:
-#   http://127.0.0.1:8080/inspector/demo             (VERIFIED_MLRO_APPROVED — full 4-Morphism SAR)
-#   http://127.0.0.1:8080/inspector/demo-hole-open   (MLRO_HOLE_OPEN — 314(a) TypedHole withholds XML)
-#   http://127.0.0.1:8080/inspector/demo-tampered    (TAMPERED_OR_FAILED — caught signature/SQL/ledger break)
+#   http://127.0.0.1:8080/inspector/demo             (VERIFIED_MLRO_APPROVED — full 5-Morphism SAR + camt.053 & Fedwire IMAD)
+#   http://127.0.0.1:8080/inspector/demo-hole-open   (MLRO_HOLE_OPEN — 314(a) TypedHole + Ethereum EIP-2718 USDC MPT anchor)
+#   http://127.0.0.1:8080/inspector/demo-tampered    (TAMPERED_OR_FAILED — caught signature/ClaimIR/SQL/settlement/ledger break)
+#   http://127.0.0.1:8080/inspector/canary           (64-Case Benign Messy KYC & Adversarial Canary Confusion-Matrix Workpaper)
+#   http://127.0.0.1:8080/inspector/canary/md        (Agent Spotlighting Markdown telemetry surface; JSON at /v1/telemetry/canary)
 #   http://127.0.0.1:8080/inspector/demo/md          (OWASP LLM01 CaMeL + 128-bit Spotlighting Markdown)
 #   http://127.0.0.1:8080/llms.txt                   (Static, poison-proof agent protocol manifest)
 
-# Export a zero-CDN static bundle (HTML + /md + llms.txt + staticwebapp.config.json) for Azure Static Web Apps:
+# Export a zero-CDN static bundle (HTML + /md + /canary + llms.txt + staticwebapp.config.json) for Azure Static Web Apps:
 argus demo --export-ui ./dist/inspector --format json
 ```
 
-- **Self-Verifying Workpaper (`WebCrypto` `Ed25519` + 4-Morphism Strip):** Every rendered HTML page embeds strictly public SPKI keys + detached signatures so the user's own browser (`window.crypto.subtle`) independently re-verifies Compiler, MLRO Approval, and Audit Receipt `Ed25519` signatures under W3C `trusted-types 'none'` + `integrity="sha384-..."` SRI — catching post-export HTML forgery fail-closed!
+- **Self-Verifying Workpaper (`5-Domain WebCrypto` `Ed25519` + 5-Morphism Strip):** Every rendered HTML page embeds strictly public SPKI keys + detached signatures so the user's own browser (`window.crypto.subtle`) independently re-verifies Compiler (`argus.bundle.payload.v1`), MLRO Approval (`argus.approval.envelope.v1`), Zero-PII Audit Receipt (`argus.audit.receipt.v1`), SQL Proof (`argus.sql.proof.sig.v1`), and Multi-Rail Settlement Anchor (`argus.settlement.anchor.sig.v1`) signatures under W3C `trusted-types 'none'` + `integrity="sha384-..."` SRI — catching post-export HTML forgery fail-closed!
 - **Bidirectional `Defractor` Equivalence Tour:** Click or press `Enter` on any narrative span, ledger row, claim, policy rule, or `TypedHole` across all 6 SAR sections to illuminate its entire connected provenance graph — working with or without JavaScript (`:target`) and on government `forced-colors` / archival print views.
 - **Hardened Sidecar Perimeter:** Pure-ASGI streaming `10 MiB` body cap (`413` in $O(1)$ RAM), RFC 9112 `TE-CL`/`CL-CL` smuggling defense (`400`), `Sec-Fetch-Site: cross-origin` write protection (`403`), optional length-hiding SHA-256 + `hmac.compare_digest` `ARGUS_API_TOKEN` bearer auth (rejecting duplicate `Authorization` headers), W3C CSP3 + Trusted Types `'none'` (air-gapped `/docs`), `Cache-Control: no-store`, and `0` privileged salts (`31 U.S.C. § 5318(g)(2)`).
 

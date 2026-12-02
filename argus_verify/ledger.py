@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 if TYPE_CHECKING:
+    from .settlement_anchor import SettlementAnchorCertificate
     from .sql_proof import SQLCompletenessCertificate
 
 from .canonical import (
@@ -687,6 +688,9 @@ class CanonicalLedger:
         require_passed_sql_proof: bool = True,
         sql_public_key_pem: bytes | None = None,
         verify_sql_ledger_parity: bool = True,
+        settlement_anchor: SettlementAnchorCertificate | Mapping[str, Any] | None = None,
+        require_passed_settlement_anchor: bool = True,
+        settlement_public_key_pem: bytes | None = None,
     ) -> CanonicalLedger:
         ent_objs = [e if isinstance(e, EntityRecord) else EntityRecord.model_validate(dict(e)) for e in entities]
         acct_objs = [a if isinstance(a, AccountRecord) else AccountRecord.model_validate(dict(a)) for a in accounts]
@@ -812,7 +816,7 @@ class CanonicalLedger:
                     record_digest=canonical_digest(payload),
                 )
 
-        return cls(
+        built = cls(
             namespace=namespace,
             entities=ent_map,
             accounts=acct_map,
@@ -823,6 +827,47 @@ class CanonicalLedger:
             source_files=list(source_files or []),
             provenance=prov,
         )
+        if settlement_anchor is not None:
+            built.bind_settlement_anchor(
+                settlement_anchor,
+                public_key_pem=settlement_public_key_pem,
+                require_passed=require_passed_settlement_anchor,
+            )
+        return built
+
+    def bind_settlement_anchor(
+        self,
+        settlement_anchor: SettlementAnchorCertificate | Mapping[str, Any],
+        *,
+        public_key_pem: bytes | None = None,
+        require_passed: bool = True,
+    ) -> None:
+        """Verify and attach an external multi-rail `SettlementAnchorCertificate` (`pi_SETTLE`) to this ledger."""
+        from .settlement_anchor import SettlementAnchorCertificate, verify_settlement_anchor_signature
+
+        cert_obj = (
+            settlement_anchor
+            if isinstance(settlement_anchor, SettlementAnchorCertificate)
+            else SettlementAnchorCertificate.from_dict(settlement_anchor)
+        )
+        ok_sa, sa_errs = verify_settlement_anchor_signature(cert_obj, public_key_pem=public_key_pem)
+        if not ok_sa:
+            raise LedgerIntegrityError(
+                f"Invalid or tampered SettlementAnchorCertificate: {'; '.join(sa_errs)}"
+            )
+        if require_passed and cert_obj.status != "VERIFIED":
+            codes = ", ".join(v.code for v in cert_obj.violations) or cert_obj.status
+            raise LedgerIntegrityError(
+                f"Refusing to bind non-VERIFIED SettlementAnchorCertificate (status={cert_obj.status}: {codes})"
+            )
+        expected_base = self.base_ledger_digest()
+        if cert_obj.ledger_digest != expected_base:
+            raise LedgerIntegrityError(
+                f"Settlement-to-Ledger parity violation (bait-and-switch blocked): "
+                f"anchor binds ledger_digest={cert_obj.ledger_digest}, "
+                f"but ledger base_ledger_digest={expected_base}"
+            )
+        self.reconciliation["settlement_anchor"] = cert_obj.ledger_summary()
 
     def eligibility(self, tx_id: str) -> tuple[bool, str | None]:
         """Return (is_eligible, exclusion_reason) for a transaction ID."""
@@ -927,19 +972,31 @@ class CanonicalLedger:
             provenance=projected_prov,
             validate_references=False,
         )
-        # Preserve reconciliation & sql_proof ONLY when cutoff did not drop rows and sql_proof does not post-date cutoff
+        # Preserve reconciliation, sql_proof & settlement_anchor ONLY when cutoff did not drop rows or post-date proofs
         if len(visible_txs) == len(self.transactions):
             if self.reconciliation.get("status") == "RECONCILED":
                 projected.reconciliation = dict(self.reconciliation)
                 if "sql_proof" in projected.reconciliation and isinstance(self.reconciliation.get("sql_proof"), Mapping):
                     projected.reconciliation["sql_proof"] = dict(self.reconciliation["sql_proof"])
-            elif isinstance(self.reconciliation.get("sql_proof"), Mapping):
-                projected.reconciliation["sql_proof"] = dict(self.reconciliation["sql_proof"])
+                if "settlement_anchor" in projected.reconciliation and isinstance(
+                    self.reconciliation.get("settlement_anchor"), Mapping
+                ):
+                    projected.reconciliation["settlement_anchor"] = dict(self.reconciliation["settlement_anchor"])
+            else:
+                if isinstance(self.reconciliation.get("sql_proof"), Mapping):
+                    projected.reconciliation["sql_proof"] = dict(self.reconciliation["sql_proof"])
+                if isinstance(self.reconciliation.get("settlement_anchor"), Mapping):
+                    projected.reconciliation["settlement_anchor"] = dict(self.reconciliation["settlement_anchor"])
             sp = projected.reconciliation.get("sql_proof")
             if isinstance(sp, Mapping):
                 latest_ev = sp.get("latest_event_at_utc")
                 if isinstance(latest_ev, str) and parse_utc_timestamp(latest_ev) > cutoff_dt:
                     projected.reconciliation.pop("sql_proof", None)
+            sa = projected.reconciliation.get("settlement_anchor")
+            if isinstance(sa, Mapping):
+                anc_at = sa.get("anchored_at_utc")
+                if isinstance(anc_at, str) and parse_utc_timestamp(anc_at) > cutoff_dt:
+                    projected.reconciliation.pop("settlement_anchor", None)
         return projected
 
     def owners_at(self, account_id: str, event_dt: datetime) -> list[str]:
@@ -1013,8 +1070,8 @@ class CanonicalLedger:
                     return rel.model_dump(exclude={"supersedes_hash"})
         raise KeyError(f"Unknown record {kind}/{record_id}")
 
-    def ledger_digest(self) -> str:
-        """Compute deterministic RFC-8785 digest over the entire pinned canonical ledger."""
+    def base_ledger_digest(self) -> str:
+        """Compute canonical RFC-8785 digest over ledger content + optional sql_proof (pre-settlement-anchor)."""
         canonical_view: dict[str, Any] = {
             "schema_version": self.schema_version,
             "namespace": self.namespace,
@@ -1027,6 +1084,25 @@ class CanonicalLedger:
         sql_proof = self.reconciliation.get("sql_proof")
         if isinstance(sql_proof, Mapping) and sql_proof.get("certificate_digest"):
             canonical_view["sql_proof_digest"] = str(sql_proof["certificate_digest"])
+        return canonical_digest(canonical_view, domain=LEDGER_DIGEST_DOMAIN)
+
+    def ledger_digest(self) -> str:
+        """Compute deterministic RFC-8785 digest over the entire pinned canonical ledger (including pi_SETTLE)."""
+        canonical_view: dict[str, Any] = {
+            "schema_version": self.schema_version,
+            "namespace": self.namespace,
+            "entities": [self.entities[k].model_dump(exclude={"supersedes_hash"}) for k in sorted(self.entities)],
+            "accounts": [self.accounts[k].model_dump(exclude={"supersedes_hash"}) for k in sorted(self.accounts)],
+            "relationships": [r.model_dump(exclude={"supersedes_hash"}) for r in sorted(self.relationships, key=lambda x: x.id)],
+            "transactions": [self.transactions[k].model_dump(exclude={"supersedes_hash"}) for k in sorted(self.transactions)],
+            "reconciliation_status": self.reconciliation.get("status", "UNVERIFIED"),
+        }
+        sql_proof = self.reconciliation.get("sql_proof")
+        if isinstance(sql_proof, Mapping) and sql_proof.get("certificate_digest"):
+            canonical_view["sql_proof_digest"] = str(sql_proof["certificate_digest"])
+        settlement_anchor = self.reconciliation.get("settlement_anchor")
+        if isinstance(settlement_anchor, Mapping) and settlement_anchor.get("anchor_digest"):
+            canonical_view["settlement_anchor_digest"] = str(settlement_anchor["anchor_digest"])
         return canonical_digest(canonical_view, domain=LEDGER_DIGEST_DOMAIN)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1058,4 +1134,6 @@ class CanonicalLedger:
         )
         if recon_in is not None and isinstance(recon_in.get("sql_proof"), Mapping):
             ledger.reconciliation["sql_proof"] = dict(recon_in["sql_proof"])
+        if recon_in is not None and isinstance(recon_in.get("settlement_anchor"), Mapping):
+            ledger.reconciliation["settlement_anchor"] = dict(recon_in["settlement_anchor"])
         return ledger

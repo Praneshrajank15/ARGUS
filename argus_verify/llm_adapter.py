@@ -41,12 +41,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from .canonical import decimal_string, sha256_hex
+from .claim_ir import (
+    ClaimIR,
+    ClaimIRError,
+    build_claim_ir_json_schema,
+    compile_claim_ir_submission_to_proposal,
+)
 from .ledger import CanonicalLedger
 from .policy import BankPolicyPack
-from .proposer import ProposedInvestigation
+from .proposer import ClaimIRSubmission, ProposedInvestigation
 from .repair import RepairFeedback, RepairRunResult, verify_and_repair
 from .verifier import VerificationPolicy
 
@@ -703,6 +709,184 @@ def parse_and_validate_proposal(
     )
 
 
+def parse_and_validate_claim_ir(
+    raw_output: str | bytes | Mapping[str, Any] | ClaimIRSubmission | ClaimIR,
+    ledger: CanonicalLedger,
+    *,
+    expected_case_id: str,
+    expected_subject_id: str,
+    proposer_model: str,
+    prompt_digest: str,
+    max_response_bytes: int = MAX_LLM_RESPONSE_BYTES,
+) -> ProposedInvestigation:
+    """Fail-closed primary ClaimIR ingestion parser compiling untrusted model bindings into ProposedInvestigation.
+
+    Eliminates free-form prose hallucination & arithmetic ambiguity by construction: untrusted proposers
+    submit ONLY typed `ClaimIRSubmission` (or bare `ClaimIR`) JSON bindings, and this boundary validates
+    strict JSON hygiene, rejects floats/duplicate keys, enforces `(expected_case_id, expected_subject_id)`
+    binding, and deterministically compiles `sections`, `factual_claims`, `span_proofs`, and
+    `ClaimIRCompilationProof` directly from `ledger`.
+    """
+    cap = _validate_max_bytes(max_response_bytes)
+    submission: ClaimIRSubmission
+
+    if isinstance(raw_output, ClaimIRSubmission):
+        submission = raw_output
+    elif isinstance(raw_output, ClaimIR):
+        submission = ClaimIRSubmission(claim_ir=raw_output)
+    else:
+        payload: Mapping[str, Any]
+        if isinstance(raw_output, Mapping):
+            _assert_no_binary_floats(raw_output)
+            try:
+                encoded = json.dumps(dict(raw_output), separators=(",", ":"), allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise LLMAdapterValidationError(f"ClaimIR mapping is not valid strict JSON: {exc}") from None
+            if len(encoded) > cap:
+                raise LLMAdapterValidationError(f"ClaimIR payload exceeded {cap}-byte cap")
+            payload = raw_output
+        else:
+            if isinstance(raw_output, bytes):
+                if len(raw_output) > cap:
+                    raise LLMAdapterValidationError(f"ClaimIR output exceeded {cap}-byte cap")
+                try:
+                    text = raw_output.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise LLMAdapterValidationError(f"ClaimIR output is not valid UTF-8: {exc}") from None
+            elif isinstance(raw_output, str):
+                raw_utf8 = raw_output.encode("utf-8")
+                if len(raw_utf8) > cap:
+                    raise LLMAdapterValidationError(f"ClaimIR output exceeded {cap}-byte cap")
+                text = raw_output
+            else:
+                raise LLMAdapterValidationError(f"Unsupported ClaimIR output type: {type(raw_output).__name__}")
+
+            cleaned = strip_markdown_fences(text)
+            if not cleaned:
+                raise LLMAdapterValidationError("Untrusted ClaimIR proposer returned empty output")
+            try:
+                loaded = json.loads(
+                    cleaned,
+                    parse_float=_reject_json_float,
+                    parse_constant=_reject_json_constant,
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
+            except LLMAdapterValidationError:
+                raise
+            except json.JSONDecodeError as exc:
+                raise LLMAdapterValidationError(f"Untrusted ClaimIR output is not valid JSON: {exc}") from None
+            if not isinstance(loaded, dict):
+                raise LLMAdapterValidationError("Untrusted ClaimIR JSON root must be an object")
+            payload = loaded
+
+        try:
+            if "claim_ir" in payload:
+                submission = ClaimIRSubmission.model_validate(payload)
+            else:
+                ir_only = ClaimIR.model_validate(payload)
+                submission = ClaimIRSubmission(claim_ir=ir_only)
+        except Exception as exc:
+            raise LLMAdapterValidationError(f"ClaimIRSubmission schema validation failed: {exc}") from None
+
+    if submission.claim_ir.case_id != expected_case_id or submission.claim_ir.subject_id != expected_subject_id:
+        raise LLMAdapterValidationError(
+            f"Untrusted ClaimIR target mismatch: expected (case_id={expected_case_id!r}, "
+            f"subject_id={expected_subject_id!r}), got (case_id={submission.claim_ir.case_id!r}, "
+            f"subject_id={submission.claim_ir.subject_id!r})"
+        )
+
+    try:
+        proposal, _ = compile_claim_ir_submission_to_proposal(
+            submission,
+            ledger,
+            proposer_model_override=proposer_model,
+            proposer_prompt_digest=prompt_digest,
+        )
+    except (ClaimIRError, ValueError) as exc:
+        raise LLMAdapterValidationError(f"ClaimIR compilation failed against pinned ledger: {exc}") from None
+    return proposal
+
+
+def build_claim_ir_prompt(
+    *,
+    case_id: str,
+    subject_id: str,
+    ledger: CanonicalLedger,
+    attempt: int = 1,
+    feedback: RepairFeedback | None = None,
+    policy_pack: BankPolicyPack | None = None,
+    extra_context: str = "",
+) -> tuple[str, str]:
+    """Deterministically serialize pinned ledger context into a structural ClaimIRSubmission prompt & SHA-256."""
+    eligible_txs: list[dict[str, Any]] = []
+    reversed_tx_ids: list[str] = []
+    for tx_id in sorted(ledger.transactions):
+        ok, reason = ledger.eligibility(tx_id)
+        if not ok:
+            if reason == "REVERSED_ORIGINAL_EVENT":
+                reversed_tx_ids.append(tx_id)
+            continue
+        tx = ledger.transactions[tx_id]
+        item: dict[str, Any] = {
+            "id": tx.id,
+            "event_type": tx.event_type,
+            "source_account_id": tx.source_account_id,
+            "target_account_id": tx.target_account_id,
+            "net_amount": decimal_string(ledger.net_amount(tx.id)),
+            "currency": tx.currency,
+            "event_at": tx.event_at,
+        }
+        if tx.fx_counter_currency and tx.fx_counter_amount:
+            c_amt = ledger.net_counter_amount(tx.id)
+            item["fx_counter_currency"] = tx.fx_counter_currency
+            item["fx_counter_amount"] = decimal_string(c_amt) if c_amt is not None else tx.fx_counter_amount
+        eligible_txs.append(item)
+
+    entities_summary = [
+        {"id": e.id, "name": e.name, "entity_type": e.entity_type, "country": e.country}
+        for e in (ledger.entities[eid] for eid in sorted(ledger.entities))
+    ]
+    rels_summary = [
+        {
+            "id": r.id,
+            "entity_id": r.entity_id,
+            "account_id": r.account_id,
+            "role": r.role,
+            "valid_from": r.valid_from,
+            "valid_to": r.valid_to,
+        }
+        for r in sorted(ledger.relationships, key=lambda x: x.id)
+    ]
+
+    parts = [
+        "Return ONLY one valid JSON object matching the argus-verify ClaimIRSubmission schema (STRUCTURAL_CLAIM_IR_V1).",
+        "DO NOT write free-form prose sections or calculate monetary totals yourself: select ONLY typed bindings "
+        "(event_legs, aggregates, flow_chains, ownerships, no_threshold_breaches, reversal_clearances, exclusions, "
+        "typed_holes) referencing exact IDs from the pinned ledger. The deterministic ClaimIR compiler will synthesize "
+        "exact conserved totals, dates, directions, and grounded SAR sections automatically.",
+        f"case_id: {case_id}",
+        f"subject_id: {subject_id}",
+        f"ledger_digest: {ledger.ledger_digest()}",
+        f"attempt: {attempt}",
+        f"entities: {json.dumps(entities_summary, sort_keys=True)}",
+        f"relationships: {json.dumps(rels_summary, sort_keys=True)}",
+        f"eligible_transactions: {json.dumps(eligible_txs, sort_keys=True)}",
+        f"reversed_original_event_ids: {json.dumps(reversed_tx_ids)}",
+    ]
+    if policy_pack is not None:
+        parts.append(
+            f"policy_pack: id={policy_pack.policy_id} version={policy_pack.policy_version} "
+            f"digest={policy_pack.policy_digest()} rules={[r.rule_id for r in policy_pack.rules]}"
+        )
+    if extra_context.strip():
+        parts.append(f"additional_context: {extra_context.strip()}")
+    if feedback is not None:
+        parts.append("REPAIR_DIRECTIVES:\n" + feedback.to_prompt_text())
+
+    prompt = "\n".join(parts)
+    return prompt, sha256_hex(prompt.encode("utf-8"))
+
+
 def build_proposer_prompt(
     *,
     case_id: str,
@@ -844,7 +1028,7 @@ class _BaseProposerAdapter:
         *,
         attempt: int,
         feedback: RepairFeedback | None,
-    ) -> str | bytes | Mapping[str, Any] | ProposedInvestigation:
+    ) -> str | bytes | Mapping[str, Any] | ProposedInvestigation | ClaimIRSubmission | ClaimIR:
         raise NotImplementedError
 
     def propose(
@@ -868,8 +1052,54 @@ class _BaseProposerAdapter:
             extra_context=extra_context,
         )
         raw_output = self._invoke_raw(prompt, attempt=attempt, feedback=feedback)
+        if isinstance(raw_output, (ClaimIRSubmission, ClaimIR)):
+            return parse_and_validate_claim_ir(
+                raw_output,
+                ledger,
+                expected_case_id=case_id,
+                expected_subject_id=subject_id,
+                proposer_model=f"{self._provider_name}:{self._model_name}",
+                prompt_digest=prompt_digest,
+                max_response_bytes=self._max_response_bytes,
+            )
         return parse_and_validate_proposal(
             raw_output,
+            expected_case_id=case_id,
+            expected_subject_id=subject_id,
+            proposer_model=f"{self._provider_name}:{self._model_name}",
+            prompt_digest=prompt_digest,
+            max_response_bytes=self._max_response_bytes,
+        )
+
+    def propose_claim_ir(
+        self,
+        *,
+        case_id: str,
+        subject_id: str,
+        ledger: CanonicalLedger,
+        attempt: int = 1,
+        feedback: RepairFeedback | None = None,
+        policy_pack: BankPolicyPack | None = None,
+        extra_context: str = "",
+    ) -> ProposedInvestigation:
+        """Primary production ClaimIR-first proposer path: parses untrusted ClaimIR bindings and compiles deterministically."""
+        prompt, prompt_digest = build_claim_ir_prompt(
+            case_id=case_id,
+            subject_id=subject_id,
+            ledger=ledger,
+            attempt=attempt,
+            feedback=feedback,
+            policy_pack=policy_pack,
+            extra_context=extra_context,
+        )
+        raw_output = self._invoke_raw(prompt, attempt=attempt, feedback=feedback)
+        if isinstance(raw_output, ProposedInvestigation):
+            raise LLMAdapterValidationError(
+                "ClaimIR-first proposer path requires ClaimIRSubmission/ClaimIR JSON, not free-form ProposedInvestigation"
+            )
+        return parse_and_validate_claim_ir(
+            raw_output,
+            ledger,
             expected_case_id=case_id,
             expected_subject_id=subject_id,
             proposer_model=f"{self._provider_name}:{self._model_name}",
@@ -899,6 +1129,28 @@ class _BaseProposerAdapter:
 
         return _call
 
+    def as_claim_ir_proposer_fn(
+        self,
+        *,
+        case_id: str,
+        subject_id: str,
+        ledger: CanonicalLedger,
+        policy_pack: BankPolicyPack | None = None,
+        extra_context: str = "",
+    ) -> Callable[[int, RepairFeedback | None], ProposedInvestigation]:
+        def _call(attempt: int, feedback: RepairFeedback | None) -> ProposedInvestigation:
+            return self.propose_claim_ir(
+                case_id=case_id,
+                subject_id=subject_id,
+                ledger=ledger,
+                attempt=attempt,
+                feedback=feedback,
+                policy_pack=policy_pack,
+                extra_context=extra_context,
+            )
+
+        return _call
+
 
 class OpenAICompatibleAdapter(_BaseProposerAdapter):
     """Stdlib adapter for OpenAI, Azure OpenAI, vLLM, Groq, or Together `/chat/completions`."""
@@ -916,6 +1168,7 @@ class OpenAICompatibleAdapter(_BaseProposerAdapter):
         allow_private_network: bool = False,
         temperature: int = 0,
         provider_name: str = "openai",
+        use_claim_ir_json_schema: bool = False,
     ) -> None:
         super().__init__(
             provider_name=provider_name,
@@ -933,6 +1186,7 @@ class OpenAICompatibleAdapter(_BaseProposerAdapter):
         self._api_key = _validate_no_ctl_chars("api_key", api_key) if api_key is not None else None
         self._api_key_env = api_key_env
         self._temperature = int(temperature)
+        self._use_claim_ir_json_schema = bool(use_claim_ir_json_schema)
 
     def _resolve_api_key(self) -> str:
         key = self._api_key if self._api_key is not None else os.environ.get(self._api_key_env, "")
@@ -957,13 +1211,25 @@ class OpenAICompatibleAdapter(_BaseProposerAdapter):
         feedback: RepairFeedback | None,
     ) -> str:
         api_key = self._resolve_api_key()
+        response_format: dict[str, Any] = (
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "argus_claim_ir_submission",
+                    "strict": True,
+                    "schema": build_claim_ir_json_schema(),
+                },
+            }
+            if self._use_claim_ir_json_schema
+            else {"type": "json_object"}
+        )
         body = _post_json_bounded(
             self._base_url,
             headers={"Authorization": f"Bearer {api_key}"},
             payload={
                 "model": self._model_name,
                 "temperature": self._temperature,
-                "response_format": {"type": "json_object"},
+                "response_format": response_format,
                 "messages": [{"role": "user", "content": prompt}],
             },
             timeout_seconds=self._timeout_seconds,
@@ -1228,7 +1494,7 @@ class CallableProposerAdapter(_BaseProposerAdapter):
         self,
         proposer_callable: Callable[
             [str, int, RepairFeedback | None],
-            str | bytes | Mapping[str, Any] | ProposedInvestigation,
+            str | bytes | Mapping[str, Any] | ProposedInvestigation | ClaimIRSubmission | ClaimIR,
         ],
         *,
         model: str = "deterministic-local",
@@ -1248,8 +1514,30 @@ class CallableProposerAdapter(_BaseProposerAdapter):
         *,
         attempt: int,
         feedback: RepairFeedback | None,
-    ) -> str | bytes | Mapping[str, Any] | ProposedInvestigation:
+    ) -> str | bytes | Mapping[str, Any] | ProposedInvestigation | ClaimIRSubmission | ClaimIR:
         return self._callable(prompt, attempt, feedback)
+
+
+def propose_claim_ir_with_repair(
+    adapter: _BaseProposerAdapter,
+    ledger: CanonicalLedger,
+    *,
+    case_id: str,
+    subject_id: str,
+    max_retries: int = 3,
+    policy: VerificationPolicy | None = None,
+    extra_context: str = "",
+) -> RepairRunResult:
+    """Primary production ClaimIR-first repair loop: untrusted models emit ClaimIR bindings only."""
+    pack = policy.bank_policy_pack if policy is not None else None
+    fn = adapter.as_claim_ir_proposer_fn(
+        case_id=case_id,
+        subject_id=subject_id,
+        ledger=ledger,
+        policy_pack=pack,
+        extra_context=extra_context,
+    )
+    return verify_and_repair(fn, ledger, max_retries=max_retries, policy=policy)
 
 
 def propose_with_repair(
@@ -1261,8 +1549,23 @@ def propose_with_repair(
     max_retries: int = 3,
     policy: VerificationPolicy | None = None,
     extra_context: str = "",
+    ingestion_mode: Literal["proposal", "claim_ir"] = "proposal",
 ) -> RepairRunResult:
     """Wire any swappable `ProposerAdapter` directly into the bounded `verify_and_repair` loop."""
+    if ingestion_mode == "claim_ir":
+        if not isinstance(adapter, _BaseProposerAdapter):
+            raise LLMAdapterConfigError(
+                "ingestion_mode='claim_ir' requires an adapter inheriting _BaseProposerAdapter"
+            )
+        return propose_claim_ir_with_repair(
+            adapter,
+            ledger,
+            case_id=case_id,
+            subject_id=subject_id,
+            max_retries=max_retries,
+            policy=policy,
+            extra_context=extra_context,
+        )
     pack = policy.bank_policy_pack if policy is not None else None
     fn = adapter.as_proposer_fn(
         case_id=case_id,
