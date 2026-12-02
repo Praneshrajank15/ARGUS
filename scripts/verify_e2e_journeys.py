@@ -411,19 +411,62 @@ def _journey_j2_sidecar_5morphism(tmp: Path, *, inject_fault: bool = False) -> t
     assert vjson["scitt_log_status"] == "VERIFIED"
     assert vjson["fincen_xml_status"] == "VERIFIED"
 
-    # Inspector HTML + Markdown surface
+    # Inspector HTML + Markdown surface (verifies F5 exact booked_debits_total=28500 conservation waterfall)
     insp_html = client.get(f"/inspector/{bid}", headers=hdr)
     assert insp_html.status_code == 200 and "salt_hex" not in insp_html.text
+    assert "USD 50000 + 0 - 28500 = 21500 (CONSERVED)" in insp_html.text
     insp_md = client.get(f"/inspector/{bid}/md", headers=hdr)
     assert insp_md.status_code == 200 and "PASSIVE_EVIDENCE_ONLY_NO_TOOL_CALLS" in insp_md.text
     assert "pi_SETTLE" in insp_md.text and "VERIFIED" in insp_md.text
 
+    # Detached pre-signed MLRO approval via POST /v1/approve (zero private key over HTTP, zero salts)
+    from argus_verify.bundle import APPROVAL_DIGEST_DOMAIN
+    from argus_verify.canonical import canonical_json, domain_sha256
+    from argus_verify.crypto import APPROVAL_SIG_DOMAIN, serialize_signature_envelope
+
+    mlro_signer = Ed25519Signer.generate()
+    appr_env = {
+        "envelope_version": "argus-approval-v1",
+        "filing_status": "REVIEWED_PACKAGE_NOT_FILED",
+        "bundle_id": bid,
+        "case_id": "CASE-E2E-01",
+        "revision_number": 1,
+        "payload_digest": comp["payload_digest"],
+        "ledger_digest": comp["ledger_digest"],
+        "policy_digest": comp["policy_digest"],
+        "field_merkle_root": comp["field_merkle_root"],
+        "decision": "APPROVED",
+        "reviewer_id": "mlro-e2e-detached",
+        "reviewed_at_utc": "2026-06-15T16:30:00+00:00",
+        "material_contributors": ["agent-e2e-proposer"],
+        "review_note": "Detached HSM-signed MLRO approval in E2E journey J2",
+    }
+    appr_dig = domain_sha256(APPROVAL_DIGEST_DOMAIN, canonical_json(appr_env))
+    appr_sig = serialize_signature_envelope(mlro_signer, APPROVAL_SIG_DOMAIN, appr_dig)
+    appr_resp = client.post(
+        "/v1/approve",
+        headers=hdr,
+        json={
+            "bundle_id": bid,
+            "reviewer_id": "mlro-e2e-detached",
+            "decision": "APPROVED",
+            "approval_envelope": appr_env,
+            "approval_signature": appr_sig,
+            "reviewer_public_key_pem": mlro_signer.public_key_pem().decode("utf-8"),
+        },
+    )
+    assert appr_resp.status_code == 200, appr_resp.text
+    assert "salt_hex" not in appr_resp.text and "salts" not in appr_resp.json()
+    insp_approved = client.get(f"/inspector/{bid}", headers={**hdr, "Accept": "application/json"}).json()
+    assert insp_approved["verdict"] == "VERIFIED_MLRO_APPROVED"
+
     return (
-        ("FastAPI Pure-ASGI Sidecar", "SQLite", "ISO 20022 camt.053+Fedwire", "ClaimIR+Z3/Lattice", "COSE_Sign1", "Disk 0o600 Salt Vault"),
+        ("FastAPI Pure-ASGI Sidecar", "SQLite", "ISO 20022 camt.053+Fedwire", "ClaimIR+Z3/Lattice", "COSE_Sign1", "POST /v1/approve", "Disk 0o600 Salt Vault"),
         ("In-process ASGI TestClient transport",),
         (
             "FAILED LIMIT 1 SQL cert blocked with HTTP 400",
-            "5-Morphism /v1/compile -> /v1/verify-bundle verified all 5 statuses",
+            "5-Morphism /v1/compile -> /v1/verify-bundle -> /v1/approve verified all statuses + VERIFIED_MLRO_APPROVED",
+            "Proof Inspector renders exact camt.053 waterfall (50000 + 0 - 28500 = 21500 CONSERVED)",
             "Custodian salt file written to disk with zero HTTP salt leakage",
         ),
     )
@@ -506,9 +549,9 @@ def _journey_j3_mlro_typedhole_reseal(tmp: Path, *, inject_fault: bool = False) 
     ])
     assert rc_self == 1, "Contributor self-approval must fail closed"
 
-    # Full recovery: independent MLRO resolves TypedHole + reseals + preserves SCITT
+    # Full recovery via visible CLI verb `argus verify --bundle ... --approve-out ... --resolve-hole ...`
     rc_ok, out_ok, err_ok = _run_cli([
-        "approve",
+        "verify",
         "--bundle",
         str(v1_zip),
         "--reviewer-id",
@@ -523,7 +566,7 @@ def _journey_j3_mlro_typedhole_reseal(tmp: Path, *, inject_fault: bool = False) 
         str(keys / "log.pem"),
         "--resolve-hole",
         "HOLE-E2E-MLRO-01=Independent MLRO verified absence of commercial invoices.",
-        "--out",
+        "--approve-out",
         str(v2_zip),
     ])
     assert rc_ok == 0, err_ok

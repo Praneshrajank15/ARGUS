@@ -1882,9 +1882,14 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         description="C1 self-approval regression: allow omitted key_id on Ed25519 signature envelope",
         target=(
             '        if not isinstance(raw_kid, str) or not raw_kid.strip():\n'
-            '            return False, "Ed25519 signature envelope missing required key_id"'
+            '            return False, "Ed25519 signature envelope missing required key_id"\n'
+            '        return verify_ed25519_signature('
         ),
-        replacement='        if False:\n            return False, "bypassed"',
+        replacement=(
+            '        if False:\n'
+            '            return False, "bypassed"\n'
+            '        return verify_ed25519_signature('
+        ),
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_c1_c2_m1_m4_self_approval_bypasses_and_policy_strip_downgrade_blocked",),
     ),
     ComplianceMutant(
@@ -2062,8 +2067,17 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M195",
         module="argus_verify.settlement_anchor",
         description="Pillar-2 Fedwire regression: bypass 22-character IMAD/OMAD sequence gap detection",
-        target="            if expected_seq not in obs:",
-        replacement="            if False and expected_seq not in obs:",
+        target=(
+            "        if cursor_seq <= hi:\n"
+            "            gap_intervals.append((cursor_seq, hi))\n\n"
+            "        window_gap_count = sum(g_hi - g_lo + 1 for g_lo, g_hi in gap_intervals)"
+        ),
+        replacement=(
+            "        if cursor_seq <= hi:\n"
+            "            gap_intervals.append((cursor_seq, hi))\n\n"
+            "        gap_intervals = []\n"
+            "        window_gap_count = 0"
+        ),
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_fedwire_pacs004_camt053_four_way_anchor_and_offline_bundle",),
     ),
     ComplianceMutant(
@@ -2157,6 +2171,68 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
             '        f\'<script src="{js_href}" defer></script>\\n\''
         ),
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_frontend_v21_five_morphism_webcrypto_and_canary_dual_surface",),
+    ),
+    # ── Principal-Engineer Frontier Audit Closure Mutants (M206–M212) ─────────
+    ComplianceMutant(
+        mutant_id="M206",
+        module="argus_verify.settlement_anchor",
+        description="F1 pi_SETTLE soundness regression: bypass pacs.008 counterparty & flow-direction binding",
+        target=(
+            "                if (l_tx.source_account_id, l_tx.target_account_id) != (\n"
+            "                    p_tx.source_account_id,\n"
+            "                    p_tx.target_account_id,\n"
+            "                ):"
+        ),
+        replacement="                if False:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pi_settle_counterparty_polarity_multilog_evm_and_dos_bounds",),
+    ),
+    ComplianceMutant(
+        mutant_id="M207",
+        module="argus_verify.settlement_anchor",
+        description="F1 EVM multi-log regression: silently accept ambiguous multi-Transfer receipt without log_index",
+        target="    if proof.log_index is None and len(matched_transfers) > 1:",
+        replacement="    if False and proof.log_index is None and len(matched_transfers) > 1:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pi_settle_counterparty_polarity_multilog_evm_and_dos_bounds",),
+    ),
+    ComplianceMutant(
+        mutant_id="M208",
+        module="argus_verify.settlement_anchor",
+        description="F1 EVM ABI padding regression: allow non-zero upper 12 bytes on indexed ERC-20 address topic",
+        target='        if t1[:12] != b"\\x00" * 12 or t2[:12] != b"\\x00" * 12:',
+        replacement="        if False:",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pi_settle_counterparty_polarity_multilog_evm_and_dos_bounds",),
+    ),
+    ComplianceMutant(
+        mutant_id="M209",
+        module="argus_verify.settlement_anchor",
+        description="F2a structural envelope regression: skip validate_signature_envelope_structure on unkeyed SettlementAnchorCertificate",
+        target="    elif cert.signature is not None:\n        ok_struct, struct_err = validate_signature_envelope_structure(",
+        replacement="    elif False and cert.signature is not None:\n        ok_struct, struct_err = validate_signature_envelope_structure(",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_stage2_structural_signature_envelopes_and_hybrid_mldsa65_independence",),
+    ),
+    ComplianceMutant(
+        mutant_id="M210",
+        module="argus_verify.bundle",
+        description="F6 Hybrid PQC independence regression: omit mldsa65_key_id from reviewer independence check in add_approval_to_bundle_zip",
+        target="    if isinstance(signer, HybridEd25519MLDSA65Signer):\n        ids.add(signer.ed25519_key_id)\n        ids.add(signer.mldsa65_key_id)",
+        replacement="    if isinstance(signer, HybridEd25519MLDSA65Signer):\n        ids.add(signer.ed25519_key_id)",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_stage2_structural_signature_envelopes_and_hybrid_mldsa65_independence",),
+    ),
+    ComplianceMutant(
+        mutant_id="M211",
+        module="argus_verify.ui.view_model",
+        description="F5 Proof Inspector anti-gaslighting regression: default missing camt.053 conservation flag to CONSERVED instead of BREAK",
+        target='        if "internally_balanced" in crow and crow["internally_balanced"] is not None:\n            is_balanced = bool(crow["internally_balanced"])',
+        replacement='        if False and "internally_balanced" in crow:\n            is_balanced = bool(crow["internally_balanced"])\n        elif True:\n            is_balanced = True',
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_stage3_proof_inspector_camt053_conservation_waterfall_and_break_flag",),
+    ),
+    ComplianceMutant(
+        mutant_id="M212",
+        module="argus_verify.server",
+        description="F2b sidecar external cert regression: ignore configured default_sql_pub allowing forged external SQL certs through /v1/verify",
+        target="            elif default_sql_pub is not None and isinstance(sp_sig, dict):\n                sp_pub = default_sql_pub",
+        replacement="            elif False and default_sql_pub is not None and isinstance(sp_sig, dict):\n                sp_pub = default_sql_pub",
+        fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_stage4_sidecar_approve_external_cert_keys_and_visible_cli_flags",),
     ),
 )
 

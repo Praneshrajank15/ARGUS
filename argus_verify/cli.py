@@ -1229,7 +1229,7 @@ def _run_prove_settlement(args: argparse.Namespace, *, out_path: str, fmt: str) 
             else:
                 wh_conn = sqlite3.connect(f"{wh_path.resolve().as_uri()}?mode=ro", uri=True)
                 wh_conn.execute("PRAGMA query_only = ON")
-        cert = prove_upstream_settlement_completeness(
+        sa_cert = prove_upstream_settlement_completeness(
             ledger,
             camt053_statements=camt_list,
             pacs008_ledgers=pacs008_list,
@@ -1246,17 +1246,17 @@ def _run_prove_settlement(args: argparse.Namespace, *, out_path: str, fmt: str) 
         if wh_conn is not None:
             wh_conn.close()
 
-    cert_dict = cert.to_dict()
+    sa_cert_dict = sa_cert.to_dict()
     if out_path != "-":
         dest = Path(out_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(cert_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        dest.write_text(json.dumps(sa_cert_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary = (
-        f"SETTLEMENT ANCHOR {cert.status}: rails={list(cert.rails_verified)}, "
-        f"anchored={cert.anchored_event_count}, violations={[v.code for v in cert.violations]}"
+        f"SETTLEMENT ANCHOR {sa_cert.status}: rails={list(sa_cert.rails_verified)}, "
+        f"anchored={sa_cert.anchored_event_count}, violations={[v.code for v in sa_cert.violations]}"
     )
-    _emit(cert_dict, fmt=fmt, text_summary=summary)
-    return 0 if cert.status == "VERIFIED" else 1
+    _emit(sa_cert_dict, fmt=fmt, text_summary=summary)
+    return 0 if sa_cert.status == "VERIFIED" else 1
 
 
 def _run_bundle_approval(args: argparse.Namespace, *, out_path: str, fmt: str) -> int:
