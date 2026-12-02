@@ -1998,4 +1998,35 @@ def test_stage2_structural_signature_envelopes_and_hybrid_mldsa65_independence(t
         assert audit_ok.reviewer_signature_status == "VERIFIED"
 
 
+def test_stage3_proof_inspector_camt053_conservation_waterfall_and_break_flag() -> None:
+    """Zero-mock proof for F5: Proof Inspector renders real booked_debits_total and flags BREAK fail-closed."""
+    from dataclasses import replace as dc_replace
+
+    from argus_verify.ui.html_renderer import render_inspector_html
+    from argus_verify.ui.markdown_renderer import render_inspector_markdown
+    from argus_verify.ui.showcase import build_showcase_artifacts
+    from argus_verify.ui.view_model import build_inspector_view_model
+
+    showcase = build_showcase_artifacts()
+    demo_art = showcase["demo"]
+    demo_vm = build_inspector_view_model(demo_art)
+    demo_html = render_inspector_html(demo_vm)
+    demo_md = render_inspector_markdown(demo_vm)
+    assert demo_vm.panel_sql_ledger.camt053_conservation == "USD 50000 + 0 - 29500 = 20500 (CONSERVED)"
+    assert "USD 50000 + 0 - 29500 = 20500 (CONSERVED)" in demo_html
+    camt_md_lines = [ln for ln in demo_md.splitlines() if ln.startswith("- `camt053_conservation`:")]
+    assert len(camt_md_lines) == 1
+    assert "29500" in camt_md_lines[0] and "20500" in camt_md_lines[0] and "CONSERVED" in camt_md_lines[0]
+    assert "+ 0 - 0 =" not in demo_html and "+ 0 - 0 =" not in camt_md_lines[0]
+
+    # Imbalanced camt.053 (internally_balanced=False) MUST render (BREAK), never default to (CONSERVED)
+    manifest_break = json.loads(demo_art.manifest_bytes.decode("utf-8"))
+    manifest_break["ledger"]["reconciliation"]["settlement_anchor"]["camt053_conservation"][0]["internally_balanced"] = False
+    manifest_break["ledger"]["reconciliation"]["settlement_anchor"]["camt053_conservation"][0]["internal_balance_delta"] = "-500"
+    break_art = dc_replace(demo_art, manifest_bytes=json.dumps(manifest_break).encode("utf-8"))
+    vm_break = build_inspector_view_model(break_art)
+    assert vm_break.panel_sql_ledger.camt053_conservation == "USD 50000 + 0 - 29500 = 20500 (BREAK)"
+
+
+
 

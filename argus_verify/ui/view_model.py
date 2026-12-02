@@ -1127,11 +1127,31 @@ def build_inspector_view_model(
     camt_summary_parts: list[str] = []
     for crow in camt_rows:
         ccy = str(crow.get("currency") or "")
-        opn = str(crow.get("opening") or crow.get("opening_balance") or "0")
-        crd = str(crow.get("credits") or crow.get("total_credits") or "0")
-        dbt = str(crow.get("debits") or crow.get("total_debits") or "0")
-        cls_b = str(crow.get("closing") or crow.get("closing_balance") or "0")
-        cons_flag = "CONSERVED" if crow.get("conserved", True) else "BREAK"
+        opn = next(
+            (str(crow[k]) for k in ("opening_balance", "opening") if crow.get(k) not in (None, "")),
+            "0",
+        )
+        crd = next(
+            (str(crow[k]) for k in ("booked_credits_total", "total_credits", "credits") if crow.get(k) not in (None, "")),
+            "0",
+        )
+        dbt = next(
+            (str(crow[k]) for k in ("booked_debits_total", "total_debits", "debits") if crow.get(k) not in (None, "")),
+            "0",
+        )
+        cls_b = next(
+            (str(crow[k]) for k in ("closing_balance", "closing") if crow.get(k) not in (None, "")),
+            "0",
+        )
+        if "internally_balanced" in crow and crow["internally_balanced"] is not None:
+            is_balanced = bool(crow["internally_balanced"])
+        elif "conserved" in crow and crow["conserved"] is not None:
+            is_balanced = bool(crow["conserved"])
+        elif crow.get("internal_balance_delta") not in (None, ""):
+            is_balanced = str(crow["internal_balance_delta"]).strip() in ("0", "0.0", "0.00")
+        else:
+            is_balanced = False
+        cons_flag = "CONSERVED" if is_balanced else "BREAK"
         camt_summary_parts.append(f"{ccy} {opn} + {crd} - {dbt} = {cls_b} ({cons_flag})")
     camt_conservation_str = "; ".join(camt_summary_parts) if camt_summary_parts else None
     fw_meta = _as_dict(settlement_meta.get("fedwire_continuity"))
