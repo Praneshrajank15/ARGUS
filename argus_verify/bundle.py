@@ -1168,7 +1168,8 @@ def add_approval_to_bundle_zip(
             hole_desc = ", ".join(sorted(open_hole_ids)) or f"{raw_open_cnt} open TypedHole(s)"
             raise BundleError(
                 f"Cannot attach plain APPROVED signature while unresolved MLRO TypedHole(s) remain ({hole_desc}); "
-                "use resolve_typed_holes_and_reseal() or `argus approve --resolve-hole HOLE_ID=RATIONALE --compiler-key <pem>`"
+                "use resolve_typed_holes_and_reseal() or "
+                "`argus verify --bundle <in.zip> --approve-out <out.zip> --resolve-hole HOLE_ID=RATIONALE --compiler-key <pem>`"
             )
     signatures = json.loads(signatures_bytes.decode("utf-8"))
     if canonical_json(signatures) != signatures_bytes:

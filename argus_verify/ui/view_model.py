@@ -1355,17 +1355,17 @@ def build_inspector_view_model(
             else ""
         )
         signoff_cmd = (
-            f"argus-verify approve --bundle {safe_cli_name}.zip "
+            f"argus verify --bundle {safe_cli_name}.zip "
             "--reviewer-id <independent-mlro-id> --key <mlro_key.pem> "
             f"--compiler-key <compiler_key.pem> {hole_flags}{scitt_flags} "
-            f"--out {safe_cli_name}_approved.zip "
+            f"--approve-out {safe_cli_name}_approved.zip "
             '--note "Independent MLRO TypedHole resolution completed per 31 CFR 1020.320"'
         )
     else:
         signoff_cmd = (
-            f"argus-verify approve --bundle {safe_cli_name}.zip "
+            f"argus verify --bundle {safe_cli_name}.zip "
             "--reviewer-id <independent-mlro-id> --key <mlro_ed25519.pem> "
-            f"--out {safe_cli_name}_approved.zip "
+            f"--approve-out {safe_cli_name}_approved.zip "
             '--note "Independent MLRO review completed per 31 CFR 1020.320"'
         )
     claim_ir_raw = _as_dict(manifest.get("claim_ir"))
@@ -1841,6 +1841,18 @@ class InspectorBundleStore:
                 "is_showcase": False,
             })
         return items
+
+    def get_artifact(self, raw_target_id: str) -> SealedInspectorArtifact | None:
+        """Look up a salt-free `SealedInspectorArtifact` by `bundle_id` or `case_id` (excluding showcase slugs)."""
+        safe_id = validate_inspector_id(raw_target_id)
+        with self._lock:
+            if safe_id in self._artifacts:
+                self._artifacts.move_to_end(safe_id)
+                return self._artifacts[safe_id]
+            if safe_id in self._case_latest:
+                latest_bid = self._case_latest[safe_id][2]
+                return self._artifacts.get(latest_bid)
+        return None
 
     def resolve_view_model(self, raw_target_id: str) -> InspectorViewModel | None:
         """Resolve a showcase slug, `bundle_id`, `case_id`, or `ARGUS_BUNDLE_STORE_DIR` `.zip` into a verified VM."""

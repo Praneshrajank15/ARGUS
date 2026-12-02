@@ -27,7 +27,10 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
+import zipfile
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -38,11 +41,21 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs004, parse_iso20022_pacs008
 from .bundle import (
+    APPROVAL_DIGEST_DOMAIN,
+    BundleError,
+    ReviewerIndependenceError,
     VerificationFailedError,
+    _pem_spki_components,
+    _sig_dict_key_ids,
+    _write_deterministic_zip_member,
+    add_approval_to_bundle_zip,
     compile_signed_bundle,
+    read_hardened_bundle_zip,
+    resolve_typed_holes_and_reseal,
     verify_bundle_files,
 )
 from .canary import run_canary_evaluation
+from .canonical import canonical_json, domain_sha256
 from .claim_ir import (
     ClaimIR,
     build_claim_ir_json_schema,
@@ -50,10 +63,13 @@ from .claim_ir import (
     compile_claim_ir_to_proposal,
 )
 from .crypto import (
+    APPROVAL_SIG_DOMAIN,
     AnySigner,
     Ed25519Signer,
     HybridEd25519MLDSA65Signer,
     load_any_signer_from_private_pem,
+    parse_public_key_pem_bundle,
+    verify_any_signature_envelope,
 )
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .ledger import CanonicalLedger
@@ -88,6 +104,7 @@ from .ui import (
     SECURITY_RESPONSE_HEADERS,
     BundleStoreSecurityError,
     InspectorBundleStore,
+    SealedInspectorArtifact,
     estimate_markdown_tokens,
     load_inspector_asset_text,
     negotiate_representation,
@@ -325,6 +342,10 @@ class VerifyRequest(BaseModel):
     require_structural_claim_ir: bool = False
     policy_pack: dict[str, Any] | None = None
     knowledge_cutoff_utc: str | None = None
+    sql_public_key_pem: str | None = None
+    settlement_public_key_pem: str | None = None
+    require_verified_sql_proof: bool = False
+    require_verified_settlement_anchor: bool = False
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -354,8 +375,41 @@ class CompileRequest(BaseModel):
     institution: dict[str, Any] | None = None
     policy_pack: dict[str, Any] | None = None
     knowledge_cutoff_utc: str | None = None
+    sql_public_key_pem: str | None = None
+    settlement_public_key_pem: str | None = None
+    require_verified_sql_proof: bool = False
+    require_verified_settlement_anchor: bool = False
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
+
+
+class ApproveBundleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bundle_id: str | None = None
+    narrative_b64: str | None = None
+    manifest_b64: str | None = None
+    signatures_b64: str | None = None
+    fincen_xml_b64: str | None = None
+    audit_receipt_b64: str | None = None
+    scitt_receipt_b64: str | None = None
+    scitt_cose_receipt_b64: str | None = None
+    scitt_statement_b64: str | None = None
+    policy_pack_b64: str | None = None
+    reviewer_id: str = Field(min_length=1, max_length=256)
+    decision: Literal["APPROVED", "CHANGES_REQUESTED"] = "APPROVED"
+    review_note: str = Field(default="", max_length=4_096)
+    hole_resolutions: dict[str, str] | None = None
+    approval_envelope: dict[str, Any] | None = None
+    approval_signature: dict[str, Any] | None = None
+    reviewer_public_key_pem: str | None = None
+    reviewer_private_key_pem: str | None = None
+    compiler_public_key_pem: str | None = None
+    sql_public_key_pem: str | None = None
+    settlement_public_key_pem: str | None = None
+    log_to_scitt: bool = True
+    include_fincen_xml: bool = True
+    institution: dict[str, Any] | None = None
 
 
 class ClaimIRCompileRequest(BaseModel):
@@ -373,9 +427,9 @@ class SettlementProveRequest(BaseModel):
     camt053_xml: str | None = None
     pacs008_xml: str | None = None
     pacs004_xml: str | None = None
-    fedwire_imads: list[str] = Field(default_factory=list)
-    fedwire_expected_windows: list[dict[str, Any]] = Field(default_factory=list)
-    evm_anchors: list[dict[str, Any]] = Field(default_factory=list)
+    fedwire_imads: list[str] = Field(default_factory=list, max_length=10_000)
+    fedwire_expected_windows: list[dict[str, Any]] = Field(default_factory=list, max_length=256)
+    evm_anchors: list[dict[str, Any]] = Field(default_factory=list, max_length=512)
     max_clock_skew_seconds: int = Field(default=86_400, ge=0, le=31_536_000)
     require_no_unanchored_ledger_rows: bool = False
     check_relationship_valid_from: bool = True
@@ -607,6 +661,26 @@ def _load_signer_from_env(env_var: str) -> AnySigner | None:
     raise ValueError(f"Environment variable {env_var} is neither valid inline PEM nor an existing file path")
 
 
+def _load_public_key_pem_from_env(env_var: str) -> bytes | None:
+    """Load an Ed25519 or Hybrid Ed25519 + ML-DSA-65 public key PEM from inline env or file path."""
+    raw = os.environ.get(env_var)
+    if not raw or not raw.strip():
+        return None
+    stripped = raw.strip()
+    if "BEGIN" in stripped:
+        pem_bytes = stripped.replace("\\n", "\n").encode("utf-8")
+    else:
+        pem_path = Path(stripped)
+        if not pem_path.is_file():
+            raise ValueError(f"Environment variable {env_var} is neither valid inline PEM nor an existing file path")
+        pem_bytes = pem_path.read_bytes()
+    try:
+        parse_public_key_pem_bundle(pem_bytes)
+    except Exception:
+        raise ValueError(f"Environment variable {env_var} contains malformed or forbidden public PEM key material") from None
+    return pem_bytes
+
+
 def _extract_ed25519_log_signer(candidate: AnySigner | None) -> Ed25519Signer:
     """Resolve an Ed25519Signer for RFC 9052 COSE SCITT log signing (extracting classical half if hybrid)."""
     if isinstance(candidate, Ed25519Signer):
@@ -657,8 +731,11 @@ def _markdown_response(markdown_text: str) -> Response:
 def create_sidecar_app(
     *,
     compiler_signer: AnySigner | None = None,
+    reviewer_signer: AnySigner | None = None,
     transparency_log: TransparencyLog | None = None,
     custodian_salts_dir: Path | None = None,
+    sql_public_key_pem: bytes | None = None,
+    settlement_public_key_pem: bytes | None = None,
     api_token: str | None = None,
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
     max_inspector_entries: int = 128,
@@ -666,6 +743,15 @@ def create_sidecar_app(
 ) -> FastAPI:
     """Create the hardened argus-verify HTTP sidecar with Dual-Surface Inspector & zero-salt boundary."""
     signer: AnySigner = compiler_signer or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM") or Ed25519Signer.generate()
+    default_reviewer_signer: AnySigner | None = reviewer_signer or _load_signer_from_env("ARGUS_REVIEWER_KEY_PEM")
+    default_sql_pub: bytes | None = sql_public_key_pem or _load_public_key_pem_from_env("ARGUS_SQL_PUBLIC_KEY_PEM")
+    default_settle_pub: bytes | None = settlement_public_key_pem or _load_public_key_pem_from_env(
+        "ARGUS_SETTLEMENT_PUBLIC_KEY_PEM"
+    )
+    if default_sql_pub is not None:
+        parse_public_key_pem_bundle(default_sql_pub)
+    if default_settle_pub is not None:
+        parse_public_key_pem_bundle(default_settle_pub)
     if transparency_log is not None:
         tlog = transparency_log
     else:
@@ -699,8 +785,8 @@ def create_sidecar_app(
         bundle_store_dir=effective_bundle_dir,
         compiler_public_key_pem=signer.public_key_pem(),
         log_public_key_pem=tlog.signer.public_key_pem(),
-        sql_public_key_pem=signer.public_key_pem(),
-        settlement_public_key_pem=signer.public_key_pem(),
+        sql_public_key_pem=default_sql_pub or signer.public_key_pem(),
+        settlement_public_key_pem=default_settle_pub or signer.public_key_pem(),
     )
 
     app = FastAPI(
@@ -721,6 +807,7 @@ def create_sidecar_app(
         api_token=effective_token,
     )
     app.state.compiler_signer = signer
+    app.state.reviewer_signer = default_reviewer_signer
     app.state.transparency_log = tlog
     app.state.inspector_store = inspector_store
 
@@ -769,6 +856,7 @@ def create_sidecar_app(
                 "POST /v1/verify",
                 "POST /v1/verify-disposition",
                 "POST /v1/compile",
+                "POST /v1/approve",
                 "POST /v1/verify-bundle",
                 "POST /v1/fincen-xml/validate",
                 "POST /v1/reconcile/fbo",
@@ -947,33 +1035,79 @@ def create_sidecar_app(
             out["json_schema"] = build_claim_ir_json_schema()
         return out
 
-    def _parse_sidecar_ledger(raw_ledger: dict[str, Any]) -> CanonicalLedger:
+    def _parse_sidecar_ledger(
+        raw_ledger: dict[str, Any],
+        *,
+        sql_public_key_pem_str: str | None = None,
+        settlement_public_key_pem_str: str | None = None,
+        require_verified_sql_proof: bool = False,
+        require_verified_settlement_anchor: bool = False,
+    ) -> tuple[CanonicalLedger, bytes | None, bytes | None]:
         raw_recon = raw_ledger.get("reconciliation")
         recon: dict[str, Any] = raw_recon if isinstance(raw_recon, dict) else {}
+
+        explicit_sql_pub: bytes | None = None
+        if sql_public_key_pem_str is not None and sql_public_key_pem_str.strip():
+            explicit_sql_pub = sql_public_key_pem_str.encode("utf-8")
+            parse_public_key_pem_bundle(explicit_sql_pub)
+
+        explicit_sa_pub: bytes | None = None
+        if settlement_public_key_pem_str is not None and settlement_public_key_pem_str.strip():
+            explicit_sa_pub = settlement_public_key_pem_str.encode("utf-8")
+            parse_public_key_pem_bundle(explicit_sa_pub)
+
         sp_pub: bytes | None = None
         raw_sp = recon.get("sql_proof")
+        sp_sig: Any = None
         if isinstance(raw_sp, dict):
             sp_cert = raw_sp.get("certificate") if isinstance(raw_sp.get("certificate"), dict) else raw_sp
             sp_sig = sp_cert.get("signature") if isinstance(sp_cert, dict) else None
-            if isinstance(sp_sig, dict) and sp_sig.get("key_id") == signer.key_id:
+            if explicit_sql_pub is not None:
+                sp_pub = explicit_sql_pub
+            elif isinstance(sp_sig, dict) and sp_sig.get("key_id") == signer.key_id:
                 sp_pub = signer.public_key_pem()
+            elif default_sql_pub is not None and isinstance(sp_sig, dict):
+                sp_pub = default_sql_pub
+        elif explicit_sql_pub is not None:
+            raise ValueError("sql_public_key_pem was supplied but ledger carries no embedded sql_proof")
+        if require_verified_sql_proof:
+            if not isinstance(raw_sp, dict) or not isinstance(sp_sig, dict) or sp_pub is None:
+                raise ValueError(
+                    "require_verified_sql_proof=True requires a signed ledger sql_proof and pinned sql_public_key_pem"
+                )
+
         sa_pub: bytes | None = None
         raw_sa = recon.get("settlement_anchor")
+        sa_sig: Any = None
         if isinstance(raw_sa, dict):
             sa_sig = raw_sa.get("signature")
-            if isinstance(sa_sig, dict) and sa_sig.get("key_id") == signer.key_id:
+            if explicit_sa_pub is not None:
+                sa_pub = explicit_sa_pub
+            elif isinstance(sa_sig, dict) and sa_sig.get("key_id") == signer.key_id:
                 sa_pub = signer.public_key_pem()
-        return CanonicalLedger.from_dict(
+            elif default_settle_pub is not None and isinstance(sa_sig, dict):
+                sa_pub = default_settle_pub
+        elif explicit_sa_pub is not None:
+            raise ValueError("settlement_public_key_pem was supplied but ledger carries no embedded settlement_anchor")
+        if require_verified_settlement_anchor:
+            if not isinstance(raw_sa, dict) or not isinstance(sa_sig, dict) or sa_pub is None:
+                raise ValueError(
+                    "require_verified_settlement_anchor=True requires a signed ledger settlement_anchor "
+                    "and pinned settlement_public_key_pem"
+                )
+
+        parsed = CanonicalLedger.from_dict(
             raw_ledger,
             sql_public_key_pem=sp_pub,
             settlement_public_key_pem=sa_pub,
         )
+        return parsed, sp_pub, sa_pub
 
     @app.post("/v1/settlement/prove")
     def settlement_prove_endpoint(req: SettlementProveRequest) -> dict[str, Any]:
         """Prove upstream 4-way settlement completeness (ISO 20022 camt.053/pacs.008/pacs.004, Fedwire IMAD, EVM MPT)."""
         try:
-            ledger = _parse_sidecar_ledger(req.ledger)
+            ledger, _, _ = _parse_sidecar_ledger(req.ledger)
             camt_list = [parse_iso20022_camt053(req.camt053_xml.encode("utf-8"))] if req.camt053_xml else []
             pacs008_list = [parse_iso20022_pacs008(req.pacs008_xml.encode("utf-8"))] if req.pacs008_xml else []
             pacs004_list = [parse_iso20022_pacs004(req.pacs004_xml.encode("utf-8"))] if req.pacs004_xml else []
@@ -990,6 +1124,7 @@ def create_sidecar_app(
             for item in req.evm_anchors:
                 blk = item["block_anchor"]
                 prf = item["receipt_proof"]
+                raw_log_idx = prf.get("log_index")
                 evm_pairs.append((
                     EvmBlockAnchor(
                         chain_id=int(blk["chain_id"]),
@@ -1006,6 +1141,13 @@ def create_sidecar_app(
                         expected_token_contract=str(prf["expected_token_contract"]),
                         token_decimals=int(prf.get("token_decimals", 6)),
                         currency_symbol=str(prf.get("currency_symbol", "USDC")),
+                        log_index=int(raw_log_idx) if raw_log_idx is not None else None,
+                        expected_from_address=(
+                            str(prf["expected_from_address"]) if prf.get("expected_from_address") else None
+                        ),
+                        expected_to_address=(
+                            str(prf["expected_to_address"]) if prf.get("expected_to_address") else None
+                        ),
                     ),
                 ))
             cert = prove_upstream_settlement_completeness(
@@ -1033,7 +1175,13 @@ def create_sidecar_app(
     @app.post("/v1/verify")
     def verify_endpoint(req: VerifyRequest) -> dict[str, Any]:
         try:
-            ledger = _parse_sidecar_ledger(req.ledger)
+            ledger, _, _ = _parse_sidecar_ledger(
+                req.ledger,
+                sql_public_key_pem_str=req.sql_public_key_pem,
+                settlement_public_key_pem_str=req.settlement_public_key_pem,
+                require_verified_sql_proof=req.require_verified_sql_proof,
+                require_verified_settlement_anchor=req.require_verified_settlement_anchor,
+            )
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
@@ -1057,7 +1205,13 @@ def create_sidecar_app(
     def verify_disposition_endpoint(req: VerifyRequest) -> dict[str, Any]:
         """Verify an AI investigation or autonomous No-SAR disposition and emit repair directives if rejected."""
         try:
-            ledger = _parse_sidecar_ledger(req.ledger)
+            ledger, _, _ = _parse_sidecar_ledger(
+                req.ledger,
+                sql_public_key_pem_str=req.sql_public_key_pem,
+                settlement_public_key_pem_str=req.settlement_public_key_pem,
+                require_verified_sql_proof=req.require_verified_sql_proof,
+                require_verified_settlement_anchor=req.require_verified_settlement_anchor,
+            )
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
@@ -1087,7 +1241,13 @@ def create_sidecar_app(
     @app.post("/v1/compile")
     def compile_endpoint(req: CompileRequest) -> dict[str, Any]:
         try:
-            ledger = _parse_sidecar_ledger(req.ledger)
+            ledger, verified_sql_pub, verified_settle_pub = _parse_sidecar_ledger(
+                req.ledger,
+                sql_public_key_pem_str=req.sql_public_key_pem,
+                settlement_public_key_pem_str=req.settlement_public_key_pem,
+                require_verified_sql_proof=req.require_verified_sql_proof,
+                require_verified_settlement_anchor=req.require_verified_settlement_anchor,
+            )
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             inst = FilingInstitutionConfig(**req.institution) if req.institution else None
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
@@ -1130,29 +1290,13 @@ def create_sidecar_app(
             _write_custodian_salts_atomic(salts_sink_dir, bundle.bundle_id, bundle.salts_bytes)
 
         # Index strictly salt-free public artifact inside bounded inspector store (bundle_id + case_id),
-        # automatically propagating this sidecar's public key for any embedded pi_SQL / pi_SETTLE certs it signed.
-        ledger_recon = (bundle.manifest.get("ledger") or {}).get("reconciliation") or {}
-        sql_pub_for_inspector: bytes | None = None
-        raw_sp_meta = ledger_recon.get("sql_proof")
-        if isinstance(raw_sp_meta, dict):
-            raw_sp_cert = raw_sp_meta.get("certificate")
-            raw_sp_sig = raw_sp_cert.get("signature") if isinstance(raw_sp_cert, dict) else None
-            if isinstance(raw_sp_sig, dict) and raw_sp_sig.get("key_id") == signer.key_id:
-                sql_pub_for_inspector = signer.public_key_pem()
-
-        settle_pub_for_inspector: bytes | None = None
-        raw_sa_meta = ledger_recon.get("settlement_anchor")
-        if isinstance(raw_sa_meta, dict):
-            raw_sa_sig = raw_sa_meta.get("signature")
-            if isinstance(raw_sa_sig, dict) and raw_sa_sig.get("key_id") == signer.key_id:
-                settle_pub_for_inspector = signer.public_key_pem()
-
+        # automatically propagating the verified public keys for any embedded pi_SQL / pi_SETTLE certs.
         inspector_store.put_compiled_bundle(
             bundle,
             compiler_public_key_pem=signer.public_key_pem(),
             log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
-            sql_public_key_pem=sql_pub_for_inspector,
-            settlement_public_key_pem=settle_pub_for_inspector,
+            sql_public_key_pem=verified_sql_pub,
+            settlement_public_key_pem=verified_settle_pub,
         )
 
         # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
@@ -1191,6 +1335,490 @@ def create_sidecar_app(
             "signatures_b64": base64.b64encode(bundle.signatures_bytes).decode("ascii"),
             "audit_receipt_b64": base64.b64encode(bundle.audit_receipt_bytes).decode("ascii"),
             "fincen_xml_b64": base64.b64encode(bundle.fincen_xml_bytes).decode("ascii") if bundle.fincen_xml_bytes else None,
+        }
+
+    @app.post("/v1/approve")
+    def approve_bundle_endpoint(req: ApproveBundleRequest) -> dict[str, Any]:
+        """Independent MLRO sign-off & TypedHole resolution (`rev + 1` reseal), strictly zero-salt over HTTP.
+
+        Supports two cryptographic signing modes:
+          1. Detached pre-signed approval (`approval_envelope` + `approval_signature` + `reviewer_public_key_pem`)
+             requiring zero private keys over HTTP for plain sign-off.
+          2. Enclave/VPC reviewer signing (`reviewer_private_key_pem` or `ARGUS_REVIEWER_KEY_PEM`) supporting
+             both plain sign-off and `hole_resolutions` (`resolve_typed_holes_and_reseal`, releasing
+             `fincen_xml_b64` on `rev + 1`).
+        """
+        has_raw_bundle = any(
+            x is not None for x in (req.narrative_b64, req.manifest_b64, req.signatures_b64)
+        )
+        if bool(req.bundle_id) == has_raw_bundle:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either 'bundle_id' (indexed in sidecar) or raw ('narrative_b64', 'manifest_b64', 'signatures_b64'), not both",
+            )
+
+        src_artifact: SealedInspectorArtifact | None = None
+        if req.bundle_id is not None:
+            try:
+                src_artifact = inspector_store.get_artifact(req.bundle_id)
+            except (BundleStoreSecurityError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if src_artifact is None:
+                raise HTTPException(status_code=404, detail=f"Proof bundle not found: {req.bundle_id}")
+            narrative_bytes = src_artifact.narrative_bytes
+            manifest_bytes = src_artifact.manifest_bytes
+            signatures_bytes = src_artifact.signatures_bytes
+            fincen_xml_bytes = src_artifact.fincen_xml_bytes
+            audit_receipt_bytes = src_artifact.audit_receipt_bytes
+            scitt_receipt_bytes = src_artifact.scitt_receipt_bytes
+            scitt_cose_bytes = src_artifact.scitt_cose_bytes
+            scitt_statement_bytes = src_artifact.scitt_statement_bytes
+            policy_pack_bytes = src_artifact.policy_pack_bytes
+            eff_comp_pub = (
+                req.compiler_public_key_pem.encode("utf-8")
+                if req.compiler_public_key_pem
+                else (src_artifact.compiler_public_key_pem or signer.public_key_pem())
+            )
+            eff_log_pub = src_artifact.log_public_key_pem or (
+                tlog.signer.public_key_pem()
+                if (scitt_receipt_bytes or scitt_cose_bytes or scitt_statement_bytes)
+                else None
+            )
+            eff_sql_pub = (
+                req.sql_public_key_pem.encode("utf-8")
+                if req.sql_public_key_pem
+                else src_artifact.sql_public_key_pem
+            )
+            eff_settle_pub = (
+                req.settlement_public_key_pem.encode("utf-8")
+                if req.settlement_public_key_pem
+                else src_artifact.settlement_public_key_pem
+            )
+        else:
+            if not (req.narrative_b64 and req.manifest_b64 and req.signatures_b64):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Raw bundle approval requires narrative_b64, manifest_b64, and signatures_b64",
+                )
+            try:
+                narrative_bytes = base64.b64decode(req.narrative_b64)
+                manifest_bytes = base64.b64decode(req.manifest_b64)
+                signatures_bytes = base64.b64decode(req.signatures_b64)
+                fincen_xml_bytes = base64.b64decode(req.fincen_xml_b64) if req.fincen_xml_b64 else None
+                audit_receipt_bytes = base64.b64decode(req.audit_receipt_b64) if req.audit_receipt_b64 else None
+                scitt_receipt_bytes = base64.b64decode(req.scitt_receipt_b64) if req.scitt_receipt_b64 else None
+                scitt_cose_bytes = base64.b64decode(req.scitt_cose_receipt_b64) if req.scitt_cose_receipt_b64 else None
+                scitt_statement_bytes = base64.b64decode(req.scitt_statement_b64) if req.scitt_statement_b64 else None
+                policy_pack_bytes = base64.b64decode(req.policy_pack_b64) if req.policy_pack_b64 else None
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Malformed base64 bundle member: {exc}") from None
+            eff_comp_pub = (
+                req.compiler_public_key_pem.encode("utf-8")
+                if req.compiler_public_key_pem
+                else signer.public_key_pem()
+            )
+            eff_log_pub = (
+                tlog.signer.public_key_pem()
+                if (scitt_receipt_bytes or scitt_cose_bytes or scitt_statement_bytes)
+                else None
+            )
+            eff_sql_pub = req.sql_public_key_pem.encode("utf-8") if req.sql_public_key_pem else default_sql_pub
+            eff_settle_pub = (
+                req.settlement_public_key_pem.encode("utf-8")
+                if req.settlement_public_key_pem
+                else default_settle_pub
+            )
+
+        try:
+            manifest_obj = json.loads(manifest_bytes.decode("utf-8"))
+            sigs_obj = json.loads(signatures_bytes.decode("utf-8"))
+            if not isinstance(manifest_obj, dict) or not isinstance(sigs_obj, dict):
+                raise ValueError("manifest.json and signatures.json must be JSON objects")
+            src_bundle_id = str(sigs_obj["bundle_id"])
+            raw_case_hdr = manifest_obj.get("case")
+            case_hdr: dict[str, Any] = raw_case_hdr if isinstance(raw_case_hdr, dict) else {}
+            src_case_id = str(case_hdr.get("case_id") or src_bundle_id)
+            rev_raw = case_hdr.get("revision_number", 1)
+            src_rev = int(rev_raw) if isinstance(rev_raw, int) and not isinstance(rev_raw, bool) and rev_raw >= 1 else 1
+            if eff_sql_pub is not None:
+                parse_public_key_pem_bundle(eff_sql_pub)
+            if eff_settle_pub is not None:
+                parse_public_key_pem_bundle(eff_settle_pub)
+            parse_public_key_pem_bundle(eff_comp_pub)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid source bundle metadata or public key PEM: {exc}") from None
+
+        has_presigned = any(
+            x is not None for x in (req.approval_envelope, req.approval_signature, req.reviewer_public_key_pem)
+        )
+        if has_presigned and req.reviewer_private_key_pem is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="Supply either detached pre-signed (approval_envelope, approval_signature, reviewer_public_key_pem) "
+                "or enclave reviewer_private_key_pem, not both",
+            )
+
+        # Mode 1: Detached pre-signed approval (zero private key over HTTP)
+        if has_presigned:
+            if not (req.approval_envelope and req.approval_signature and req.reviewer_public_key_pem):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Detached pre-signed approval requires approval_envelope, approval_signature, and reviewer_public_key_pem",
+                )
+            if req.hole_resolutions:
+                raise HTTPException(
+                    status_code=400,
+                    detail="TypedHole hole_resolutions reseal a new rev+1 bundle payload_digest and require enclave reviewer signing",
+                )
+            try:
+                rev_pub_bytes = req.reviewer_public_key_pem.encode("utf-8")
+                parse_public_key_pem_bundle(rev_pub_bytes)
+                env = dict(req.approval_envelope)
+                env_sig = dict(req.approval_signature)
+                env_rev_id = str(env.get("reviewer_id") or "").strip()
+                if env_rev_id != req.reviewer_id.strip():
+                    raise ValueError("approval_envelope.reviewer_id does not match request reviewer_id")
+                if env.get("decision") != req.decision:
+                    raise ValueError("approval_envelope.decision does not match request decision")
+                if env.get("payload_digest") != sigs_obj.get("payload_digest"):
+                    raise ValueError("approval_envelope.payload_digest does not match bundle payload_digest")
+                env_bytes = canonical_json(env)
+                env_digest = domain_sha256(APPROVAL_DIGEST_DOMAIN, env_bytes)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Malformed detached approval envelope: {exc}") from None
+
+            # Enforce EU AI Act Art. 14 contributor & signing-key independence -> HTTP 403
+            contribs = {
+                str(c).strip()
+                for c in (list(case_hdr.get("material_contributors") or []) + list(env.get("material_contributors") or []))
+                if isinstance(c, str) and c.strip()
+            }
+            if env_rev_id in contribs:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Independent review denied: reviewer '{env_rev_id}' is listed in material_contributors",
+                )
+            comp_sig_obj = sigs_obj.get("compiler_signature")
+            if (
+                (_sig_dict_key_ids(env_sig) & _sig_dict_key_ids(comp_sig_obj))
+                or (_pem_spki_components(eff_comp_pub) & _pem_spki_components(rev_pub_bytes))
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Independent review denied: reviewer signing key must be distinct from compiler signing key",
+                )
+
+            ok_sig, sig_err = verify_any_signature_envelope(
+                rev_pub_bytes,
+                APPROVAL_SIG_DOMAIN,
+                env_digest,
+                env_sig,
+            )
+            if not ok_sig or env_sig.get("signed_digest") != env_digest:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Detached reviewer approval signature invalid: {sig_err or 'signed_digest mismatch'}",
+                )
+
+            approval_doc = {
+                "envelope": env,
+                "envelope_digest": env_digest,
+                "signature": env_sig,
+            }
+            approval_bytes = canonical_json(approval_doc)
+
+            if req.decision == "APPROVED":
+                open_holes = [
+                    str(h.get("hole_id") or "UNKNOWN")
+                    for h in (case_hdr.get("typed_holes") or [])
+                    if isinstance(h, dict) and not h.get("resolved_by")
+                ]
+                raw_open_cnt = case_hdr.get("unresolved_typed_hole_count")
+                if open_holes or (isinstance(raw_open_cnt, int) and not isinstance(raw_open_cnt, bool) and raw_open_cnt > 0):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Cannot attach plain APPROVED signature while unresolved TypedHole(s) remain: {sorted(open_holes)}",
+                    )
+                try:
+                    audit_rep = verify_bundle_files(
+                        narrative_bytes=narrative_bytes,
+                        manifest_bytes=manifest_bytes,
+                        signatures_bytes=signatures_bytes,
+                        fincen_xml_bytes=fincen_xml_bytes,
+                        approval_bytes=approval_bytes,
+                        audit_receipt_bytes=audit_receipt_bytes,
+                        scitt_receipt_bytes=scitt_receipt_bytes,
+                        scitt_cose_bytes=scitt_cose_bytes,
+                        scitt_statement_bytes=scitt_statement_bytes,
+                        policy_pack_bytes=policy_pack_bytes,
+                        compiler_public_key_pem=eff_comp_pub,
+                        reviewer_public_key_pem=rev_pub_bytes,
+                        log_public_key_pem=eff_log_pub,
+                        sql_public_key_pem=eff_sql_pub,
+                        settlement_public_key_pem=eff_settle_pub,
+                        require_approval=True,
+                    )
+                except SMTUnavailableError as exc:
+                    raise HTTPException(status_code=503, detail=str(exc)) from None
+                if not audit_rep.verified:
+                    raise HTTPException(
+                        status_code=400,
+                        detail={"error": "APPROVAL_VERIFICATION_FAILED", "errors": audit_rep.errors},
+                    )
+
+            updated_art = (
+                replace(src_artifact, approval_bytes=approval_bytes, reviewer_public_key_pem=rev_pub_bytes)
+                if src_artifact is not None
+                else SealedInspectorArtifact(
+                    bundle_id=src_bundle_id,
+                    case_id=src_case_id,
+                    revision_number=src_rev,
+                    narrative_bytes=narrative_bytes,
+                    manifest_bytes=manifest_bytes,
+                    signatures_bytes=signatures_bytes,
+                    audit_receipt_bytes=audit_receipt_bytes,
+                    fincen_xml_bytes=fincen_xml_bytes,
+                    approval_bytes=approval_bytes,
+                    scitt_receipt_bytes=scitt_receipt_bytes,
+                    scitt_cose_bytes=scitt_cose_bytes,
+                    scitt_statement_bytes=scitt_statement_bytes,
+                    policy_pack_bytes=policy_pack_bytes,
+                    compiler_public_key_pem=eff_comp_pub,
+                    reviewer_public_key_pem=rev_pub_bytes,
+                    log_public_key_pem=eff_log_pub,
+                    sql_public_key_pem=eff_sql_pub,
+                    settlement_public_key_pem=eff_settle_pub,
+                )
+            )
+            inspector_store.put_artifact(updated_art)
+            return {
+                "status": "APPROVED_AND_SIGNED",
+                "bundle_id": src_bundle_id,
+                "case_id": src_case_id,
+                "revision_number": src_rev,
+                "inspector_url": f"/inspector/{src_bundle_id}",
+                "inspector_md_url": f"/inspector/{src_bundle_id}/md",
+                "decision": req.decision,
+                "reviewer_id": env_rev_id,
+                "reviewer_key_id": str(env_sig.get("key_id") or ""),
+                "reviewer_public_key_pem": rev_pub_bytes.decode("utf-8"),
+                "envelope_digest": env_digest,
+                "approval_b64": base64.b64encode(approval_bytes).decode("ascii"),
+            }
+
+        # Mode 2: Enclave / VPC reviewer signing (supports both plain sign-off and TypedHole rev+1 reseal)
+        try:
+            if req.reviewer_private_key_pem is not None:
+                rev_signer: AnySigner = load_any_signer_from_private_pem(
+                    req.reviewer_private_key_pem.encode("utf-8")
+                )
+            elif default_reviewer_signer is not None:
+                rev_signer = default_reviewer_signer
+            else:
+                raise ValueError(
+                    "No reviewer signing material available: provide detached (approval_envelope, approval_signature, "
+                    "reviewer_public_key_pem), request reviewer_private_key_pem, or configure ARGUS_REVIEWER_KEY_PEM"
+                )
+            inst = FilingInstitutionConfig(**req.institution) if req.institution else None
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid reviewer signer or institution config: {exc}") from None
+
+        zip_members: dict[str, bytes] = {
+            "narrative.txt": narrative_bytes,
+            "manifest.json": manifest_bytes,
+            "signatures.json": signatures_bytes,
+        }
+        if audit_receipt_bytes is not None:
+            zip_members["audit_receipt.json"] = audit_receipt_bytes
+        if fincen_xml_bytes is not None:
+            zip_members["fincen_sar.xml"] = fincen_xml_bytes
+        if scitt_receipt_bytes is not None:
+            zip_members["scitt_receipt.json"] = scitt_receipt_bytes
+        if scitt_cose_bytes is not None:
+            zip_members["scitt_receipt.cose"] = scitt_cose_bytes
+        if scitt_statement_bytes is not None:
+            zip_members["scitt_statement.cose"] = scitt_statement_bytes
+        if policy_pack_bytes is not None:
+            zip_members["policy_pack.json"] = policy_pack_bytes
+        if salts_sink_dir is not None:
+            try:
+                safe_bid = _validate_vault_bundle_id(src_bundle_id)
+                vault_salts_file = salts_sink_dir / f"{safe_bid}.salts.json"
+                if vault_salts_file.is_file():
+                    zip_members["salts.json"] = vault_salts_file.read_bytes()
+            except ValueError:
+                pass
+
+        with tempfile.TemporaryDirectory(prefix="argus_approve_") as tmp_dir:
+            src_zip = Path(tmp_dir) / "source.zip"
+            dst_zip = Path(tmp_dir) / "approved.zip"
+            with zipfile.ZipFile(src_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for arcname in sorted(zip_members):
+                    _write_deterministic_zip_member(zf, arcname, zip_members[arcname])
+
+            if req.hole_resolutions:
+                if req.decision != "APPROVED":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"hole_resolutions requires decision='APPROVED' (got {req.decision!r})",
+                    )
+                try:
+                    resealed, approval = resolve_typed_holes_and_reseal(
+                        src_zip,
+                        dst_zip,
+                        hole_resolutions=req.hole_resolutions,
+                        reviewer_id=req.reviewer_id,
+                        reviewer_signer=rev_signer,
+                        compiler_signer=signer,
+                        compiler_public_key_pem=eff_comp_pub,
+                        log_public_key_pem=eff_log_pub,
+                        sql_public_key_pem=eff_sql_pub,
+                        settlement_public_key_pem=eff_settle_pub,
+                        review_note=req.review_note,
+                        transparency_log=tlog if req.log_to_scitt else None,
+                        institution=inst,
+                        include_fincen_xml=req.include_fincen_xml,
+                    )
+                except ReviewerIndependenceError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from None
+                except SMTUnavailableError as exc:
+                    raise HTTPException(status_code=503, detail=str(exc)) from None
+                except VerificationFailedError as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"error": "VERIFICATION_FAILED", "verification": exc.result.to_dict()},
+                    ) from None
+                except (BundleError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+
+                if salts_sink_dir is not None:
+                    _write_custodian_salts_atomic(salts_sink_dir, resealed.bundle_id, resealed.salts_bytes)
+
+                resealed_approval_bytes = canonical_json({
+                    "envelope": approval.envelope,
+                    "envelope_digest": approval.envelope_digest,
+                    "signature": approval.signature,
+                })
+                inspector_store.put_compiled_bundle(
+                    resealed,
+                    compiler_public_key_pem=signer.public_key_pem(),
+                    log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
+                    sql_public_key_pem=eff_sql_pub,
+                    settlement_public_key_pem=eff_settle_pub,
+                    approval_bytes=resealed_approval_bytes,
+                    reviewer_public_key_pem=rev_signer.public_key_pem(),
+                )
+                raw_resealed_case = resealed.manifest.get("case")
+                resealed_case: dict[str, Any] = raw_resealed_case if isinstance(raw_resealed_case, dict) else {}
+                # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
+                return {
+                    "status": "HOLES_RESOLVED_AND_APPROVED",
+                    "bundle_id": resealed.bundle_id,
+                    "case_id": str(resealed_case.get("case_id") or src_case_id),
+                    "revision_number": resealed_case.get("revision_number"),
+                    "parent_bundle_digest": resealed_case.get("parent_bundle_digest"),
+                    "inspector_url": f"/inspector/{resealed.bundle_id}",
+                    "inspector_md_url": f"/inspector/{resealed.bundle_id}/md",
+                    "disposition": resealed.disposition,
+                    "classification": resealed.classification,
+                    "payload_digest": resealed.payload_digest,
+                    "ledger_digest": resealed.ledger_digest,
+                    "policy_digest": resealed.policy_digest,
+                    "field_merkle_root": resealed.field_merkle_root,
+                    "compiler_key_id": signer.key_id,
+                    "decision": approval.envelope["decision"],
+                    "reviewer_id": approval.envelope["reviewer_id"],
+                    "reviewer_key_id": rev_signer.key_id,
+                    "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+                    "envelope_digest": approval.envelope_digest,
+                    "approval_b64": base64.b64encode(resealed_approval_bytes).decode("ascii"),
+                    "audit_receipt": resealed.audit_receipt,
+                    "signatures": resealed.signatures,
+                    "scitt_inclusion_proof": (
+                        resealed.scitt_inclusion_proof.to_dict() if resealed.scitt_inclusion_proof else None
+                    ),
+                    "scitt_cose_receipt_b64": (
+                        base64.b64encode(resealed.scitt_cose_bytes).decode("ascii")
+                        if resealed.scitt_cose_bytes is not None
+                        else None
+                    ),
+                    "scitt_statement_b64": (
+                        base64.b64encode(resealed.scitt_statement_bytes).decode("ascii")
+                        if resealed.scitt_statement_bytes is not None
+                        else None
+                    ),
+                    "policy_pack_b64": (
+                        base64.b64encode(resealed.policy_pack_bytes).decode("ascii")
+                        if resealed.policy_pack_bytes is not None
+                        else None
+                    ),
+                    "narrative_b64": base64.b64encode(resealed.narrative_bytes).decode("ascii"),
+                    "manifest_b64": base64.b64encode(resealed.manifest_bytes).decode("ascii"),
+                    "signatures_b64": base64.b64encode(resealed.signatures_bytes).decode("ascii"),
+                    "audit_receipt_b64": base64.b64encode(resealed.audit_receipt_bytes).decode("ascii"),
+                    "fincen_xml_b64": (
+                        base64.b64encode(resealed.fincen_xml_bytes).decode("ascii")
+                        if resealed.fincen_xml_bytes is not None
+                        else None
+                    ),
+                }
+
+            try:
+                approval = add_approval_to_bundle_zip(
+                    src_zip,
+                    dst_zip,
+                    req.reviewer_id,
+                    rev_signer,
+                    decision=req.decision,
+                    review_note=req.review_note,
+                    compiler_public_key_pem=eff_comp_pub,
+                )
+            except ReviewerIndependenceError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from None
+            except (BundleError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+
+            dst_members = read_hardened_bundle_zip(dst_zip)
+            approval_bytes = dst_members["approval.json"]
+
+        updated_art = (
+            replace(src_artifact, approval_bytes=approval_bytes, reviewer_public_key_pem=rev_signer.public_key_pem())
+            if src_artifact is not None
+            else SealedInspectorArtifact(
+                bundle_id=src_bundle_id,
+                case_id=src_case_id,
+                revision_number=src_rev,
+                narrative_bytes=narrative_bytes,
+                manifest_bytes=manifest_bytes,
+                signatures_bytes=signatures_bytes,
+                audit_receipt_bytes=audit_receipt_bytes,
+                fincen_xml_bytes=fincen_xml_bytes,
+                approval_bytes=approval_bytes,
+                scitt_receipt_bytes=scitt_receipt_bytes,
+                scitt_cose_bytes=scitt_cose_bytes,
+                scitt_statement_bytes=scitt_statement_bytes,
+                policy_pack_bytes=policy_pack_bytes,
+                compiler_public_key_pem=eff_comp_pub,
+                reviewer_public_key_pem=rev_signer.public_key_pem(),
+                log_public_key_pem=eff_log_pub,
+                sql_public_key_pem=eff_sql_pub,
+                settlement_public_key_pem=eff_settle_pub,
+            )
+        )
+        inspector_store.put_artifact(updated_art)
+        return {
+            "status": "APPROVED_AND_SIGNED",
+            "bundle_id": src_bundle_id,
+            "case_id": src_case_id,
+            "revision_number": src_rev,
+            "inspector_url": f"/inspector/{src_bundle_id}",
+            "inspector_md_url": f"/inspector/{src_bundle_id}/md",
+            "decision": approval.envelope["decision"],
+            "reviewer_id": approval.envelope["reviewer_id"],
+            "reviewer_key_id": rev_signer.key_id,
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+            "envelope_digest": approval.envelope_digest,
+            "approval_b64": base64.b64encode(approval_bytes).decode("ascii"),
         }
 
     @app.post("/v1/verify-bundle")

@@ -2028,5 +2028,315 @@ def test_stage3_proof_inspector_camt053_conservation_waterfall_and_break_flag() 
     assert vm_break.panel_sql_ledger.camt053_conservation == "USD 50000 + 0 - 29500 = 20500 (BREAK)"
 
 
+def test_stage4_sidecar_approve_external_cert_keys_and_visible_cli_flags(tmp_path: Path) -> None:
+    """Zero-mock proof for F2b (external cert pubkey enforcement) & F4 (POST /v1/approve + visible CLI flags)."""
+    import base64
+
+    from fastapi.testclient import TestClient
+
+    from argus_verify import (
+        APPROVAL_SIG_DOMAIN,
+        TypedHole,
+        audit_sql_query,
+        canonical_json,
+        domain_sha256,
+        load_csv_tables_to_readonly_sqlite,
+        serialize_signature_envelope,
+        verify_bundle_zip,
+        write_bundle_zip,
+    )
+    from argus_verify.bundle import APPROVAL_DIGEST_DOMAIN
+    from argus_verify.cli import main as cli_main
+    from argus_verify.server import create_sidecar_app
+
+    comp_signer = Ed25519Signer.generate()
+    rev_signer = Ed25519Signer.generate()
+    ext_sql_signer = Ed25519Signer.generate()
+    ext_sa_signer = Ed25519Signer.generate()
+    attacker_signer = Ed25519Signer.generate()
+    salts_dir = tmp_path / "custodian_salts"
+
+    # Build external SQL + SettlementAnchor certificates signed by external HSM keys != sidecar compiler key
+    led_base = _structuring_ledger()
+    tx_csv = (
+        b"id,event_type,source_account_id,target_account_id,amount,currency,event_at,posted_at,payment_format\n"
+        b"TX-V21-01,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T11:00:00Z,2026-06-15T11:00:05Z,Wire\n"
+        b"TX-V21-02,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T12:00:00Z,2026-06-15T12:00:05Z,Wire\n"
+        b"TX-V21-03,TRANSFER,ACCT-SRC-01,ACCT-DST-01,9500.00,USD,2026-06-15T13:00:00Z,2026-06-15T13:00:05Z,Wire\n"
+    )
+    conn = load_csv_tables_to_readonly_sqlite({"transactions": tx_csv})
+    try:
+        ext_sql_cert = audit_sql_query("SELECT * FROM transactions", conn, signer=ext_sql_signer)
+        forged_sql_cert = audit_sql_query("SELECT * FROM transactions", conn, signer=attacker_signer)
+    finally:
+        conn.close()
+
+    led_with_sql = CanonicalLedger.build(
+        namespace="stage4_ext",
+        entities=[e.model_dump() for e in led_base.entities.values()],
+        accounts=[a.model_dump() for a in led_base.accounts.values()],
+        relationships=[r.model_dump() for r in led_base.relationships],
+        transactions=[t.model_dump() for t in led_base.transactions.values()],
+        sql_certificate=ext_sql_cert,
+        sql_public_key_pem=ext_sql_signer.public_key_pem(),
+    )
+    ext_sa_cert = prove_upstream_settlement_completeness(
+        led_with_sql,
+        fedwire_imads=("20260615B1Q8011C000001", "20260615B1Q8011C000002"),
+        signer=ext_sa_signer,
+    )
+    led_with_sql.bind_settlement_anchor(ext_sa_cert, public_key_pem=ext_sa_signer.public_key_pem())
+
+    app = create_sidecar_app(
+        compiler_signer=comp_signer,
+        reviewer_signer=rev_signer,
+        custodian_salts_dir=salts_dir,
+        sql_public_key_pem=ext_sql_signer.public_key_pem(),
+        settlement_public_key_pem=ext_sa_signer.public_key_pem(),
+    )
+    client = TestClient(app)
+
+    # 0. Root endpoint advertises POST /v1/approve and SettlementProveRequest rejects oversized IMAD list
+    assert "POST /v1/approve" in client.get("/").json()["endpoints"]
+    r_oversize = client.post(
+        "/v1/settlement/prove",
+        json={"ledger": led_base.to_dict(), "fedwire_imads": ["20260615B1Q8011C000001"] * 10_001},
+    )
+    assert r_oversize.status_code == 422
+
+    # 1. External SQL & SettlementAnchor verification: attacker-signed cert rejected with HTTP 400 (F2b)
+    import copy
+
+    led_forged_dict = copy.deepcopy(led_with_sql.to_dict())
+    led_forged_dict["reconciliation"]["sql_proof"] = forged_sql_cert.ledger_summary()
+    clean_sub = ClaimIRSubmission(
+        claim_ir=_clean_claim_ir(case_id="CASE-STAGE4-PLAIN"),
+        contributors=("analyst_1",),
+        proposer_model="claim-ir-stage4",
+    )
+    r_forged = client.post(
+        "/v1/verify",
+        json={"ledger": led_forged_dict, "claim_ir": clean_sub.model_dump(mode="json")},
+    )
+    assert r_forged.status_code == 400
+
+    # require_verified_settlement_anchor=True rejects a ledger without settlement_anchor
+    r_req_sa = client.post(
+        "/v1/verify",
+        json={
+            "ledger": led_base.to_dict(),
+            "claim_ir": clean_sub.model_dump(mode="json"),
+            "require_verified_settlement_anchor": True,
+        },
+    )
+    assert r_req_sa.status_code == 400
+
+    # Authentic externally-signed SQL + SettlementAnchor compile cleanly & propagate VERIFIED to /inspector
+    r_compile = client.post(
+        "/v1/compile",
+        json={
+            "ledger": led_with_sql.to_dict(),
+            "claim_ir": clean_sub.model_dump(mode="json"),
+            "require_verified_sql_proof": True,
+            "require_verified_settlement_anchor": True,
+        },
+    )
+    assert r_compile.status_code == 200, r_compile.text
+    comp_doc = r_compile.json()
+    bid_plain = comp_doc["bundle_id"]
+    assert "salts" not in comp_doc and "salts_b64" not in comp_doc
+    insp_before = client.get(f"/inspector/{bid_plain}", headers={"Accept": "application/json"}).json()
+    assert insp_before["audit_report"]["sql_proof_status"] == "VERIFIED"
+    assert insp_before["settlement_anchor_status"] == "VERIFIED"
+
+    # 2. POST /v1/approve Mode 1: Detached pre-signed approval (zero private key over HTTP)
+    env_plain = {
+        "envelope_version": "argus-approval-v1",
+        "filing_status": "REVIEWED_PACKAGE_NOT_FILED",
+        "bundle_id": bid_plain,
+        "case_id": "CASE-STAGE4-PLAIN",
+        "revision_number": 1,
+        "payload_digest": comp_doc["payload_digest"],
+        "ledger_digest": comp_doc["ledger_digest"],
+        "policy_digest": comp_doc["policy_digest"],
+        "field_merkle_root": comp_doc["field_merkle_root"],
+        "decision": "APPROVED",
+        "reviewer_id": "mlro_detached_01",
+        "reviewed_at_utc": "2026-06-15T16:00:00+00:00",
+        "material_contributors": ["analyst_1"],
+        "review_note": "Detached HSM-signed MLRO approval",
+    }
+    env_digest = domain_sha256(APPROVAL_DIGEST_DOMAIN, canonical_json(env_plain))
+    env_sig = serialize_signature_envelope(rev_signer, APPROVAL_SIG_DOMAIN, env_digest)
+    # Same-key compiler reuse MUST return HTTP 403
+    comp_reuse_sig = serialize_signature_envelope(comp_signer, APPROVAL_SIG_DOMAIN, env_digest)
+    r_reuse = client.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid_plain,
+            "reviewer_id": "mlro_detached_01",
+            "decision": "APPROVED",
+            "approval_envelope": env_plain,
+            "approval_signature": comp_reuse_sig,
+            "reviewer_public_key_pem": comp_signer.public_key_pem().decode("utf-8"),
+        },
+    )
+    assert r_reuse.status_code == 403
+
+    r_detached = client.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid_plain,
+            "reviewer_id": "mlro_detached_01",
+            "decision": "APPROVED",
+            "approval_envelope": env_plain,
+            "approval_signature": env_sig,
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    )
+    assert r_detached.status_code == 200, r_detached.text
+    det_doc = r_detached.json()
+    assert det_doc["status"] == "APPROVED_AND_SIGNED"
+    assert "salts" not in det_doc and "salts_b64" not in det_doc
+    insp_after = client.get(f"/inspector/{bid_plain}", headers={"Accept": "application/json"}).json()
+    assert insp_after["verdict"] == "VERIFIED_MLRO_APPROVED"
+
+    # 3. POST /v1/approve Mode 2: Enclave TypedHole resolution -> rev+1 reseal releasing FinCEN XML (zero salts)
+    hole = TypedHole(
+        hole_id="HOLE-314A-01",
+        hole_kind="EXTERNAL_LAW_ENFORCEMENT_REFERRAL",
+        section="WHY",
+        summary="Off-ledger FinCEN Section 314(a) law-enforcement match requires independent MLRO sign-off.",
+        required_approver_role="MLRO",
+    )
+    hole_ir = _clean_claim_ir(case_id="CASE-STAGE4-HOLE").model_copy(update={"typed_holes": (hole,)})
+    hole_sub = ClaimIRSubmission(
+        claim_ir=hole_ir,
+        disposition="SAR_ESCALATION_DRAFT",
+        typologies=("STRUCTURING",),
+        contributors=("analyst_1",),
+        proposer_model="claim-ir-stage4",
+    )
+    r_hole_cmp = client.post(
+        "/v1/compile",
+        json={"ledger": led_with_sql.to_dict(), "claim_ir": hole_sub.model_dump(mode="json")},
+    )
+    assert r_hole_cmp.status_code == 200, r_hole_cmp.text
+    hole_doc = r_hole_cmp.json()
+    assert hole_doc["fincen_xml_b64"] is None
+    bid_hole = hole_doc["bundle_id"]
+    assert (
+        client.get(f"/inspector/{bid_hole}", headers={"Accept": "application/json"}).json()["verdict"]
+        == "MLRO_HOLE_OPEN"
+    )
+    # Contributor self-approval MUST return HTTP 403
+    r_self = client.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid_hole,
+            "reviewer_id": "analyst_1",
+            "hole_resolutions": {"HOLE-314A-01": "Self approval must fail"},
+        },
+    )
+    assert r_self.status_code == 403
+    # Independent enclave MLRO approval resolves hole, reseals rev=2, releases FinCEN XML, keeps salts off HTTP
+    r_resolve = client.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid_hole,
+            "reviewer_id": "mlro_enclave_02",
+            "review_note": "Confirmed Section 314(a) match via FinCEN secure portal",
+            "hole_resolutions": {"HOLE-314A-01": "Verified Section 314(a) request #2026-991; escalate SAR"},
+        },
+    )
+    assert r_resolve.status_code == 200, r_resolve.text
+    res_doc = r_resolve.json()
+    assert res_doc["status"] == "HOLES_RESOLVED_AND_APPROVED"
+    assert res_doc["revision_number"] == 2
+    assert res_doc["parent_bundle_digest"] == hole_doc["payload_digest"]
+    assert res_doc["fincen_xml_b64"] is not None
+    assert b"EFilingBatchXML" in base64.b64decode(res_doc["fincen_xml_b64"])
+    assert "salts" not in res_doc and "salts_b64" not in res_doc
+    assert (salts_dir / f"{res_doc['bundle_id']}.salts.json").is_file()
+    assert (
+        client.get(f"/inspector/{res_doc['bundle_id']}", headers={"Accept": "application/json"}).json()["verdict"]
+        == "VERIFIED_MLRO_APPROVED"
+    )
+    assert (
+        client.get("/inspector/CASE-STAGE4-HOLE", headers={"Accept": "application/json"}).json()["verdict"]
+        == "VERIFIED_MLRO_APPROVED"
+    )
+
+    # 4. Visible CLI `argus verify --prove-settlement` & `argus verify --approve-out` (zero hidden alias required!)
+    led_json_path = tmp_path / "ledger.json"
+    led_json_path.write_text(json.dumps(led_base.to_dict()), encoding="utf-8")
+    fw_json_path = tmp_path / "imads.json"
+    fw_json_path.write_text(
+        json.dumps(["20260615B1Q8011C000001", "20260615B1Q8011C000002"]),
+        encoding="utf-8",
+    )
+    comp_pem_path = tmp_path / "comp.pem"
+    comp_pub_path = tmp_path / "comp.pub.pem"
+    rev_pem_path = tmp_path / "rev.pem"
+    rev_pub_path = tmp_path / "rev.pub.pem"
+    sa_out_path = tmp_path / "settlement_anchor.json"
+    comp_pem_path.write_bytes(comp_signer.private_key_pem())
+    comp_pub_path.write_bytes(comp_signer.public_key_pem())
+    rev_pem_path.write_bytes(rev_signer.private_key_pem())
+    rev_pub_path.write_bytes(rev_signer.public_key_pem())
+
+    rc_prove = cli_main([
+        "verify",
+        "--ledger",
+        str(led_json_path),
+        "--fedwire-imads",
+        str(fw_json_path),
+        "--key",
+        str(comp_pem_path),
+        "--prove-settlement",
+        str(sa_out_path),
+    ])
+    assert rc_prove == 0 and sa_out_path.is_file()
+    rc_check_sa = cli_main([
+        "verify",
+        str(sa_out_path),
+        "--settlement-pub",
+        str(comp_pub_path),
+    ])
+    assert rc_check_sa == 0
+
+    # Visible CLI TypedHole resolution via `argus verify --bundle ... --approve-out ... --resolve-hole ...`
+    hole_prop, _ = compile_claim_ir_submission_to_proposal(hole_sub, led_base)
+    hole_bundle = compile_signed_bundle(hole_prop, led_base, comp_signer)
+    hole_zip = tmp_path / "hole_cli.zip"
+    approved_zip = tmp_path / "hole_cli_approved.zip"
+    write_bundle_zip(hole_bundle, hole_zip)
+    rc_approve = cli_main([
+        "verify",
+        "--bundle",
+        str(hole_zip),
+        "--reviewer-id",
+        "mlro_cli_01",
+        "--key",
+        str(rev_pem_path),
+        "--compiler-key",
+        str(comp_pem_path),
+        "--resolve-hole",
+        "HOLE-314A-01=Confirmed 314(a) referral on CLI",
+        "--approve-out",
+        str(approved_zip),
+    ])
+    assert rc_approve == 0 and approved_zip.is_file()
+    audit_cli = verify_bundle_zip(
+        approved_zip,
+        compiler_public_key_pem=comp_signer.public_key_pem(),
+        reviewer_public_key_pem=rev_signer.public_key_pem(),
+        require_approval=True,
+    )
+    assert audit_cli.verified is True
+    assert audit_cli.fincen_xml_status == "VERIFIED"
+
+
+
 
 

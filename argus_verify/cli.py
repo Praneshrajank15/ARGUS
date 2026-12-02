@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 VISIBLE_VERBS: tuple[str, ...] = ("demo", "verify", "audit-sql", "replay", "serve")
 _VERB_HELP: dict[str, str] = {
     "demo": "Run <=2.0s zero-key live 5-Morphism showcase (pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE)",
-    "verify": "Verify proposals (+ --seal), bundles, certificates, policies, FinCEN XML, disclosures, or FBO reserves",
+    "verify": "Verify proposals (+ --seal), bundles (+ MLRO sign-off), settlement rails, certificates, policies, FinCEN XML, disclosures, or FBO reserves",
     "audit-sql": "Prove SQL-to-ledger completeness (anti-LIMIT, join chasm/fan-out, float drift, Clean Too Good)",
     "replay": "Shadow-audit historical bank disposition cohorts or run signed MLRO override regression fixtures",
     "serve": "Start the hardened FastAPI verification sidecar",
@@ -309,13 +309,15 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     fmt: str = args.format
     _resolve_positional_verify_target(args)
-    proposal_mode = bool(args.ledger or args.proposal or getattr(args, "claim_ir", None))
+    prove_settlement_mode = bool(getattr(args, "prove_settlement", None))
+    approve_bundle_mode = bool(getattr(args, "approve_out", None))
+    proposal_mode = bool(args.ledger or args.proposal or getattr(args, "claim_ir", None)) and not prove_settlement_mode
     canary_mode = bool(getattr(args, "canary", False))
-    bundle_mode = bool(args.bundle)
+    bundle_mode = bool(args.bundle) and not approve_bundle_mode
     fincen_mode = bool(args.fincen_xml)
     disclosure_mode = bool(args.disclosure_proof)
-    fbo_mode = bool(args.camt053 or args.owners)
-    policy_mode = bool(args.policy_pack) and not proposal_mode and not bundle_mode
+    fbo_mode = bool(args.camt053 or args.owners) and not prove_settlement_mode
+    policy_mode = bool(args.policy_pack) and not proposal_mode and not bundle_mode and not approve_bundle_mode
     sql_cert_mode = bool(getattr(args, "sql_cert", None)) and not proposal_mode
     settlement_cert_mode = bool(getattr(args, "settlement_anchor", None)) and not proposal_mode
     fbo_attestation_mode = bool(getattr(args, "fbo_attestation", None))
@@ -324,6 +326,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     active_count = sum(
         int(x)
         for x in (
+            prove_settlement_mode,
+            approve_bundle_mode,
             proposal_mode,
             canary_mode,
             bundle_mode,
@@ -340,11 +344,26 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if active_count != 1:
         msg = (
             "Specify exactly one verification target: <target-file>, (--ledger & --proposal|--claim-ir), "
+            "(--ledger & --prove-settlement), (--bundle & --approve-out), "
             "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, --sql-cert, "
             "--settlement-anchor, --fbo-attestation, --override-fixture, or (--camt053 & --owners)"
         )
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
+
+    if prove_settlement_mode:
+        return _run_prove_settlement(args, out_path=str(args.prove_settlement), fmt=fmt)
+
+    if approve_bundle_mode:
+        if not args.bundle:
+            msg = "--approve-out requires --bundle <bundle.zip> (or a positional .zip target)"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        if not getattr(args, "reviewer_id", None) or not args.key:
+            msg = "--approve-out requires both --reviewer-id and --key <reviewer_private.pem>"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        return _run_bundle_approval(args, out_path=str(args.approve_out), fmt=fmt)
 
     if canary_mode:
         from .canary import run_canary_evaluation
@@ -1095,8 +1114,152 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_approve(args: argparse.Namespace) -> int:
+def _run_prove_settlement(args: argparse.Namespace, *, out_path: str, fmt: str) -> int:
     import json
+    import sqlite3
+    from pathlib import Path
+
+    from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs004, parse_iso20022_pacs008
+    from .settlement_anchor import (
+        EvmBlockAnchor,
+        EvmReceiptInclusionProof,
+        FedwireSequenceWindow,
+        prove_upstream_settlement_completeness,
+    )
+    from .sql_proof import load_csv_tables_to_readonly_sqlite
+
+    if not args.ledger:
+        msg = "--prove-settlement requires --ledger <ledger.json|csv_dir>"
+        _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+
+    camt_arg = getattr(args, "camt053", None)
+    pacs008_arg = getattr(args, "pacs008", None)
+    pacs004_arg = getattr(args, "pacs004", None)
+    fw_arg = getattr(args, "fedwire_imads", None)
+    evm_arg = getattr(args, "evm_anchors", None)
+    if not any((camt_arg, pacs008_arg, pacs004_arg, fw_arg, evm_arg)):
+        msg = (
+            "--prove-settlement requires at least one settlement rail input "
+            "(--camt053, --pacs008, --pacs004, --fedwire-imads, or --evm-anchors)"
+        )
+        _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+
+    ledger = _load_ledger(args.ledger, namespace=args.namespace)
+    camt_list = [parse_iso20022_camt053(Path(camt_arg).read_bytes(), filename=Path(camt_arg).name)] if camt_arg else []
+    pacs008_list = (
+        [parse_iso20022_pacs008(Path(pacs008_arg).read_bytes(), filename=Path(pacs008_arg).name)]
+        if pacs008_arg
+        else []
+    )
+    pacs004_list = (
+        [parse_iso20022_pacs004(Path(pacs004_arg).read_bytes(), filename=Path(pacs004_arg).name)]
+        if pacs004_arg
+        else []
+    )
+    fw_imads: list[str] = []
+    fw_windows: list[FedwireSequenceWindow] = []
+    if fw_arg:
+        raw_fw = json.loads(Path(fw_arg).read_text(encoding="utf-8"))
+        if isinstance(raw_fw, list):
+            fw_imads = [str(x) for x in raw_fw]
+        elif isinstance(raw_fw, dict):
+            fw_imads = [str(x) for x in (raw_fw.get("imads") or raw_fw.get("fedwire_imads") or [])]
+            for w in raw_fw.get("expected_windows") or raw_fw.get("fedwire_expected_windows") or []:
+                fw_windows.append(
+                    FedwireSequenceWindow(
+                        cycle_date_yyyymmdd=str(w["cycle_date_yyyymmdd"]),
+                        endpoint_id=str(w["endpoint_id"]),
+                        start_seq=int(w["start_seq"]),
+                        end_seq=int(w["end_seq"]),
+                    )
+                )
+        else:
+            raise ValueError("--fedwire-imads JSON must be a list of IMAD strings or an object with imads/expected_windows")
+
+    evm_pairs: list[tuple[EvmBlockAnchor, EvmReceiptInclusionProof]] = []
+    if evm_arg:
+        raw_evm = json.loads(Path(evm_arg).read_text(encoding="utf-8"))
+        if not isinstance(raw_evm, list):
+            raise ValueError("--evm-anchors JSON must be a list of {block_anchor, receipt_proof} objects")
+        for item in raw_evm:
+            blk = item["block_anchor"]
+            prf = item["receipt_proof"]
+            raw_li = prf.get("log_index")
+            evm_pairs.append((
+                EvmBlockAnchor(
+                    chain_id=int(blk["chain_id"]),
+                    block_number=int(blk["block_number"]),
+                    block_hash=str(blk["block_hash"]),
+                    receipts_root=str(blk["receipts_root"]),
+                    block_timestamp_utc=str(blk["block_timestamp_utc"]),
+                ),
+                EvmReceiptInclusionProof(
+                    ledger_tx_id=str(prf["ledger_tx_id"]),
+                    tx_index=int(prf["tx_index"]),
+                    raw_receipt_hex=str(prf["raw_receipt_hex"]),
+                    mpt_proof_nodes_hex=tuple(str(n) for n in prf["mpt_proof_nodes_hex"]),
+                    expected_token_contract=str(prf["expected_token_contract"]),
+                    token_decimals=int(prf.get("token_decimals", 6)),
+                    currency_symbol=str(prf.get("currency_symbol", "USDC")),
+                    log_index=int(raw_li) if raw_li is not None else None,
+                    expected_from_address=(
+                        str(prf["expected_from_address"]) if prf.get("expected_from_address") else None
+                    ),
+                    expected_to_address=(
+                        str(prf["expected_to_address"]) if prf.get("expected_to_address") else None
+                    ),
+                ),
+            ))
+
+    signer = _load_signing_key(args.key) if args.key else None
+    wh_arg = getattr(args, "warehouse", None)
+    wh_conn: sqlite3.Connection | None = None
+    try:
+        if wh_arg:
+            wh_path = Path(wh_arg)
+            if wh_path.is_dir():
+                csv_tables = {p.stem: p for p in sorted(wh_path.glob("*.csv"))}
+                if not csv_tables:
+                    raise ValueError(f"No .csv tables found in warehouse directory: {wh_path}")
+                wh_conn = load_csv_tables_to_readonly_sqlite(csv_tables)
+            elif wh_path.suffix.lower() == ".csv":
+                wh_conn = load_csv_tables_to_readonly_sqlite({"transactions": wh_path})
+            else:
+                wh_conn = sqlite3.connect(f"{wh_path.resolve().as_uri()}?mode=ro", uri=True)
+                wh_conn.execute("PRAGMA query_only = ON")
+        cert = prove_upstream_settlement_completeness(
+            ledger,
+            camt053_statements=camt_list,
+            pacs008_ledgers=pacs008_list,
+            pacs004_batches=pacs004_list,
+            fedwire_imads=fw_imads,
+            fedwire_expected_windows=fw_windows,
+            evm_anchors=evm_pairs,
+            warehouse_conn=wh_conn,
+            max_clock_skew_seconds=int(getattr(args, "max_clock_skew_seconds", 86_400)),
+            require_no_unanchored_ledger_rows=bool(getattr(args, "require_all_anchored", False)),
+            signer=signer,
+        )
+    finally:
+        if wh_conn is not None:
+            wh_conn.close()
+
+    cert_dict = cert.to_dict()
+    if out_path != "-":
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(cert_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    summary = (
+        f"SETTLEMENT ANCHOR {cert.status}: rails={list(cert.rails_verified)}, "
+        f"anchored={cert.anchored_event_count}, violations={[v.code for v in cert.violations]}"
+    )
+    _emit(cert_dict, fmt=fmt, text_summary=summary)
+    return 0 if cert.status == "VERIFIED" else 1
+
+
+def _run_bundle_approval(args: argparse.Namespace, *, out_path: str, fmt: str) -> int:
     from pathlib import Path
 
     from .bundle import (
@@ -1109,61 +1272,70 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
     signer = _load_signing_key(args.key)
     raw_resolutions: list[str] = list(getattr(args, "resolve_hole", None) or [])
+    comp_pub = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
     if raw_resolutions:
         if args.decision != "APPROVED":
-            print(
-                f"--resolve-hole requires --decision APPROVED (got {args.decision!r})",
-                file=sys.stderr,
-            )
+            msg = f"--resolve-hole requires --decision APPROVED (got {args.decision!r})"
+            _emit({"error": msg, "status": "INVALID_ARGS"}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
         if not getattr(args, "compiler_key", None):
-            print(
-                "--compiler-key is required when resolving TypedHoles with --resolve-hole",
-                file=sys.stderr,
-            )
+            msg = "--compiler-key is required when resolving TypedHoles with --resolve-hole"
+            _emit({"error": msg, "status": "INVALID_ARGS"}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
         hole_resolutions: dict[str, str] = {}
         for item in raw_resolutions:
             if "=" not in item:
-                print(
-                    f"Invalid --resolve-hole value {item!r}; expected HOLE_ID=RATIONALE",
-                    file=sys.stderr,
-                )
+                msg = f"Invalid --resolve-hole value {item!r}; expected HOLE_ID=RATIONALE"
+                _emit({"error": msg, "status": "INVALID_ARGS"}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
                 return 2
             hid, rationale = item.split("=", 1)
             hole_resolutions[hid.strip()] = rationale.strip()
         compiler_signer = _load_signing_key(args.compiler_key)
         tlog = None
+        log_pub: bytes | None = Path(args.log_pub).read_bytes() if getattr(args, "log_pub", None) else None
         if getattr(args, "log_file", None):
             if not getattr(args, "log_key", None):
-                print("--log-key is required when --log-file is supplied", file=sys.stderr)
+                msg = "--log-key is required when --log-file is supplied"
+                _emit({"error": msg, "status": "INVALID_ARGS"}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
                 return 2
+            log_signer = _load_log_signing_key(args.log_key)
+            if log_pub is None:
+                log_pub = log_signer.public_key_pem()
             tlog = TransparencyLog(
                 getattr(args, "log_id", "argus-local-log"),
-                _load_log_signing_key(args.log_key),
+                log_signer,
                 store=JsonlFileLogStore(Path(args.log_file)),
             )
+        elif log_pub is None and getattr(args, "log_key", None):
+            log_pub = _load_log_signing_key(args.log_key).public_key_pem()
         sql_pub = Path(args.sql_pub).read_bytes() if getattr(args, "sql_pub", None) else None
         settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
         try:
             resealed, approval = resolve_typed_holes_and_reseal(
                 Path(args.bundle),
-                Path(args.out),
+                Path(out_path),
                 hole_resolutions=hole_resolutions,
                 reviewer_id=args.reviewer_id,
                 reviewer_signer=signer,
                 compiler_signer=compiler_signer,
+                compiler_public_key_pem=comp_pub,
+                log_public_key_pem=log_pub,
                 review_note=args.note or "",
                 transparency_log=tlog,
                 sql_public_key_pem=sql_pub,
                 settlement_public_key_pem=settle_pub,
             )
         except (BundleError, VerificationFailedError) as exc:
-            print(json.dumps({"error": str(exc), "status": "APPROVAL_REJECTED"}, indent=2, sort_keys=True), file=sys.stderr)
+            _emit(
+                {"error": str(exc), "status": "APPROVAL_REJECTED"},
+                fmt=fmt,
+                text_summary=f"APPROVAL REJECTED: {exc}",
+                err=True,
+            )
             return 1
-        print(json.dumps({
+        payload_res = {
             "status": "HOLES_RESOLVED_AND_APPROVED",
-            "bundle_path": str(args.out),
+            "bundle_path": str(out_path),
             "bundle_id": resealed.bundle_id,
             "revision_number": (resealed.manifest.get("case") or {}).get("revision_number"),
             "parent_bundle_digest": (resealed.manifest.get("case") or {}).get("parent_bundle_digest"),
@@ -1173,30 +1345,50 @@ def _cmd_approve(args: argparse.Namespace) -> int:
             "reviewer_id": approval.envelope["reviewer_id"],
             "reviewer_key_id": signer.key_id,
             "envelope_digest": approval.envelope_digest,
-        }, indent=2, sort_keys=True))
+        }
+        _emit(
+            payload_res,
+            fmt=fmt,
+            text_summary=f"HOLES RESOLVED & APPROVED {out_path} (bundle_id={resealed.bundle_id}, rev={payload_res['revision_number']})",
+        )
         return 0
 
     try:
         approval = add_approval_to_bundle_zip(
             Path(args.bundle),
-            Path(args.out),
+            Path(out_path),
             args.reviewer_id,
             signer,
             decision=args.decision,
             review_note=args.note or "",
+            compiler_public_key_pem=comp_pub,
         )
     except BundleError as exc:
-        print(json.dumps({"error": str(exc), "status": "APPROVAL_REJECTED"}, indent=2, sort_keys=True), file=sys.stderr)
+        _emit(
+            {"error": str(exc), "status": "APPROVAL_REJECTED"},
+            fmt=fmt,
+            text_summary=f"APPROVAL REJECTED: {exc}",
+            err=True,
+        )
         return 1
-    print(json.dumps({
+    payload_ok = {
         "status": "APPROVED_AND_SIGNED",
-        "bundle_path": str(args.out),
+        "bundle_path": str(out_path),
         "decision": approval.envelope["decision"],
         "reviewer_id": approval.envelope["reviewer_id"],
         "reviewer_key_id": signer.key_id,
         "envelope_digest": approval.envelope_digest,
-    }, indent=2, sort_keys=True))
+    }
+    _emit(
+        payload_ok,
+        fmt=fmt,
+        text_summary=f"APPROVED {out_path} (reviewer={approval.envelope['reviewer_id']}, decision={approval.envelope['decision']})",
+    )
     return 0
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    return _run_bundle_approval(args, out_path=str(args.out), fmt="json")
 
 
 def _cmd_verify_bundle(args: argparse.Namespace) -> int:
@@ -1646,12 +1838,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--camt053", default=None, help="ISO 20022 camt.053 bank statement XML")
     p_ver.add_argument("--owners", default=None, help="Beneficial owner / token holder balances JSON")
     p_ver.add_argument("--pacs008", default=None, help="Optional ISO 20022 pacs.008 settled wire XML")
+    p_ver.add_argument("--pacs004", default=None, help="Optional ISO 20022 pacs.004 payment return XML (for --prove-settlement)")
+    p_ver.add_argument(
+        "--fedwire-imads",
+        default=None,
+        help="Optional JSON file of Fedwire 22-char IMAD strings or expected windows (for --prove-settlement)",
+    )
+    p_ver.add_argument(
+        "--evm-anchors",
+        default=None,
+        help="Optional JSON file of EVM block anchors and EIP-2718 receipt MPT proofs (for --prove-settlement)",
+    )
+    p_ver.add_argument(
+        "--warehouse",
+        default=None,
+        help="Optional SQLite DB, CSV file, or CSV directory for 4-way ETL warehouse reconciliation (for --prove-settlement)",
+    )
+    p_ver.add_argument(
+        "--prove-settlement",
+        default=None,
+        help="Prove upstream multi-rail settlement completeness and write signed SettlementAnchorCertificate JSON (or '-' for stdout)",
+    )
+    p_ver.add_argument(
+        "--require-all-anchored",
+        action="store_true",
+        help="Reject unanchored phantom ledger rows during --prove-settlement",
+    )
+    p_ver.add_argument(
+        "--max-clock-skew-seconds",
+        type=int,
+        default=86_400,
+        help="Max allowed clock skew in seconds between settlement rails and ledger during --prove-settlement",
+    )
+    p_ver.add_argument(
+        "--approve-out",
+        default=None,
+        help="Write independently signed (or TypedHole-resolved rev+1) bundle .zip (requires --bundle, --reviewer-id, --key)",
+    )
+    p_ver.add_argument("--reviewer-id", default=None, help="Independent MLRO/BSA reviewer ID (for --approve-out)")
+    p_ver.add_argument(
+        "--decision",
+        default="APPROVED",
+        choices=("APPROVED", "CHANGES_REQUESTED"),
+        help="Independent MLRO review decision (for --approve-out)",
+    )
+    p_ver.add_argument("--note", default="", help="Independent MLRO review rationale note (for --approve-out)")
+    p_ver.add_argument(
+        "--resolve-hole",
+        action="append",
+        default=None,
+        help="Resolve open MLRO TypedHole as HOLE_ID=RATIONALE (repeatable; requires --approve-out and --compiler-key)",
+    )
+    p_ver.add_argument(
+        "--compiler-key",
+        default=None,
+        help="Compiler Ed25519 or Hybrid private key PEM (required with --resolve-hole to re-seal rev+1)",
+    )
     p_ver.add_argument(
         "--regulatory-profile",
         default="PROPOSED_FDIC_12_CFR_PART_375_FBO",
         choices=("PROPOSED_FDIC_12_CFR_PART_375_FBO", "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"),
     )
-    p_ver.add_argument("--key", default=None, help="Ed25519 or Hybrid private key PEM (for --seal or FBO signing)")
+    p_ver.add_argument("--key", default=None, help="Ed25519 or Hybrid private key PEM (for --seal, --approve-out, --prove-settlement, or FBO)")
     p_ver.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
     p_ver.add_argument("--log-key", default=None, help="Ed25519 private key PEM for SCITT log")
     p_ver.add_argument("--log-id", default="argus-local-log")
