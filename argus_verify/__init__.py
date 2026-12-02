@@ -421,6 +421,9 @@ if TYPE_CHECKING:
         is_mldsa65_available as is_mldsa65_available,
     )
     from .crypto import (
+        load_any_signer_from_private_pem as load_any_signer_from_private_pem,
+    )
+    from .crypto import (
         parse_public_key_pem_bundle as parse_public_key_pem_bundle,
     )
     from .crypto import (
@@ -497,6 +500,9 @@ if TYPE_CHECKING:
     )
     from .ledger import (
         is_conserved_fx as is_conserved_fx,
+    )
+    from .ledger import (
+        verify_sql_certificate_ledger_parity as verify_sql_certificate_ledger_parity,
     )
     from .llm_adapter import (
         DEFAULT_TIMEOUT_SECONDS as DEFAULT_TIMEOUT_SECONDS,
@@ -1304,16 +1310,30 @@ def audit_sql(
     *,
     config: SQLAuditConfig | None = None,
     params: Sequence[Any] | Mapping[str, Any] | None = None,
-    signer: Signer | None = None,
+    signer: AnySigner | None = None,
     audited_at_utc: str | None = None,
 ) -> SQLCompletenessCertificate:
-    """Audit an untrusted SQL query against a read-only warehouse or CSV table mapping."""
+    """Audit an untrusted SQL query against a read-only warehouse, CSV file/dir, or CSV table mapping."""
     from collections.abc import Mapping as _Mapping
+    from pathlib import Path
 
     from .sql_proof import audit_sql_query, load_csv_tables_to_readonly_sqlite
 
+    csv_mapping: Mapping[str, Path | bytes | str] | None = None
     if isinstance(warehouse, _Mapping):
-        conn = load_csv_tables_to_readonly_sqlite(warehouse)
+        csv_mapping = warehouse
+    elif isinstance(warehouse, (str, Path)):
+        wh_path = Path(warehouse)
+        if wh_path.is_dir():
+            csv_mapping = {p.stem: p for p in sorted(wh_path.glob("*.csv"))}
+            if not csv_mapping:
+                raise ValueError(f"No .csv tables found in warehouse directory: {wh_path}")
+        elif wh_path.is_file() and wh_path.suffix.lower() == ".csv":
+            table_name = (config.base_table if config is not None and config.base_table else None) or wh_path.stem
+            csv_mapping = {table_name: wh_path}
+
+    if csv_mapping is not None:
+        conn = load_csv_tables_to_readonly_sqlite(csv_mapping)
         try:
             return audit_sql_query(
                 sql,
@@ -1372,7 +1392,7 @@ def seal(
     ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
     proposal: ProposedInvestigation | ClaimIRSubmission | ClaimIR | Mapping[str, Any] | Path | str,
     *,
-    signer: Signer | None = None,
+    signer: AnySigner | None = None,
     policy: VerificationPolicy | BankPolicyPack | Path | str | None = None,
     out_path: Path | str | None = None,
     transparency_log: TransparencyLog | None = None,
@@ -1611,6 +1631,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "compute_hybrid_key_id",
         "compute_key_id",
         "is_mldsa65_available",
+        "load_any_signer_from_private_pem",
         "parse_public_key_pem_bundle",
         "serialize_signature_envelope",
         "verify_any_signature_envelope",
@@ -1643,6 +1664,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "SourceFileMeta",
         "TransactionRecord",
         "is_conserved_fx",
+        "verify_sql_certificate_ledger_parity",
     ),
     ".llm_adapter": (
         "DEFAULT_TIMEOUT_SECONDS",

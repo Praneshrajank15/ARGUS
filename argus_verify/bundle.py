@@ -65,12 +65,14 @@ from .ledger import (
     AccountRecord,
     CanonicalLedger,
     EntityRecord,
+    LedgerIntegrityError,
     RecordProvenance,
     RelationshipRecord,
     SourceFileMeta,
     TransactionRecord,
     _BaseRecord,
     collapse_double_postings,
+    verify_sql_certificate_ledger_parity,
 )
 from .policy import (
     BankPolicyPack,
@@ -1149,6 +1151,23 @@ def add_approval_to_bundle_zip(
     manifest = json.loads(manifest_bytes.decode("utf-8"))
     if canonical_json(manifest) != manifest_bytes:
         raise BundleError("Cannot approve bundle: manifest.json is not canonical RFC-8785")
+    if decision == "APPROVED":
+        case_hdr = manifest.get("case") if isinstance(manifest.get("case"), Mapping) else {}
+        raw_open_cnt = case_hdr.get("unresolved_typed_hole_count")
+        open_hole_ids = [
+            str(h.get("hole_id") or "UNKNOWN")
+            for h in (case_hdr.get("typed_holes") or [])
+            if isinstance(h, Mapping) and not h.get("resolved_by")
+        ]
+        if (
+            (isinstance(raw_open_cnt, int) and not isinstance(raw_open_cnt, bool) and raw_open_cnt > 0)
+            or open_hole_ids
+        ):
+            hole_desc = ", ".join(sorted(open_hole_ids)) or f"{raw_open_cnt} open TypedHole(s)"
+            raise BundleError(
+                f"Cannot attach plain APPROVED signature while unresolved MLRO TypedHole(s) remain ({hole_desc}); "
+                "use resolve_typed_holes_and_reseal() or `argus approve --resolve-hole HOLE_ID=RATIONALE --compiler-key <pem>`"
+            )
     signatures = json.loads(signatures_bytes.decode("utf-8"))
     if canonical_json(signatures) != signatures_bytes:
         raise BundleError("Cannot approve bundle: signatures.json is not canonical RFC-8785")
@@ -1258,6 +1277,8 @@ def resolve_typed_holes_and_reseal(
     compiler_signer: AnySigner,
     compiler_public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
+    sql_public_key_pem: bytes | None = None,
+    settlement_public_key_pem: bytes | None = None,
     review_note: str = "",
     policy_pack: BankPolicyPack | None = None,
     transparency_log: TransparencyLog | None = None,
@@ -1296,6 +1317,8 @@ def resolve_typed_holes_and_reseal(
         salts_bytes=members.get("salts.json"),
         compiler_public_key_pem=eff_comp_pub,
         log_public_key_pem=log_public_key_pem,
+        sql_public_key_pem=sql_public_key_pem,
+        settlement_public_key_pem=settlement_public_key_pem,
         policy_pack=policy_pack,
         require_approval=False,
         require_scitt=False,
@@ -1746,6 +1769,9 @@ def verify_bundle_files(
         else None
     )
     sql_proof_status = "PINNED_NOT_RECHECKED" if manifest_sql_digest else "NOT_PINNED"
+    if manifest_sql_status is not None and manifest_sql_status != "VERIFIED":
+        sql_proof_status = "FAILED"
+        errors.append(f"Pinned sql_proof status in manifest is {manifest_sql_status!r}, not VERIFIED")
     if "sql_proof_digest" in signatures and signatures.get("sql_proof_digest") != manifest_sql_digest:
         sql_proof_status = "FAILED"
         errors.append("signatures.json sql_proof_digest does not match manifest ledger.reconciliation.sql_proof")
@@ -1778,9 +1804,11 @@ def verify_bundle_files(
         if manifest_sql_proof is not None and isinstance(manifest_sql_proof.get("certificate"), dict)
         else None
     )
+    embedded_sql_cert_obj: SQLCompletenessCertificate | None = None
     if embedded_sql_cert_raw is not None:
         try:
             emb_cert_obj = SQLCompletenessCertificate.from_dict(embedded_sql_cert_raw)
+            embedded_sql_cert_obj = emb_cert_obj
             emb_digest = emb_cert_obj.certificate_digest()
             if emb_digest != manifest_sql_digest or emb_cert_obj.certificate_digest_hex != manifest_sql_digest:
                 sql_proof_status = "FAILED"
@@ -1790,6 +1818,9 @@ def verify_bundle_files(
             elif manifest_sql_status is not None and emb_cert_obj.status != manifest_sql_status:
                 sql_proof_status = "FAILED"
                 errors.append("Embedded manifest SQLCompletenessCertificate status does not match pinned status")
+            elif emb_cert_obj.status != "VERIFIED":
+                sql_proof_status = "FAILED"
+                errors.append(f"Embedded SQLCompletenessCertificate status is {emb_cert_obj.status}, not VERIFIED")
             elif sql_certificate is None and sql_public_key_pem is not None:
                 ok_emb, emb_errs = verify_sql_certificate_signature(
                     emb_cert_obj,
@@ -2062,6 +2093,15 @@ def verify_bundle_files(
                     f"Embedded full ledger snapshot digest ({recomputed_ledger_digest}) "
                     f"does not match pinned ledger_digest ({ledger_digest})"
                 )
+            if embedded_sql_cert_obj is not None:
+                try:
+                    verify_sql_certificate_ledger_parity(
+                        embedded_sql_cert_obj,
+                        list(embedded_ledger.transactions.values()),
+                    )
+                except LedgerIntegrityError as exc:
+                    sql_proof_status = "FAILED"
+                    errors.append(f"Embedded SQL-to-Ledger parity verification failed: {exc}")
         else:
             cited = manifest.get("cited_records") or []
             ents = [r["payload"] for r in cited if r["kind"] == "entities"]
@@ -2215,10 +2255,25 @@ def verify_bundle_files(
                     )
                 if sig_sa_digest is not None and sig_sa_digest != sa_cert.anchor_digest:
                     sa_local_errs.append("signatures.json settlement_anchor_digest does not match manifest settlement_anchor")
+                if receipt_doc_parsed is not None and (
+                    "settlement_anchor_digest" in receipt_doc_parsed
+                    or "settlement_anchor_status" in receipt_doc_parsed
+                ):
+                    if receipt_doc_parsed.get("settlement_anchor_digest") != sa_cert.anchor_digest:
+                        sa_local_errs.append("audit_receipt.json settlement_anchor_digest does not match manifest settlement_anchor")
+                    if (
+                        receipt_doc_parsed.get("settlement_anchor_status") is not None
+                        and receipt_doc_parsed.get("settlement_anchor_status") != sa_cert.status
+                    ):
+                        sa_local_errs.append("audit_receipt.json settlement_anchor_status does not match manifest settlement_anchor")
                 if expected_settlement_anchor_digest is not None and sa_cert.anchor_digest != expected_settlement_anchor_digest:
                     sa_local_errs.append("Embedded settlement_anchor_digest does not match expected_settlement_anchor_digest")
                 if ok_sa and not sa_local_errs:
-                    settlement_anchor_status = "VERIFIED"
+                    settlement_anchor_status = (
+                        "VERIFIED"
+                        if (settlement_public_key_pem is not None or expected_settlement_anchor_digest is not None)
+                        else "PINNED_NOT_RECHECKED"
+                    )
                 else:
                     settlement_anchor_status = "FAILED"
                     for se in sa_local_errs:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, Literal
@@ -643,6 +643,59 @@ def evaluate_reconciliation(
     return result
 
 
+def verify_sql_certificate_ledger_parity(
+    cert_obj: SQLCompletenessCertificate,
+    transactions: Sequence[TransactionRecord],
+) -> None:
+    """Verify exact row-count, currency-total, and ROW_MULTISET_V1 parity between a SQL proof and ledger transactions."""
+    from .sql_proof import compute_result_set_digest
+
+    has_collapsed_paired = any(tx.posting_leg == "PAIRED" for tx in transactions)
+    if has_collapsed_paired:
+        max_uncollapsed = sum(2 if tx.posting_leg == "PAIRED" else 1 for tx in transactions)
+        if not (len(transactions) <= cert_obj.returned_row_count <= max_uncollapsed):
+            raise LedgerIntegrityError(
+                f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
+                f"certificate returned {cert_obj.returned_row_count} row(s), "
+                f"incompatible with {len(transactions)} collapsed transaction(s) (max {max_uncollapsed} raw legs)"
+            )
+        return
+
+    if len(transactions) != cert_obj.returned_row_count:
+        raise LedgerIntegrityError(
+            f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
+            f"certificate returned {cert_obj.returned_row_count} row(s), "
+            f"but CanonicalLedger received {len(transactions)} transaction(s)"
+        )
+    raw_buckets: dict[str, list[Decimal]] = {}
+    row_tuples: list[tuple[str, str, str]] = []
+    for tx in transactions:
+        tx_amt = Decimal(tx.amount)
+        raw_buckets.setdefault(tx.currency, []).append(tx_amt)
+        row_tuples.append((tx.id, tx.currency, decimal_string(tx_amt)))
+    raw_totals = {
+        ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(raw_buckets.items())
+    }
+    if raw_totals != cert_obj.returned_amount_by_currency:
+        raise LedgerIntegrityError(
+            f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
+            f"certificate totals {cert_obj.returned_amount_by_currency} do not match "
+            f"ingested transaction totals {raw_totals}"
+        )
+    if cert_obj.result_set_mode == "ROW_MULTISET_V1":
+        _, ledger_rs_digest = compute_result_set_digest(
+            row_count=len(transactions),
+            totals_by_currency=raw_totals,
+            row_tuples=row_tuples,
+        )
+        if ledger_rs_digest != cert_obj.result_set_digest:
+            raise LedgerIntegrityError(
+                f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
+                f"ingested transaction multiset digest ({ledger_rs_digest}) does not match "
+                f"signed SQL result_set_digest ({cert_obj.result_set_digest})"
+            )
+
+
 @dataclass
 class CanonicalLedger:
     """Immutable pinned snapshot of validated entities, accounts, relationships, and transactions."""
@@ -691,6 +744,7 @@ class CanonicalLedger:
         settlement_anchor: SettlementAnchorCertificate | Mapping[str, Any] | None = None,
         require_passed_settlement_anchor: bool = True,
         settlement_public_key_pem: bytes | None = None,
+        _allow_unkeyed_signed_sql_proof: bool = False,
     ) -> CanonicalLedger:
         ent_objs = [e if isinstance(e, EntityRecord) else EntityRecord.model_validate(dict(e)) for e in entities]
         acct_objs = [a if isinstance(a, AccountRecord) else AccountRecord.model_validate(dict(a)) for a in accounts]
@@ -742,10 +796,16 @@ class CanonicalLedger:
                 if isinstance(sql_certificate, SQLCompletenessCertificate)
                 else SQLCompletenessCertificate.from_dict(sql_certificate)
             )
-            ok_sql, sql_errs = verify_sql_certificate_signature(
-                cert_obj,
-                public_key_pem=sql_public_key_pem,
-            )
+            if _allow_unkeyed_signed_sql_proof and sql_public_key_pem is None and cert_obj.signature is not None:
+                ok_sql, sql_errs = verify_sql_certificate_signature(
+                    replace(cert_obj, signature=None),
+                    public_key_pem=None,
+                )
+            else:
+                ok_sql, sql_errs = verify_sql_certificate_signature(
+                    cert_obj,
+                    public_key_pem=sql_public_key_pem,
+                )
             if not ok_sql:
                 raise LedgerIntegrityError(
                     f"Invalid or tampered SQLCompletenessCertificate: {'; '.join(sql_errs)}"
@@ -756,41 +816,7 @@ class CanonicalLedger:
                     f"Refusing to bind non-VERIFIED SQLCompletenessCertificate (status={cert_obj.status}: {codes})"
                 )
             if verify_sql_ledger_parity:
-                from .sql_proof import compute_result_set_digest
-
-                if len(raw_txs) != cert_obj.returned_row_count:
-                    raise LedgerIntegrityError(
-                        f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
-                        f"certificate returned {cert_obj.returned_row_count} row(s), "
-                        f"but CanonicalLedger.build received {len(raw_txs)} transaction(s)"
-                    )
-                raw_buckets: dict[str, list[Decimal]] = {}
-                row_tuples: list[tuple[str, str, str]] = []
-                for tx in raw_txs:
-                    tx_amt = Decimal(tx.amount)
-                    raw_buckets.setdefault(tx.currency, []).append(tx_amt)
-                    row_tuples.append((tx.id, tx.currency, decimal_string(tx_amt)))
-                raw_totals = {
-                    ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(raw_buckets.items())
-                }
-                if raw_totals != cert_obj.returned_amount_by_currency:
-                    raise LedgerIntegrityError(
-                        f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
-                        f"certificate totals {cert_obj.returned_amount_by_currency} do not match "
-                        f"ingested transaction totals {raw_totals}"
-                    )
-                if cert_obj.result_set_mode == "ROW_MULTISET_V1":
-                    _, ledger_rs_digest = compute_result_set_digest(
-                        row_count=len(raw_txs),
-                        totals_by_currency=raw_totals,
-                        row_tuples=row_tuples,
-                    )
-                    if ledger_rs_digest != cert_obj.result_set_digest:
-                        raise LedgerIntegrityError(
-                            f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
-                            f"ingested transaction multiset digest ({ledger_rs_digest}) does not match "
-                            f"signed SQL result_set_digest ({cert_obj.result_set_digest})"
-                        )
+                verify_sql_certificate_ledger_parity(cert_obj, raw_txs)
             reconciliation["sql_proof"] = cert_obj.ledger_summary()
         prov = dict(provenance or {})
         # Populate canonical record digests if provenance wasn't externally supplied
@@ -1119,11 +1145,49 @@ class CanonicalLedger:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> CanonicalLedger:
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        sql_public_key_pem: bytes | None = None,
+        settlement_public_key_pem: bytes | None = None,
+    ) -> CanonicalLedger:
         recon_in = data.get("reconciliation") if isinstance(data.get("reconciliation"), dict) else None
         controls = recon_in.get("controls") if recon_in is not None else data.get("controls")
         sfs = [SourceFileMeta(**sf) for sf in (data.get("source_files") or [])]
-        ledger = cls.build(
+
+        sql_cert_in: Mapping[str, Any] | None = None
+        if recon_in is not None and recon_in.get("sql_proof") is not None:
+            raw_sp = recon_in["sql_proof"]
+            if not isinstance(raw_sp, Mapping):
+                raise LedgerIntegrityError("reconciliation.sql_proof must be a JSON object")
+            if isinstance(raw_sp.get("certificate"), Mapping):
+                cert_dict = raw_sp["certificate"]
+                if raw_sp.get("certificate_digest") is not None and raw_sp.get("certificate_digest") != cert_dict.get("certificate_digest"):
+                    raise LedgerIntegrityError(
+                        "reconciliation.sql_proof summary certificate_digest diverges from embedded certificate"
+                    )
+                if raw_sp.get("status") is not None and raw_sp.get("status") != cert_dict.get("status"):
+                    raise LedgerIntegrityError(
+                        "reconciliation.sql_proof summary status diverges from embedded certificate"
+                    )
+                sql_cert_in = cert_dict
+            elif "certificate_version" in raw_sp and "certificate_digest" in raw_sp and "result_set_digest" in raw_sp:
+                sql_cert_in = raw_sp
+            else:
+                raise LedgerIntegrityError(
+                    "reconciliation.sql_proof must supply a complete SQLCompletenessCertificate "
+                    "(either cert.to_dict() or cert.ledger_summary())"
+                )
+
+        settlement_in: Mapping[str, Any] | None = None
+        if recon_in is not None and recon_in.get("settlement_anchor") is not None:
+            raw_sa = recon_in["settlement_anchor"]
+            if not isinstance(raw_sa, Mapping):
+                raise LedgerIntegrityError("reconciliation.settlement_anchor must be a JSON object")
+            settlement_in = raw_sa
+
+        return cls.build(
             namespace=data["namespace"],
             entities=data.get("entities") or [],
             accounts=data.get("accounts") or [],
@@ -1131,9 +1195,12 @@ class CanonicalLedger:
             transactions=data.get("transactions") or [],
             controls=controls,
             source_files=sfs,
+            sql_certificate=sql_cert_in,
+            sql_public_key_pem=sql_public_key_pem,
+            require_passed_sql_proof=True,
+            verify_sql_ledger_parity=True,
+            settlement_anchor=settlement_in,
+            settlement_public_key_pem=settlement_public_key_pem,
+            require_passed_settlement_anchor=True,
+            _allow_unkeyed_signed_sql_proof=(sql_public_key_pem is None),
         )
-        if recon_in is not None and isinstance(recon_in.get("sql_proof"), Mapping):
-            ledger.reconciliation["sql_proof"] = dict(recon_in["sql_proof"])
-        if recon_in is not None and isinstance(recon_in.get("settlement_anchor"), Mapping):
-            ledger.reconciliation["settlement_anchor"] = dict(recon_in["settlement_anchor"])
-        return ledger

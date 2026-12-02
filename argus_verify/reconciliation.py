@@ -28,7 +28,7 @@ from .canonical import (
     exact_sum,
     parse_signed_decimal,
 )
-from .crypto import Signer, verify_ed25519_signature
+from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 from .ledger import CanonicalLedger
 from .transparency import InclusionProof, TransparencyLog, verify_inclusion_proof
 
@@ -173,7 +173,7 @@ def reconcile_custodial_fbo(
     owner_balances: Sequence[BeneficialOwnerBalance | Mapping[str, Any]],
     *,
     wire_ledger: CanonicalLedger | None = None,
-    signer: Signer | None = None,
+    signer: AnySigner | None = None,
     transparency_log: TransparencyLog | None = None,
     as_of_utc: str | None = None,
     regulatory_profile: str = "PROPOSED_FDIC_12_CFR_PART_375_FBO",
@@ -450,13 +450,7 @@ def reconcile_custodial_fbo(
 
     sig_dict: dict[str, str] | None = None
     if signer is not None:
-        sig_dict = {
-            "algorithm": signer.algorithm,
-            "key_id": signer.key_id,
-            "domain": FBO_ATTESTATION_SIG_DOMAIN.decode("ascii"),
-            "signed_digest": digest,
-            "signature_b64": signer.sign_digest(FBO_ATTESTATION_SIG_DOMAIN, digest),
-        }
+        sig_dict = serialize_signature_envelope(signer, FBO_ATTESTATION_SIG_DOMAIN, digest)
 
     scitt_leaf: dict[str, Any] | None = None
     scitt_proof: InclusionProof | None = None
@@ -549,15 +543,14 @@ def verify_fbo_attestation(
         if public_key_pem is None:
             errors.append("public_key_pem required to verify signed FBO attestation")
         else:
-            ok, err = verify_ed25519_signature(
+            ok, err = verify_any_signature_envelope(
                 public_key_pem,
                 FBO_ATTESTATION_SIG_DOMAIN,
                 recomputed,
-                str(sig.get("signature_b64", "")),
-                expected_key_id=sig.get("key_id"),
+                sig,
             )
             if not ok or sig.get("signed_digest") != recomputed:
-                errors.append(f"FBO attestation Ed25519 signature invalid: {err or 'signed_digest mismatch'}")
+                errors.append(f"FBO attestation signature invalid: {err or 'signed_digest mismatch'}")
     elif public_key_pem is not None:
         errors.append("public_key_pem supplied but FBO attestation has no signature")
 

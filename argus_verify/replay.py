@@ -37,7 +37,7 @@ from .claim_ir import (
     compile_claim_ir_to_proposal,
 )
 from .completeness import resolve_subject_accounts
-from .crypto import Signer, verify_ed25519_signature
+from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 from .ledger import CanonicalLedger
 from .policy import BankPolicyPack
 from .proposer import NarrativeSections, ProposedInvestigation
@@ -676,7 +676,7 @@ def export_mlro_override_fixture(
     rationale: str,
     statutory_basis: str = "31 CFR 1020.320(a)(2)",
     policy_pack: BankPolicyPack | None = None,
-    mlro_signer: Signer | None = None,
+    mlro_signer: AnySigner | None = None,
     created_at_utc: str | None = None,
     tags: Sequence[str] = (),
     output_path: Path | None = None,
@@ -731,13 +731,7 @@ def export_mlro_override_fixture(
     fixture_digest = canonical_digest(provisional.body_dict(), domain=OVERRIDE_FIXTURE_DIGEST_DOMAIN)
     sig_meta: dict[str, str] | None = None
     if mlro_signer is not None:
-        sig_meta = {
-            "algorithm": mlro_signer.algorithm,
-            "key_id": mlro_signer.key_id,
-            "domain": OVERRIDE_FIXTURE_SIG_DOMAIN.decode("ascii"),
-            "signed_digest": fixture_digest,
-            "signature_b64": mlro_signer.sign_digest(OVERRIDE_FIXTURE_SIG_DOMAIN, fixture_digest),
-        }
+        sig_meta = serialize_signature_envelope(mlro_signer, OVERRIDE_FIXTURE_SIG_DOMAIN, fixture_digest)
 
     fixture = MLROOverrideFixture(
         fixture_version=provisional.fixture_version,
@@ -803,15 +797,14 @@ def verify_mlro_override_fixture(
         if mlro_public_key_pem is None:
             errors.append("mlro_public_key_pem required to verify signed MLROOverrideFixture")
         else:
-            ok_sig, err_sig = verify_ed25519_signature(
+            ok_sig, err_sig = verify_any_signature_envelope(
                 mlro_public_key_pem,
                 OVERRIDE_FIXTURE_SIG_DOMAIN,
                 recomputed,
-                str(fx.mlro_signature.get("signature_b64", "")),
-                expected_key_id=fx.mlro_signature.get("key_id"),
+                fx.mlro_signature,
             )
             if not ok_sig or fx.mlro_signature.get("signed_digest") != recomputed:
-                errors.append(f"MLROOverrideFixture Ed25519 signature invalid: {err_sig or 'signed_digest mismatch'}")
+                errors.append(f"MLROOverrideFixture signature invalid: {err_sig or 'signed_digest mismatch'}")
     elif mlro_public_key_pem is not None:
         errors.append("mlro_public_key_pem supplied, but MLROOverrideFixture is unsigned")
 

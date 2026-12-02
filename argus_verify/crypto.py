@@ -115,7 +115,13 @@ class Ed25519Signer:
 
     @classmethod
     def from_private_pem(cls, pem_bytes: bytes, *, password: bytes | None = None) -> Ed25519Signer:
-        key = serialization.load_pem_private_key(pem_bytes, password=password)
+        blocks = _split_private_key_pem_blocks(pem_bytes)
+        if len(blocks) != 1:
+            raise CryptoError(
+                "Ed25519Signer.from_private_pem requires a single Ed25519 PRIVATE KEY PEM block; "
+                "use load_any_signer_from_private_pem() for Hybrid Ed25519 + ML-DSA-65 PEM bundles"
+            )
+        key = serialization.load_pem_private_key(blocks[0], password=password)
         if not isinstance(key, Ed25519PrivateKey):
             raise CryptoError("Private key PEM must be an Ed25519 key")
         return cls(key)
@@ -401,10 +407,54 @@ class HybridEd25519MLDSA65Signer:
     ) -> HybridEd25519MLDSA65Signer:
         priv_cls, _ = _require_mldsa65_types()
         ed_signer = Ed25519Signer.from_private_pem(ed25519_pem, password=password)
-        ml_key = serialization.load_pem_private_key(mldsa65_pem, password=password)
+        ml_blocks = _split_private_key_pem_blocks(mldsa65_pem)
+        if len(ml_blocks) != 1:
+            raise CryptoError("mldsa65_pem must contain exactly one ML-DSA-65 PRIVATE KEY PEM block")
+        ml_key = serialization.load_pem_private_key(ml_blocks[0], password=password)
         if not isinstance(ml_key, priv_cls):
             raise CryptoError("Private key PEM must be an ML-DSA-65 (FIPS 204) key")
         return cls(ed_signer, ml_key)
+
+    @classmethod
+    def from_private_pem(
+        cls,
+        pem_bytes: bytes,
+        *,
+        password: bytes | None = None,
+    ) -> HybridEd25519MLDSA65Signer:
+        """Parse a concatenated 2-block Ed25519 + ML-DSA-65 (FIPS 204) PKCS#8 private PEM bundle."""
+        priv_cls, _ = _require_mldsa65_types()
+        blocks = _split_private_key_pem_blocks(pem_bytes)
+        if len(blocks) != 2:
+            raise CryptoError(
+                f"HybridEd25519MLDSA65Signer.from_private_pem requires 2 PRIVATE KEY blocks, found {len(blocks)}"
+            )
+        ed_signer: Ed25519Signer | None = None
+        ml_key: Any | None = None
+        for block in blocks:
+            try:
+                key = serialization.load_pem_private_key(block, password=password)
+            except Exception as exc:
+                raise CryptoError(f"Invalid private key PEM block: {type(exc).__name__}") from exc
+            if isinstance(key, Ed25519PrivateKey):
+                if ed_signer is not None:
+                    raise CryptoError("Duplicate Ed25519 private key block in hybrid PEM bundle")
+                ed_signer = Ed25519Signer(key)
+            elif isinstance(key, priv_cls):
+                if ml_key is not None:
+                    raise CryptoError("Duplicate ML-DSA-65 private key block in hybrid PEM bundle")
+                ml_key = key
+            else:
+                raise CryptoError(
+                    f"Unsupported private key type '{type(key).__name__}' in hybrid PEM bundle"
+                )
+        if ed_signer is None or ml_key is None:
+            raise CryptoError("Hybrid private PEM bundle must contain one Ed25519 and one ML-DSA-65 private key")
+        return cls(ed_signer, ml_key)
+
+    def private_key_pem(self, *, password: bytes | None = None) -> bytes:
+        """Return concatenated Ed25519 + ML-DSA-65 PKCS#8 private PEM bundle."""
+        return self.ed25519_private_key_pem(password=password) + self.mldsa65_private_key_pem(password=password)
 
     @property
     def key_id(self) -> str:
@@ -545,6 +595,44 @@ AnySigner = Signer | HybridEd25519MLDSA65Signer
 _PEM_PUBLIC_BLOCK_RE = re.compile(
     rb"-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+?-----END PUBLIC KEY-----\r?\n?"
 )
+_PEM_PRIVATE_BLOCK_RE = re.compile(
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+?-----END [A-Z0-9 ]*PRIVATE KEY-----\r?\n?"
+)
+
+
+def _split_private_key_pem_blocks(pem_bytes: bytes) -> list[bytes]:
+    """Strictly partition a 1- or 2-block PRIVATE KEY PEM payload with zero trailing or interleaved garbage."""
+    if not isinstance(pem_bytes, (bytes, bytearray)) or not pem_bytes.strip():
+        raise CryptoError("Private key PEM must be non-empty bytes")
+    raw = bytes(pem_bytes)
+    matches = list(_PEM_PRIVATE_BLOCK_RE.finditer(raw))
+    if not matches or len(matches) > 2:
+        raise CryptoError(f"Expected 1 or 2 PRIVATE KEY PEM blocks, found {len(matches)}")
+    pos = 0
+    blocks: list[bytes] = []
+    for m in matches:
+        if raw[pos : m.start()].strip():
+            raise CryptoError("Unexpected trailing or interleaved content in private key PEM bundle")
+        block = m.group(0)
+        if not block.endswith(b"\n"):
+            block += b"\n"
+        blocks.append(block)
+        pos = m.end()
+    if raw[pos:].strip():
+        raise CryptoError("Unexpected trailing content after private key PEM bundle")
+    return blocks
+
+
+def load_any_signer_from_private_pem(
+    pem_bytes: bytes,
+    *,
+    password: bytes | None = None,
+) -> Ed25519Signer | HybridEd25519MLDSA65Signer:
+    """Load either a classical Ed25519Signer (1 block) or HybridEd25519MLDSA65Signer (2 blocks) fail-closed."""
+    blocks = _split_private_key_pem_blocks(pem_bytes)
+    if len(blocks) == 1:
+        return Ed25519Signer.from_private_pem(blocks[0], password=password)
+    return HybridEd25519MLDSA65Signer.from_private_pem(pem_bytes, password=password)
 
 
 def parse_public_key_pem_bundle(public_key_pem: bytes) -> tuple[bytes, bytes | None]:

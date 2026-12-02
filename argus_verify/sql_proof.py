@@ -46,7 +46,7 @@ from .canonical import (
     sha256_hex,
     uuid7_from_digest,
 )
-from .crypto import Signer, verify_ed25519_signature
+from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 
 SQL_PROOF_VERSION = "argus-sql-proof-v1"
 SQL_PROOF_DIGEST_DOMAIN = b"argus.sql.proof.v1"
@@ -670,16 +670,15 @@ def verify_sql_certificate_signature(
         if public_key_pem is None:
             errors.append("public_key_pem is required to verify a signed SQLCompletenessCertificate")
         else:
-            ok, sig_err = verify_ed25519_signature(
+            ok, sig_err = verify_any_signature_envelope(
                 public_key_pem,
                 SQL_PROOF_SIG_DOMAIN,
                 recomputed,
-                str(cert.signature.get("signature_b64", "")),
-                expected_key_id=cert.signature.get("key_id"),
+                cert.signature,
             )
             if not ok or cert.signature.get("signed_digest") != recomputed:
                 errors.append(
-                    f"SQL certificate Ed25519 signature invalid: {sig_err or 'signed_digest mismatch'}"
+                    f"SQL certificate signature invalid: {sig_err or 'signed_digest mismatch'}"
                 )
     elif public_key_pem is not None:
         errors.append("public_key_pem was supplied but SQLCompletenessCertificate is unsigned")
@@ -2987,7 +2986,7 @@ def _build_certificate(
     latest_event_at_utc: str | None = None,
     feed_lag_seconds: str | None = None,
     violations: Sequence[SQLProofViolation] = (),
-    signer: Signer | None = None,
+    signer: AnySigner | None = None,
 ) -> SQLCompletenessCertificate:
     if result_set_mode is None or result_set_digest is None:
         rs_mode, rs_digest = _empty_error_result_set_digest()
@@ -3038,13 +3037,7 @@ def _build_certificate(
     cert_id = uuid7_from_digest(audited_at_utc, digest_hex)
     sig_dict: dict[str, str] | None = None
     if signer is not None:
-        sig_dict = {
-            "algorithm": signer.algorithm,
-            "key_id": signer.key_id,
-            "domain": SQL_PROOF_SIG_DOMAIN.decode("ascii"),
-            "signed_digest": digest_hex,
-            "signature_b64": signer.sign_digest(SQL_PROOF_SIG_DOMAIN, digest_hex),
-        }
+        sig_dict = serialize_signature_envelope(signer, SQL_PROOF_SIG_DOMAIN, digest_hex)
     return SQLCompletenessCertificate(
         certificate_version=provisional.certificate_version,
         certificate_id=cert_id,
@@ -3133,7 +3126,7 @@ def audit_sql_query(
     *,
     config: SQLAuditConfig | None = None,
     params: Sequence[Any] | Mapping[str, Any] | None = None,
-    signer: Signer | None = None,
+    signer: AnySigner | None = None,
     audited_at_utc: str | None = None,
 ) -> SQLCompletenessCertificate:
     """Audit an untrusted agent SQL query against a read-only warehouse and emit a signed certificate.
