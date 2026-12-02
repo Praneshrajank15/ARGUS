@@ -84,7 +84,7 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
-      - name: Run 205-mutant source-level compliance mutation gate (100% kill required)
+      - name: Run 212-mutant source-level compliance mutation gate (100% kill required)
         env:
           PYTHONHASHSEED: "0"
           PYTHONDONTWRITEBYTECODE: "1"

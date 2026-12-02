@@ -31,4 +31,4 @@
 .venv/Scripts/python.exe -B scripts/verify_e2e_journeys.py --prove-checks-can-fail
 .venv/Scripts/python.exe -B scripts/pre_commit_guard.py --files <changed_files> --skip-tools
 ```
-- **GitHub Actions CI/CD (full heavy gate on push/PR/workflow dispatch):** full `pytest tests/ --cov=argus_verify --cov-fail-under=90.0`, full `scripts/mutation_gate.py` (`205/205`, `0` survivors, `0` incompetent), `scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2`, `scripts/generate_sbom.py --check`, `scripts/verify_deployment.py --audit-iac`, reproducible wheel/Docker/SCITT builds, and `argus demo` (`<= 2.0s`, `rc=0`).
+- **GitHub Actions CI/CD (full heavy gate on push/PR/workflow dispatch):** full `pytest tests/ --cov=argus_verify --cov-fail-under=90.0`, full `scripts/mutation_gate.py` (`212/212`, `0` survivors, `0` incompetent), `scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2`, `scripts/generate_sbom.py --check`, `scripts/verify_deployment.py --audit-iac`, reproducible wheel/Docker/SCITT builds, and `argus demo` (`<= 2.0s`, `rc=0`).
