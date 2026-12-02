@@ -1623,3 +1623,201 @@ def test_v21_repair_bundle_cli_sidecar_and_sdk_boundary_coverage(
     assert av.run_canary_evaluation is run_canary_evaluation
     assert av.compile_claim_ir_submission_to_proposal is compile_claim_ir_submission_to_proposal
 
+
+def test_pi_settle_counterparty_polarity_multilog_evm_and_dos_bounds() -> None:
+    """Verify F1/F3 closures: pacs.008/camt.053/warehouse counterparty & CRDT/DBIT checks, multi-log EVM, topic padding, O(K log K) IMAD, and RLP depth cap."""
+    import time
+
+    from argus_verify.settlement_anchor import (
+        ERC20_TRANSFER_TOPIC0,
+        MAX_MATERIALIZED_MISSING_IMADS,
+        rlp_decode,
+        rlp_encode,
+    )
+
+    pacs_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08"><FIToFICstmrCdtTrf>'
+        b"<GrpHdr><MsgId>MSG-F1</MsgId><CreDtTm>2026-06-15T10:00:00Z</CreDtTm></GrpHdr>"
+        b"<CdtTrfTxInf><PmtId><TxId>TX-V21-01</TxId><ClrSysRef>20260615B1Q8011C000001</ClrSysRef></PmtId>"
+        b'<IntrBkSttlmAmt Ccy="USD">9500.00</IntrBkSttlmAmt><IntrBkSttlmDt>2026-06-15</IntrBkSttlmDt>'
+        b"<Dbtr><Nm>Apex</Nm></Dbtr><DbtrAcct><Id><Othr><Id>ACCT-SRC-01</Id></Othr></Id></DbtrAcct>"
+        b"<Cdtr><Nm>Harbor</Nm></Cdtr><CdtrAcct><Id><Othr><Id>ACCT-DST-01</Id></Othr></Id></CdtrAcct>"
+        b"</CdtTrfTxInf></FIToFICstmrCdtTrf></Document>"
+    )
+    camt_dbit_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"><BkToCstmrStmt>'
+        b"<GrpHdr><MsgId>STMT-F1</MsgId><CreDtTm>2026-06-15T18:00:00Z</CreDtTm></GrpHdr>"
+        b"<Stmt><Id>S-F1</Id><CreDtTm>2026-06-15T18:00:00Z</CreDtTm>"
+        b"<Acct><Id><Othr><Id>ACCT-SRC-01</Id></Othr></Id><Ccy>USD</Ccy></Acct>"
+        b'<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">50000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        b'<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">40500.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        b'<Ntry><Amt Ccy="USD">9500.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-06-15</Dt></BookgDt>'
+        b"<NtryDtls><TxDtls><Refs><TxId>TX-V21-01</TxId><ClrSysRef>20260615B1Q8011C000001</ClrSysRef></Refs></TxDtls></NtryDtls></Ntry>"
+        b"</Stmt></BkToCstmrStmt></Document>"
+    )
+    pacs_led = parse_iso20022_pacs008(pacs_xml)
+    camt_stmt = parse_iso20022_camt053(camt_dbit_xml)
+
+    # 1. Diverted/inverted accounts in CanonicalLedger MUST fail closed on BOTH camt.053 and pacs.008
+    diverted_ledger = CanonicalLedger.build(
+        namespace="diverted_etl",
+        entities=[
+            {"id": "ENT-1", "entity_type": "BUSINESS", "name": "Innocent A", "country": "US"},
+            {"id": "ENT-2", "entity_type": "BUSINESS", "name": "Innocent B", "country": "US"},
+        ],
+        accounts=[
+            {"id": "ACCT-SRC-01", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "ACCT-DST-01", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "ACCT-OTHER-99", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "R1", "entity_id": "ENT-1", "account_id": "ACCT-DST-01", "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
+            {"id": "R2", "entity_id": "ENT-2", "account_id": "ACCT-OTHER-99", "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {
+                "id": "TX-V21-01",
+                "event_type": "TRANSFER",
+                "source_account_id": "ACCT-DST-01",
+                "target_account_id": "ACCT-SRC-01",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2026-06-15T10:00:00Z",
+                "posted_at": "2026-06-15T10:00:05Z",
+                "payment_format": "Wire",
+            }
+        ],
+    )
+    cert_diverted = prove_upstream_settlement_completeness(
+        diverted_ledger,
+        camt053_statements=(camt_stmt,),
+        pacs008_ledgers=(pacs_led,),
+    )
+    assert cert_diverted.status == "FAILED"
+    diverted_rails = {v.rail for v in cert_diverted.violations if v.code == "UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED"}
+    assert diverted_rails == {"ISO20022_CAMT053", "ISO20022_PACS008"}
+
+    # Warehouse-level counterparty mutation also caught when source_account_id/target_account_id columns exist
+    clean_ledger = _structuring_ledger()
+    wh_csv_diverted = (
+        b"id,source_account_id,target_account_id,amount,currency\n"
+        b"TX-V21-01,ACCT-OTHER-99,ACCT-DST-01,9500.00,USD\n"
+    )
+    conn_wh = load_csv_tables_to_readonly_sqlite({"transactions": wh_csv_diverted})
+    try:
+        cert_wh_div = prove_upstream_settlement_completeness(
+            clean_ledger,
+            pacs008_ledgers=(pacs_led,),
+            warehouse_conn=conn_wh,
+        )
+    finally:
+        conn_wh.close()
+    assert cert_wh_div.status == "FAILED"
+    assert any(v.code == "UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED" for v in cert_wh_div.violations)
+
+    # 2. Multi-log EIP-2718 USDC receipt (fee + principal): ambiguous without log_index; exact with log_index=1 + counterparty binding
+    usdc = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+    sender = "0x1111111111111111111111111111111111111111"
+    fee_collector = "0x3333333333333333333333333333333333333333"
+    recipient = "0x2222222222222222222222222222222222222222"
+    rcpt_multi = encode_eip2718_erc20_transfer_receipt(
+        token_contract=usdc,
+        from_address=sender,
+        to_address=fee_collector,
+        raw_token_units=500_000,  # $0.50 relayer fee at log_index=0
+        additional_transfers=((usdc, sender, recipient, 9_500_000_000),),  # $9,500.00 principal at log_index=1
+    )
+    root_m, prf_m = build_evm_receipt_mpt_and_proof({0: rcpt_multi}, target_tx_index=0)
+    blk_m = EvmBlockAnchor(
+        chain_id=1,
+        block_number=22_500_010,
+        block_hash="0x" + "cd" * 32,
+        receipts_root=root_m,
+        block_timestamp_utc="2026-06-15T10:00:00Z",
+    )
+    with pytest.raises(SettlementAnchorError, match="EVM_AMBIGUOUS_MULTI_TRANSFER_RECEIPT"):
+        verify_evm_receipt_mpt_proof(
+            blk_m,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="TX-USDC",
+                tx_index=0,
+                raw_receipt_hex="0x" + rcpt_multi.hex(),
+                mpt_proof_nodes_hex=prf_m,
+                expected_token_contract=usdc,
+            ),
+        )
+    verified_log1 = verify_evm_receipt_mpt_proof(
+        blk_m,
+        EvmReceiptInclusionProof(
+            ledger_tx_id="TX-USDC",
+            tx_index=0,
+            raw_receipt_hex="0x" + rcpt_multi.hex(),
+            mpt_proof_nodes_hex=prf_m,
+            expected_token_contract=usdc,
+            log_index=1,
+            expected_from_address=sender,
+            expected_to_address=recipient,
+        ),
+    )
+    assert verified_log1.amount == "9500" and verified_log1.log_index == 1 and verified_log1.to_address == recipient
+
+    with pytest.raises(SettlementAnchorError, match="EVM_COUNTERPARTY_MISMATCH"):
+        verify_evm_receipt_mpt_proof(
+            blk_m,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="TX-USDC",
+                tx_index=0,
+                raw_receipt_hex="0x" + rcpt_multi.hex(),
+                mpt_proof_nodes_hex=prf_m,
+                expected_token_contract=usdc,
+                log_index=1,
+                expected_to_address=fee_collector,
+            ),
+        )
+
+    # 3. Non-zero upper 12 bytes on indexed ERC-20 address topic MUST fail closed
+    t0 = bytes.fromhex(ERC20_TRANSFER_TOPIC0[2:])
+    dirty_log = [
+        bytes.fromhex(usdc[2:]),
+        [t0, b"\xff" * 12 + bytes.fromhex(sender[2:]), b"\x00" * 12 + bytes.fromhex(recipient[2:])],
+        (9_500_000_000).to_bytes(32, "big"),
+    ]
+    rcpt_dirty = b"\x02" + rlp_encode([b"\x01", b"\x01\x00", b"\x00" * 256, [dirty_log]])
+    root_d, prf_d = build_evm_receipt_mpt_and_proof({0: rcpt_dirty}, target_tx_index=0)
+    blk_d = EvmBlockAnchor(
+        chain_id=1,
+        block_number=22_500_011,
+        block_hash="0x" + "ef" * 32,
+        receipts_root=root_d,
+        block_timestamp_utc="2026-06-15T10:00:00Z",
+    )
+    with pytest.raises(SettlementAnchorError, match="EVM_MALFORMED_ERC20_TOPIC_PADDING"):
+        verify_evm_receipt_mpt_proof(
+            blk_d,
+            EvmReceiptInclusionProof(
+                ledger_tx_id="TX-DIRTY",
+                tx_index=0,
+                raw_receipt_hex="0x" + rcpt_dirty.hex(),
+                mpt_proof_nodes_hex=prf_d,
+                expected_token_contract=usdc,
+            ),
+        )
+
+    # 4. O(K log K) Fedwire IMAD DoS protection: 000001..999999 gap finishes fast with exact gap_count=999997 and bounded sample
+    t0_imad = time.perf_counter()
+    huge_fw = audit_fedwire_imad_continuity(["20261101BBBBBBBB000001", "20261101BBBBBBBB999999"])
+    elapsed_ms = (time.perf_counter() - t0_imad) * 1000.0
+    assert elapsed_ms < 250.0, f"IMAD 999k gap took too long: {elapsed_ms:.1f} ms"
+    assert huge_fw.gap_count == 999_997
+    assert huge_fw.to_dict()["gap_count"] == 999_997
+    assert len(huge_fw.missing_imads) == MAX_MATERIALIZED_MISSING_IMADS
+    assert huge_fw.missing_imads_truncated is True
+    assert len(huge_fw.violations) == MAX_MATERIALIZED_MISSING_IMADS + 1
+
+    # 5. Deep RLP nesting raises SettlementAnchorError (never raw RecursionError)
+    with pytest.raises(SettlementAnchorError, match="nesting depth"):
+        rlp_decode(b"\xc1" * 1200 + b"\x80")
+
+

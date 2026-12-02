@@ -43,6 +43,8 @@ SETTLEMENT_ANCHOR_DIGEST_DOMAIN = b"argus.settlement.anchor.v1"
 SETTLEMENT_ANCHOR_SIG_DOMAIN = b"argus.settlement.anchor.sig.v1"
 
 ERC20_TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+MAX_RLP_DEPTH: int = 32
+MAX_MATERIALIZED_MISSING_IMADS: int = 256
 
 SettlementStatus = Literal["VERIFIED", "FAILED"]
 
@@ -192,7 +194,9 @@ def rlp_encode(item: bytes | Sequence[Any]) -> bytes:
     raise SettlementAnchorError(f"Unsupported RLP item type: {type(item).__name__}")
 
 
-def _rlp_decode_at(buf: bytes, pos: int) -> tuple[RlpItem, int]:
+def _rlp_decode_at(buf: bytes, pos: int, *, depth: int = 0) -> tuple[RlpItem, int]:
+    if depth > MAX_RLP_DEPTH:
+        raise SettlementAnchorError(f"RLP nesting depth exceeds maximum ({MAX_RLP_DEPTH})")
     if pos >= len(buf):
         raise SettlementAnchorError("Truncated RLP payload")
     prefix = buf[pos]
@@ -233,7 +237,7 @@ def _rlp_decode_at(buf: bytes, pos: int) -> tuple[RlpItem, int]:
         items: list[RlpItem] = []
         cur = start
         while cur < end:
-            elem, cur = _rlp_decode_at(buf, cur)
+            elem, cur = _rlp_decode_at(buf, cur, depth=depth + 1)
             items.append(elem)
         if cur != end:
             raise SettlementAnchorError("RLP list boundary mismatch")
@@ -255,7 +259,7 @@ def _rlp_decode_at(buf: bytes, pos: int) -> tuple[RlpItem, int]:
     items = []
     cur = len_end
     while cur < end:
-        elem, cur = _rlp_decode_at(buf, cur)
+        elem, cur = _rlp_decode_at(buf, cur, depth=depth + 1)
         items.append(elem)
     if cur != end:
         raise SettlementAnchorError("RLP long list boundary mismatch")
@@ -439,32 +443,38 @@ def encode_eip2718_erc20_transfer_receipt(
     from_address: str,
     to_address: str,
     raw_token_units: int,
+    additional_transfers: Sequence[tuple[str, str, str, int]] = (),
 ) -> bytes:
-    """Build a canonical Ethereum EIP-2718 (or legacy type 0) transaction receipt containing one ERC-20 Transfer log."""
+    """Build a canonical Ethereum EIP-2718 (or legacy type 0) transaction receipt containing ERC-20 Transfer log(s)."""
     if tx_type < 0 or tx_type > 127:
         raise SettlementAnchorError(f"Invalid EIP-2718 tx_type: {tx_type}")
     if status not in (0, 1):
         raise SettlementAnchorError(f"Receipt status must be 0 or 1, got {status}")
-    if raw_token_units < 0:
-        raise SettlementAnchorError("ERC-20 transfer raw_token_units must be non-negative")
-    for lbl, addr in (
-        ("token_contract", token_contract),
-        ("from_address", from_address),
-        ("to_address", to_address),
-    ):
-        if not _EVM_ADDR_RE.fullmatch(addr.strip()):
-            raise SettlementAnchorError(f"Invalid EVM address for {lbl}: {addr!r}")
-
-    contract_bytes = bytes.fromhex(token_contract.strip()[2:])
-    from_topic = b"\x00" * 12 + bytes.fromhex(from_address.strip()[2:])
-    to_topic = b"\x00" * 12 + bytes.fromhex(to_address.strip()[2:])
     topic0 = bytes.fromhex(ERC20_TRANSFER_TOPIC0[2:])
-    value_word = raw_token_units.to_bytes(32, "big")
+
+    def _build_transfer_log(contract: str, sender: str, recipient: str, units: int) -> list[Any]:
+        if units < 0:
+            raise SettlementAnchorError("ERC-20 transfer raw_token_units must be non-negative")
+        for lbl, addr in (
+            ("token_contract", contract),
+            ("from_address", sender),
+            ("to_address", recipient),
+        ):
+            if not _EVM_ADDR_RE.fullmatch(addr.strip()):
+                raise SettlementAnchorError(f"Invalid EVM address for {lbl}: {addr!r}")
+        contract_bytes = bytes.fromhex(contract.strip()[2:])
+        from_topic = b"\x00" * 12 + bytes.fromhex(sender.strip()[2:])
+        to_topic = b"\x00" * 12 + bytes.fromhex(recipient.strip()[2:])
+        value_word = units.to_bytes(32, "big")
+        return [contract_bytes, [topic0, from_topic, to_topic], value_word]
+
+    logs: list[Any] = [_build_transfer_log(token_contract, from_address, to_address, raw_token_units)]
+    for extra_contract, extra_from, extra_to, extra_units in additional_transfers:
+        logs.append(_build_transfer_log(extra_contract, extra_from, extra_to, extra_units))
 
     status_bytes = b"\x01" if status == 1 else b""
     gas_bytes = b"" if cumulative_gas_used == 0 else cumulative_gas_used.to_bytes((cumulative_gas_used.bit_length() + 7) // 8, "big")
     bloom = b"\x00" * 256
-    logs: list[Any] = [[contract_bytes, [topic0, from_topic, to_topic], value_word]]
     rlp_receipt = rlp_encode([status_bytes, gas_bytes, bloom, logs])
     return rlp_receipt if tx_type == 0 else bytes([tx_type]) + rlp_receipt
 
@@ -533,9 +543,12 @@ class EvmReceiptInclusionProof:
     expected_token_contract: str
     currency_symbol: str = "USDC"
     token_decimals: int = 6
+    log_index: int | None = None
+    expected_from_address: str | None = None
+    expected_to_address: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "ledger_tx_id": self.ledger_tx_id,
             "tx_index": self.tx_index,
             "raw_receipt_hex": self.raw_receipt_hex.lower(),
@@ -544,6 +557,13 @@ class EvmReceiptInclusionProof:
             "currency_symbol": self.currency_symbol.upper(),
             "token_decimals": self.token_decimals,
         }
+        if self.log_index is not None:
+            out["log_index"] = self.log_index
+        if self.expected_from_address is not None:
+            out["expected_from_address"] = self.expected_from_address.lower()
+        if self.expected_to_address is not None:
+            out["expected_to_address"] = self.expected_to_address.lower()
+        return out
 
 
 @dataclass(frozen=True)
@@ -563,6 +583,7 @@ class VerifiedEvmTransferReceipt:
     to_address: str
     currency: str
     amount: str
+    log_index: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -579,6 +600,7 @@ class VerifiedEvmTransferReceipt:
             "to_address": self.to_address,
             "currency": self.currency,
             "amount": self.amount,
+            "log_index": self.log_index,
         }
 
 
@@ -595,6 +617,18 @@ def verify_evm_receipt_mpt_proof(
         raise SettlementAnchorError(f"Invalid expected_token_contract: {proof.expected_token_contract!r}")
     if proof.token_decimals < 0 or proof.token_decimals > 18:
         raise SettlementAnchorError(f"token_decimals must be in [0, 18], got {proof.token_decimals}")
+    if proof.log_index is not None and (isinstance(proof.log_index, bool) or proof.log_index < 0):
+        raise SettlementAnchorError(f"Invalid EVM log_index: {proof.log_index!r}")
+    exp_from_norm: str | None = None
+    if proof.expected_from_address is not None:
+        if not _EVM_ADDR_RE.fullmatch(proof.expected_from_address.strip()):
+            raise SettlementAnchorError(f"Invalid expected_from_address: {proof.expected_from_address!r}")
+        exp_from_norm = proof.expected_from_address.strip().lower()
+    exp_to_norm: str | None = None
+    if proof.expected_to_address is not None:
+        if not _EVM_ADDR_RE.fullmatch(proof.expected_to_address.strip()):
+            raise SettlementAnchorError(f"Invalid expected_to_address: {proof.expected_to_address!r}")
+        exp_to_norm = proof.expected_to_address.strip().lower()
 
     expected_root_bytes = _normalize_hex_bytes(block_anchor.receipts_root, label="receipts_root")
     raw_receipt_bytes = _normalize_hex_bytes(proof.raw_receipt_hex, label="raw_receipt_hex")
@@ -702,7 +736,17 @@ def verify_evm_receipt_mpt_proof(
     expected_contract_bytes = bytes.fromhex(proof.expected_token_contract.strip()[2:])
     expected_topic0 = bytes.fromhex(ERC20_TRANSFER_TOPIC0[2:])
 
-    for log_item in logs_raw:
+    if proof.log_index is not None:
+        if proof.log_index >= len(logs_raw):
+            raise SettlementAnchorError(
+                f"EVM_ERC20_TRANSFER_LOG_NOT_FOUND: log_index={proof.log_index} out of range (total logs={len(logs_raw)})"
+            )
+        candidate_logs: Sequence[tuple[int, Any]] = ((proof.log_index, logs_raw[proof.log_index]),)
+    else:
+        candidate_logs = tuple(enumerate(logs_raw))
+
+    matched_transfers: list[tuple[int, bytes, str, str, Decimal]] = []
+    for log_idx, log_item in candidate_logs:
         if not isinstance(log_item, list) or len(log_item) != 3:
             continue
         addr_bytes, topics, data_bytes = log_item
@@ -720,28 +764,51 @@ def verify_evm_receipt_mpt_proof(
             continue
         if t0 != expected_topic0 or len(t1) != 32 or len(t2) != 32 or len(data_bytes) != 32:
             continue
+        if t1[:12] != b"\x00" * 12 or t2[:12] != b"\x00" * 12:
+            raise SettlementAnchorError(
+                f"EVM_MALFORMED_ERC20_TOPIC_PADDING: log_index={log_idx} indexed ERC-20 address topic has non-zero upper 12 bytes"
+            )
         from_addr = "0x" + t1[12:].hex()
         to_addr = "0x" + t2[12:].hex()
         raw_val = int.from_bytes(data_bytes, "big")
         scaled_amt = Decimal(raw_val) / (Decimal(10) ** proof.token_decimals)
-        return VerifiedEvmTransferReceipt(
-            ledger_tx_id=proof.ledger_tx_id,
-            chain_id=block_anchor.chain_id,
-            block_number=block_anchor.block_number,
-            block_timestamp_utc=parse_utc_timestamp(block_anchor.block_timestamp_utc).isoformat(),
-            receipts_root=block_anchor.receipts_root.lower(),
-            tx_index=proof.tx_index,
-            tx_type=tx_type,
-            receipt_status=receipt_status,
-            token_contract="0x" + addr_bytes.hex(),
-            from_address=from_addr,
-            to_address=to_addr,
-            currency=proof.currency_symbol.upper(),
-            amount=decimal_string(scaled_amt),
+        matched_transfers.append((log_idx, addr_bytes, from_addr, to_addr, scaled_amt))
+
+    if not matched_transfers:
+        raise SettlementAnchorError(
+            f"EVM_ERC20_TRANSFER_LOG_NOT_FOUND: no matching Transfer log for contract {proof.expected_token_contract.lower()}"
+        )
+    if proof.log_index is None and len(matched_transfers) > 1:
+        raise SettlementAnchorError(
+            f"EVM_AMBIGUOUS_MULTI_TRANSFER_RECEIPT: receipt at tx_index={proof.tx_index} contains "
+            f"{len(matched_transfers)} matching ERC-20 Transfer logs for {proof.expected_token_contract.lower()}; "
+            "specify explicit log_index"
         )
 
-    raise SettlementAnchorError(
-        f"EVM_ERC20_TRANSFER_LOG_NOT_FOUND: no matching Transfer log for contract {proof.expected_token_contract.lower()}"
+    matched_log_idx, addr_bytes, from_addr, to_addr, scaled_amt = matched_transfers[0]
+    if exp_from_norm is not None and from_addr != exp_from_norm:
+        raise SettlementAnchorError(
+            f"EVM_COUNTERPARTY_MISMATCH: log_index={matched_log_idx} from_address={from_addr} != expected {exp_from_norm}"
+        )
+    if exp_to_norm is not None and to_addr != exp_to_norm:
+        raise SettlementAnchorError(
+            f"EVM_COUNTERPARTY_MISMATCH: log_index={matched_log_idx} to_address={to_addr} != expected {exp_to_norm}"
+        )
+    return VerifiedEvmTransferReceipt(
+        ledger_tx_id=proof.ledger_tx_id,
+        chain_id=block_anchor.chain_id,
+        block_number=block_anchor.block_number,
+        block_timestamp_utc=parse_utc_timestamp(block_anchor.block_timestamp_utc).isoformat(),
+        receipts_root=block_anchor.receipts_root.lower(),
+        tx_index=proof.tx_index,
+        tx_type=tx_type,
+        receipt_status=receipt_status,
+        token_contract="0x" + addr_bytes.hex(),
+        from_address=from_addr,
+        to_address=to_addr,
+        currency=proof.currency_symbol.upper(),
+        amount=decimal_string(scaled_amt),
+        log_index=matched_log_idx,
     )
 
 
@@ -802,25 +869,34 @@ class FedwireContinuityReport:
     malformed_imads: tuple[str, ...]
     imad_range_summary: str
     violations: tuple[SettlementViolation, ...]
+    gap_count: int | None = None
+    missing_imads_truncated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        eff_gap_count = self.gap_count if self.gap_count is not None else len(self.missing_imads)
+        out: dict[str, Any] = {
             "total_imads_checked": self.total_imads_checked,
             "endpoints_audited": list(self.endpoints_audited),
             "missing_imads": list(self.missing_imads),
             "duplicate_imads": list(self.duplicate_imads),
             "malformed_imads": list(self.malformed_imads),
             "imad_range_summary": self.imad_range_summary,
-            "gap_count": len(self.missing_imads),
+            "gap_count": eff_gap_count,
         }
+        if self.missing_imads_truncated:
+            out["missing_imads_truncated"] = True
+        return out
 
 
 def audit_fedwire_imad_continuity(
     imad_values: Sequence[str],
     *,
     expected_windows: Sequence[FedwireSequenceWindow] = (),
+    max_materialized_gaps: int = MAX_MATERIALIZED_MISSING_IMADS,
 ) -> FedwireContinuityReport:
-    """Validate 22-character Fedwire IMAD/OMAD format (`CCYYMMDD` + 8-char endpoint + 6-digit seq) and detect gaps."""
+    """Validate 22-character Fedwire IMAD/OMAD format (`CCYYMMDD` + 8-char endpoint + 6-digit seq) in O(K log K)."""
+    if max_materialized_gaps < 1:
+        raise SettlementAnchorError("max_materialized_gaps must be >= 1")
     violations: list[SettlementViolation] = []
     malformed: list[str] = []
     duplicates: list[str] = []
@@ -895,6 +971,8 @@ def audit_fedwire_imad_continuity(
     all_keys = sorted(set(seqs_by_key) | set(window_map))
     missing: list[str] = []
     range_parts: list[str] = []
+    total_gap_count = 0
+    truncated = False
 
     for c_date, endpoint in all_keys:
         obs = seqs_by_key.get((c_date, endpoint), set())
@@ -906,10 +984,30 @@ def audit_fedwire_imad_continuity(
         else:
             continue
         range_parts.append(f"{c_date}{endpoint}{lo:06d}..{hi:06d}")
-        for expected_seq in range(lo, hi + 1):
-            if expected_seq not in obs:
+
+        # Exact O(K log K) gap-interval calculation (zero O(10^6) allocation amplification on sparse spans)
+        in_range = sorted(s for s in obs if lo <= s <= hi)
+        gap_intervals: list[tuple[int, int]] = []
+        cursor_seq = lo
+        for s in in_range:
+            if s > cursor_seq:
+                gap_intervals.append((cursor_seq, s - 1))
+            cursor_seq = s + 1
+        if cursor_seq <= hi:
+            gap_intervals.append((cursor_seq, hi))
+
+        window_gap_count = sum(g_hi - g_lo + 1 for g_lo, g_hi in gap_intervals)
+        total_gap_count += window_gap_count
+        window_materialized = 0
+        for g_lo, g_hi in gap_intervals:
+            rem_budget = max_materialized_gaps - len(missing)
+            if rem_budget <= 0:
+                break
+            take = min(rem_budget, g_hi - g_lo + 1)
+            for expected_seq in range(g_lo, g_lo + take):
                 miss_imad = f"{c_date}{endpoint}{expected_seq:06d}"
                 missing.append(miss_imad)
+                window_materialized += 1
                 violations.append(
                     SettlementViolation(
                         code="FEDWIRE_SEQUENCE_GAP_DETECTED",
@@ -923,6 +1021,24 @@ def audit_fedwire_imad_continuity(
                         observed="MISSING_FROM_ETL",
                     )
                 )
+        unmaterialized = window_gap_count - window_materialized
+        if unmaterialized > 0:
+            truncated = True
+            violations.append(
+                SettlementViolation(
+                    code="FEDWIRE_SEQUENCE_GAP_DETECTED",
+                    rail="FEDWIRE_ISO20022",
+                    reference_id=f"{c_date}{endpoint}{lo:06d}..{hi:06d}",
+                    message=(
+                        f"Fedwire IMAD/OMAD sequence gap summary for endpoint {endpoint} on {c_date}: "
+                        f"{unmaterialized} additional missing sequence(s) omitted beyond sample cap "
+                        f"({max_materialized_gaps}) within contiguous range {lo:06d}..{hi:06d} "
+                        f"(window total gaps={window_gap_count})"
+                    ),
+                    expected=f"Contiguous {lo:06d}..{hi:06d}",
+                    observed=f"MISSING_{window_gap_count}_SEQUENCES",
+                )
+            )
 
     summary = ", ".join(range_parts) if range_parts else "NONE"
     return FedwireContinuityReport(
@@ -933,6 +1049,8 @@ def audit_fedwire_imad_continuity(
         malformed_imads=tuple(malformed),
         imad_range_summary=summary,
         violations=tuple(violations),
+        gap_count=total_gap_count,
+        missing_imads_truncated=truncated,
     )
 
 
@@ -1064,19 +1182,40 @@ def _read_warehouse_tx_index(
     pk_col: str = "id",
     amount_col: str = "amount",
     currency_col: str = "currency",
-) -> dict[str, tuple[Decimal, str]]:
+    source_account_col: str = "source_account_id",
+    target_account_col: str = "target_account_id",
+) -> dict[str, tuple[Decimal, str, str | None, str | None]]:
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table_name):
         raise SettlementAnchorError(f"Unsafe warehouse table name: {table_name!r}")
-    for col in (pk_col, amount_col, currency_col):
+    for col in (pk_col, amount_col, currency_col, source_account_col, target_account_col):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", col):
             raise SettlementAnchorError(f"Unsafe warehouse column name: {col!r}")
-    cur = conn.execute(f'SELECT "{pk_col}", "{amount_col}", "{currency_col}" FROM "{table_name}"')
-    out: dict[str, tuple[Decimal, str]] = {}
+    probe_cur = conn.execute(f'SELECT * FROM "{table_name}" LIMIT 0')
+    available_cols = {desc[0] for desc in (probe_cur.description or ())}
+    has_src = source_account_col in available_cols
+    has_dst = target_account_col in available_cols
+    select_cols = [f'"{pk_col}"', f'"{amount_col}"', f'"{currency_col}"']
+    if has_src:
+        select_cols.append(f'"{source_account_col}"')
+    if has_dst:
+        select_cols.append(f'"{target_account_col}"')
+    cur = conn.execute(f'SELECT {", ".join(select_cols)} FROM "{table_name}"')
+    out: dict[str, tuple[Decimal, str, str | None, str | None]] = {}
     for row in cur.fetchall():
         tx_id = str(row[0]).strip()
         amt = Decimal(str(row[1]).strip())
         ccy = str(row[2]).strip().upper()
-        out[tx_id] = (amt, ccy)
+        idx = 3
+        src_val: str | None = None
+        dst_val: str | None = None
+        if has_src:
+            raw_s = row[idx]
+            src_val = str(raw_s).strip() if raw_s not in (None, "") else None
+            idx += 1
+        if has_dst:
+            raw_d = row[idx]
+            dst_val = str(raw_d).strip() if raw_d not in (None, "") else None
+        out[tx_id] = (amt, ccy, src_val, dst_val)
     return out
 
 
@@ -1114,13 +1253,21 @@ def prove_upstream_settlement_completeness(
     camt_summaries: list[dict[str, Any]] = []
     evm_verified: list[dict[str, Any]] = []
 
-    warehouse_index: dict[str, tuple[Decimal, str]] | None = (
+    warehouse_index: dict[str, tuple[Decimal, str, str | None, str | None]] | None = (
         _read_warehouse_tx_index(warehouse_conn, table_name=warehouse_table)
         if warehouse_conn is not None
         else None
     )
 
-    def _check_warehouse_row(rail: str, ref_id: str, exp_amt: Decimal, exp_ccy: str) -> None:
+    def _check_warehouse_row(
+        rail: str,
+        ref_id: str,
+        exp_amt: Decimal,
+        exp_ccy: str,
+        *,
+        expected_source_account_id: str | None = None,
+        expected_target_account_id: str | None = None,
+    ) -> None:
         if warehouse_index is None:
             return
         wh_row = warehouse_index.get(ref_id)
@@ -1136,7 +1283,7 @@ def prove_upstream_settlement_completeness(
                 )
             )
             return
-        wh_amt, wh_ccy = wh_row
+        wh_amt, wh_ccy, wh_src, wh_dst = wh_row
         if wh_amt != exp_amt or wh_ccy != exp_ccy:
             violations.append(
                 SettlementViolation(
@@ -1149,6 +1296,34 @@ def prove_upstream_settlement_completeness(
                     ),
                     expected=f"{exp_ccy} {decimal_string(exp_amt)}",
                     observed=f"{wh_ccy} {decimal_string(wh_amt)}",
+                )
+            )
+        if expected_source_account_id is not None and wh_src is not None and wh_src != expected_source_account_id:
+            violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                    rail=rail,
+                    reference_id=ref_id,
+                    message=(
+                        f"Warehouse row '{ref_id}' source_account_id '{wh_src}' diverges from "
+                        f"external {rail} debtor/debit account '{expected_source_account_id}'"
+                    ),
+                    expected=expected_source_account_id,
+                    observed=wh_src,
+                )
+            )
+        if expected_target_account_id is not None and wh_dst is not None and wh_dst != expected_target_account_id:
+            violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                    rail=rail,
+                    reference_id=ref_id,
+                    message=(
+                        f"Warehouse row '{ref_id}' target_account_id '{wh_dst}' diverges from "
+                        f"external {rail} creditor/credit account '{expected_target_account_id}'"
+                    ),
+                    expected=expected_target_account_id,
+                    observed=wh_dst,
                 )
             )
 
@@ -1245,7 +1420,16 @@ def prove_upstream_settlement_completeness(
                     continue
                 ref_id = entry.reference_id
                 exp_amt = Decimal(entry.amount)
-                _check_warehouse_row("ISO20022_CAMT053", ref_id, exp_amt, entry.currency)
+                exp_src = stmt.account_id if (stmt.account_id and entry.credit_debit == "DBIT") else None
+                exp_dst = stmt.account_id if (stmt.account_id and entry.credit_debit == "CRDT") else None
+                _check_warehouse_row(
+                    "ISO20022_CAMT053",
+                    ref_id,
+                    exp_amt,
+                    entry.currency,
+                    expected_source_account_id=exp_src,
+                    expected_target_account_id=exp_dst,
+                )
                 tx = ledger.transactions.get(ref_id)
                 if tx is None:
                     violations.append(
@@ -1288,6 +1472,34 @@ def prove_upstream_settlement_completeness(
                             observed=f"{tx.currency} {tx.amount}",
                         )
                     )
+                if exp_src is not None and tx.source_account_id != exp_src:
+                    violations.append(
+                        SettlementViolation(
+                            code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                            rail="ISO20022_CAMT053",
+                            reference_id=ref_id,
+                            message=(
+                                f"Booked camt.053 DBIT entry '{ref_id}' on account '{exp_src}' mismatches "
+                                f"ledger source_account_id '{tx.source_account_id}' (target='{tx.target_account_id}')"
+                            ),
+                            expected=f"DBIT source_account_id={exp_src}",
+                            observed=f"source={tx.source_account_id}, target={tx.target_account_id}",
+                        )
+                    )
+                if exp_dst is not None and tx.target_account_id != exp_dst:
+                    violations.append(
+                        SettlementViolation(
+                            code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                            rail="ISO20022_CAMT053",
+                            reference_id=ref_id,
+                            message=(
+                                f"Booked camt.053 CRDT entry '{ref_id}' on account '{exp_dst}' mismatches "
+                                f"ledger target_account_id '{tx.target_account_id}' (source='{tx.source_account_id}')"
+                            ),
+                            expected=f"CRDT target_account_id={exp_dst}",
+                            observed=f"source={tx.source_account_id}, target={tx.target_account_id}",
+                        )
+                    )
                 if entry.booking_date:
                     bk_iso = f"{entry.booking_date}T00:00:00Z" if len(entry.booking_date) == 10 else entry.booking_date
                     _check_clock_and_valid_from("ISO20022_CAMT053", ref_id, parse_utc_timestamp(bk_iso))
@@ -1303,7 +1515,14 @@ def prove_upstream_settlement_completeness(
                         auto_fedwire_imads.append(imad_val.strip().upper())
             for tx_id, p_tx in sorted(p_led.transactions.items()):
                 exp_amt = Decimal(p_tx.amount)
-                _check_warehouse_row("ISO20022_PACS008", tx_id, exp_amt, p_tx.currency)
+                _check_warehouse_row(
+                    "ISO20022_PACS008",
+                    tx_id,
+                    exp_amt,
+                    p_tx.currency,
+                    expected_source_account_id=p_tx.source_account_id,
+                    expected_target_account_id=p_tx.target_account_id,
+                )
                 l_tx = ledger.transactions.get(tx_id)
                 if l_tx is None:
                     violations.append(
@@ -1344,6 +1563,23 @@ def prove_upstream_settlement_completeness(
                             ),
                             expected=f"{p_tx.currency} {p_tx.amount}",
                             observed=f"{l_tx.currency} {l_tx.amount}",
+                        )
+                    )
+                if (l_tx.source_account_id, l_tx.target_account_id) != (
+                    p_tx.source_account_id,
+                    p_tx.target_account_id,
+                ):
+                    violations.append(
+                        SettlementViolation(
+                            code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                            rail="ISO20022_PACS008",
+                            reference_id=tx_id,
+                            message=(
+                                f"Ledger wire '{tx_id}' endpoints ({l_tx.source_account_id} -> {l_tx.target_account_id}) "
+                                f"diverge from settled pacs.008 endpoints ({p_tx.source_account_id} -> {p_tx.target_account_id})"
+                            ),
+                            expected=f"{p_tx.source_account_id} -> {p_tx.target_account_id}",
+                            observed=f"{l_tx.source_account_id} -> {l_tx.target_account_id}",
                         )
                     )
                 _check_clock_and_valid_from("ISO20022_PACS008", tx_id, parse_utc_timestamp(p_tx.event_at))
@@ -1430,17 +1666,23 @@ def prove_upstream_settlement_completeness(
             try:
                 verified = verify_evm_receipt_mpt_proof(block_anchor, receipt_proof)
             except SettlementAnchorError as exc:
-                code = (
-                    "EVM_REVERTED_RECEIPT_REJECTED"
-                    if "EVM_REVERTED_RECEIPT_REJECTED" in str(exc)
-                    else "EVM_MPT_PROOF_INVALID"
-                )
+                err_txt = str(exc)
+                if "EVM_REVERTED_RECEIPT_REJECTED" in err_txt:
+                    code = "EVM_REVERTED_RECEIPT_REJECTED"
+                elif "EVM_AMBIGUOUS_MULTI_TRANSFER_RECEIPT" in err_txt:
+                    code = "EVM_AMBIGUOUS_MULTI_TRANSFER_RECEIPT"
+                elif "EVM_MALFORMED_ERC20_TOPIC_PADDING" in err_txt:
+                    code = "EVM_MALFORMED_ERC20_TOPIC_PADDING"
+                elif "EVM_COUNTERPARTY_MISMATCH" in err_txt:
+                    code = "EVM_COUNTERPARTY_MISMATCH"
+                else:
+                    code = "EVM_MPT_PROOF_INVALID"
                 violations.append(
                     SettlementViolation(
                         code=code,
                         rail="EVM_EIP2718_MPT_RECEIPT",
                         reference_id=receipt_proof.ledger_tx_id,
-                        message=str(exc),
+                        message=err_txt,
                         expected=block_anchor.receipts_root.lower(),
                         observed="INVALID_OR_REVERTED_RECEIPT",
                     )
