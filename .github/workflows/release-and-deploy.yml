@@ -192,7 +192,7 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Deploy $0.00/mo Azure Always Free Bicep stack with @sha256-pinned GHCR image
+      - name: Deploy $0.00/mo Azure Always Free stack with @sha256-pinned GHCR image
         env:
           IMAGE_REF: ${{ needs.publish-hardened-image.outputs.image_ref }}
           RG_NAME: ${{ vars.AZURE_RESOURCE_GROUP }}
@@ -201,11 +201,33 @@ jobs:
           ARGUS_API_TOKEN: ${{ secrets.ARGUS_API_TOKEN }}
           ARGUS_SIGNING_KEY_PEM: ${{ secrets.ARGUS_SIGNING_KEY_PEM }}
           ARGUS_LOG_KEY_PEM: ${{ secrets.ARGUS_LOG_KEY_PEM }}
+          GHCR_USERNAME: ${{ vars.GHCR_USERNAME || github.repository_owner }}
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
         run: |
-          PARAMS_FILE="$(mktemp)"
-          chmod 600 "${PARAMS_FILE}"
-          trap 'rm -f "${PARAMS_FILE}"' EXIT
-          python - <<'PY' > "${PARAMS_FILE}"
+          az config set extension.use_dynamic_install=yes_without_prompt > /dev/null
+          az bicep build --file infra/azure/main.bicep --stdout > /dev/null
+          EXISTING_APP="$(az containerapp list \
+            --resource-group "${RG_NAME}" \
+            --query "[?starts_with(name, 'argus-verify-api-')].name | [0]" \
+            -o tsv || true)"
+          if [ -n "${EXISTING_APP}" ] && [ -z "${ARGUS_SIGNING_KEY_PEM}" ] && [ -z "${GHCR_PULL_TOKEN}" ]; then
+            echo "Updating existing Container App ${EXISTING_APP} in-place (preserving Azure-resident secrets & GHCR auth)..."
+            az containerapp update \
+              --name "${EXISTING_APP}" \
+              --resource-group "${RG_NAME}" \
+              --image "${IMAGE_REF}" \
+              --output none
+            FQDN="$(az containerapp show \
+              --name "${EXISTING_APP}" \
+              --resource-group "${RG_NAME}" \
+              --query properties.configuration.ingress.fqdn \
+              -o tsv)"
+            SIDECAR_URL="https://${FQDN}"
+          else
+            PARAMS_FILE="$(mktemp)"
+            chmod 600 "${PARAMS_FILE}"
+            trap 'rm -f "${PARAMS_FILE}"' EXIT
+            python - <<'PY' > "${PARAMS_FILE}"
           import json, os
           payload = {
               "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
@@ -214,6 +236,8 @@ jobs:
                   "location": {"value": os.environ["AZURE_LOCATION"]},
                   "swaLocation": {"value": os.environ["SWA_LOCATION"]},
                   "containerImage": {"value": os.environ["IMAGE_REF"]},
+                  "ghcrUsername": {"value": os.environ["GHCR_USERNAME"] if os.environ.get("GHCR_PULL_TOKEN") else ""},
+                  "ghcrPassword": {"value": os.environ.get("GHCR_PULL_TOKEN", "")},
                   "forwardedAllowIps": {"value": "127.0.0.1"},
                   "argusApiToken": {"value": os.environ.get("ARGUS_API_TOKEN", "")},
                   "argusSigningKeyPem": {"value": os.environ.get("ARGUS_SIGNING_KEY_PEM", "")},
@@ -223,20 +247,20 @@ jobs:
           }
           print(json.dumps(payload))
           PY
-          az bicep build --file infra/azure/main.bicep --stdout > /dev/null
-          SIDECAR_URL="$(az deployment group create \
-            --resource-group "${RG_NAME}" \
-            --template-file infra/azure/main.bicep \
-            --parameters "@${PARAMS_FILE}" \
-            --query properties.outputs.sidecarHttpsUrl.value \
-            -o tsv)"
+            SIDECAR_URL="$(az deployment group create \
+              --resource-group "${RG_NAME}" \
+              --template-file infra/azure/main.bicep \
+              --parameters "@${PARAMS_FILE}" \
+              --query properties.outputs.sidecarHttpsUrl.value \
+              -o tsv)"
+          fi
           echo "SIDECAR_URL=${SIDECAR_URL}" >> "${GITHUB_ENV}"
       - name: Verify live Azure Container Apps HTTPS endpoint (CSP3, SRI, CaMeL, 401/403/413, 0-Salt)
         env:
           ARGUS_API_TOKEN: ${{ secrets.ARGUS_API_TOKEN }}
         run: |
           if [ -n "${ARGUS_API_TOKEN}" ]; then
-            python -B scripts/verify_deployment.py --url "${SIDECAR_URL}" --mode sidecar --api-token-env ARGUS_API_TOKEN
+            python -B scripts/verify_deployment.py --url "${SIDECAR_URL}" --mode sidecar --api-token-env ARGUS_API_TOKEN --cold-start-wait-seconds 60
           else
-            python -B scripts/verify_deployment.py --url "${SIDECAR_URL}" --mode sidecar
+            python -B scripts/verify_deployment.py --url "${SIDECAR_URL}" --mode sidecar --cold-start-wait-seconds 60
           fi
