@@ -36,6 +36,7 @@ import os
 import re
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -278,6 +279,12 @@ def _http_request(
         raw = exc.read()
         norm_headers = {k.lower(): v for k, v in exc.headers.items()}
         return HttpProbeResponse(status=int(exc.code), headers=norm_headers, body=raw)
+    except (urllib.error.URLError, TimeoutError, ssl.SSLError, http.client.HTTPException, OSError) as exc:
+        return HttpProbeResponse(
+            status=0,
+            headers={"x-argus-probe-error": f"{type(exc).__name__}: {exc}"},
+            body=b"",
+        )
 
 
 def _probe_oversized_content_length(
@@ -395,6 +402,7 @@ def verify_live_or_local_target(
     mode: Literal["sidecar", "swa"] = "sidecar",
     api_token: str | None = None,
     timeout_s: float = 15.0,
+    cold_start_wait_s: float = 45.0,
 ) -> DeploymentVerificationReport:
     """Run end-to-end dual-surface security, CSP/SRI, CaMeL, auth, and zero-salt verification."""
     root = base_url.rstrip("/")
@@ -404,6 +412,20 @@ def verify_live_or_local_target(
     observed_version: str | None = None
 
     auth_headers: dict[str, str] = {"Authorization": f"Bearer {api_token}"} if api_token else {}
+
+    # 0. Bounded scale-to-zero warm-up on /health for sidecar targets (minReplicas: 0 cold start)
+    warmed_health_resp: HttpProbeResponse | None = None
+    if mode == "sidecar":
+        deadline = time.monotonic() + max(0.0, float(cold_start_wait_s))
+        while True:
+            rem = deadline - time.monotonic()
+            attempt_timeout = min(timeout_s, max(1.0, rem)) if cold_start_wait_s > 0 else timeout_s
+            warmed_health_resp = _http_request(f"{root}/health", timeout_s=attempt_timeout)
+            if warmed_health_resp.status not in (0, 502, 503, 504):
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(3.0, max(0.1, deadline - time.monotonic())))
 
     # 1. Contrastive Dual-Surface Inspector workpapers (HTML + Live SHA-384 SRI)
     expected_cases: tuple[tuple[str, str], ...] = (
@@ -510,9 +532,15 @@ def verify_live_or_local_target(
 
     # 4. Sidecar Active Perimeter Probes (Health, RFC 9110 Accept, Key, 401, 403, 413)
     if mode == "sidecar":
-        health_resp = _http_request(f"{root}/health", timeout_s=timeout_s)
+        health_resp = (
+            warmed_health_resp
+            if warmed_health_resp is not None and warmed_health_resp.status == 200
+            else _http_request(f"{root}/health", timeout_s=timeout_s)
+        )
         if health_resp.status != 200:
-            failures.append(f"HEALTH_STATUS: expected 200, got {health_resp.status}")
+            err_hint = health_resp.header("x-argus-probe-error")
+            suffix = f" ({err_hint})" if err_hint else ""
+            failures.append(f"HEALTH_STATUS: expected 200, got {health_resp.status}{suffix}")
         else:
             _check_security_headers(health_resp, "/health", failures)
             _check_zero_secret_leaks(health_resp, "/health", failures)
@@ -522,7 +550,7 @@ def verify_live_or_local_target(
                     failures.append(f"HEALTH_PAYLOAD_INVALID: {hjson!r}")
                 observed_version = str(hjson.get("version", ""))
                 compiler_key_id = str(hjson.get("compiler_key_id", ""))
-                if not compiler_key_id.startswith("ed25519:"):
+                if not compiler_key_id.startswith(("ed25519:", "hybrid-ed25519-mldsa65:")):
                     failures.append(f"HEALTH_KEY_ID_INVALID: {compiler_key_id!r}")
                 else:
                     checks_passed.append("sidecar:health")
@@ -562,7 +590,7 @@ def verify_live_or_local_target(
             _check_zero_secret_leaks(pub_resp, "/v1/public-key", failures)
             try:
                 pk = json.loads(pub_resp.text())
-                if pk.get("algorithm") != "Ed25519" or "BEGIN PUBLIC KEY" not in str(pk.get("public_key_pem", "")):
+                if pk.get("algorithm") not in ("Ed25519", "Hybrid-Ed25519-ML-DSA-65") or "BEGIN PUBLIC KEY" not in str(pk.get("public_key_pem", "")):
                     failures.append("PUBLIC_KEY_PAYLOAD_INVALID")
                 else:
                     checks_passed.append("sidecar:public-key")
@@ -604,7 +632,7 @@ def verify_live_or_local_target(
                 failures.append(f"BODY_CAP_413_BYPASS: expected 413 on 10MiB+1 Content-Length, got {st_413}")
             else:
                 checks_passed.append("sidecar:413:body-cap")
-        except OSError as exc:
+        except (http.client.HTTPException, ssl.SSLError, TimeoutError, OSError) as exc:
             failures.append(f"BODY_CAP_413_PROBE_ERROR: {exc}")
 
     return DeploymentVerificationReport(
@@ -649,6 +677,12 @@ def main(argv: list[str] | None = None) -> int:
         default=15.0,
         help="Per-request HTTP/HTTPS timeout in seconds (default: 15.0).",
     )
+    parser.add_argument(
+        "--cold-start-wait-seconds",
+        type=float,
+        default=45.0,
+        help="Bounded warm-up window polling /health for scale-to-zero sidecar targets (default: 45.0).",
+    )
     args = parser.parse_args(argv)
 
     if not args.audit_iac and not args.url:
@@ -688,6 +722,7 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             api_token=api_token,
             timeout_s=float(args.timeout),
+            cold_start_wait_s=float(args.cold_start_wait_seconds),
         )
         print(json.dumps(report.to_dict(), indent=2))
         if not report.passed:

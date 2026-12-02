@@ -245,6 +245,10 @@ def test_demo_live_four_morphism_chain_and_cli_json(
 
     assert wall_s <= 2.0, f"run_demo exceeded 2.0s budget: {wall_s:.3f}s"
     assert report.all_morphisms_passed is True
+    assert report.settlement_stage["etl_drop_status"] == "FAILED"
+    assert "UPSTREAM_ETL_ROW_DROPPED" in report.settlement_stage["etl_drop_violation_codes"]
+    assert report.settlement_stage["clean_status"] == "VERIFIED"
+    assert report.settlement_stage["anchored_event_count"] == 5
     assert report.sql_stage["limit_query_status"] == "FAILED"
     assert "SQL_LIMIT_TRUNCATION" in report.sql_stage["limit_violation_codes"]
     assert report.sql_stage["omitted_rows"] == 3
@@ -257,6 +261,7 @@ def test_demo_live_four_morphism_chain_and_cli_json(
     assert "UNRESOLVED_TYPED_HOLE_BLOCKS_AUTO_DISMISSAL" in report.z3_ir_stage["unresolved_hole_codes"]
     assert report.z3_ir_stage["typed_hole_verified"] is True
     assert report.z3_ir_stage["claim_ir_grounded_passed"] is True
+    assert report.cose_stage["settlement_anchor_status"] == "VERIFIED"
     assert report.cose_stage["scitt_log_status"] == "VERIFIED"
     assert report.cose_stage["sql_proof_status"] == "VERIFIED"
     assert report.cose_stage["fincen_xml_status"] == "VERIFIED"
@@ -269,18 +274,23 @@ def test_demo_live_four_morphism_chain_and_cli_json(
     # CLI `demo` in both text and --format json modes
     assert cli_main(["demo"]) == 0
     txt_out = capsys.readouterr().out
-    assert "ALL 4 MORPHISMS VERIFIED LIVE" in txt_out
+    assert "ALL 5 MORPHISMS VERIFIED LIVE" in txt_out
+    assert "pi_SETTLE" in txt_out
     assert "TypedHole [MLRO]" in txt_out
 
     assert cli_main(["demo", "--format", "json"]) == 0
     js_out = json.loads(capsys.readouterr().out)
     assert js_out["all_morphisms_passed"] is True
+    assert js_out["stages"]["pi_settle"]["clean_status"] == "VERIFIED"
     assert js_out["stages"]["pi_sql"]["omitted_rows"] == 3
     assert js_out["stages"]["pi_z3_and_ir"]["typed_hole_verified"] is True
+    assert js_out["stages"]["pi_cose"]["settlement_anchor_status"] == "VERIFIED"
     assert js_out["stages"]["pi_cose"]["fincen_xml_status"] == "VERIFIED"
     assert js_out["stages"]["pi_cose"]["smuggled_payload_rejected"] is True
 
-    # Injected-failure tests killing M85 (SQL truncation), M86 (smuggled payload) & M99 (defensive SAR)
+    # Injected-failure tests killing M85 (SQL truncation), M86 (smuggled payload), M99 (defensive SAR) & pi_SETTLE drop
+    with pytest.raises(DemoIntegrityError, match="pi_SETTLE"):
+        run_demo(inject_etl_drop=False)
     with pytest.raises(DemoIntegrityError, match="LIMIT 2 truncation"):
         run_demo(
             trunc_sql_override=(

@@ -1,8 +1,8 @@
 """Production CLI for `argus` / `argus-verify` (Layer-4 Granola 5-Verb Prune).
 
 Five MECE top-level verbs (zero eager heavy imports -> `--help` < 150 ms):
-  argus demo       <=2.0s zero-key live 4-Morphism proof showcase (pi_SQL, pi_Z3/IR, pi_COSE)
-  argus verify     Unified deterministic verifier (proposal/seal, bundle, policy, FinCEN, disclosure, FBO)
+  argus demo       <=2.0s zero-key live 5-Morphism proof showcase (pi_SETTLE, pi_SQL, pi_Z3/IR, pi_COSE)
+  argus verify     Unified deterministic verifier (proposal/seal, bundle, certificates, policy, FinCEN, disclosure, FBO)
   argus audit-sql  Layer-2 anti-LIMIT/join-fanout/float-drift/"Clean Too Good" SQL completeness prover
   argus replay     Layer-3 <2-hr read-only historical cohort shadow auditor & MLRO override regression gate
   argus serve      Hardened FastAPI verification sidecar
@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 
 VISIBLE_VERBS: tuple[str, ...] = ("demo", "verify", "audit-sql", "replay", "serve")
 _VERB_HELP: dict[str, str] = {
-    "demo": "Run <=2.0s zero-key live 4-Morphism showcase (pi_SQL + pi_Z3/IR + pi_COSE)",
-    "verify": "Verify proposals (+ optional --seal .zip), bundles, policies, FinCEN XML, disclosures, or FBO reserves",
+    "demo": "Run <=2.0s zero-key live 5-Morphism showcase (pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE)",
+    "verify": "Verify proposals (+ --seal), bundles, certificates, policies, FinCEN XML, disclosures, or FBO reserves",
     "audit-sql": "Prove SQL-to-ledger completeness (anti-LIMIT, join chasm/fan-out, float drift, Clean Too Good)",
     "replay": "Shadow-audit historical bank disposition cohorts or run signed MLRO override regression fixtures",
     "serve": "Start the hardened FastAPI verification sidecar",
@@ -56,18 +56,94 @@ def _emit(payload: dict[str, Any], *, fmt: str = "json", text_summary: str | Non
         print(json.dumps(payload, indent=2, sort_keys=True), file=stream)
 
 
-def _load_ledger(ledger_path_str: str, namespace: str = "cli_ledger") -> Any:
+def _load_signing_key(pem_path: str) -> Any:
+    """Load either an Ed25519 or Hybrid Ed25519 + ML-DSA-65 private PEM key."""
+    from pathlib import Path
+
+    from .crypto import load_any_signer_from_private_pem
+
+    return load_any_signer_from_private_pem(Path(pem_path).read_bytes())
+
+
+def _load_log_signing_key(pem_path: str) -> Any:
+    """Load an Ed25519 signer for RFC 9052 SCITT logs (extracting Ed25519 from Hybrid PEM if needed)."""
+    from .crypto import HybridEd25519MLDSA65Signer
+
+    signer = _load_signing_key(pem_path)
+    if isinstance(signer, HybridEd25519MLDSA65Signer):
+        return signer.ed25519_signer
+    return signer
+
+
+def _load_ledger(
+    ledger_path_str: str,
+    namespace: str = "cli_ledger",
+    *,
+    sql_cert_path: str | None = None,
+    sql_pub_path: str | None = None,
+    settlement_anchor_path: str | None = None,
+    settlement_pub_path: str | None = None,
+) -> Any:
     import json
     from pathlib import Path
 
     from .adapters.csv_intake import load_canonical_csv_dir
     from .ledger import CanonicalLedger
 
+    sql_pub = Path(sql_pub_path).read_bytes() if sql_pub_path else None
+    settle_pub = Path(settlement_pub_path).read_bytes() if settlement_pub_path else None
+
     ledger_path = Path(ledger_path_str)
     if ledger_path.is_dir():
-        return load_canonical_csv_dir(ledger_path, namespace)
-    data = json.loads(ledger_path.read_text(encoding="utf-8"))
-    return CanonicalLedger.from_dict(data)
+        ledger = load_canonical_csv_dir(ledger_path, namespace)
+    else:
+        data = json.loads(ledger_path.read_text(encoding="utf-8"))
+        ledger = CanonicalLedger.from_dict(
+            data,
+            sql_public_key_pem=sql_pub if sql_cert_path is None else None,
+            settlement_public_key_pem=settle_pub if settlement_anchor_path is None else None,
+        )
+
+    if sql_cert_path:
+        raw_sp = json.loads(Path(sql_cert_path).read_text(encoding="utf-8"))
+        if not isinstance(raw_sp, dict):
+            raise ValueError("--sql-cert JSON must be an object")
+        cert_dict = raw_sp["certificate"] if isinstance(raw_sp.get("certificate"), dict) else raw_sp
+        controls = ledger.reconciliation.get("controls") if isinstance(ledger.reconciliation, dict) else None
+        existing_settle = (
+            ledger.reconciliation.get("settlement_anchor")
+            if isinstance(ledger.reconciliation, dict) and settlement_anchor_path is None
+            else None
+        )
+        ledger = CanonicalLedger.build(
+            namespace=ledger.namespace,
+            entities=list(ledger.entities.values()),
+            accounts=list(ledger.accounts.values()),
+            relationships=list(ledger.relationships),
+            transactions=list(ledger.transactions.values()),
+            controls=controls if isinstance(controls, dict) else None,
+            source_files=ledger.source_files,
+            provenance=ledger.provenance,
+            sql_certificate=cert_dict,
+            sql_public_key_pem=sql_pub,
+            require_passed_sql_proof=True,
+            verify_sql_ledger_parity=True,
+            settlement_anchor=existing_settle if isinstance(existing_settle, dict) else None,
+            settlement_public_key_pem=settle_pub if existing_settle is not None else None,
+            require_passed_settlement_anchor=True,
+            _allow_unkeyed_signed_sql_proof=(sql_pub is None),
+        )
+
+    if settlement_anchor_path:
+        raw_sa = json.loads(Path(settlement_anchor_path).read_text(encoding="utf-8"))
+        if not isinstance(raw_sa, dict):
+            raise ValueError("--settlement-anchor JSON must be an object")
+        ledger.bind_settlement_anchor(
+            raw_sa,
+            public_key_pem=settle_pub,
+            require_passed=True,
+        )
+    return ledger
 
 
 _MAX_STDIN_BYTES: int = 10 * 1024 * 1024  # 10 MiB bounded stdin pipe cap
@@ -134,7 +210,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
 
 
 def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
-    """Auto-route positional `argus verify <target>` to bundle, FinCEN XML, disclosure, or policy."""
+    """Auto-route positional `argus verify <target>` to bundle, FinCEN XML, certificates, disclosure, or policy."""
     import json
     from pathlib import Path
 
@@ -144,10 +220,27 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
 
     explicit_conflict = any(
         bool(getattr(args, attr, None))
-        for attr in ("ledger", "proposal", "claim_ir", "canary", "bundle", "fincen_xml", "disclosure_proof", "camt053", "owners")
+        for attr in (
+            "ledger",
+            "proposal",
+            "claim_ir",
+            "canary",
+            "bundle",
+            "fincen_xml",
+            "disclosure_proof",
+            "camt053",
+            "owners",
+            "sql_cert",
+            "settlement_anchor",
+            "fbo_attestation",
+            "override_fixture",
+        )
     )
     if explicit_conflict:
-        raise ValueError("Do not combine a positional target with explicit --ledger/--proposal/--claim-ir/--canary/--bundle/--fincen-xml/--disclosure-proof/--camt053 flags")
+        raise ValueError(
+            "Do not combine a positional target with explicit --ledger/--proposal/--claim-ir/--canary/--bundle/"
+            "--fincen-xml/--disclosure-proof/--camt053/--sql-cert/--settlement-anchor/--fbo-attestation/--override-fixture flags"
+        )
 
     tp = Path(target)
     if not tp.exists():
@@ -184,8 +277,28 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
                 raise ValueError("Specify either positional policy file or --policy-pack, not both")
             args.policy_pack = target
             return
+        if "certificate_version" in raw_obj and "anchor_digest" in raw_obj and "rails_verified" in raw_obj:
+            args.settlement_anchor = target
+            return
+        if (
+            "certificate_version" in raw_obj
+            and "certificate_digest" in raw_obj
+            and "result_set_digest" in raw_obj
+        ) or (
+            isinstance(raw_obj.get("certificate"), dict)
+            and "result_set_digest" in raw_obj["certificate"]
+        ):
+            args.sql_cert = target
+            return
+        if "attestation_version" in raw_obj and "attestation_digest" in raw_obj and "statement_id" in raw_obj:
+            args.fbo_attestation = target
+            return
+        if "fixture_version" in raw_obj and "fixture_digest" in raw_obj and "override_disposition" in raw_obj:
+            args.override_fixture = target
+            return
         raise ValueError(
-            f"Could not auto-detect JSON target {tp.name}; use explicit --ledger/--proposal, --policy-pack, or --disclosure-proof"
+            f"Could not auto-detect JSON target {tp.name}; use explicit --ledger/--proposal, --policy-pack, "
+            "--disclosure-proof, --sql-cert, --settlement-anchor, --fbo-attestation, or --override-fixture"
         )
     raise ValueError(f"Unsupported positional target extension {sfx!r}; specify an explicit verification flag")
 
@@ -203,14 +316,32 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     disclosure_mode = bool(args.disclosure_proof)
     fbo_mode = bool(args.camt053 or args.owners)
     policy_mode = bool(args.policy_pack) and not proposal_mode and not bundle_mode
+    sql_cert_mode = bool(getattr(args, "sql_cert", None)) and not proposal_mode
+    settlement_cert_mode = bool(getattr(args, "settlement_anchor", None)) and not proposal_mode
+    fbo_attestation_mode = bool(getattr(args, "fbo_attestation", None))
+    override_fixture_mode = bool(getattr(args, "override_fixture", None))
 
     active_count = sum(
-        int(x) for x in (proposal_mode, canary_mode, bundle_mode, fincen_mode, disclosure_mode, fbo_mode, policy_mode)
+        int(x)
+        for x in (
+            proposal_mode,
+            canary_mode,
+            bundle_mode,
+            fincen_mode,
+            disclosure_mode,
+            fbo_mode,
+            policy_mode,
+            sql_cert_mode,
+            settlement_cert_mode,
+            fbo_attestation_mode,
+            override_fixture_mode,
+        )
     )
     if active_count != 1:
         msg = (
             "Specify exactly one verification target: <target-file>, (--ledger & --proposal|--claim-ir), "
-            "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, or (--camt053 & --owners)"
+            "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, --sql-cert, "
+            "--settlement-anchor, --fbo-attestation, --override-fixture, or (--camt053 & --owners)"
         )
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
@@ -252,7 +383,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         from .smt_policy import SMTUnavailableError
         from .verifier import VerificationPolicy, verify_investigation
 
-        ledger = _load_ledger(args.ledger, namespace=args.namespace)
+        ledger = _load_ledger(
+            args.ledger,
+            namespace=args.namespace,
+            sql_cert_path=getattr(args, "sql_cert", None),
+            sql_pub_path=getattr(args, "sql_pub", None),
+            settlement_anchor_path=getattr(args, "settlement_anchor", None),
+            settlement_pub_path=getattr(args, "settlement_pub", None),
+        )
         try:
             if claim_ir_arg:
                 raw_ir_obj = json.loads(_read_text_arg_or_stdin(claim_ir_arg))
@@ -284,13 +422,17 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
         if args.seal:
             from .bundle import VerificationFailedError, compile_signed_bundle, write_bundle_zip
-            from .crypto import Ed25519Signer
+            from .crypto import Ed25519Signer, HybridEd25519MLDSA65Signer
             from .transparency import JsonlFileLogStore, TransparencyLog
 
             if args.key:
-                signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
+                signer = _load_signing_key(args.key)
             elif args.ephemeral_key:
-                signer = Ed25519Signer.generate()
+                signer = (
+                    HybridEd25519MLDSA65Signer.generate()
+                    if getattr(args, "hybrid", False)
+                    else Ed25519Signer.generate()
+                )
             else:
                 msg = "--seal requires --key PEM (or explicit --ephemeral-key for non-production runs)"
                 _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
@@ -302,7 +444,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                     msg = "--log-key is required when --log-file is supplied"
                     _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
                     return 2
-                log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
+                log_signer = _load_log_signing_key(args.log_key)
                 tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
 
             try:
@@ -458,13 +600,120 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         _emit(sd_payload, fmt=fmt, text_summary=f"DISCLOSURE {'VERIFIED' if ok_sd else 'FAILED'}")
         return 0 if ok_sd else 1
 
+    if sql_cert_mode:
+        from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
+
+        raw_sp = json.loads(Path(args.sql_cert).read_text(encoding="utf-8"))
+        if not isinstance(raw_sp, dict):
+            raise ValueError("SQLCompletenessCertificate JSON must be an object")
+        cert_raw = raw_sp["certificate"] if isinstance(raw_sp.get("certificate"), dict) else raw_sp
+        sql_pub = Path(args.sql_pub).read_bytes() if args.sql_pub else None
+        ok_sig, errs_sp = verify_sql_certificate_signature(cert_raw, public_key_pem=sql_pub)
+        cert_status = str(cert_raw.get("status", "UNKNOWN"))
+        if ok_sig:
+            cert_obj = SQLCompletenessCertificate.from_dict(cert_raw)
+            cert_status = cert_obj.status
+            if cert_obj.status != "VERIFIED":
+                errs_sp.append(f"SQLCompletenessCertificate status is {cert_obj.status}, not VERIFIED")
+        ok_sp = ok_sig and not errs_sp and cert_status == "VERIFIED"
+        _emit(
+            {
+                "verified": ok_sp,
+                "certificate_type": "SQLCompletenessCertificate",
+                "status": cert_status,
+                "certificate_digest": cert_raw.get("certificate_digest"),
+                "errors": errs_sp,
+            },
+            fmt=fmt,
+            text_summary=f"SQL CERTIFICATE {'VERIFIED' if ok_sp else 'FAILED'} (status={cert_status})",
+        )
+        return 0 if ok_sp else 1
+
+    if settlement_cert_mode:
+        from .settlement_anchor import SettlementAnchorCertificate, verify_settlement_anchor_signature
+
+        raw_sa = json.loads(Path(args.settlement_anchor).read_text(encoding="utf-8"))
+        if not isinstance(raw_sa, dict):
+            raise ValueError("SettlementAnchorCertificate JSON must be an object")
+        settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
+        ok_sa_sig, errs_sa = verify_settlement_anchor_signature(raw_sa, public_key_pem=settle_pub)
+        cert_sa = SettlementAnchorCertificate.from_dict(raw_sa)
+        if cert_sa.signature is not None and settle_pub is None:
+            errs_sa.append("--settlement-pub is required to verify a signed SettlementAnchorCertificate")
+        if cert_sa.status != "VERIFIED":
+            errs_sa.append(f"SettlementAnchorCertificate status is {cert_sa.status}, not VERIFIED")
+        ok_sa = ok_sa_sig and not errs_sa and cert_sa.status == "VERIFIED"
+        _emit(
+            {
+                "verified": ok_sa,
+                "certificate_type": "SettlementAnchorCertificate",
+                "status": cert_sa.status,
+                "anchor_digest": cert_sa.anchor_digest,
+                "rails_verified": list(cert_sa.rails_verified),
+                "errors": errs_sa,
+            },
+            fmt=fmt,
+            text_summary=f"SETTLEMENT ANCHOR {'VERIFIED' if ok_sa else 'FAILED'} (status={cert_sa.status})",
+        )
+        return 0 if ok_sa else 1
+
+    if fbo_attestation_mode:
+        from .reconciliation import verify_fbo_attestation
+
+        raw_att = json.loads(Path(args.fbo_attestation).read_text(encoding="utf-8"))
+        if not isinstance(raw_att, dict):
+            raise ValueError("FboReconciliationAttestation JSON must be an object")
+        fbo_pub_path = getattr(args, "compiler_pub", None) or getattr(args, "fbo_pub", None)
+        fbo_pub = Path(fbo_pub_path).read_bytes() if fbo_pub_path else None
+        log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
+        ok_att, errs_att = verify_fbo_attestation(raw_att, public_key_pem=fbo_pub, log_public_key_pem=log_pub)
+        att_status = str(raw_att.get("status", "UNKNOWN"))
+        if att_status != "RECONCILED":
+            errs_att.append(f"FBO attestation status is {att_status}, not RECONCILED")
+        ok_fbo_cert = ok_att and not errs_att and att_status == "RECONCILED"
+        _emit(
+            {
+                "verified": ok_fbo_cert,
+                "certificate_type": "FboReconciliationAttestation",
+                "status": att_status,
+                "regulatory_profile": raw_att.get("regulatory_profile"),
+                "attestation_digest": raw_att.get("attestation_digest"),
+                "errors": errs_att,
+            },
+            fmt=fmt,
+            text_summary=f"FBO ATTESTATION {'VERIFIED' if ok_fbo_cert else 'FAILED'} (status={att_status})",
+        )
+        return 0 if ok_fbo_cert else 1
+
+    if override_fixture_mode:
+        from .replay import verify_mlro_override_fixture
+
+        raw_fx = json.loads(Path(args.override_fixture).read_text(encoding="utf-8"))
+        if not isinstance(raw_fx, dict):
+            raise ValueError("MLROOverrideFixture JSON must be an object")
+        mlro_pub_path = getattr(args, "reviewer_pub", None) or getattr(args, "mlro_pub", None)
+        mlro_pub = Path(mlro_pub_path).read_bytes() if mlro_pub_path else None
+        ok_fx, errs_fx = verify_mlro_override_fixture(raw_fx, mlro_public_key_pem=mlro_pub)
+        _emit(
+            {
+                "verified": ok_fx,
+                "certificate_type": "MLROOverrideFixture",
+                "fixture_id": raw_fx.get("fixture_id"),
+                "case_id": raw_fx.get("case_id"),
+                "fixture_digest": raw_fx.get("fixture_digest"),
+                "errors": errs_fx,
+            },
+            fmt=fmt,
+            text_summary=f"OVERRIDE FIXTURE {'VERIFIED' if ok_fx else 'FAILED'}",
+        )
+        return 0 if ok_fx else 1
+
     # FBO / GENIUS Act 1:1 Reserve reconciliation mode
     if not (args.camt053 and args.owners):
         msg = "Custodial FBO / GENIUS reserve verification requires both --camt053 and --owners"
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
     from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
-    from .crypto import Ed25519Signer
     from .reconciliation import reconcile_custodial_fbo
     from .transparency import JsonlFileLogStore, TransparencyLog
 
@@ -477,7 +726,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if args.pacs008:
         p_path = Path(args.pacs008)
         wire_ledger = parse_iso20022_pacs008(p_path.read_bytes(), filename=p_path.name)
-    signer_fbo = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
+    signer_fbo = _load_signing_key(args.key) if args.key else None
     tlog_fbo = None
     if args.log_file:
         if not args.log_key:
@@ -486,7 +735,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             return 2
         tlog_fbo = TransparencyLog(
             args.log_id,
-            Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes()),
+            _load_log_signing_key(args.log_key),
             store=JsonlFileLogStore(Path(args.log_file)),
         )
     att = reconcile_custodial_fbo(
@@ -509,7 +758,6 @@ def _cmd_audit_sql(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
 
-    from .crypto import Ed25519Signer
     from .sql_proof import (
         EpistemicBaseline,
         SQLAuditConfig,
@@ -553,7 +801,7 @@ def _cmd_audit_sql(args: argparse.Namespace) -> int:
         epistemic_baseline=baseline,
         forbid_any_limit_clause=args.forbid_any_limit,
     )
-    signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
+    signer = _load_signing_key(args.key) if args.key else None
 
     if wh_path.is_dir():
         csv_tables = {p.stem: p for p in sorted(wh_path.glob("*.csv"))}
@@ -687,14 +935,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         msg = "FastAPI/uvicorn sidecar dependencies not installed. Run: pip install 'argus-verify[sidecar]'"
         _emit({"error": msg}, fmt=args.format, text_summary=msg, err=True)
         return 2
-    from .crypto import Ed25519Signer
     from .server import create_sidecar_app
     from .transparency import JsonlFileLogStore, TransparencyLog
 
-    signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
+    signer = _load_signing_key(args.key) if args.key else None
     tlog = None
     if args.log_file and args.log_key:
-        log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
+        log_signer = _load_log_signing_key(args.log_key)
         tlog = TransparencyLog("argus-sidecar-log", log_signer, store=JsonlFileLogStore(Path(args.log_file)))
     app = create_sidecar_app(compiler_signer=signer, transparency_log=tlog)
     uvicorn.run(app, host=args.host, port=args.port)
@@ -708,11 +955,18 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
 
-    from .crypto import Ed25519Signer
+    from .crypto import AnySigner, Ed25519Signer, HybridEd25519MLDSA65Signer, is_mldsa65_available
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    signer = Ed25519Signer.generate()
+    signer: AnySigner
+    if getattr(args, "hybrid", False):
+        if not is_mldsa65_available():
+            print("Native OpenSSL ML-DSA-65 (cryptography >= 46 / OpenSSL >= 3.5) is unavailable", file=sys.stderr)
+            return 2
+        signer = HybridEd25519MLDSA65Signer.generate()
+    else:
+        signer = Ed25519Signer.generate()
     priv_path = out_dir / f"{args.name}.pem"
     pub_path = out_dir / f"{args.name}.pub.pem"
     priv_path.write_bytes(signer.private_key_pem())
@@ -782,15 +1036,21 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .bundle import VerificationFailedError, compile_signed_bundle, write_bundle_zip
-    from .crypto import Ed25519Signer
     from .proposer import ProposedInvestigation
     from .smt_policy import SMTUnavailableError
     from .transparency import JsonlFileLogStore, TransparencyLog
     from .verifier import VerificationPolicy
 
-    ledger = _load_ledger(args.ledger, namespace=args.namespace)
+    ledger = _load_ledger(
+        args.ledger,
+        namespace=args.namespace,
+        sql_cert_path=getattr(args, "sql_cert", None),
+        sql_pub_path=getattr(args, "sql_pub", None),
+        settlement_anchor_path=getattr(args, "settlement_anchor", None),
+        settlement_pub_path=getattr(args, "settlement_pub", None),
+    )
     proposal = ProposedInvestigation.model_validate_json(Path(args.proposal).read_text(encoding="utf-8"))
-    signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
+    signer = _load_signing_key(args.key)
     pack = _load_policy_pack(args.policy_pack)
     pol = VerificationPolicy(bank_policy_pack=pack) if pack is not None else None
 
@@ -799,7 +1059,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         if not args.log_key:
             print("--log-key is required when --log-file is supplied", file=sys.stderr)
             return 2
-        log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
+        log_signer = _load_log_signing_key(args.log_key)
         tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
 
     try:
@@ -839,10 +1099,15 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
 
-    from .bundle import add_approval_to_bundle_zip, resolve_typed_holes_and_reseal
-    from .crypto import Ed25519Signer
+    from .bundle import (
+        BundleError,
+        VerificationFailedError,
+        add_approval_to_bundle_zip,
+        resolve_typed_holes_and_reseal,
+    )
+    from .transparency import JsonlFileLogStore, TransparencyLog
 
-    signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes())
+    signer = _load_signing_key(args.key)
     raw_resolutions: list[str] = list(getattr(args, "resolve_hole", None) or [])
     if raw_resolutions:
         if args.decision != "APPROVED":
@@ -867,16 +1132,35 @@ def _cmd_approve(args: argparse.Namespace) -> int:
                 return 2
             hid, rationale = item.split("=", 1)
             hole_resolutions[hid.strip()] = rationale.strip()
-        compiler_signer = Ed25519Signer.from_private_pem(Path(args.compiler_key).read_bytes())
-        resealed, approval = resolve_typed_holes_and_reseal(
-            Path(args.bundle),
-            Path(args.out),
-            hole_resolutions=hole_resolutions,
-            reviewer_id=args.reviewer_id,
-            reviewer_signer=signer,
-            compiler_signer=compiler_signer,
-            review_note=args.note or "",
-        )
+        compiler_signer = _load_signing_key(args.compiler_key)
+        tlog = None
+        if getattr(args, "log_file", None):
+            if not getattr(args, "log_key", None):
+                print("--log-key is required when --log-file is supplied", file=sys.stderr)
+                return 2
+            tlog = TransparencyLog(
+                getattr(args, "log_id", "argus-local-log"),
+                _load_log_signing_key(args.log_key),
+                store=JsonlFileLogStore(Path(args.log_file)),
+            )
+        sql_pub = Path(args.sql_pub).read_bytes() if getattr(args, "sql_pub", None) else None
+        settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
+        try:
+            resealed, approval = resolve_typed_holes_and_reseal(
+                Path(args.bundle),
+                Path(args.out),
+                hole_resolutions=hole_resolutions,
+                reviewer_id=args.reviewer_id,
+                reviewer_signer=signer,
+                compiler_signer=compiler_signer,
+                review_note=args.note or "",
+                transparency_log=tlog,
+                sql_public_key_pem=sql_pub,
+                settlement_public_key_pem=settle_pub,
+            )
+        except (BundleError, VerificationFailedError) as exc:
+            print(json.dumps({"error": str(exc), "status": "APPROVAL_REJECTED"}, indent=2, sort_keys=True), file=sys.stderr)
+            return 1
         print(json.dumps({
             "status": "HOLES_RESOLVED_AND_APPROVED",
             "bundle_path": str(args.out),
@@ -884,6 +1168,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
             "revision_number": (resealed.manifest.get("case") or {}).get("revision_number"),
             "parent_bundle_digest": (resealed.manifest.get("case") or {}).get("parent_bundle_digest"),
             "fincen_xml_included": resealed.fincen_xml_bytes is not None,
+            "scitt_leaf_index": resealed.scitt_inclusion_proof.leaf_index if resealed.scitt_inclusion_proof else None,
             "decision": approval.envelope["decision"],
             "reviewer_id": approval.envelope["reviewer_id"],
             "reviewer_key_id": signer.key_id,
@@ -891,14 +1176,18 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         }, indent=2, sort_keys=True))
         return 0
 
-    approval = add_approval_to_bundle_zip(
-        Path(args.bundle),
-        Path(args.out),
-        args.reviewer_id,
-        signer,
-        decision=args.decision,
-        review_note=args.note or "",
-    )
+    try:
+        approval = add_approval_to_bundle_zip(
+            Path(args.bundle),
+            Path(args.out),
+            args.reviewer_id,
+            signer,
+            decision=args.decision,
+            review_note=args.note or "",
+        )
+    except BundleError as exc:
+        print(json.dumps({"error": str(exc), "status": "APPROVAL_REJECTED"}, indent=2, sort_keys=True), file=sys.stderr)
+        return 1
     print(json.dumps({
         "status": "APPROVED_AND_SIGNED",
         "bundle_path": str(args.out),
@@ -920,6 +1209,8 @@ def _cmd_verify_bundle(args: argparse.Namespace) -> int:
     comp_pub = Path(args.compiler_pub).read_bytes() if args.compiler_pub else None
     rev_pub = Path(args.reviewer_pub).read_bytes() if args.reviewer_pub else None
     log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
+    sql_pub = Path(args.sql_pub).read_bytes() if getattr(args, "sql_pub", None) else None
+    settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
     src_dir = Path(args.source_dir) if args.source_dir else None
     pack = _load_policy_pack(args.policy_pack)
     try:
@@ -928,6 +1219,8 @@ def _cmd_verify_bundle(args: argparse.Namespace) -> int:
             compiler_public_key_pem=comp_pub,
             reviewer_public_key_pem=rev_pub,
             log_public_key_pem=log_pub,
+            sql_public_key_pem=sql_pub,
+            settlement_public_key_pem=settle_pub,
             source_dir=src_dir,
             policy_pack=pack,
             require_approval=args.require_approval,
@@ -989,7 +1282,6 @@ def _cmd_log_verify_consistency(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
 
-    from .crypto import Ed25519Signer
     from .transparency import (
         ConsistencyProof,
         JsonlFileLogStore,
@@ -1005,7 +1297,7 @@ def _cmd_log_verify_consistency(args: argparse.Namespace) -> int:
         second_sth = SignedTreeHead.from_dict(json.loads(Path(args.second_sth).read_text(encoding="utf-8")))
         proof = ConsistencyProof.from_dict(json.loads(Path(args.proof).read_text(encoding="utf-8")))
     elif args.log_file and args.log_key:
-        log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
+        log_signer = _load_log_signing_key(args.log_key)
         tlog = TransparencyLog(first_sth.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
         second_sth = tlog.current_sth()
         proof = tlog.consistency_proof(first_sth.tree_size, second_sth=second_sth)
@@ -1055,6 +1347,7 @@ def _cmd_disclose(args: argparse.Namespace) -> int:
         fields,
         scitt_leaf_payload=receipt,
         scitt_inclusion_proof=InclusionProof.from_dict(scitt_raw) if scitt_raw else None,
+        scitt_cose_receipt_bytes=members.get("scitt_receipt.cose"),
     )
     out_text = json.dumps(proof.to_dict(), indent=2, sort_keys=True) + "\n"
     if args.out:
@@ -1119,7 +1412,6 @@ def _cmd_reconcile_fbo(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
-    from .crypto import Ed25519Signer
     from .reconciliation import reconcile_custodial_fbo
     from .transparency import JsonlFileLogStore, TransparencyLog
 
@@ -1134,19 +1426,20 @@ def _cmd_reconcile_fbo(args: argparse.Namespace) -> int:
         p_path = Path(args.pacs008)
         wire_ledger = parse_iso20022_pacs008(p_path.read_bytes(), filename=p_path.name)
 
-    signer = Ed25519Signer.from_private_pem(Path(args.key).read_bytes()) if args.key else None
+    signer = _load_signing_key(args.key) if args.key else None
     tlog = None
     if args.log_file:
         if not args.log_key:
             print("--log-key is required when --log-file is supplied", file=sys.stderr)
             return 2
-        log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
+        log_signer = _load_log_signing_key(args.log_key)
         tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
 
     att = reconcile_custodial_fbo(
         stmt,
         owners,
         wire_ledger=wire_ledger,
+        regulatory_profile=getattr(args, "regulatory_profile", "PROPOSED_FDIC_12_CFR_PART_375_FBO"),
         signer=signer,
         transparency_log=tlog,
     )
@@ -1190,8 +1483,8 @@ def _format_top_level_help() -> str:
     lines = [
         f"usage: argus [-h] [-V] [--schema] {{{verb_list}}} ...",
         "",
-        "argus-verify v2.0 - Proof-Carrying AML Verification, Anti-LIMIT SQL Proofs,",
-        "Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI",
+        "argus-verify v2.1 - 5-Morphism Proof-Carrying AML Verification, Settlement Anchors,",
+        "Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI",
         "",
         "positional arguments:",
         f"  {{{verb_list}}}",
@@ -1278,8 +1571,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argus",
         description=(
-            "argus-verify v2.0 - Proof-Carrying AML Verification, Anti-LIMIT SQL Proofs, "
-            "Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI"
+            "argus-verify v2.1 - 5-Morphism Proof-Carrying AML Verification, Settlement Anchors, "
+            "Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI"
         ),
     )
     sub = parser.add_subparsers(
@@ -1301,13 +1594,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ver = sub.add_parser(
         "verify",
-        help="Verify proposals (+ optional --seal .zip), bundles, policies, FinCEN XML, disclosures, or FBO reserves",
+        help=_VERB_HELP["verify"],
     )
     p_ver.add_argument(
         "target",
         nargs="?",
         default=None,
-        help="Optional file to auto-detect (.zip bundle, .xml FinCEN SAR, .yaml/.yml/.csv policy SOP, or .json disclosure/policy)",
+        help="Optional file to auto-detect (.zip bundle, .xml FinCEN SAR, .yaml/.yml/.csv policy SOP, or .json cert/disclosure/policy)",
     )
     p_ver.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
     p_ver.add_argument("--ledger", default=None, help="Canonical ledger JSON or CSV directory")
@@ -1325,14 +1618,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ver.add_argument("--namespace", default="cli_ledger")
     p_ver.add_argument("--seal", default=None, help="Compile & sign hardened .zip bundle if proposal verifies")
-    p_ver.add_argument("--ephemeral-key", action="store_true", help="Generate ephemeral Ed25519 key when using --seal")
+    p_ver.add_argument("--ephemeral-key", action="store_true", help="Generate ephemeral key when using --seal")
+    p_ver.add_argument("--hybrid", action="store_true", help="Use Hybrid Ed25519 + ML-DSA-65 with --ephemeral-key")
     p_ver.add_argument("--no-fincen-xml", action="store_true", help="Omit FinCEN SAR XML 2.0 when using --seal")
     p_ver.add_argument("--bundle", default=None, help="Hardened .zip Evidence Bundle for offline verification")
-    p_ver.add_argument("--compiler-pub", default=None, help="Compiler Ed25519 public key PEM")
-    p_ver.add_argument("--reviewer-pub", default=None, help="Independent reviewer Ed25519 public key PEM")
+    p_ver.add_argument("--compiler-pub", default=None, help="Compiler Ed25519 or Hybrid public key PEM")
+    p_ver.add_argument("--reviewer-pub", default=None, help="Independent reviewer Ed25519 or Hybrid public key PEM")
     p_ver.add_argument("--log-pub", default=None, help="SCITT transparency log Ed25519 public key PEM")
-    p_ver.add_argument("--sql-pub", default=None, help="SQL completeness certificate Ed25519 public key PEM")
-    p_ver.add_argument("--settlement-pub", default=None, help="Settlement anchor certificate Ed25519 public key PEM")
+    p_ver.add_argument("--sql-pub", default=None, help="SQL completeness certificate public key PEM")
+    p_ver.add_argument("--settlement-pub", default=None, help="Settlement anchor certificate public key PEM")
+    p_ver.add_argument("--sql-cert", default=None, help="SQLCompletenessCertificate JSON (verify standalone or bind to --ledger)")
+    p_ver.add_argument("--settlement-anchor", default=None, help="SettlementAnchorCertificate JSON (verify standalone or bind to --ledger)")
+    p_ver.add_argument("--fbo-attestation", default=None, help="Standalone FboReconciliationAttestation JSON to verify")
+    p_ver.add_argument("--fbo-pub", default=None, help="Public key PEM for standalone FBO attestation verification")
+    p_ver.add_argument("--override-fixture", default=None, help="Standalone MLROOverrideFixture JSON to verify")
+    p_ver.add_argument("--mlro-pub", default=None, help="MLRO public key PEM for standalone override fixture verification")
     p_ver.add_argument("--source-dir", default=None, help="Optional original CSV source directory")
     p_ver.add_argument("--require-approval", action="store_true")
     p_ver.add_argument("--require-scitt", action="store_true")
@@ -1351,7 +1651,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="PROPOSED_FDIC_12_CFR_PART_375_FBO",
         choices=("PROPOSED_FDIC_12_CFR_PART_375_FBO", "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"),
     )
-    p_ver.add_argument("--key", default=None, help="Ed25519 private key PEM (for --seal or FBO signing)")
+    p_ver.add_argument("--key", default=None, help="Ed25519 or Hybrid private key PEM (for --seal or FBO signing)")
     p_ver.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
     p_ver.add_argument("--log-key", default=None, help="Ed25519 private key PEM for SCITT log")
     p_ver.add_argument("--log-id", default="argus-local-log")
@@ -1422,6 +1722,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_key = sub.add_parser("keygen")
     p_key.add_argument("--out-dir", required=True)
     p_key.add_argument("--name", default="compiler")
+    p_key.add_argument("--hybrid", action="store_true", help="Generate Hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 keypair")
     p_key.set_defaults(func=_cmd_keygen)
 
     p_pc = sub.add_parser("policy-check")
@@ -1445,6 +1746,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--out", required=True)
     p_cmp.add_argument("--policy-pack", default=None)
     p_cmp.add_argument("--namespace", default="cli_ledger")
+    p_cmp.add_argument("--sql-cert", default=None)
+    p_cmp.add_argument("--sql-pub", default=None)
+    p_cmp.add_argument("--settlement-anchor", default=None)
+    p_cmp.add_argument("--settlement-pub", default=None)
     p_cmp.add_argument("--no-fincen-xml", action="store_true")
     p_cmp.add_argument("--log-file", default=None)
     p_cmp.add_argument("--log-key", default=None)
@@ -1460,6 +1765,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--note", default="")
     p_app.add_argument("--resolve-hole", action="append", default=None)
     p_app.add_argument("--compiler-key", default=None)
+    p_app.add_argument("--log-file", default=None)
+    p_app.add_argument("--log-key", default=None)
+    p_app.add_argument("--log-id", default="argus-local-log")
+    p_app.add_argument("--sql-pub", default=None)
+    p_app.add_argument("--settlement-pub", default=None)
     p_app.set_defaults(func=_cmd_approve)
 
     p_vb = sub.add_parser("verify-bundle")
@@ -1467,6 +1777,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_vb.add_argument("--compiler-pub", required=True)
     p_vb.add_argument("--reviewer-pub", default=None)
     p_vb.add_argument("--log-pub", default=None)
+    p_vb.add_argument("--sql-pub", default=None)
+    p_vb.add_argument("--settlement-pub", default=None)
     p_vb.add_argument("--source-dir", default=None)
     p_vb.add_argument("--policy-pack", default=None)
     p_vb.add_argument("--require-approval", action="store_true")
@@ -1517,6 +1829,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fbo.add_argument("--camt053", required=True)
     p_fbo.add_argument("--owners", required=True)
     p_fbo.add_argument("--pacs008", default=None)
+    p_fbo.add_argument(
+        "--regulatory-profile",
+        default="PROPOSED_FDIC_12_CFR_PART_375_FBO",
+        choices=("PROPOSED_FDIC_12_CFR_PART_375_FBO", "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"),
+    )
     p_fbo.add_argument("--key", default=None)
     p_fbo.add_argument("--log-file", default=None)
     p_fbo.add_argument("--log-key", default=None)

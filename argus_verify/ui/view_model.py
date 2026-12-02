@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..bundle import (
+    BundleError,
     BundleSecurityError,
     CompiledBundle,
     OfflineAuditReport,
@@ -1322,12 +1323,31 @@ def build_inspector_view_model(
     bundle_id_str = str(signatures.get("bundle_id") or artifact.bundle_id or "unknown-bundle")
     case_id_str = str(case_meta.get("case_id") or artifact.case_id or "unknown-case")
     safe_cli_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in case_id_str)[:48] or "case"
-    signoff_cmd = (
-        f"argus-verify approve --bundle {safe_cli_name}.zip "
-        "--reviewer-id <independent-mlro-id> --key <mlro_ed25519.pem> "
-        f"--out {safe_cli_name}_approved.zip "
-        '--note "Independent MLRO review completed per 31 CFR 1020.320"'
-    )
+    unresolved_hole_ids = [h.hole_id for h in typed_hole_rows if not h.is_resolved]
+    if unresolved_count > 0 or unresolved_hole_ids:
+        hole_flags = " ".join(
+            f'--resolve-hole {hid}="<independent MLRO rationale>"'
+            for hid in (unresolved_hole_ids or ["HOLE-ID"])
+        )
+        scitt_flags = (
+            " --log-file <scitt.jsonl> --log-key <log_ed25519.pem>"
+            if (artifact.scitt_cose_bytes is not None or artifact.scitt_receipt_bytes is not None)
+            else ""
+        )
+        signoff_cmd = (
+            f"argus-verify approve --bundle {safe_cli_name}.zip "
+            "--reviewer-id <independent-mlro-id> --key <mlro_key.pem> "
+            f"--compiler-key <compiler_key.pem> {hole_flags}{scitt_flags} "
+            f"--out {safe_cli_name}_approved.zip "
+            '--note "Independent MLRO TypedHole resolution completed per 31 CFR 1020.320"'
+        )
+    else:
+        signoff_cmd = (
+            f"argus-verify approve --bundle {safe_cli_name}.zip "
+            "--reviewer-id <independent-mlro-id> --key <mlro_ed25519.pem> "
+            f"--out {safe_cli_name}_approved.zip "
+            '--note "Independent MLRO review completed per 31 CFR 1020.320"'
+        )
     claim_ir_raw = _as_dict(manifest.get("claim_ir"))
     ir_binding_counts: list[tuple[str, int]] = []
     if claim_ir_raw:
@@ -1681,6 +1701,8 @@ class InspectorBundleStore:
         bundle_store_dir: Path | None = None,
         compiler_public_key_pem: bytes | None = None,
         log_public_key_pem: bytes | None = None,
+        sql_public_key_pem: bytes | None = None,
+        settlement_public_key_pem: bytes | None = None,
         showcase_loader: Callable[[], dict[str, SealedInspectorArtifact]] | None = None,
     ) -> None:
         if max_entries < 1:
@@ -1690,6 +1712,8 @@ class InspectorBundleStore:
         self._bundle_store_dir = bundle_store_dir
         self._compiler_pub = compiler_public_key_pem
         self._log_pub = log_public_key_pem
+        self._sql_pub = sql_public_key_pem
+        self._settlement_pub = settlement_public_key_pem
         self._showcase_loader = showcase_loader
         self._showcase_cache: dict[str, SealedInspectorArtifact] | None = None
         self._artifacts: OrderedDict[str, SealedInspectorArtifact] = OrderedDict()
@@ -1818,9 +1842,27 @@ class InspectorBundleStore:
         if self._bundle_store_dir is not None and self._bundle_store_dir.is_dir():
             zip_file = _resolve_safe_store_zip_path(self._bundle_store_dir, safe_id)
             if zip_file is not None:
+                sql_pub: bytes | None = None
+                settle_pub: bytes | None = None
+                if self._sql_pub is not None or self._settlement_pub is not None:
+                    try:
+                        probe_members = read_hardened_bundle_zip(zip_file)
+                        probe_manifest = _safe_json_loads_dict(probe_members.get("manifest.json"))
+                        probe_recon = _as_dict(_as_dict(probe_manifest.get("ledger")).get("reconciliation"))
+                        if self._sql_pub is not None and isinstance(probe_recon.get("sql_proof"), Mapping):
+                            sql_pub = self._sql_pub
+                        if self._settlement_pub is not None and isinstance(
+                            probe_recon.get("settlement_anchor"), Mapping
+                        ):
+                            settle_pub = self._settlement_pub
+                    except BundleError:
+                        sql_pub = None
+                        settle_pub = None
                 return build_inspector_view_model_from_zip(
                     zip_file,
                     compiler_public_key_pem=self._compiler_pub,
                     log_public_key_pem=self._log_pub,
+                    sql_public_key_pem=sql_pub,
+                    settlement_public_key_pem=settle_pub,
                 )
         return None

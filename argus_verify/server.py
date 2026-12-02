@@ -49,7 +49,12 @@ from .claim_ir import (
     compile_claim_ir_submission_to_proposal,
     compile_claim_ir_to_proposal,
 )
-from .crypto import Ed25519Signer
+from .crypto import (
+    AnySigner,
+    Ed25519Signer,
+    HybridEd25519MLDSA65Signer,
+    load_any_signer_from_private_pem,
+)
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .ledger import CanonicalLedger
 from .policy import BankPolicyPack
@@ -581,8 +586,8 @@ def _write_custodian_salts_atomic(salts_sink_dir: Path, bundle_id: str, salts_by
     return final_path
 
 
-def _load_signer_from_env(env_var: str) -> Ed25519Signer | None:
-    """Load an Ed25519Signer from an environment variable containing inline PEM or a PEM file path."""
+def _load_signer_from_env(env_var: str) -> AnySigner | None:
+    """Load an Ed25519 or Hybrid Ed25519 + ML-DSA-65 signer from an inline PEM or PEM file path."""
     raw = os.environ.get(env_var)
     if not raw or not raw.strip():
         return None
@@ -590,16 +595,27 @@ def _load_signer_from_env(env_var: str) -> Ed25519Signer | None:
     if "BEGIN" in stripped:
         pem_bytes = stripped.replace("\\n", "\n").encode("utf-8")
         try:
-            return Ed25519Signer.from_private_pem(pem_bytes)
+            return load_any_signer_from_private_pem(pem_bytes)
         except Exception:
             raise ValueError(f"Environment variable {env_var} contains malformed private PEM key material") from None
     pem_path = Path(stripped)
     if pem_path.is_file():
         try:
-            return Ed25519Signer.from_private_pem(pem_path.read_bytes())
+            return load_any_signer_from_private_pem(pem_path.read_bytes())
         except Exception:
             raise ValueError(f"Private PEM file referenced by {env_var} is unreadable or malformed") from None
     raise ValueError(f"Environment variable {env_var} is neither valid inline PEM nor an existing file path")
+
+
+def _extract_ed25519_log_signer(candidate: AnySigner | None) -> Ed25519Signer:
+    """Resolve an Ed25519Signer for RFC 9052 COSE SCITT log signing (extracting classical half if hybrid)."""
+    if isinstance(candidate, Ed25519Signer):
+        return candidate
+    if isinstance(candidate, HybridEd25519MLDSA65Signer):
+        return candidate.ed25519_signer
+    if candidate is None:
+        return Ed25519Signer.generate()
+    raise ValueError(f"Unsupported SCITT log signer type: {type(candidate).__name__}")
 
 
 def _resolve_sidecar_proposal(
@@ -640,7 +656,7 @@ def _markdown_response(markdown_text: str) -> Response:
 
 def create_sidecar_app(
     *,
-    compiler_signer: Ed25519Signer | None = None,
+    compiler_signer: AnySigner | None = None,
     transparency_log: TransparencyLog | None = None,
     custodian_salts_dir: Path | None = None,
     api_token: str | None = None,
@@ -649,15 +665,12 @@ def create_sidecar_app(
     bundle_store_dir: Path | None = None,
 ) -> FastAPI:
     """Create the hardened argus-verify HTTP sidecar with Dual-Surface Inspector & zero-salt boundary."""
-    signer = compiler_signer or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM") or Ed25519Signer.generate()
+    signer: AnySigner = compiler_signer or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM") or Ed25519Signer.generate()
     if transparency_log is not None:
         tlog = transparency_log
     else:
-        log_signer = (
-            _load_signer_from_env("ARGUS_LOG_KEY_PEM")
-            or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM")
-            or Ed25519Signer.generate()
-        )
+        log_signer_raw = _load_signer_from_env("ARGUS_LOG_KEY_PEM") or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM")
+        log_signer = _extract_ed25519_log_signer(log_signer_raw)
         log_store_path = os.environ.get("ARGUS_LOG_STORE_PATH", "").strip()
         store: LogStore = JsonlFileLogStore(Path(log_store_path)) if log_store_path else MemoryLogStore()
         log_id = os.environ.get("ARGUS_LOG_ID", "").strip() or "argus-sidecar-log"
@@ -686,6 +699,8 @@ def create_sidecar_app(
         bundle_store_dir=effective_bundle_dir,
         compiler_public_key_pem=signer.public_key_pem(),
         log_public_key_pem=tlog.signer.public_key_pem(),
+        sql_public_key_pem=signer.public_key_pem(),
+        settlement_public_key_pem=signer.public_key_pem(),
     )
 
     app = FastAPI(
@@ -932,11 +947,33 @@ def create_sidecar_app(
             out["json_schema"] = build_claim_ir_json_schema()
         return out
 
+    def _parse_sidecar_ledger(raw_ledger: dict[str, Any]) -> CanonicalLedger:
+        raw_recon = raw_ledger.get("reconciliation")
+        recon: dict[str, Any] = raw_recon if isinstance(raw_recon, dict) else {}
+        sp_pub: bytes | None = None
+        raw_sp = recon.get("sql_proof")
+        if isinstance(raw_sp, dict):
+            sp_cert = raw_sp.get("certificate") if isinstance(raw_sp.get("certificate"), dict) else raw_sp
+            sp_sig = sp_cert.get("signature") if isinstance(sp_cert, dict) else None
+            if isinstance(sp_sig, dict) and sp_sig.get("key_id") == signer.key_id:
+                sp_pub = signer.public_key_pem()
+        sa_pub: bytes | None = None
+        raw_sa = recon.get("settlement_anchor")
+        if isinstance(raw_sa, dict):
+            sa_sig = raw_sa.get("signature")
+            if isinstance(sa_sig, dict) and sa_sig.get("key_id") == signer.key_id:
+                sa_pub = signer.public_key_pem()
+        return CanonicalLedger.from_dict(
+            raw_ledger,
+            sql_public_key_pem=sp_pub,
+            settlement_public_key_pem=sa_pub,
+        )
+
     @app.post("/v1/settlement/prove")
     def settlement_prove_endpoint(req: SettlementProveRequest) -> dict[str, Any]:
         """Prove upstream 4-way settlement completeness (ISO 20022 camt.053/pacs.008/pacs.004, Fedwire IMAD, EVM MPT)."""
         try:
-            ledger = CanonicalLedger.from_dict(req.ledger)
+            ledger = _parse_sidecar_ledger(req.ledger)
             camt_list = [parse_iso20022_camt053(req.camt053_xml.encode("utf-8"))] if req.camt053_xml else []
             pacs008_list = [parse_iso20022_pacs008(req.pacs008_xml.encode("utf-8"))] if req.pacs008_xml else []
             pacs004_list = [parse_iso20022_pacs004(req.pacs004_xml.encode("utf-8"))] if req.pacs004_xml else []
@@ -996,7 +1033,7 @@ def create_sidecar_app(
     @app.post("/v1/verify")
     def verify_endpoint(req: VerifyRequest) -> dict[str, Any]:
         try:
-            ledger = CanonicalLedger.from_dict(req.ledger)
+            ledger = _parse_sidecar_ledger(req.ledger)
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
@@ -1020,7 +1057,7 @@ def create_sidecar_app(
     def verify_disposition_endpoint(req: VerifyRequest) -> dict[str, Any]:
         """Verify an AI investigation or autonomous No-SAR disposition and emit repair directives if rejected."""
         try:
-            ledger = CanonicalLedger.from_dict(req.ledger)
+            ledger = _parse_sidecar_ledger(req.ledger)
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
@@ -1050,7 +1087,7 @@ def create_sidecar_app(
     @app.post("/v1/compile")
     def compile_endpoint(req: CompileRequest) -> dict[str, Any]:
         try:
-            ledger = CanonicalLedger.from_dict(req.ledger)
+            ledger = _parse_sidecar_ledger(req.ledger)
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             inst = FilingInstitutionConfig(**req.institution) if req.institution else None
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
@@ -1092,11 +1129,30 @@ def create_sidecar_app(
         if salts_sink_dir is not None:
             _write_custodian_salts_atomic(salts_sink_dir, bundle.bundle_id, bundle.salts_bytes)
 
-        # Index strictly salt-free public artifact inside bounded inspector store (bundle_id + case_id)
+        # Index strictly salt-free public artifact inside bounded inspector store (bundle_id + case_id),
+        # automatically propagating this sidecar's public key for any embedded pi_SQL / pi_SETTLE certs it signed.
+        ledger_recon = (bundle.manifest.get("ledger") or {}).get("reconciliation") or {}
+        sql_pub_for_inspector: bytes | None = None
+        raw_sp_meta = ledger_recon.get("sql_proof")
+        if isinstance(raw_sp_meta, dict):
+            raw_sp_cert = raw_sp_meta.get("certificate")
+            raw_sp_sig = raw_sp_cert.get("signature") if isinstance(raw_sp_cert, dict) else None
+            if isinstance(raw_sp_sig, dict) and raw_sp_sig.get("key_id") == signer.key_id:
+                sql_pub_for_inspector = signer.public_key_pem()
+
+        settle_pub_for_inspector: bytes | None = None
+        raw_sa_meta = ledger_recon.get("settlement_anchor")
+        if isinstance(raw_sa_meta, dict):
+            raw_sa_sig = raw_sa_meta.get("signature")
+            if isinstance(raw_sa_sig, dict) and raw_sa_sig.get("key_id") == signer.key_id:
+                settle_pub_for_inspector = signer.public_key_pem()
+
         inspector_store.put_compiled_bundle(
             bundle,
             compiler_public_key_pem=signer.public_key_pem(),
             log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
+            sql_public_key_pem=sql_pub_for_inspector,
+            settlement_public_key_pem=settle_pub_for_inspector,
         )
 
         # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
