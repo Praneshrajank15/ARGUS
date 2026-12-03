@@ -207,6 +207,8 @@ class OfflineAuditReport:
     sql_proof_status: str = "NOT_PINNED"
     settlement_anchor_digest: str | None = None
     settlement_anchor_status: str = "NOT_PINNED"
+    intake_mapping_digest: str | None = None
+    intake_mapping_status: str = "NOT_PINNED"
     ingestion_contract: str = "LEGACY_UNTRUSTED_PROSE_V1"
     claim_ir_digest: str | None = None
     claim_ir_status: str = "NOT_PINNED"
@@ -222,6 +224,8 @@ class OfflineAuditReport:
             "sql_proof_status": self.sql_proof_status,
             "settlement_anchor_digest": self.settlement_anchor_digest,
             "settlement_anchor_status": self.settlement_anchor_status,
+            "intake_mapping_digest": self.intake_mapping_digest,
+            "intake_mapping_status": self.intake_mapping_status,
             "ingestion_contract": self.ingestion_contract,
             "claim_ir_digest": self.claim_ir_digest,
             "claim_ir_status": self.claim_ir_status,
@@ -600,6 +604,17 @@ def compile_signed_bundle(
         if isinstance(settlement_meta, Mapping) and settlement_meta.get("status")
         else None
     )
+    intake_meta = ledger.reconciliation.get("intake_mapping")
+    intake_digest_val = (
+        str(intake_meta["certificate_digest"])
+        if isinstance(intake_meta, Mapping) and intake_meta.get("certificate_digest")
+        else None
+    )
+    intake_status_val = (
+        str(intake_meta["status"])
+        if isinstance(intake_meta, Mapping) and intake_meta.get("status")
+        else None
+    )
 
     total_committed_fields = len(claim_tree.leaves)
     signatures: dict[str, Any] = {
@@ -620,6 +635,8 @@ def compile_signed_bundle(
         signatures["sql_proof_digest"] = sql_proof_digest_val
     if settlement_digest_val is not None:
         signatures["settlement_anchor_digest"] = settlement_digest_val
+    if intake_digest_val is not None:
+        signatures["intake_mapping_digest"] = intake_digest_val
     signatures_bytes = canonical_json(signatures)
 
     # Tipping-Off Safe Audit Receipt (31 U.S.C. § 5318(g)(2)):
@@ -649,6 +666,9 @@ def compile_signed_bundle(
     if settlement_digest_val is not None:
         receipt_body["settlement_anchor_digest"] = settlement_digest_val
         receipt_body["settlement_anchor_status"] = settlement_status_val
+    if intake_digest_val is not None:
+        receipt_body["intake_mapping_digest"] = intake_digest_val
+        receipt_body["intake_mapping_status"] = intake_status_val
     receipt_digest = canonical_digest(receipt_body, domain=RECEIPT_DIGEST_DOMAIN)
     audit_receipt = {
         **receipt_body,
@@ -1557,6 +1577,8 @@ def verify_bundle_files(
     expected_sql_proof_digest: str | None = None,
     settlement_public_key_pem: bytes | None = None,
     expected_settlement_anchor_digest: str | None = None,
+    intake_public_key_pem: bytes | None = None,
+    expected_intake_mapping_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
     require_embedded_policy_file: bool = False,
@@ -2088,6 +2110,8 @@ def verify_bundle_files(
     rechecked_totals: dict[str, str] | None = None
     settlement_anchor_digest: str | None = None
     settlement_anchor_status = "NOT_PINNED"
+    intake_mapping_digest: str | None = None
+    intake_mapping_status = "NOT_PINNED"
     verified_ingestion_contract = "LEGACY_UNTRUSTED_PROSE_V1"
     verified_claim_ir_digest: str | None = None
     claim_ir_status = "NOT_PINNED"
@@ -2302,6 +2326,53 @@ def verify_bundle_files(
         elif sig_sa_digest is not None or expected_settlement_anchor_digest is not None:
             settlement_anchor_status = "FAILED"
             errors.append("Expected settlement_anchor is missing from embedded ledger reconciliation")
+
+        # Verify embedded pi_INTAKE external TMS mapping provenance certificate if present (or expected)
+        raw_intake = embedded_ledger.reconciliation.get("intake_mapping")
+        sig_im_digest = signatures.get("intake_mapping_digest")
+        if isinstance(raw_intake, Mapping):
+            from .adapters.tms_intake import IntakeMappingCertificate, verify_intake_mapping_certificate
+
+            try:
+                im_cert = IntakeMappingCertificate.from_dict(raw_intake)
+                intake_mapping_digest = im_cert.certificate_digest
+                ok_im, im_errs = verify_intake_mapping_certificate(
+                    im_cert,
+                    embedded_ledger,
+                    public_key_pem=intake_public_key_pem,
+                )
+                im_local_errs: list[str] = list(im_errs)
+                if sig_im_digest is not None and sig_im_digest != im_cert.certificate_digest:
+                    im_local_errs.append("signatures.json intake_mapping_digest does not match manifest intake_mapping")
+                if receipt_doc_parsed is not None and (
+                    "intake_mapping_digest" in receipt_doc_parsed
+                    or "intake_mapping_status" in receipt_doc_parsed
+                ):
+                    if receipt_doc_parsed.get("intake_mapping_digest") != im_cert.certificate_digest:
+                        im_local_errs.append("audit_receipt.json intake_mapping_digest does not match manifest intake_mapping")
+                    if (
+                        receipt_doc_parsed.get("intake_mapping_status") is not None
+                        and receipt_doc_parsed.get("intake_mapping_status") != im_cert.status
+                    ):
+                        im_local_errs.append("audit_receipt.json intake_mapping_status does not match manifest intake_mapping")
+                if expected_intake_mapping_digest is not None and im_cert.certificate_digest != expected_intake_mapping_digest:
+                    im_local_errs.append("Embedded intake_mapping_digest does not match expected_intake_mapping_digest")
+                if ok_im and not im_local_errs:
+                    intake_mapping_status = (
+                        "VERIFIED"
+                        if (intake_public_key_pem is not None or im_cert.signature is None or expected_intake_mapping_digest is not None)
+                        else "PINNED_NOT_RECHECKED"
+                    )
+                else:
+                    intake_mapping_status = "FAILED"
+                    for ie in im_local_errs:
+                        errors.append(f"Intake mapping provenance verification failed: {ie}")
+            except Exception as exc:
+                intake_mapping_status = "FAILED"
+                errors.append(f"Malformed embedded intake_mapping certificate: {exc}")
+        elif sig_im_digest is not None or expected_intake_mapping_digest is not None or intake_public_key_pem is not None:
+            intake_mapping_status = "FAILED"
+            errors.append("Expected intake_mapping certificate is missing from embedded ledger reconciliation")
         if recheck.passed:
             if effective_policy_pack is not None and not use_smt_recheck:
                 # 4-dep pure-Python fallback (no z3 installed): evaluate Cedar-DRT-proven exact lattice
@@ -2470,6 +2541,8 @@ def verify_bundle_files(
         sql_proof_status=sql_proof_status,
         settlement_anchor_digest=settlement_anchor_digest,
         settlement_anchor_status=settlement_anchor_status,
+        intake_mapping_digest=intake_mapping_digest,
+        intake_mapping_status=intake_mapping_status,
         ingestion_contract=verified_ingestion_contract,
         claim_ir_digest=verified_claim_ir_digest,
         claim_ir_status=claim_ir_status,
@@ -2492,6 +2565,8 @@ def verify_bundle_zip(
     expected_sql_proof_digest: str | None = None,
     settlement_public_key_pem: bytes | None = None,
     expected_settlement_anchor_digest: str | None = None,
+    intake_public_key_pem: bytes | None = None,
+    expected_intake_mapping_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
     strict_raise: bool = False,
@@ -2570,6 +2645,8 @@ def verify_bundle_zip(
         expected_sql_proof_digest=expected_sql_proof_digest,
         settlement_public_key_pem=settlement_public_key_pem,
         expected_settlement_anchor_digest=expected_settlement_anchor_digest,
+        intake_public_key_pem=intake_public_key_pem,
+        expected_intake_mapping_digest=expected_intake_mapping_digest,
         require_approval=require_approval,
         require_scitt=require_scitt,
         require_embedded_policy_file=True,

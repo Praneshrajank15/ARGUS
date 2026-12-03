@@ -39,7 +39,17 @@ from .claim_ir import (
 from .completeness import resolve_subject_accounts
 from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 from .ledger import CanonicalLedger
-from .policy import BankPolicyPack
+from .policy import (
+    ALL_POLICY_ATTRIBUTES,
+    ALL_POLICY_METRICS,
+    INTEGER_METRICS,
+    BankPolicyPack,
+    MetricComparison,
+    PolicyExpr,
+    SubjectMetricSnapshot,
+    evaluate_policy_pack_exact,
+    extract_subject_policy_metrics,
+)
 from .proposer import NarrativeSections, ProposedInvestigation
 from .smt_policy import SMTConfig, check_policy_regression_smt, is_smt_available
 from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
@@ -65,6 +75,7 @@ TransitionKind = Literal[
 BTLRiskFlag = Literal[
     "CLEAN",
     "HISTORICAL_SAR_SUPPRESSED_CRITICAL",
+    "TYPED_HOLE_SUPPRESSED_CRITICAL",
     "FALSE_DISMISSAL_NEWLY_CAUGHT",
     "DEFENSIVE_SAR_REDUCED",
 ]
@@ -1000,6 +1011,260 @@ class PolicyTransitionCase:
 
 
 @dataclass(frozen=True)
+class SyntheticBTLStressCase:
+    """Concrete dollar/transaction witness synthesized directly from a Z3 symbolic relaxation model."""
+
+    witness_id: str
+    source: Literal["Z3_RELAXATION_COUNTEREXAMPLE", "STATUTORY_FLOOR_REGRESSION"]
+    currency: str
+    tx_count: int
+    total_amount: str
+    sample_tx_amounts: tuple[str, ...]
+    baseline_action: EffectivePolicyAction
+    candidate_action: EffectivePolicyAction
+    baseline_triggered_rules: tuple[str, ...]
+    candidate_triggered_rules: tuple[str, ...]
+    verified_on_exact_oracle: bool
+    examiner_summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "witness_id": self.witness_id,
+            "source": self.source,
+            "currency": self.currency,
+            "tx_count": self.tx_count,
+            "total_amount": self.total_amount,
+            "sample_tx_amounts": list(self.sample_tx_amounts),
+            "baseline_action": self.baseline_action,
+            "candidate_action": self.candidate_action,
+            "baseline_triggered_rules": list(self.baseline_triggered_rules),
+            "candidate_triggered_rules": list(self.candidate_triggered_rules),
+            "verified_on_exact_oracle": self.verified_on_exact_oracle,
+            "examiner_summary": self.examiner_summary,
+        }
+
+
+@dataclass(frozen=True)
+class NearMissBTLCase:
+    """Auto-cleared cohort case sitting in the [80%, 100%) SR 26-2 Below-the-Line threshold margin band."""
+
+    case_id: str
+    subject_id: str
+    rule_id: str
+    currency: str
+    observed_volume: str
+    threshold_amount: str
+    utilization_pct: str
+    distance_below_threshold: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "subject_id": self.subject_id,
+            "rule_id": self.rule_id,
+            "currency": self.currency,
+            "observed_volume": self.observed_volume,
+            "threshold_amount": self.threshold_amount,
+            "utilization_pct": self.utilization_pct,
+            "distance_below_threshold": self.distance_below_threshold,
+        }
+
+
+def _collect_volume_thresholds(expr: PolicyExpr, out: list[tuple[str, Decimal]]) -> None:
+    if isinstance(expr, MetricComparison):
+        if expr.metric in ("total_volume", "electronic_rail_volume") and expr.op in (">=", ">"):
+            val = Decimal(expr.value)
+            if val > 0:
+                out.append((expr.metric, val))
+        return
+    if hasattr(expr, "operands"):
+        for sub in expr.operands:
+            _collect_volume_thresholds(sub, out)
+    elif hasattr(expr, "operand"):
+        _collect_volume_thresholds(expr.operand, out)
+    elif hasattr(expr, "antecedent") and hasattr(expr, "consequent"):
+        _collect_volume_thresholds(expr.antecedent, out)
+        _collect_volume_thresholds(expr.consequent, out)
+
+
+def _split_exact_amounts(total: Decimal, count: int) -> tuple[str, ...]:
+    n = max(1, min(int(count), 16))
+    if total <= 0:
+        return ("0",)
+    base = (total / Decimal(n)).quantize(Decimal("0.01"))
+    if base <= 0:
+        return (decimal_string(total),)
+    legs = [base for _ in range(n - 1)]
+    rem = total - sum(legs, Decimal("0"))
+    if rem <= 0:
+        return (decimal_string(total),)
+    legs.append(rem)
+    return tuple(decimal_string(x) for x in legs)
+
+
+def synthesize_btl_counterexample_witness(
+    relaxation_ce: Mapping[str, Any],
+    baseline_policy_pack: BankPolicyPack,
+    candidate_policy_pack: BankPolicyPack,
+    *,
+    source: Literal["Z3_RELAXATION_COUNTEREXAMPLE", "STATUTORY_FLOOR_REGRESSION"] = "Z3_RELAXATION_COUNTEREXAMPLE",
+    witness_id: str = "BTL-WITNESS-001",
+) -> SyntheticBTLStressCase | None:
+    """Lower a Z3 symbolic policy relaxation model into a concrete verified dollar/transaction stress case."""
+    if not isinstance(relaxation_ce, Mapping) or not relaxation_ce:
+        return None
+    raw_metrics_val = relaxation_ce.get("metrics")
+    raw_metrics: Mapping[str, Any] = (
+        raw_metrics_val if isinstance(raw_metrics_val, Mapping) else relaxation_ce
+    )
+    raw_attrs_val = relaxation_ce.get("attributes")
+    raw_attrs: Mapping[str, Any] = raw_attrs_val if isinstance(raw_attrs_val, Mapping) else {}
+    currency = str(relaxation_ce.get("currency") or "USD")
+    if currency == "USD_EQUIV":
+        currency = "USD"
+
+    metrics: dict[str, Decimal | int] = {}
+    for mname in ALL_POLICY_METRICS:
+        raw_v = raw_metrics.get(mname)
+        if mname in INTEGER_METRICS:
+            try:
+                metrics[mname] = max(0, int(Decimal(str(raw_v)))) if raw_v is not None else 0
+            except Exception:
+                metrics[mname] = 0
+        else:
+            try:
+                metrics[mname] = max(Decimal("0"), Decimal(str(raw_v))) if raw_v is not None else Decimal("0")
+            except Exception:
+                metrics[mname] = Decimal("0")
+
+    # Support UBOSubsetRule symbolic witnesses too
+    if relaxation_ce.get("diff_kind") == "ubo_subset_rules":
+        sub_cnt = max(1, int(relaxation_ce.get("subset_count", 1)))
+        sub_tot = Decimal(str(relaxation_ce.get("subset_total", "0")))
+        metrics["tx_count"] = sub_cnt
+        metrics["total_volume"] = sub_tot
+
+    attrs: dict[str, bool] = {aname: bool(raw_attrs.get(aname, False)) for aname in ALL_POLICY_ATTRIBUTES}
+    total_dec = Decimal(metrics["total_volume"]) if isinstance(metrics["total_volume"], Decimal) else Decimal(str(metrics["total_volume"]))
+    if total_dec <= 0:
+        for alt_m in ("electronic_rail_volume", "rapid_pass_through_outflow", "max_tx_amount", "outbound_volume", "inbound_volume"):
+            alt_v = Decimal(str(metrics.get(alt_m, "0")))
+            if alt_v > total_dec:
+                total_dec = alt_v
+        if total_dec <= 0:
+            total_dec = Decimal("10000.00")
+        metrics["total_volume"] = total_dec
+
+    tx_cnt = max(1, int(metrics.get("tx_count", 1)), int(metrics.get("rolling_48h_structuring_count", 0)))
+    metrics["tx_count"] = tx_cnt
+    sample_legs = _split_exact_amounts(total_dec, tx_cnt)
+
+    snap = SubjectMetricSnapshot(
+        subject_id="SYNTH-BTL-SUBJECT",
+        currency=currency,
+        subject_accounts=["SYNTH-ACCT-01"],
+        ubo_accounts=["SYNTH-ACCT-01"],
+        metrics=metrics,
+        attributes=attrs,
+    )
+    base_eval = evaluate_policy_pack_exact(baseline_policy_pack, {currency: snap})
+    cand_eval = evaluate_policy_pack_exact(candidate_policy_pack, {currency: snap})
+    b_act: EffectivePolicyAction = "ESCALATE_OR_SAR" if base_eval.escalation_required else "AUTO_CLEAR_NO_SAR"
+    c_act: EffectivePolicyAction = "ESCALATE_OR_SAR" if cand_eval.escalation_required else "AUTO_CLEAR_NO_SAR"
+    verified_exact = bool(base_eval.escalation_required and not cand_eval.escalation_required)
+    base_rules = tuple(sorted(base_eval.effective_triggered_ids))
+    cand_rules = tuple(sorted(cand_eval.effective_triggered_ids))
+    legs_preview = ", ".join(f"{currency} {x}" for x in sample_legs[:4])
+    if len(sample_legs) > 4:
+        legs_preview += f" (+{len(sample_legs) - 4} more)"
+    summary = (
+        f"Z3 synthesized concrete stress profile: {tx_cnt} {currency} transaction(s) totaling "
+        f"{currency} {decimal_string(total_dec)} ({legs_preview}) triggers baseline rule(s) "
+        f"{list(base_rules) or ['BASELINE']} -> {b_act}, but evaluates to {c_act} under candidate "
+        f"policy '{candidate_policy_pack.policy_id}'."
+    )
+    return SyntheticBTLStressCase(
+        witness_id=witness_id,
+        source=source,
+        currency=currency,
+        tx_count=tx_cnt,
+        total_amount=decimal_string(total_dec),
+        sample_tx_amounts=sample_legs,
+        baseline_action=b_act,
+        candidate_action=c_act,
+        baseline_triggered_rules=base_rules,
+        candidate_triggered_rules=cand_rules,
+        verified_on_exact_oracle=verified_exact,
+        examiner_summary=summary,
+    )
+
+
+def _check_statutory_floor_regression(
+    baseline_pack: BankPolicyPack,
+    candidate_pack: BankPolicyPack,
+    *,
+    smt_enabled: bool,
+    smt_config: SMTConfig | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Prove whether candidate weakens or removes any STATUTORY_FLOOR rule from baseline."""
+    base_floors = [r for r in baseline_pack.rules if r.enabled and r.effect == "STATUTORY_FLOOR"]
+    base_ubo_floors = [u for u in baseline_pack.ubo_subset_rules if u.enabled and u.effect == "STATUTORY_FLOOR"]
+    if not base_floors and not base_ubo_floors:
+        return False, None
+
+    cand_floors = [r for r in candidate_pack.rules if r.enabled and r.effect == "STATUTORY_FLOOR"]
+    cand_ubo_floors = [u for u in candidate_pack.ubo_subset_rules if u.enabled and u.effect == "STATUTORY_FLOOR"]
+    if not cand_floors and not cand_ubo_floors:
+        # Synthesize a concrete counterexample via baseline floor check when Z3 is available
+        ce_fallback: dict[str, Any] | None = None
+        if smt_enabled:
+            try:
+                base_sub = baseline_pack.model_copy(
+                    update={"rules": base_floors, "ubo_subset_rules": base_ubo_floors}
+                )
+                cand_empty = candidate_pack.model_copy(
+                    update={
+                        "rules": [
+                            baseline_pack.rules[0].model_copy(
+                                update={"rule_id": "UNREACHABLE_SENTINEL", "enabled": False}
+                            )
+                        ]
+                        if baseline_pack.rules
+                        else [],
+                        "ubo_subset_rules": [],
+                    }
+                )
+                reg = check_policy_regression_smt(base_sub, cand_empty, config=smt_config)
+                ce_fallback = reg.relaxation_counterexample
+            except Exception:
+                ce_fallback = None
+        return True, ce_fallback
+
+    if smt_enabled:
+        base_sub = baseline_pack.model_copy(update={"rules": base_floors, "ubo_subset_rules": base_ubo_floors})
+        cand_sub = candidate_pack.model_copy(update={"rules": cand_floors, "ubo_subset_rules": cand_ubo_floors})
+        reg = check_policy_regression_smt(base_sub, cand_sub, config=smt_config)
+        if reg.regression_detected or reg.status == "UNKNOWN_FAIL_CLOSED":
+            return True, reg.relaxation_counterexample
+        return False, None
+
+    # 4-dep pure-Python conservative structural preservation check when Z3 is unavailable
+    cand_sigs = {
+        (r.currency, r.condition.model_dump_json()) for r in cand_floors
+    }
+    cand_ubo_sigs = {
+        u.model_dump_json(exclude={"rule_id", "description", "citation"}) for u in cand_ubo_floors
+    }
+    for bf in base_floors:
+        if (bf.currency, bf.condition.model_dump_json()) not in cand_sigs:
+            return True, None
+    for bu in base_ubo_floors:
+        if bu.model_dump_json(exclude={"rule_id", "description", "citation"}) not in cand_ubo_sigs:
+            return True, None
+    return False, None
+
+
+@dataclass(frozen=True)
 class BelowTheLineGovernanceReport:
     """Cryptographically signable Below-the-Line (BTL) Policy Tuning & Shadow-Cohort MRM Report."""
 
@@ -1035,9 +1300,13 @@ class BelowTheLineGovernanceReport:
     report_digest: str
     signature: dict[str, str] | None = None
     elapsed_ms: float = 0.0
+    typed_hole_auto_cleared_count: int = 0
+    statutory_floor_regression_detected: bool = False
+    synthetic_stress_cases: tuple[SyntheticBTLStressCase, ...] = ()
+    near_miss_btl_cases: tuple[NearMissBTLCase, ...] = ()
 
     def body_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "report_version": self.report_version,
             "generated_at_utc": self.generated_at_utc,
             "baseline_policy_id": self.baseline_policy_id,
@@ -1058,6 +1327,8 @@ class BelowTheLineGovernanceReport:
             "unchanged_count": self.unchanged_count,
             "historical_sar_total": self.historical_sar_total,
             "historical_sar_suppressed_count": self.historical_sar_suppressed_count,
+            "typed_hole_auto_cleared_count": self.typed_hole_auto_cleared_count,
+            "statutory_floor_regression_detected": self.statutory_floor_regression_detected,
             "newly_caught_false_dismissals_count": self.newly_caught_false_dismissals_count,
             "defensive_sar_reduced_count": self.defensive_sar_reduced_count,
             "btl_gate_passed": self.btl_gate_passed,
@@ -1069,7 +1340,10 @@ class BelowTheLineGovernanceReport:
                 for row_k, row_v in sorted(self.transition_matrix.items())
             },
             "case_transitions": [t.to_dict() for t in self.case_transitions],
+            "synthetic_stress_cases": [s.to_dict() for s in self.synthetic_stress_cases],
+            "near_miss_btl_cases": [n.to_dict() for n in self.near_miss_btl_cases],
         }
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         out = self.body_dict()
@@ -1119,6 +1393,7 @@ def compare_cohort_policies_btl(
     smt_config: SMTConfig | None = None,
     signer: AnySigner | None = None,
     generated_at_utc: str | None = None,
+    forbid_any_smt_loosening: bool = False,
 ) -> BelowTheLineGovernanceReport:
     """Compare Baseline vs. Candidate BankPolicyPack over a cohort (Below-the-Line MRM Governance)."""
     t0 = time.perf_counter()
@@ -1131,6 +1406,7 @@ def compare_cohort_policies_btl(
 
     smt_reg_status = "CORE_4DEP_EXACT_ONLY"
     smt_loosening: list[str] = []
+    synthetic_witnesses: list[SyntheticBTLStressCase] = []
     if smt_enabled:
         reg_diff = check_policy_regression_smt(
             baseline_policy_pack, candidate_policy_pack, config=smt_config
@@ -1143,13 +1419,55 @@ def compare_cohort_policies_btl(
                 else "relaxation witness detected"
             )
             smt_loosening.append(f"Z3_RELAXATION_COUNTEREXAMPLE: {ce_txt}")
+            if reg_diff.relaxation_counterexample is not None:
+                synth = synthesize_btl_counterexample_witness(
+                    reg_diff.relaxation_counterexample,
+                    baseline_policy_pack,
+                    candidate_policy_pack,
+                    source="Z3_RELAXATION_COUNTEREXAMPLE",
+                    witness_id="BTL-WITNESS-Z3-001",
+                )
+                if synth is not None:
+                    synthetic_witnesses.append(synth)
         if reg_diff.unknown_reason:
             smt_loosening.append(f"Z3_UNKNOWN_FAIL_CLOSED: {reg_diff.unknown_reason}")
+
+    statutory_floor_regressed, floor_ce = _check_statutory_floor_regression(
+        baseline_policy_pack,
+        candidate_policy_pack,
+        smt_enabled=smt_enabled,
+        smt_config=smt_config,
+    )
+    if statutory_floor_regressed:
+        smt_loosening.append(
+            "STATUTORY_FLOOR_REGRESSION_CRITICAL: candidate policy weakens or removes a baseline STATUTORY_FLOOR rule"
+        )
+        if floor_ce is not None:
+            floor_synth = synthesize_btl_counterexample_witness(
+                floor_ce,
+                baseline_policy_pack,
+                candidate_policy_pack,
+                source="STATUTORY_FLOOR_REGRESSION",
+                witness_id="BTL-WITNESS-FLOOR-001",
+            )
+            if floor_synth is not None:
+                synthetic_witnesses.append(floor_synth)
+
+    # Pre-extract candidate volume thresholds for SR 26-2 [80%, 100%) near-miss BTL margin telemetry
+    cand_thresholds: list[tuple[str, str | None, str, Decimal]] = []
+    for r in candidate_policy_pack.rules:
+        if not r.enabled or r.effect not in ("MANDATORY_ESCALATE", "STATUTORY_FLOOR"):
+            continue
+        found_t: list[tuple[str, Decimal]] = []
+        _collect_volume_thresholds(r.condition, found_t)
+        for mname, tval in found_t:
+            cand_thresholds.append((r.rule_id, r.currency, mname, tval))
 
     matrix: dict[str, dict[str, int]] = {
         b: {c: 0 for c in ALL_EFFECTIVE_ACTIONS} for b in ALL_EFFECTIVE_ACTIONS
     }
     transitions: list[PolicyTransitionCase] = []
+    near_miss_cases: list[NearMissBTLCase] = []
     alert_base = 0
     alert_cand = 0
     btl_cleared = 0
@@ -1157,6 +1475,7 @@ def compare_cohort_policies_btl(
     unchanged = 0
     hist_sar_total = 0
     hist_sar_suppressed = 0
+    typed_hole_suppressed = 0
     newly_caught_fd = 0
     def_sar_reduced = 0
 
@@ -1208,18 +1527,52 @@ def compare_cohort_policies_btl(
             t_kind = "HUMAN_HOLE_SHIFT"
 
         r_flag: BTLRiskFlag = "CLEAN"
+        if b_act == "HUMAN_TYPED_HOLE" and c_act == "AUTO_CLEAR_NO_SAR":
+            r_flag = "TYPED_HOLE_SUPPRESSED_CRITICAL"
+            typed_hole_suppressed += 1
         if item.legacy_disposition == "FILE_SAR":
             hist_sar_total += 1
             if c_act == "AUTO_CLEAR_NO_SAR":
                 r_flag = "HISTORICAL_SAR_SUPPRESSED_CRITICAL"
                 hist_sar_suppressed += 1
-        elif item.legacy_disposition == "NO_SAR":
+        elif item.legacy_disposition == "NO_SAR" and r_flag == "CLEAN":
             if t_kind == "NEWLY_ESCALATED_ATL":
                 r_flag = "FALSE_DISMISSAL_NEWLY_CAUGHT"
                 newly_caught_fd += 1
             elif t_kind == "NEWLY_AUTO_CLEARED_BTL":
                 r_flag = "DEFENSIVE_SAR_REDUCED"
                 def_sar_reduced += 1
+
+        # SR 26-2 [80%, 100%) Near-Miss Below-the-Line threshold sensitivity capture
+        if c_act == "AUTO_CLEAR_NO_SAR" and cand_thresholds:
+            snaps = extract_subject_policy_metrics(prop, case_ledger, candidate_policy_pack)
+            for rid, r_ccy, mname, thresh in cand_thresholds:
+                for snap_ccy, snap in sorted(snaps.items()):
+                    if r_ccy is not None and snap_ccy != r_ccy:
+                        continue
+                    if r_ccy is None and snap_ccy == "USD_EQUIV" and "USD" in snaps:
+                        continue
+                    obs_raw = snap.metrics.get(mname)
+                    if obs_raw is None:
+                        continue
+                    obs_dec = Decimal(str(obs_raw))
+                    low_bound = thresh * Decimal("0.80")
+                    if low_bound <= obs_dec < thresh:
+                        util = ((obs_dec * Decimal("100")) / thresh).quantize(Decimal("0.01"))
+                        dist = thresh - obs_dec
+                        near_miss_cases.append(
+                            NearMissBTLCase(
+                                case_id=item.case_id,
+                                subject_id=item.subject_id,
+                                rule_id=rid,
+                                currency=snap_ccy,
+                                observed_volume=decimal_string(obs_dec),
+                                threshold_amount=decimal_string(thresh),
+                                utilization_pct=decimal_string(util),
+                                distance_below_threshold=decimal_string(dist),
+                            )
+                        )
+                        break
 
         b_set = set(b_rules)
         c_set = set(c_rules)
@@ -1263,6 +1616,14 @@ def compare_cohort_policies_btl(
     btl_w95 = wilson_score_interval(btl_cleared, total, z=Z_95) if total > 0 else ("0.0000", "0.0000")
 
     btl_gate_passed = hist_sar_suppressed == 0
+    if typed_hole_suppressed > 0:
+        btl_gate_passed = False
+    if statutory_floor_regressed:
+        btl_gate_passed = False
+    if smt_reg_status == "UNKNOWN_FAIL_CLOSED":
+        btl_gate_passed = False
+    if forbid_any_smt_loosening and smt_reg_status == "REGRESSION_DETECTED":
+        btl_gate_passed = False
     provisional = BelowTheLineGovernanceReport(
         report_version=BTL_REPORT_VERSION,
         report_id="",
@@ -1294,6 +1655,10 @@ def compare_cohort_policies_btl(
         transition_matrix=matrix,
         case_transitions=transitions,
         report_digest="",
+        typed_hole_auto_cleared_count=typed_hole_suppressed,
+        statutory_floor_regression_detected=statutory_floor_regressed,
+        synthetic_stress_cases=tuple(synthetic_witnesses),
+        near_miss_btl_cases=tuple(near_miss_cases),
     )
     rep_digest = canonical_digest(provisional.body_dict(), domain=BTL_REPORT_DIGEST_DOMAIN)
     rep_id = uuid7_from_digest(ts, rep_digest)
@@ -1334,6 +1699,10 @@ def compare_cohort_policies_btl(
         report_digest=rep_digest,
         signature=sig_env,
         elapsed_ms=elapsed_ms,
+        typed_hole_auto_cleared_count=provisional.typed_hole_auto_cleared_count,
+        statutory_floor_regression_detected=provisional.statutory_floor_regression_detected,
+        synthetic_stress_cases=provisional.synthetic_stress_cases,
+        near_miss_btl_cases=provisional.near_miss_btl_cases,
     )
 
 
@@ -1372,13 +1741,21 @@ def verify_btl_governance_report(
         )
 
     suppressed = body.get("historical_sar_suppressed_count")
+    hole_suppressed = body.get("typed_hole_auto_cleared_count", 0)
+    floor_regressed = bool(body.get("statutory_floor_regression_detected", False))
     gate_val = body.get("btl_gate_passed")
     if isinstance(suppressed, int) and not isinstance(suppressed, bool):
-        expected_gate = suppressed == 0
-        if gate_val is not expected_gate:
+        must_fail = (
+            suppressed > 0
+            or (isinstance(hole_suppressed, int) and not isinstance(hole_suppressed, bool) and hole_suppressed > 0)
+            or floor_regressed
+            or body.get("smt_regression_status") == "UNKNOWN_FAIL_CLOSED"
+        )
+        if must_fail and gate_val is True:
             errors.append(
-                f"BTL gate tamper detected: historical_sar_suppressed_count={suppressed} "
-                f"contradicts btl_gate_passed={gate_val!r}"
+                f"BTL gate tamper detected: historical_sar_suppressed_count={suppressed}, "
+                f"typed_hole_auto_cleared_count={hole_suppressed}, "
+                f"statutory_floor_regression_detected={floor_regressed} contradicts btl_gate_passed={gate_val!r}"
             )
 
     if sig is not None:

@@ -42,6 +42,12 @@ from ..canonical import (
     parse_utc_timestamp,
     sha256_hex,
 )
+from ..crypto import (
+    AnySigner,
+    serialize_signature_envelope,
+    validate_signature_envelope_structure,
+    verify_any_signature_envelope,
+)
 from ..ledger import (
     AccountRecord,
     CanonicalLedger,
@@ -58,6 +64,7 @@ if TYPE_CHECKING:
 
 INTAKE_MAPPING_VERSION = "argus-intake-mapping-v1"
 INTAKE_MAPPING_DIGEST_DOMAIN = b"argus.intake.mapping.v1"
+INTAKE_MAPPING_SIG_DOMAIN = b"argus.intake.mapping.sig.v1"
 
 MAX_TMS_BYTES: int = 50 * 1024 * 1024
 MAX_TMS_ROWS: int = 250_000
@@ -202,6 +209,11 @@ class TMSMappingSpec(BaseModel):
     legacy_disposition_col: str | None = None
     legacy_analyst_id_col: str | None = None
     legacy_notes_col: str | None = None
+
+    valid_from_col: str | None = None
+    valid_to_col: str | None = None
+    posting_group_id_col: str | None = None
+    posting_leg_col: str | None = None
 
     allow_signed_amounts: bool = False
     timestamp_mode: TimestampMode = "ISO8601_UTC"
@@ -406,9 +418,11 @@ class IntakeMappingCertificate:
     total_volume_by_currency: dict[str, str]
     status: Literal["VERIFIED"]
     certificate_digest: str
+    collapsed_posting_leg_count: int = 0
+    signature: dict[str, str] | None = None
 
     def body_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "certificate_version": self.certificate_version,
             "preset_or_spec_id": self.preset_or_spec_id,
             "vendor": self.vendor,
@@ -427,10 +441,15 @@ class IntakeMappingCertificate:
             },
             "status": self.status,
         }
+        if self.collapsed_posting_leg_count > 0:
+            out["collapsed_posting_leg_count"] = self.collapsed_posting_leg_count
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         out = self.body_dict()
         out["certificate_digest"] = self.certificate_digest
+        if self.signature is not None:
+            out["signature"] = dict(self.signature)
         return out
 
     @classmethod
@@ -483,6 +502,16 @@ class IntakeMappingCertificate:
                 raise TMSIntakeError(f"IntakeMappingCertificate.{name} must be a non-negative integer")
             return int(raw)
 
+        collapsed_raw = data.get("collapsed_posting_leg_count", 0)
+        if isinstance(collapsed_raw, bool) or not isinstance(collapsed_raw, int) or collapsed_raw < 0:
+            raise TMSIntakeError("IntakeMappingCertificate.collapsed_posting_leg_count must be a non-negative integer")
+        raw_sig = data.get("signature")
+        sig_out: dict[str, str] | None = None
+        if raw_sig is not None:
+            if not isinstance(raw_sig, Mapping):
+                raise TMSIntakeError("IntakeMappingCertificate.signature must be a JSON object")
+            sig_out = {str(k): str(v) for k, v in raw_sig.items()}
+
         return cls(
             certificate_version=str(data["certificate_version"]),
             preset_or_spec_id=str(data["preset_or_spec_id"]),
@@ -500,6 +529,8 @@ class IntakeMappingCertificate:
             total_volume_by_currency=norm_vols,
             status="VERIFIED",
             certificate_digest=str(data["certificate_digest"]),
+            collapsed_posting_leg_count=int(collapsed_raw),
+            signature=sig_out,
         )
 
 
@@ -880,8 +911,11 @@ def _infer_account_type(currency: str, payment_format: str | None) -> Literal["C
 def verify_intake_mapping_certificate(
     cert: IntakeMappingCertificate | Mapping[str, Any],
     ledger: CanonicalLedger,
+    *,
+    public_key_pem: bytes | None = None,
+    allow_unkeyed_structural_only: bool = True,
 ) -> tuple[bool, list[str]]:
-    """Verify IntakeMappingCertificate digest and strict row/amount/source conservation against ledger."""
+    """Verify IntakeMappingCertificate digest, optional asymmetric signature, and row/amount/source parity."""
     errors: list[str] = []
     try:
         cert_obj = (
@@ -905,10 +939,12 @@ def verify_intake_mapping_certificate(
         )
 
     actual_tx_count = len(ledger.transactions)
-    if cert_obj.emitted_transaction_count != actual_tx_count:
+    expected_post_collapse = cert_obj.emitted_transaction_count - cert_obj.collapsed_posting_leg_count
+    if actual_tx_count != expected_post_collapse:
         errors.append(
-            f"Intake row conservation violation: certificate emitted_transaction_count="
-            f"{cert_obj.emitted_transaction_count} != ledger transactions={actual_tx_count}"
+            f"Intake row conservation violation: certificate post-collapse count="
+            f"{expected_post_collapse} (emitted={cert_obj.emitted_transaction_count}, "
+            f"collapsed={cert_obj.collapsed_posting_leg_count}) != ledger transactions={actual_tx_count}"
         )
 
     by_ccy: dict[str, list[Decimal]] = {}
@@ -930,6 +966,31 @@ def verify_intake_mapping_certificate(
                 f"Intake source_sha256 {cert_obj.source_sha256} not pinned in ledger.source_files"
             )
 
+    if public_key_pem is not None:
+        if cert_obj.signature is None:
+            errors.append("public_key_pem supplied, but IntakeMappingCertificate is unsigned")
+        else:
+            ok_sig, sig_err = verify_any_signature_envelope(
+                public_key_pem,
+                INTAKE_MAPPING_SIG_DOMAIN,
+                expected_digest,
+                cert_obj.signature,
+            )
+            if not ok_sig or cert_obj.signature.get("signed_digest") != expected_digest:
+                errors.append(
+                    f"IntakeMappingCertificate signature invalid: {sig_err or 'signed_digest mismatch'}"
+                )
+    elif cert_obj.signature is not None:
+        ok_struct, struct_err = validate_signature_envelope_structure(
+            INTAKE_MAPPING_SIG_DOMAIN,
+            expected_digest,
+            cert_obj.signature,
+        )
+        if not ok_struct:
+            errors.append(f"IntakeMappingCertificate signature structure invalid: {struct_err}")
+        elif not allow_unkeyed_structural_only:
+            errors.append("public_key_pem required to verify signed IntakeMappingCertificate")
+
     return len(errors) == 0, errors
 
 
@@ -940,6 +1001,7 @@ def ingest_external_tms_export(
     namespace: str | None = None,
     source_format: TMSFormat | Literal["AUTO"] = "AUTO",
     source_filename: str | None = None,
+    signer: AnySigner | None = None,
 ) -> TMSIntakeResult:
     """Ingest a flat vendor/TMS CSV/JSONL/JSON export into a provenance-pinned CanonicalLedger.
 
@@ -998,6 +1060,7 @@ def ingest_external_tms_export(
     entities: dict[str, EntityRecord] = {}
     accounts: dict[str, AccountRecord] = {}
     owner_pairs: dict[tuple[str, str], datetime] = {}
+    owner_valid_to: dict[tuple[str, str], str] = {}
     tx_records: list[TransactionRecord] = []
     seen_tx_ids: set[str] = set()
     provenance: dict[tuple[str, str], RecordProvenance] = {}
@@ -1005,7 +1068,6 @@ def ingest_external_tms_export(
 
     # Track optional cohort alert groupings `(case_id -> {...})`
     cohort_buckets: dict[str, dict[str, Any]] = {}
-    earliest_event_dt: datetime | None = None
 
     for ordinal, row in enumerate(records, 1):
         tx_id = _cell_str(row, spec.tx_id_col)
@@ -1034,8 +1096,6 @@ def ingest_external_tms_export(
             col=spec.event_at_col,
         )
         event_dt = parse_utc_timestamp(event_at_str)
-        if earliest_event_dt is None or event_dt < earliest_event_dt:
-            earliest_event_dt = event_dt
 
         posted_raw = _cell_str(row, spec.posted_at_col) if spec.posted_at_col else ""
         posted_at_str = (
@@ -1147,10 +1207,44 @@ def ingest_external_tms_export(
             if aid not in accounts:
                 accounts[aid] = AccountRecord(id=aid, account_type=acct_type, currency=a_ccy)
 
+        explicit_vf_dt: datetime | None = None
+        if spec.valid_from_col and _cell_str(row, spec.valid_from_col):
+            explicit_vf_dt = parse_utc_timestamp(
+                _normalize_timestamp(
+                    _cell_str(row, spec.valid_from_col),
+                    mode=spec.timestamp_mode,
+                    assume_naive_utc=spec.assume_naive_utc,
+                    row_num=ordinal,
+                    col=spec.valid_from_col,
+                )
+            )
+        explicit_vt_str: str | None = None
+        if spec.valid_to_col and _cell_str(row, spec.valid_to_col):
+            explicit_vt_str = _normalize_timestamp(
+                _cell_str(row, spec.valid_to_col),
+                mode=spec.timestamp_mode,
+                assume_naive_utc=spec.assume_naive_utc,
+                row_num=ordinal,
+                col=spec.valid_to_col,
+            )
+
+        pair_dt = explicit_vf_dt if explicit_vf_dt is not None else event_dt
         for eid, aid in ((src_ent_id, src_acct), (dst_ent_id, dst_acct)):
             prev_dt = owner_pairs.get((eid, aid))
-            if prev_dt is None or event_dt < prev_dt:
-                owner_pairs[(eid, aid)] = event_dt
+            if prev_dt is None or pair_dt < prev_dt:
+                owner_pairs[(eid, aid)] = pair_dt
+            if explicit_vt_str is not None and (eid, aid) not in owner_valid_to:
+                owner_valid_to[(eid, aid)] = explicit_vt_str
+
+        posting_grp = _cell_str(row, spec.posting_group_id_col) or None
+        posting_leg_raw = _cell_str(row, spec.posting_leg_col).upper()
+        posting_leg_lit: Literal["DEBIT", "CREDIT"] | None = None
+        if posting_leg_raw:
+            if posting_leg_raw not in ("DEBIT", "CREDIT"):
+                raise TMSIntakeError(
+                    f"Row {ordinal} column {spec.posting_leg_col!r}: posting_leg must be DEBIT or CREDIT, got {posting_leg_raw!r}"
+                )
+            posting_leg_lit = "DEBIT" if posting_leg_raw == "DEBIT" else "CREDIT"
 
         tx_obj = TransactionRecord(
             id=tx_id,
@@ -1166,6 +1260,8 @@ def ingest_external_tms_export(
             payment_format=pay_fmt,
             fx_counter_amount=fx_amt_str,
             fx_counter_currency=fx_ccy,
+            posting_group_id=posting_grp,
+            posting_leg=posting_leg_lit,
         )
         tx_records.append(tx_obj)
         vol_by_ccy.setdefault(ccy, []).append(amt_dec)
@@ -1208,17 +1304,17 @@ def ingest_external_tms_export(
                     )
                 bucket["cited_event_ids"].append(tx_id)
 
-    assert earliest_event_dt is not None
-    default_valid_from = earliest_event_dt.isoformat().replace("+00:00", "Z")
     relationships: list[RelationshipRecord] = []
     for rel_idx, (eid, aid) in enumerate(sorted(owner_pairs), 1):
+        pair_valid_from = owner_pairs[(eid, aid)].isoformat().replace("+00:00", "Z")
         relationships.append(
             RelationshipRecord(
                 id=f"REL-TMS-{rel_idx:06d}",
                 entity_id=eid,
                 account_id=aid,
                 role="OWNER",
-                valid_from=default_valid_from,
+                valid_from=pair_valid_from,
+                valid_to=owner_valid_to.get((eid, aid)),
             )
         )
 
@@ -1234,7 +1330,22 @@ def ingest_external_tms_export(
         for _, b in sorted(cohort_buckets.items())
     ]
 
-    total_vol_str = {ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(vol_by_ccy.items())}
+    ns = namespace or f"tms_{spec.spec_id.replace('-', '_')}"
+    ledger = CanonicalLedger.build(
+        namespace=ns,
+        entities=list(entities.values()),
+        accounts=list(accounts.values()),
+        relationships=relationships,
+        transactions=tx_records,
+        source_files=[source_file_meta],
+        provenance=provenance,
+    )
+    collapsed_legs = len(tx_records) - len(ledger.transactions)
+    post_collapse_vols: dict[str, list[Decimal]] = {}
+    for tx in ledger.transactions.values():
+        post_collapse_vols.setdefault(tx.currency, []).append(Decimal(tx.amount))
+    total_vol_str = {ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(post_collapse_vols.items())}
+
     cert_body: dict[str, Any] = {
         "certificate_version": INTAKE_MAPPING_VERSION,
         "preset_or_spec_id": preset_label,
@@ -1252,7 +1363,14 @@ def ingest_external_tms_export(
         "total_volume_by_currency": total_vol_str,
         "status": "VERIFIED",
     }
+    if collapsed_legs > 0:
+        cert_body["collapsed_posting_leg_count"] = collapsed_legs
     cert_digest = canonical_digest(cert_body, domain=INTAKE_MAPPING_DIGEST_DOMAIN)
+    cert_sig: dict[str, str] | None = (
+        serialize_signature_envelope(signer, INTAKE_MAPPING_SIG_DOMAIN, cert_digest)
+        if signer is not None
+        else None
+    )
     cert = IntakeMappingCertificate(
         certificate_version=INTAKE_MAPPING_VERSION,
         preset_or_spec_id=preset_label,
@@ -1270,18 +1388,12 @@ def ingest_external_tms_export(
         total_volume_by_currency=total_vol_str,
         status="VERIFIED",
         certificate_digest=cert_digest,
+        collapsed_posting_leg_count=collapsed_legs,
+        signature=cert_sig,
     )
-
-    ns = namespace or f"tms_{spec.spec_id.replace('-', '_')}"
-    ledger = CanonicalLedger.build(
-        namespace=ns,
-        entities=list(entities.values()),
-        accounts=list(accounts.values()),
-        relationships=relationships,
-        transactions=tx_records,
-        source_files=[source_file_meta],
-        provenance=provenance,
-        intake_mapping=cert,
+    ledger.bind_intake_mapping(
+        cert,
+        public_key_pem=signer.public_key_pem() if signer is not None else None,
     )
     return TMSIntakeResult(
         ledger=ledger,

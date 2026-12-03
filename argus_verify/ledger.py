@@ -746,6 +746,7 @@ class CanonicalLedger:
         require_passed_settlement_anchor: bool = True,
         settlement_public_key_pem: bytes | None = None,
         intake_mapping: IntakeMappingCertificate | Mapping[str, Any] | None = None,
+        intake_public_key_pem: bytes | None = None,
         _allow_unkeyed_signed_sql_proof: bool = False,
     ) -> CanonicalLedger:
         ent_objs = [e if isinstance(e, EntityRecord) else EntityRecord.model_validate(dict(e)) for e in entities]
@@ -851,7 +852,7 @@ class CanonicalLedger:
             provenance=prov,
         )
         if intake_mapping is not None:
-            built.bind_intake_mapping(intake_mapping)
+            built.bind_intake_mapping(intake_mapping, public_key_pem=intake_public_key_pem)
         if settlement_anchor is not None:
             built.bind_settlement_anchor(
                 settlement_anchor,
@@ -863,6 +864,8 @@ class CanonicalLedger:
     def bind_intake_mapping(
         self,
         intake_mapping: IntakeMappingCertificate | Mapping[str, Any],
+        *,
+        public_key_pem: bytes | None = None,
     ) -> None:
         """Verify and bind a cryptographic `IntakeMappingCertificate` (`argus.intake.mapping.v1`) to this ledger."""
         from .adapters.tms_intake import IntakeMappingCertificate, verify_intake_mapping_certificate
@@ -877,6 +880,14 @@ class CanonicalLedger:
             raise LedgerIntegrityError(
                 f"Invalid or tampered IntakeMappingCertificate: {'; '.join(im_errs)}"
             )
+        if public_key_pem is not None:
+            ok_sig, sig_errs = verify_intake_mapping_certificate(
+                cert_obj, self, public_key_pem=public_key_pem
+            )
+            if not ok_sig:
+                raise LedgerIntegrityError(
+                    f"Invalid or tampered IntakeMappingCertificate signature: {'; '.join(sig_errs)}"
+                )
         self.reconciliation["intake_mapping"] = cert_obj.to_dict()
 
     def bind_settlement_anchor(
@@ -1181,6 +1192,7 @@ class CanonicalLedger:
         *,
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
+        intake_public_key_pem: bytes | None = None,
     ) -> CanonicalLedger:
         recon_in = data.get("reconciliation") if isinstance(data.get("reconciliation"), dict) else None
         controls = recon_in.get("controls") if recon_in is not None else data.get("controls")
@@ -1240,5 +1252,6 @@ class CanonicalLedger:
             settlement_public_key_pem=settlement_public_key_pem,
             require_passed_settlement_anchor=True,
             intake_mapping=intake_in,
+            intake_public_key_pem=intake_public_key_pem,
             _allow_unkeyed_signed_sql_proof=(sql_public_key_pem is None),
         )

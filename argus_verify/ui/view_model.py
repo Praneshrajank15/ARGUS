@@ -172,6 +172,7 @@ def derive_verdict_lattice(
         or audit.sql_proof_status == "FAILED"
         or audit.settlement_anchor_status == "FAILED"
         or audit.claim_ir_status == "FAILED"
+        or audit.intake_mapping_status == "FAILED"
         or audit.scitt_log_status in ("FAILED", "MISSING")
         or audit.fincen_xml_status in ("FAILED", "INVALID")
         or audit.provenance_status == "FAILED"
@@ -226,6 +227,7 @@ class SealedInspectorArtifact:
     log_public_key_pem: bytes | None = None
     sql_public_key_pem: bytes | None = None
     settlement_public_key_pem: bytes | None = None
+    intake_public_key_pem: bytes | None = None
     require_approval: bool = False
     require_scitt: bool = False
     archive_security_error: str | None = None
@@ -243,6 +245,7 @@ class SealedInspectorArtifact:
         log_public_key_pem: bytes | None = None,
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
+        intake_public_key_pem: bytes | None = None,
         require_approval: bool = False,
         require_scitt: bool = False,
         showcase_slug: str | None = None,
@@ -277,6 +280,7 @@ class SealedInspectorArtifact:
             log_public_key_pem=log_public_key_pem,
             sql_public_key_pem=sql_public_key_pem,
             settlement_public_key_pem=settlement_public_key_pem,
+            intake_public_key_pem=intake_public_key_pem,
             require_approval=require_approval,
             require_scitt=require_scitt,
             showcase_slug=showcase_slug,
@@ -343,6 +347,9 @@ class SqlLedgerPanelVM:
     fedwire_gap_count: int | None = None
     evm_verified_receipts: int = 0
     settlement_violation_codes: tuple[str, ...] = ()
+    intake_mapping_status: str = "NOT_PINNED"
+    intake_mapping_digest: str | None = None
+    intake_vendor: str | None = None
 
 
 @dataclass(frozen=True)
@@ -724,8 +731,30 @@ def _derive_morphism_chain(
     unresolved_count: int,
     bound_span_count: int,
     settlement_rails: tuple[str, ...] = (),
+    intake_vendor: str | None = None,
 ) -> tuple[MorphismStepVM, ...]:
-    """Derive the 5-Morphism compositional chain (`pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`)."""
+    """Derive the 5/6-Morphism compositional chain (`[pi_INTAKE ->] pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`)."""
+    prefix_steps: list[MorphismStepVM] = []
+    if audit.intake_mapping_status != "NOT_PINNED":
+        if audit.intake_mapping_status == "FAILED":
+            im_st, im_geom, im_cls = "FAILED", "double", "verdict-tampered"
+        elif audit.intake_mapping_status == "VERIFIED":
+            im_st, im_geom, im_cls = "VERIFIED", "solid", "verdict-approved"
+        else:
+            im_st, im_geom, im_cls = audit.intake_mapping_status, "dotted", "verdict-pending"
+        prefix_steps.append(
+            MorphismStepVM(
+                morphism_id="pi_INTAKE",
+                symbol="TMS -> L",
+                title="Vendor TMS Intake Provenance",
+                status=im_st,
+                border_geometry=im_geom,
+                css_class=im_cls,
+                target_panel_id="panel-1-ledger",
+                detail=f"vendor={intake_vendor or 'CUSTOM'} | cert={(audit.intake_mapping_digest or '')[:12] or 'NONE'}",
+            )
+        )
+
     # 0. pi_SETTLE: External multi-rail settlement & upstream ETL completeness
     if audit.settlement_anchor_status == "FAILED":
         st_st, st_geom, st_cls = "FAILED", "double", "verdict-tampered"
@@ -785,6 +814,7 @@ def _derive_morphism_chain(
     )
 
     return (
+        *prefix_steps,
         MorphismStepVM(
             morphism_id="pi_SETTLE",
             symbol="E -> W",
@@ -993,6 +1023,7 @@ def build_inspector_view_model(
             log_public_key_pem=artifact.log_public_key_pem,
             sql_public_key_pem=artifact.sql_public_key_pem,
             settlement_public_key_pem=artifact.settlement_public_key_pem,
+            intake_public_key_pem=artifact.intake_public_key_pem,
             require_approval=artifact.require_approval,
             require_scitt=artifact.require_scitt,
             require_embedded_policy_file=artifact.policy_pack_bytes is not None,
@@ -1017,6 +1048,8 @@ def build_inspector_view_model(
     sql_meta: dict[str, Any] = _as_dict(recon_meta.get("sql_proof"))
     sql_cert_meta: dict[str, Any] = _as_dict(sql_meta.get("certificate"))
     settlement_meta: dict[str, Any] = _as_dict(recon_meta.get("settlement_anchor"))
+    intake_meta: dict[str, Any] = _as_dict(recon_meta.get("intake_mapping"))
+    intake_vendor_str = str(intake_meta["vendor"]) if intake_meta.get("vendor") else None
 
     raw_holes: list[Any] = _as_list(case_meta.get("typed_holes"))
     typed_hole_rows: list[TypedHoleRowVM] = []
@@ -1203,6 +1236,9 @@ def build_inspector_view_model(
         fedwire_gap_count=fw_gap_count,
         evm_verified_receipts=evm_rcpt_count,
         settlement_violation_codes=settle_violation_codes,
+        intake_mapping_status=audit.intake_mapping_status,
+        intake_mapping_digest=audit.intake_mapping_digest,
+        intake_vendor=intake_vendor_str,
     )
 
     # Panel 2: Statutory & Policy Matrix (compute triggered rules live in 4-dep mode too if policy pack embedded)
@@ -1595,6 +1631,7 @@ def build_inspector_view_model(
         unresolved_count=unresolved_count,
         bound_span_count=len(all_spans),
         settlement_rails=settlement_rails,
+        intake_vendor=intake_vendor_str,
     )
     trusted_verdict_commitment = _compute_trusted_verdict_commitment(
         verdict=verdict,

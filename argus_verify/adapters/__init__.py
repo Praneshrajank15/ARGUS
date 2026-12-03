@@ -16,6 +16,7 @@ from .iso20022 import (
 )
 from .tms_intake import (
     INTAKE_MAPPING_DIGEST_DOMAIN,
+    INTAKE_MAPPING_SIG_DOMAIN,
     INTAKE_MAPPING_VERSION,
     TMS_PRESET_NAMES,
     TMS_PRESETS,
@@ -35,6 +36,7 @@ __all__ = [
     "Camt053Entry",
     "Camt053Statement",
     "INTAKE_MAPPING_DIGEST_DOMAIN",
+    "INTAKE_MAPPING_SIG_DOMAIN",
     "INTAKE_MAPPING_VERSION",
     "ISO20022Error",
     "IntakeMappingCertificate",

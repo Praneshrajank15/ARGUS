@@ -35,6 +35,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -76,7 +77,12 @@ from .crypto import (
 )
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .ledger import CanonicalLedger
-from .mcp_server import ArgusMCPServer, MCPProtocolError, parse_mcp_json_strict
+from .mcp_server import (
+    SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    ArgusMCPServer,
+    MCPProtocolError,
+    parse_mcp_json_strict,
+)
 from .policy import BankPolicyPack
 from .policy_compiler import compile_sop_policy
 from .proposer import ClaimIRSubmission, ProposedInvestigation
@@ -152,8 +158,32 @@ def _verify_bearer_token_constant_time(auth_header: str | None, expected_token: 
     return hmac.compare_digest(supplied_digest, expected_digest)
 
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
+
+
+def _is_origin_allowed(origin_value: str, allowed_origins: frozenset[str]) -> bool:
+    """Validate HTTP Origin header against loopback defaults and explicit allowlist (MCP 2025-06-18)."""
+    raw = origin_value.strip()
+    if not raw or raw.lower() == "null":
+        return False
+    if raw in allowed_origins or raw.rstrip("/") in allowed_origins:
+        return True
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    return parsed.hostname.lower() in _LOOPBACK_HOSTS
+
+
+def _extract_host_hostname(host_value: str) -> str:
+    raw = host_value.strip()
+    if not raw:
+        return ""
+    parsed = urlparse(f"http://{raw}")
+    return (parsed.hostname or "").lower()
+
+
 class _HardenedSidecarASGIMiddleware:
-    """Pure ASGI middleware enforcing streaming 10 MiB body limit, constant-time bearer auth, and security headers."""
+    """Pure ASGI middleware enforcing streaming 10 MiB body limit, constant-time bearer auth, DNS-rebinding & security headers."""
 
     def __init__(
         self,
@@ -161,12 +191,16 @@ class _HardenedSidecarASGIMiddleware:
         *,
         max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
         api_token: str | None = None,
+        allowed_origins: Sequence[str] = (),
+        allowed_mcp_hosts: Sequence[str] = (),
     ) -> None:
         if max_body_bytes < 1:
             raise ValueError("max_body_bytes must be >= 1")
         self.app = app
         self.max_body_bytes = int(max_body_bytes)
         self.api_token = api_token if api_token else None
+        self.allowed_origins = frozenset(o.strip().rstrip("/") for o in allowed_origins if o and o.strip())
+        self.allowed_mcp_hosts = frozenset(h.strip().lower() for h in allowed_mcp_hosts if h and h.strip())
 
     async def _send_json_error(
         self,
@@ -201,6 +235,8 @@ class _HardenedSidecarASGIMiddleware:
         content_lengths: list[str] = []
         has_transfer_encoding = False
         sec_fetch_sites: list[str] = []
+        origin_headers: list[str] = []
+        host_headers: list[str] = []
         for raw_k, raw_v in raw_headers:
             k_lower = raw_k.decode("latin-1").lower()
             if k_lower == "authorization":
@@ -211,6 +247,10 @@ class _HardenedSidecarASGIMiddleware:
                 has_transfer_encoding = True
             elif k_lower == "sec-fetch-site":
                 sec_fetch_sites.append(raw_v.decode("latin-1").strip().lower())
+            elif k_lower == "origin":
+                origin_headers.append(raw_v.decode("latin-1").strip())
+            elif k_lower == "host":
+                host_headers.append(raw_v.decode("latin-1").strip())
 
         # 1. Optional ARGUS_API_TOKEN bearer auth (keep GET/HEAD /health & /api/health open for probes;
         # reject duplicate Authorization headers to prevent multi-proxy auth confusion).
@@ -235,7 +275,7 @@ class _HardenedSidecarASGIMiddleware:
                     )
                     return
 
-        # 1b. W3C Fetch Metadata defense: block cross-origin or conflicting Sec-Fetch-Site write requests
+        # 1b. W3C Fetch Metadata + MCP 2025-06-18 Origin/Host DNS-Rebinding Defense
         if method not in ("GET", "HEAD", "OPTIONS") and (
             "cross-origin" in sec_fetch_sites or len(set(sec_fetch_sites)) > 1
         ):
@@ -245,6 +285,26 @@ class _HardenedSidecarASGIMiddleware:
                 detail="Cross-origin browser write request blocked by Sec-Fetch-Site policy",
             )
             return
+        if origin_headers and (path == "/mcp" or method not in ("GET", "HEAD", "OPTIONS")):
+            if len(origin_headers) > 1 or not _is_origin_allowed(origin_headers[0], self.allowed_origins):
+                await self._send_json_error(
+                    send,
+                    status_code=403,
+                    detail="Untrusted Origin header blocked by MCP 2025-06-18 DNS-rebinding defense",
+                )
+                return
+        if path == "/mcp" and host_headers:
+            req_host = _extract_host_hostname(host_headers[0])
+            allowed_hosts = _LOOPBACK_HOSTS | self.allowed_mcp_hosts
+            if len(host_headers) > 1 or (
+                (self.allowed_mcp_hosts or origin_headers) and req_host not in allowed_hosts
+            ):
+                await self._send_json_error(
+                    send,
+                    status_code=403,
+                    detail="Untrusted Host header blocked by MCP 2025-06-18 DNS-rebinding defense",
+                )
+                return
 
         # 2. Strict Content-Length & RFC 9112 §6.3 TE-CL / CL-CL smuggling defense
         if has_transfer_encoding and content_lengths:
@@ -767,6 +827,8 @@ def create_sidecar_app(
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
     max_inspector_entries: int = 128,
     bundle_store_dir: Path | None = None,
+    allowed_origins: Sequence[str] | None = None,
+    allowed_mcp_hosts: Sequence[str] | None = None,
 ) -> FastAPI:
     """Create the hardened argus-verify HTTP sidecar with Dual-Surface Inspector & zero-salt boundary."""
     signer: AnySigner = compiler_signer or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM") or Ed25519Signer.generate()
@@ -828,10 +890,14 @@ def create_sidecar_app(
         redoc_url=None,
         openapi_url="/openapi.json",
     )
+    env_origins = [x.strip() for x in os.environ.get("ARGUS_ALLOWED_ORIGINS", "").split(",") if x.strip()]
+    env_hosts = [x.strip() for x in os.environ.get("ARGUS_ALLOWED_HOSTS", "").split(",") if x.strip()]
     app.add_middleware(
         _HardenedSidecarASGIMiddleware,
         max_body_bytes=max_request_body_bytes,
         api_token=effective_token,
+        allowed_origins=list(allowed_origins) if allowed_origins is not None else env_origins,
+        allowed_mcp_hosts=list(allowed_mcp_hosts) if allowed_mcp_hosts is not None else env_hosts,
     )
     app.state.compiler_signer = signer
     app.state.reviewer_signer = default_reviewer_signer
@@ -2046,6 +2112,14 @@ def create_sidecar_app(
     @app.post("/mcp", response_model=None)
     async def mcp_jsonrpc_endpoint(request: Request) -> Response:
         """Stateless JSON-RPC 2.0 Model Context Protocol (MCP) verification firewall endpoint."""
+        mcp_ver_hdr = request.headers.get("mcp-protocol-version")
+        if mcp_ver_hdr is not None and mcp_ver_hdr.strip() not in SUPPORTED_MCP_PROTOCOL_VERSIONS:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": f"Unsupported MCP-Protocol-Version {mcp_ver_hdr!r}; supported={list(SUPPORTED_MCP_PROTOCOL_VERSIONS)}"
+                },
+            )
         raw_body = await request.body()
         try:
             parsed = parse_mcp_json_strict(raw_body)

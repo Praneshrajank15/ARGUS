@@ -423,6 +423,10 @@ def render_replay_workpaper_markdown(
             f"- `newly_auto_cleared_btl_count`: `{report.newly_auto_cleared_btl_count}` (`95% Wilson=[{_c(report.btl_auto_clear_wilson_95[0])}, {_c(report.btl_auto_clear_wilson_95[1])}]`)",
             f"- `newly_escalated_atl_count`: `{report.newly_escalated_atl_count}`",
             f"- `historical_sar_suppressed_count`: `{report.historical_sar_suppressed_count}/{report.historical_sar_total}` (`95% Wilson=[{_c(report.sar_suppression_wilson_95[0])}, {_c(report.sar_suppression_wilson_95[1])}]`, `99% Wilson=[{_c(report.sar_suppression_wilson_99[0])}, {_c(report.sar_suppression_wilson_99[1])}]`)",
+            f"- `typed_hole_auto_cleared_count`: `{report.typed_hole_auto_cleared_count}`",
+            f"- `statutory_floor_regression_detected`: `{str(report.statutory_floor_regression_detected).lower()}`",
+            f"- `synthetic_stress_case_count`: `{len(report.synthetic_stress_cases)}`",
+            f"- `near_miss_btl_case_count`: `{len(report.near_miss_btl_cases)}`",
             f"- `signed`: `{str(report.signature is not None).lower()}`",
             "",
             "## 3x3 COUNTERFACTUAL TRANSITION MATRIX",
@@ -446,6 +450,30 @@ def render_replay_workpaper_markdown(
                 f"| `{_c(item.baseline_action)}` | `{_c(item.candidate_action)}` "
                 f"| `{_c(item.transition_kind)}` | `{_c(item.risk_flag)}` |"
             )
+        if report.synthetic_stress_cases:
+            lines.extend([
+                "",
+                "## Z3-SYNTHESIZED CONCRETE STRESS WITNESSES",
+                "| Witness ID | Source | Exact Amount | Transition | Oracle Verified |",
+                "| :--- | :--- | ---: | :--- | :--- |",
+            ])
+            for w in report.synthetic_stress_cases:
+                lines.append(
+                    f"| `{_c(w.witness_id)}` | `{_c(w.source)}` | `{_c(w.currency)} {_c(w.total_amount)}` "
+                    f"| `{_c(w.baseline_action)} -> {_c(w.candidate_action)}` | `{str(w.verified_on_exact_oracle).lower()}` |"
+                )
+        if report.near_miss_btl_cases:
+            lines.extend([
+                "",
+                "## SR 26-2 [80%, 100%) NEAR-MISS BTL MARGIN BAND",
+                "| Case ID (Untrusted) | Subject ID (Untrusted) | Rule | Observed / Threshold | Utilization |",
+                "| :--- | :--- | :--- | ---: | ---: |",
+            ])
+            for nm in report.near_miss_btl_cases:
+                lines.append(
+                    f"| {_u(nm.case_id)} | {_u(nm.subject_id)} | `{_c(nm.rule_id)}` "
+                    f"| `{_c(nm.currency)} {_c(nm.observed_volume)} / {_c(nm.threshold_amount)}` | `{_c(nm.utilization_pct)}%` |"
+                )
         lines.append("")
         return "\n".join(lines)
 

@@ -1040,6 +1040,34 @@ def render_replay_workpaper_html(
             if report.smt_loosening_findings
             else '<li class="mono">NONE — Z3 / exact policy diff reported zero relaxation counterexamples.</li>'
         )
+        synth_rows_html = (
+            "".join(
+                "<tr>"
+                f'<td class="mono">{esc(w.witness_id)}</td>'
+                f"<td>{_render_state_badge(w.source)}</td>"
+                f'<td class="mono num">{esc(w.currency)} {esc(w.total_amount)} ({w.tx_count} tx)</td>'
+                f'<td class="mono">{esc(w.baseline_action)} -> {esc(w.candidate_action)}</td>'
+                f"<td>{esc(w.examiner_summary)}</td>"
+                "</tr>"
+                for w in report.synthetic_stress_cases
+            )
+            if report.synthetic_stress_cases
+            else '<tr><td colspan="5" class="mono">NONE — No Z3 symbolic relaxation witnesses synthesized.</td></tr>'
+        )
+        near_miss_rows_html = (
+            "".join(
+                "<tr>"
+                f'<td class="mono">{esc(n.case_id)}</td>'
+                f'<td class="mono">{esc(n.subject_id)}</td>'
+                f'<td class="mono">{esc(n.rule_id)}</td>'
+                f'<td class="mono num">{esc(n.currency)} {esc(n.observed_volume)} / {esc(n.threshold_amount)}</td>'
+                f'<td class="mono num">{esc(n.utilization_pct)}% (-{esc(n.distance_below_threshold)})</td>'
+                "</tr>"
+                for n in report.near_miss_btl_cases
+            )
+            if report.near_miss_btl_cases
+            else '<tr><td colspan="5" class="mono">NONE — Zero auto-cleared cases fell inside the [80%, 100%) BTL margin band.</td></tr>'
+        )
         webcrypto_badge = (
             '<span id="btl-webcrypto-status" class="state-badge" data-webcrypto-state="PENDING">'
             "WEBCRYPTO BTL: VERIFYING...</span>"
@@ -1129,9 +1157,33 @@ def render_replay_workpaper_html(
             '    <section class="panel panel-span-6">\n'
             '      <div class="panel-head">\n'
             "        <h2>Abstract Z3 Policy Regression Proof</h2>\n"
-            f'        <span class="panel-kicker">Status: {esc(report.smt_regression_status)}</span>\n'
+            f'        <span class="panel-kicker">Status: {esc(report.smt_regression_status)} | Statutory Floor Regressed: {str(report.statutory_floor_regression_detected).upper()}</span>\n'
             "      </div>\n"
             f'      <ul class="audit-list">{loosening_html}</ul>\n'
+            "    </section>\n"
+            '    <section class="panel panel-span-6">\n'
+            '      <div class="panel-head">\n'
+            f"        <h2>Z3-Synthesized Concrete Stress Witnesses ({len(report.synthetic_stress_cases)})</h2>\n"
+            '        <span class="panel-kicker">Exact Dollar Profiles Slipping Through Candidate Policy</span>\n'
+            "      </div>\n"
+            '      <div class="table-scroll">\n'
+            '        <table class="forensic-table">\n'
+            "          <thead><tr><th>Witness ID</th><th>Source</th><th class=\"num\">Exact Amount</th><th>Shift</th><th>Examiner Summary</th></tr></thead>\n"
+            f"          <tbody>{synth_rows_html}</tbody>\n"
+            "        </table>\n"
+            "      </div>\n"
+            "    </section>\n"
+            '    <section class="panel panel-span-6">\n'
+            '      <div class="panel-head">\n'
+            f"        <h2>SR 26-2 [80%, 100%) Near-Miss BTL Margin Band ({len(report.near_miss_btl_cases)})</h2>\n"
+            '        <span class="panel-kicker">Auto-Cleared Cases Just Below Candidate Threshold</span>\n'
+            "      </div>\n"
+            '      <div class="table-scroll">\n'
+            '        <table class="forensic-table">\n'
+            "          <thead><tr><th>Case ID</th><th>Subject</th><th>Rule</th><th class=\"num\">Observed / Threshold</th><th class=\"num\">Utilization</th></tr></thead>\n"
+            f"          <tbody>{near_miss_rows_html}</tbody>\n"
+            "        </table>\n"
+            "      </div>\n"
             "    </section>\n"
             '    <section class="panel panel-span-12">\n'
             '      <div class="panel-head">\n'

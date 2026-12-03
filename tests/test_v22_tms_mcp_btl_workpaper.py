@@ -45,6 +45,7 @@ from argus_verify.mcp_server import (
 from argus_verify.policy import BankPolicyPack, MetricComparison, PolicyRule
 from argus_verify.replay import (
     BTL_REPORT_VERSION,
+    HistoricalCohortCase,
     compare_cohort_policies_btl,
     verify_btl_governance_report,
 )
@@ -198,7 +199,10 @@ def test_tms_intake_all_5_vendor_presets_auto_detect_and_custom_yaml(tmp_path: P
     assert u21.certificate.emitted_transaction_count == 5
     assert u21.certificate.total_volume_by_currency == {"USD": "34715"}
     assert len(u21.cohort_cases) == 3
-    assert all(r.valid_from.startswith("2026-06-15T10:00:00") for r in u21.ledger.relationships)
+    rel_by_ent = {r.entity_id: r.valid_from for r in u21.ledger.relationships}
+    assert rel_by_ent["ENT-SMURF"].startswith("2026-06-15T10:00:00")
+    assert rel_by_ent["ENT-MID"].startswith("2026-06-15T13:00:00")
+    assert rel_by_ent["ENT-RETAIL"].startswith("2026-06-15T14:00:00")
     ok_cert, cert_errs = verify_intake_mapping_certificate(u21.certificate, u21.ledger)
     assert ok_cert and cert_errs == []
     assert "intake_mapping" in u21.ledger.reconciliation
@@ -573,6 +577,33 @@ def test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper(tmp_path: Pa
     assert not ok_wrong_key and any("signature invalid" in e for e in wrong_errs)
 
     # 3. Unsafe loosening suppresses historical FILE_SAR -> fail-closed btl_gate_passed == False (M217)
+    # Also test a non-statutory-floor loosening that suppresses a historical FILE_SAR so M217 is orthogonal to floor checks
+    mid_as_sar_cases = [
+        (
+            c
+            if c.case_id != "ALERT-MID-02"
+            else HistoricalCohortCase(
+                case_id=c.case_id,
+                subject_id=c.subject_id,
+                legacy_disposition="FILE_SAR",
+                cited_event_ids=c.cited_event_ids,
+                legacy_analyst_id=c.legacy_analyst_id,
+                legacy_notes=c.legacy_notes,
+            )
+        )
+        for c in u21.cohort_cases
+    ]
+    non_floor_sar_suppressed = compare_cohort_policies_btl(
+        mid_as_sar_cases,
+        baseline_policy_pack=baseline,
+        candidate_policy_pack=safe_btl,
+        default_ledger=u21.ledger,
+        signer=signer,
+    )
+    assert non_floor_sar_suppressed.statutory_floor_regression_detected is False
+    assert non_floor_sar_suppressed.historical_sar_suppressed_count == 1
+    assert non_floor_sar_suppressed.btl_gate_passed is False
+
     unsafe_rep = compare_cohort_policies_btl(
         u21.cohort_cases,
         baseline_policy_pack=baseline,
@@ -581,6 +612,7 @@ def test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper(tmp_path: Pa
         signer=signer,
     )
     assert unsafe_rep.btl_gate_passed is False
+    assert unsafe_rep.statutory_floor_regression_detected is True
     assert unsafe_rep.historical_sar_suppressed_count == 1
     assert any(t.risk_flag == "HISTORICAL_SAR_SUPPRESSED_CRITICAL" for t in unsafe_rep.case_transitions)
     if is_smt_available():
