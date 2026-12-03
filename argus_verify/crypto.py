@@ -517,6 +517,10 @@ class HybridEd25519MLDSA65Signer:
             )
         )
 
+    def sign_mldsa65_bytes(self, message: bytes, *, context: bytes = b"") -> bytes:
+        """Sign raw protocol bytes with NIST FIPS 204 ML-DSA-65 (e.g., IETF RFC 9964 COSE alg=-49 with ctx=b'')."""
+        return bytes(self._mldsa65_private_key.sign(message, context=context))
+
     def sign_digest(self, domain: bytes, digest_hex: str) -> HybridSignatureEnvelope:
         """Sign a 64-hex SHA-256 digest with both Ed25519 and FIPS 204 ML-DSA-65 over a key-committed transcript."""
         transcript = _hybrid_signing_input(
@@ -734,6 +738,132 @@ def parse_public_key_pem_bundle(public_key_pem: bytes) -> tuple[bytes, bytes | N
     if ed_pem is None:
         raise CryptoError("Public key PEM bundle must include an Ed25519 public key")
     return ed_pem, ml_pem
+
+
+def extract_cose_public_keys(public_key_pem: bytes) -> tuple[bytes | None, bytes | None]:
+    """Parse a 1- or 2-block SPKI PEM into `(ed25519_pem, mldsa65_pem)` supporting standalone ML-DSA-65 or Hybrid."""
+    if not isinstance(public_key_pem, (bytes, bytearray)) or not public_key_pem.strip():
+        raise CryptoError("Public key PEM must be non-empty bytes")
+    raw = bytes(public_key_pem)
+    if b"PRIVATE KEY" in raw:
+        raise CryptoError("Private key PEM material is forbidden where a public key PEM is expected")
+
+    matches = list(_PEM_PUBLIC_BLOCK_RE.finditer(raw))
+    if not matches or len(matches) > 2:
+        raise CryptoError(f"Expected 1 or 2 PUBLIC KEY PEM blocks, found {len(matches)}")
+
+    pos = 0
+    blocks: list[bytes] = []
+    for m in matches:
+        if raw[pos : m.start()].strip():
+            raise CryptoError("Unexpected trailing or interleaved content in public key PEM bundle")
+        block = m.group(0)
+        if not block.endswith(b"\n"):
+            block += b"\n"
+        blocks.append(block)
+        pos = m.end()
+    if raw[pos:].strip():
+        raise CryptoError("Unexpected trailing content after public key PEM bundle")
+
+    ed_pem: bytes | None = None
+    ml_pem: bytes | None = None
+    ml_types = _load_mldsa65_types()
+    ml_pub_cls = ml_types[1] if ml_types is not None else None
+
+    for block in blocks:
+        try:
+            pub = serialization.load_pem_public_key(block)
+        except Exception as exc:
+            raise CryptoError(f"Invalid public key PEM block: {type(exc).__name__}") from exc
+        if isinstance(pub, Ed25519PublicKey):
+            if ed_pem is not None:
+                raise CryptoError("Duplicate Ed25519 public key block in PEM bundle")
+            ed_pem = block
+        elif ml_pub_cls is not None and isinstance(pub, ml_pub_cls):
+            if ml_pem is not None:
+                raise CryptoError("Duplicate ML-DSA-65 public key block in PEM bundle")
+            ml_pem = block
+        else:
+            raise CryptoError(
+                f"Unsupported public key type '{type(pub).__name__}' (expected Ed25519 or ML-DSA-65)"
+            )
+    return ed_pem, ml_pem
+
+
+def verify_mldsa65_raw_bytes(
+    public_key_pem: bytes,
+    message: bytes,
+    signature: bytes,
+    *,
+    expected_key_id: str | None = None,
+    context: bytes = b"",
+) -> tuple[bool, str | None]:
+    """Verify a raw 3,309-byte pure NIST FIPS 204 ML-DSA-65 signature (IETF RFC 9964 COSE alg=-49, empty ctx)."""
+    if not is_mldsa65_available():
+        return False, "Native NIST FIPS 204 ML-DSA-65 runtime unavailable"
+    try:
+        ed_pem, ml_pem = extract_cose_public_keys(public_key_pem)
+    except CryptoError as exc:
+        return False, str(exc)
+    if ml_pem is None:
+        return False, "Public key PEM does not contain an ML-DSA-65 (FIPS 204) public key"
+    try:
+        ml_pub, _ = _mldsa65_pub_and_spki_der(ml_pem)
+    except Exception as exc:
+        return False, f"Invalid ML-DSA-65 public key PEM: {type(exc).__name__}"
+    actual_ml_kid = compute_mldsa65_key_id(ml_pem)
+    allowed_kids = {actual_ml_kid}
+    if ed_pem is not None:
+        allowed_kids.add(compute_hybrid_key_id(ed_pem, ml_pem))
+    if expected_key_id and expected_key_id not in allowed_kids:
+        return False, f"Key ID mismatch: signature claims {expected_key_id}, supplied public key is {actual_ml_kid}"
+    if len(signature) != MLDSA65_SIGNATURE_BYTES:
+        return False, f"Invalid ML-DSA-65 signature length ({len(signature)} bytes, expected {MLDSA65_SIGNATURE_BYTES})"
+    try:
+        ml_pub.verify(signature, message, context=context)
+        return True, None
+    except InvalidSignature:
+        return False, "ML-DSA-65 (RFC 9964) signature verification failed (tampered payload or wrong key)"
+
+
+def has_mldsa65_public_key(public_key_pem: bytes) -> bool:
+    """Return True iff `public_key_pem` contains a valid NIST FIPS 204 ML-DSA-65 SPKI block."""
+    try:
+        _, ml_pem = extract_cose_public_keys(public_key_pem)
+    except CryptoError:
+        return False
+    return ml_pem is not None
+
+
+def resolve_cose_signer_alg_and_kid(signer: Any) -> tuple[int, str]:
+    """Select COSE alg (`-49` RFC 9964 ML-DSA-65 or `-8` EdDSA) and `kid` for any ARGUS signer."""
+    alg_name = str(getattr(signer, "algorithm", ""))
+    if alg_name in ("ML-DSA-65", "Hybrid-Ed25519-ML-DSA-65") and callable(getattr(signer, "sign_mldsa65_bytes", None)):
+        kid = str(getattr(signer, "mldsa65_key_id", None) or signer.key_id)
+        return -49, kid
+    if callable(getattr(signer, "sign_bytes", None)):
+        return -8, str(signer.key_id)
+    ed_sub = getattr(signer, "ed25519_signer", None)
+    if ed_sub is not None and callable(getattr(ed_sub, "sign_bytes", None)):
+        return -8, str(ed_sub.key_id)
+    raise CryptoError(f"Signer {type(signer).__name__} does not support raw COSE_Sign1 signing")
+
+
+def sign_cose_sig_structure(alg: int, signer: Any, sig_struct: bytes) -> bytes:
+    """Sign a CBOR-encoded COSE `Sig_structure` using RFC 9964 `ML-DSA-65` (`-49`, `ctx=b''`) or `EdDSA` (`-8`)."""
+    if alg == -49:
+        if not callable(getattr(signer, "sign_mldsa65_bytes", None)):
+            raise CryptoError(f"RFC 9964 alg=-49 requires an ML-DSA-65 signer, got {type(signer).__name__}")
+        return bytes(signer.sign_mldsa65_bytes(sig_struct, context=b""))
+    if alg == -8:
+        raw_fn = getattr(signer, "sign_bytes", None)
+        if not callable(raw_fn):
+            ed_sub = getattr(signer, "ed25519_signer", None)
+            raw_fn = getattr(ed_sub, "sign_bytes", None) if ed_sub is not None else None
+        if not callable(raw_fn):
+            raise CryptoError(f"COSE alg=-8 requires an Ed25519 raw-byte signer, got {type(signer).__name__}")
+        return bytes(raw_fn(sig_struct))
+    raise CryptoError(f"Unsupported COSE_Sign1 alg={alg!r} (expected -8 EdDSA or -49 ML-DSA-65)")
 
 
 def serialize_signature_envelope(

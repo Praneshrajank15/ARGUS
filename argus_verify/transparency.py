@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +24,15 @@ from .cose_scitt import (
     encode_cose_consistency_receipt,
     encode_cose_inclusion_receipt,
 )
-from .crypto import Ed25519Signer, Signer, verify_ed25519_signature
+from .crypto import (
+    AnySigner,
+    CryptoError,
+    has_mldsa65_public_key,
+    resolve_cose_signer_alg_and_kid,
+    serialize_signature_envelope,
+    verify_any_signature_envelope,
+    verify_ed25519_signature,
+)
 
 STH_DIGEST_DOMAIN = b"argus.scitt.sth.v1"
 STH_SIG_DOMAIN = b"argus.scitt.sth.sig.v1"
@@ -94,7 +103,7 @@ def build_consistency_path(leaf_hashes: list[bytes], first_size: int) -> list[by
 
 @dataclass(frozen=True)
 class SignedTreeHead:
-    """Ed25519-signed Merkle Transparency Log checkpoint (RFC 9162 / SCITT)."""
+    """Ed25519 or FIPS 204 Hybrid-signed Merkle Transparency Log checkpoint (RFC 9162 / SCITT)."""
 
     log_id: str
     tree_size: int
@@ -102,6 +111,7 @@ class SignedTreeHead:
     timestamp_utc: str
     key_id: str
     signature_b64: str
+    signature_envelope: dict[str, str] | None = None
 
     def body_dict(self) -> dict[str, Any]:
         return {
@@ -116,17 +126,25 @@ class SignedTreeHead:
         return domain_sha256(STH_DIGEST_DOMAIN, canonical_json(self.body_dict()))
 
     def to_dict(self) -> dict[str, Any]:
-        return {**self.body_dict(), "signature_b64": self.signature_b64}
+        out: dict[str, Any] = {**self.body_dict(), "signature_b64": self.signature_b64}
+        if self.signature_envelope is not None:
+            out["signature_envelope"] = dict(self.signature_envelope)
+        return out
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> SignedTreeHead:
+    def from_dict(cls, data: Mapping[str, Any]) -> SignedTreeHead:
+        raw_env = data.get("signature_envelope")
+        sig_env: dict[str, str] | None = (
+            {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, Mapping) else None
+        )
         return cls(
             log_id=str(data["log_id"]),
             tree_size=int(data["tree_size"]),
             root_hash=str(data["root_hash"]),
             timestamp_utc=str(data["timestamp_utc"]),
             key_id=str(data["key_id"]),
-            signature_b64=str(data["signature_b64"]),
+            signature_b64=str(data.get("signature_b64", "")),
+            signature_envelope=sig_env,
         )
 
 
@@ -214,7 +232,19 @@ class ConsistencyProof:
 
 
 def verify_signed_tree_head(sth: SignedTreeHead, log_public_key_pem: bytes) -> tuple[bool, str | None]:
-    """Verify the Ed25519 signature on a SignedTreeHead."""
+    """Verify the Ed25519 or FIPS 204 Hybrid signature on a SignedTreeHead (anti-downgrade fail-closed)."""
+    if sth.signature_envelope is not None:
+        env_kid = sth.signature_envelope.get("key_id")
+        if env_kid != sth.key_id:
+            return False, f"SignedTreeHead key_id mismatch ({sth.key_id!r} != {env_kid!r})"
+        return verify_any_signature_envelope(
+            log_public_key_pem,
+            STH_SIG_DOMAIN,
+            sth.body_digest(),
+            sth.signature_envelope,
+        )
+    if has_mldsa65_public_key(log_public_key_pem):
+        return False, "SignedTreeHead PQC downgrade rejected: hybrid/ML-DSA-65 log key requires signature_envelope"
     return verify_ed25519_signature(
         log_public_key_pem,
         STH_SIG_DOMAIN,
@@ -516,13 +546,20 @@ class JsonlFileLogStore:
 
 
 class TransparencyLog:
-    """Thread-safe IETF SCITT (RFC 9942 / RFC 9943) append-only Merkle Transparency Log."""
+    """Thread-safe IETF SCITT (RFC 9942 / RFC 9943 / RFC 9964) append-only Merkle Transparency Log."""
 
-    def __init__(self, log_id: str, signer: Signer, store: LogStore | None = None) -> None:
+    def __init__(self, log_id: str, signer: AnySigner, store: LogStore | None = None) -> None:
         self.log_id = log_id
-        self.signer = signer
+        self.signer: AnySigner = signer
         self.store: LogStore = store or MemoryLogStore()
         self._lock = threading.RLock()
+
+    def _can_sign_cose(self) -> bool:
+        try:
+            resolve_cose_signer_alg_and_kid(self.signer)
+            return True
+        except CryptoError:
+            return False
 
     def _leaf_hashes(self) -> list[bytes]:
         if isinstance(self.store, (MemoryLogStore, JsonlFileLogStore)):
@@ -547,14 +584,25 @@ class TransparencyLog:
             "key_id": self.signer.key_id,
         }
         digest = domain_sha256(STH_DIGEST_DOMAIN, canonical_json(body))
-        sig = self.signer.sign_digest(STH_SIG_DOMAIN, digest)
+        sig_env = serialize_signature_envelope(self.signer, STH_SIG_DOMAIN, digest)
+        if sig_env.get("algorithm") == "Ed25519":
+            return SignedTreeHead(
+                log_id=self.log_id,
+                tree_size=len(hashes),
+                root_hash=root_hex,
+                timestamp_utc=ts,
+                key_id=self.signer.key_id,
+                signature_b64=sig_env["signature_b64"],
+                signature_envelope=None,
+            )
         return SignedTreeHead(
             log_id=self.log_id,
             tree_size=len(hashes),
             root_hash=root_hex,
             timestamp_utc=ts,
             key_id=self.signer.key_id,
-            signature_b64=sig,
+            signature_b64=sig_env.get("ed25519_signature_b64", ""),
+            signature_envelope=sig_env,
         )
 
     def current_sth(self, *, timestamp_utc: str | None = None) -> SignedTreeHead:
@@ -575,7 +623,7 @@ class TransparencyLog:
             sth = self._sth_from_hashes(hashes, timestamp_utc=timestamp_utc)
             audit_nodes = build_inclusion_path(hashes, leaf_index)
             cose_bytes: bytes | None = None
-            if isinstance(self.signer, Ed25519Signer):
+            if self._can_sign_cose():
                 cose_bytes = encode_cose_inclusion_receipt(
                     self.signer,
                     log_id=self.log_id,
@@ -597,7 +645,7 @@ class TransparencyLog:
             return leaf_bytes, proof
 
     def consistency_proof(self, first_size: int, *, second_sth: SignedTreeHead | None = None) -> ConsistencyProof:
-        """Generate an RFC 9162 consistency proof (+ RFC 9942 COSE receipt) from an earlier tree_size."""
+        """Generate an RFC 9162 consistency proof (+ RFC 9942/9964 COSE receipt) from an earlier tree_size."""
         with self._lock:
             hashes = self._leaf_hashes()
             sth2 = second_sth or self._sth_from_hashes(hashes)
@@ -609,7 +657,7 @@ class TransparencyLog:
             first_root = compute_merkle_root(hashes[:first_size]).hex()
             path_nodes = build_consistency_path(hashes, first_size)
             cose_bytes: bytes | None = None
-            if isinstance(self.signer, Ed25519Signer):
+            if self._can_sign_cose():
                 cose_bytes = encode_cose_consistency_receipt(
                     self.signer,
                     log_id=self.log_id,

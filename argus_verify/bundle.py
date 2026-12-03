@@ -17,7 +17,7 @@ import io
 import json
 import struct
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,11 +49,17 @@ from .crypto import (
     BUNDLE_SIG_DOMAIN,
     RECEIPT_SIG_DOMAIN,
     AnySigner,
-    Ed25519Signer,
+    CryptoError,
     HybridEd25519MLDSA65Signer,
     parse_public_key_pem_bundle,
+    resolve_cose_signer_alg_and_kid,
     serialize_signature_envelope,
     verify_any_signature_envelope,
+)
+from .federation import (
+    WitnessCosignature,
+    WitnessQuorumPolicy,
+    verify_witness_quorum,
 )
 from .fincen_xml import (
     FilingInstitutionConfig,
@@ -90,13 +96,14 @@ from .selective_disclosure import SaltedClaimTree, verify_salted_claim_tree
 from .settlement_anchor import SettlementAnchorCertificate, verify_settlement_anchor_signature
 from .smt_policy import SMTConfig, is_smt_available
 from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
-from .transparency import InclusionProof, TransparencyLog, verify_inclusion_proof
+from .transparency import InclusionProof, SignedTreeHead, TransparencyLog, verify_inclusion_proof
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
 BUNDLE_SPEC_VERSION = "argus-pc-sar-v1.1"
 PAYLOAD_DIGEST_DOMAIN = b"argus.bundle.payload.v1"
 APPROVAL_DIGEST_DOMAIN = b"argus.approval.envelope.v1"
 RECEIPT_DIGEST_DOMAIN = b"argus.audit.receipt.v1"
+BUNDLE_QUORUM_DOMAIN = b"argus.scitt.quorum.bundle.v1"
 
 FIXED_ZIP_DATE_TIME: tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0)
 MAX_BUNDLE_UNCOMPRESSED_BYTES: int = 50 * 1024 * 1024  # 50 MB hard cap
@@ -113,6 +120,7 @@ ALLOWED_BUNDLE_MEMBERS: frozenset[str] = frozenset({
     "scitt_receipt.json",
     "scitt_receipt.cose",
     "scitt_statement.cose",
+    "scitt_quorum.json",
     "policy_pack.json",
 })
 
@@ -168,6 +176,7 @@ class CompiledBundle:
     policy_pack_bytes: bytes | None = None
     scitt_cose_bytes: bytes | None = None
     scitt_statement_bytes: bytes | None = None
+    scitt_quorum_bytes: bytes | None = None
     _compiler_spki_components: frozenset[bytes] = field(default_factory=frozenset, repr=False)
 
 
@@ -212,6 +221,8 @@ class OfflineAuditReport:
     ingestion_contract: str = "LEGACY_UNTRUSTED_PROSE_V1"
     claim_ir_digest: str | None = None
     claim_ir_status: str = "NOT_PINNED"
+    witness_quorum_status: str = "NOT_PINNED"
+    witness_cosignature_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -229,6 +240,8 @@ class OfflineAuditReport:
             "ingestion_contract": self.ingestion_contract,
             "claim_ir_digest": self.claim_ir_digest,
             "claim_ir_status": self.claim_ir_status,
+            "witness_quorum_status": self.witness_quorum_status,
+            "witness_cosignature_count": self.witness_cosignature_count,
             "field_merkle_root": self.field_merkle_root,
             "compiler_signature_status": self.compiler_signature_status,
             "reviewer_signature_status": self.reviewer_signature_status,
@@ -305,6 +318,35 @@ def _render_canonical_narrative(proposal: ProposedInvestigation, ledger_digest: 
     return "\n\n".join(parts) + "\n"
 
 
+def build_bundle_quorum_bytes(
+    bundle_id: str,
+    payload_digest: str,
+    sth: SignedTreeHead,
+    witness_cosignatures: Sequence[WitnessCosignature | Mapping[str, Any]],
+) -> bytes:
+    """Seal canonical RFC-8785 `scitt_quorum.json` binding witness cosignatures to `(bundle_id, payload_digest, sth)`."""
+    cosigs = [
+        c if isinstance(c, WitnessCosignature) else WitnessCosignature.from_dict(c)
+        for c in witness_cosignatures
+    ]
+    if not cosigs:
+        raise BundleError("build_bundle_quorum_bytes requires at least one WitnessCosignature")
+    for c in cosigs:
+        if c.log_id != sth.log_id or c.tree_size != sth.tree_size or c.root_hash != sth.root_hash:
+            raise BundleError(
+                f"WitnessCosignature from '{c.witness_id}' does not match bundle SignedTreeHead ({sth.tree_size})"
+            )
+    body: dict[str, Any] = {
+        "quorum_version": "argus-bundle-quorum-v1",
+        "bundle_id": bundle_id,
+        "payload_digest": payload_digest,
+        "sth": sth.to_dict(),
+        "witness_cosignatures": [c.to_dict() for c in cosigs],
+    }
+    quorum_digest = canonical_digest(body, domain=BUNDLE_QUORUM_DOMAIN)
+    return canonical_json({**body, "quorum_digest": quorum_digest})
+
+
 def compile_signed_bundle(
     proposal: ProposedInvestigation,
     ledger: CanonicalLedger,
@@ -314,6 +356,7 @@ def compile_signed_bundle(
     include_fincen_xml: bool = True,
     institution: FilingInstitutionConfig | None = None,
     transparency_log: TransparencyLog | None = None,
+    witness_cosignatures: Sequence[WitnessCosignature | Mapping[str, Any]] | None = None,
     compiled_at_utc: str | None = None,
 ) -> CompiledBundle:
     """Verify an untrusted AI/analyst proposal and compile an Ed25519-signed Evidence Bundle.
@@ -683,30 +726,33 @@ def compile_signed_bundle(
     scitt_proof: InclusionProof | None = None
     scitt_cose_bytes: bytes | None = None
     scitt_statement_bytes: bytes | None = None
+    scitt_quorum_bytes: bytes | None = None
     if transparency_log is not None:
         _, scitt_proof = transparency_log.append_digest_leaf(audit_receipt, timestamp_utc=compiled_at)
         scitt_cose_bytes = scitt_proof.cose_receipt_bytes
-        cose_ed_signer: Any = (
-            compiler_signer
-            if isinstance(compiler_signer, Ed25519Signer)
-            else (
-                compiler_signer.ed25519_signer
-                if isinstance(compiler_signer, HybridEd25519MLDSA65Signer)
-                else (
-                    getattr(compiler_signer, "ed25519_signer", None)
-                    if hasattr(compiler_signer, "ed25519_signer")
-                    else (compiler_signer if hasattr(compiler_signer, "sign_bytes") else None)
-                )
-            )
-        )
-        if scitt_cose_bytes is not None and cose_ed_signer is not None:
+        can_cose_stmt = False
+        stmt_issuer = compiler_signer.key_id
+        try:
+            _, stmt_kid = resolve_cose_signer_alg_and_kid(compiler_signer)
+            stmt_issuer = stmt_kid
+            can_cose_stmt = True
+        except CryptoError:
+            can_cose_stmt = False
+        if scitt_cose_bytes is not None and can_cose_stmt:
             scitt_statement_bytes = encode_scitt_transparent_statement(
-                cose_ed_signer,
+                compiler_signer,
                 audit_receipt_bytes,
-                issuer=cose_ed_signer.key_id,
+                issuer=stmt_issuer,
                 subject=bundle_id,
                 cose_receipts=[scitt_cose_bytes],
                 timestamp_utc=compiled_at,
+            )
+        if witness_cosignatures:
+            scitt_quorum_bytes = build_bundle_quorum_bytes(
+                bundle_id,
+                payload_digest,
+                scitt_proof.sth,
+                witness_cosignatures,
             )
 
     return CompiledBundle(
@@ -732,6 +778,7 @@ def compile_signed_bundle(
         policy_pack_bytes=policy_pack_bytes,
         scitt_cose_bytes=scitt_cose_bytes,
         scitt_statement_bytes=scitt_statement_bytes,
+        scitt_quorum_bytes=scitt_quorum_bytes,
         _compiler_spki_components=_pem_spki_components(compiler_signer.public_key_pem()),
     )
 
@@ -1116,6 +1163,8 @@ def write_bundle_zip(
     scitt_inclusion_proof: InclusionProof | None = None,
     scitt_cose_bytes: bytes | None = None,
     scitt_statement_bytes: bytes | None = None,
+    scitt_quorum_bytes: bytes | None = None,
+    witness_cosignatures: Sequence[WitnessCosignature | Mapping[str, Any]] | None = None,
 ) -> Path:
     """Write an immutable, bit-deterministic .zip Evidence Bundle ready for offline auditor verification."""
     zip_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1126,6 +1175,16 @@ def write_bundle_zip(
         or (effective_scitt.cose_receipt_bytes if effective_scitt is not None else None)
     )
     effective_statement = scitt_statement_bytes or bundle.scitt_statement_bytes
+    effective_quorum = scitt_quorum_bytes or bundle.scitt_quorum_bytes
+    if witness_cosignatures is not None:
+        if effective_scitt is None:
+            raise BundleError("Cannot attach witness_cosignatures without a SCITT inclusion proof / SignedTreeHead")
+        effective_quorum = build_bundle_quorum_bytes(
+            bundle.bundle_id,
+            bundle.payload_digest,
+            effective_scitt.sth,
+            witness_cosignatures,
+        )
     members: dict[str, bytes] = {
         "narrative.txt": bundle.narrative_bytes,
         "manifest.json": bundle.manifest_bytes,
@@ -1150,6 +1209,8 @@ def write_bundle_zip(
         members["scitt_receipt.cose"] = effective_cose
     if effective_statement is not None:
         members["scitt_statement.cose"] = effective_statement
+    if effective_quorum is not None:
+        members["scitt_quorum.json"] = effective_quorum
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arcname in sorted(members):
@@ -1180,6 +1241,7 @@ def add_approval_to_bundle_zip(
     scitt_bytes = members.get("scitt_receipt.json")
     scitt_cose_bytes = members.get("scitt_receipt.cose")
     scitt_statement_bytes = members.get("scitt_statement.cose")
+    scitt_quorum_bytes = members.get("scitt_quorum.json")
     policy_pack_bytes = members.get("policy_pack.json")
 
     manifest = json.loads(manifest_bytes.decode("utf-8"))
@@ -1300,6 +1362,7 @@ def add_approval_to_bundle_zip(
         scitt_inclusion_proof=scitt_proof,
         scitt_cose_bytes=scitt_cose_bytes,
         scitt_statement_bytes=scitt_statement_bytes,
+        scitt_quorum_bytes=scitt_quorum_bytes,
     )
     return approval
 
@@ -1574,12 +1637,14 @@ def verify_bundle_files(
     scitt_receipt_bytes: bytes | None = None,
     scitt_cose_bytes: bytes | None = None,
     scitt_statement_bytes: bytes | None = None,
+    scitt_quorum_bytes: bytes | None = None,
     policy_pack_bytes: bytes | None = None,
     salts_bytes: bytes | None = None,
     compiler_public_key_pem: bytes | None = None,
     reviewer_public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
     expected_log_id: str | None = None,
+    witness_quorum_policy: WitnessQuorumPolicy | None = None,
     source_files_by_id: dict[str, bytes] | None = None,
     policy_pack: BankPolicyPack | None = None,
     expected_policy_digest: str | None = None,
@@ -1593,6 +1658,7 @@ def verify_bundle_files(
     expected_intake_mapping_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
+    require_witness_quorum: bool = False,
     require_embedded_policy_file: bool = False,
     expected_knowledge_cutoff_utc: str | None = None,
 ) -> OfflineAuditReport:
@@ -2030,6 +2096,8 @@ def verify_bundle_files(
         eff_json_scitt_bytes = None
 
     scitt_status = "NOT_SUPPLIED"
+    verified_scitt_sth: SignedTreeHead | None = None
+    verified_cose_meta: tuple[str | None, int, int] | None = None
     if eff_cose_bytes is None and eff_json_scitt_bytes is None and scitt_statement_bytes is None:
         if require_scitt:
             scitt_status = "MISSING"
@@ -2064,6 +2132,7 @@ def verify_bundle_files(
                     errors.append(f"SCITT RFC 9942 COSE receipt verification failed: {err_cose}")
                 else:
                     cose_meta = inspect_cose_inclusion_metadata(eff_cose_bytes)
+                    verified_cose_meta = cose_meta
             if scitt_ok and eff_json_scitt_bytes is not None:
                 try:
                     inc = InclusionProof.from_dict(json.loads(eff_json_scitt_bytes.decode("utf-8")))
@@ -2087,6 +2156,8 @@ def verify_bundle_files(
                         errors.append(
                             "Dual-receipt split-brain detected: scitt_receipt.cose and scitt_receipt.json disagree on (log_id, tree_size, leaf_index)"
                         )
+                    else:
+                        verified_scitt_sth = inc.sth
                 except Exception as exc:
                     scitt_ok = False
                     errors.append(f"Malformed legacy SCITT JSON receipt: {exc}")
@@ -2095,26 +2166,101 @@ def verify_bundle_files(
                     scitt_ok = False
                     errors.append("Compiler public key required to verify RFC 9943 scitt_statement.cose")
                 else:
-                    try:
-                        ed_comp_pub, _ = parse_public_key_pem_bundle(compiler_public_key_pem)
-                    except Exception as exc:
+                    ok_stmt, stmt_payload, err_stmt = verify_scitt_transparent_statement(
+                        scitt_statement_bytes,
+                        compiler_public_key_pem,
+                        log_public_key_pem,
+                        expected_subject=str(signatures.get("bundle_id", "")) or None,
+                        expected_log_id=expected_log_id,
+                    )
+                    if not ok_stmt or stmt_payload != leaf_canonical:
                         scitt_ok = False
-                        errors.append(f"SCITT RFC 9943 Transparent Statement public key invalid: {exc}")
-                        ed_comp_pub = b""
-                    if scitt_ok:
-                        ok_stmt, stmt_payload, err_stmt = verify_scitt_transparent_statement(
-                            scitt_statement_bytes,
-                            ed_comp_pub,
-                            log_public_key_pem,
-                            expected_subject=str(signatures.get("bundle_id", "")) or None,
-                            expected_log_id=expected_log_id,
+                        errors.append(
+                            f"SCITT RFC 9943 Transparent Statement verification failed: {err_stmt or 'statement payload diverges from audit_receipt.json'}"
                         )
-                        if not ok_stmt or stmt_payload != leaf_canonical:
-                            scitt_ok = False
-                            errors.append(
-                                f"SCITT RFC 9943 Transparent Statement verification failed: {err_stmt or 'statement payload diverges from audit_receipt.json'}"
-                            )
             scitt_status = "VERIFIED" if scitt_ok else "FAILED"
+
+    # 4b. Federated C2SP k-of-n Witness Quorum Attestation (`scitt_quorum.json`)
+    witness_quorum_status = "NOT_PINNED"
+    witness_cosignature_count = 0
+    if scitt_quorum_bytes is None:
+        if require_witness_quorum or witness_quorum_policy is not None:
+            witness_quorum_status = "MISSING"
+            errors.append("SCITT witness quorum attestation (scitt_quorum.json) is required but missing")
+    else:
+        try:
+            q_doc = json.loads(scitt_quorum_bytes.decode("utf-8"))
+            if not isinstance(q_doc, dict):
+                raise ValueError("scitt_quorum.json must decode to a JSON object")
+            q_local_errs: list[str] = []
+            if canonical_json(q_doc) != scitt_quorum_bytes:
+                q_local_errs.append("scitt_quorum.json bytes are not canonical RFC-8785")
+            q_body = {k: v for k, v in q_doc.items() if k != "quorum_digest"}
+            recomputed_q_digest = canonical_digest(q_body, domain=BUNDLE_QUORUM_DOMAIN)
+            if q_doc.get("quorum_digest") != recomputed_q_digest:
+                q_local_errs.append("scitt_quorum.json quorum_digest mismatch")
+            if q_doc.get("bundle_id") != signatures.get("bundle_id"):
+                q_local_errs.append("scitt_quorum.json bundle_id does not match signatures.json")
+            if q_doc.get("payload_digest") != computed_payload_digest:
+                q_local_errs.append("scitt_quorum.json payload_digest does not match bundle payload_digest")
+            raw_q_sth = q_doc.get("sth")
+            if not isinstance(raw_q_sth, Mapping):
+                raise ValueError("scitt_quorum.json missing sth object")
+            q_sth = SignedTreeHead.from_dict(raw_q_sth)
+            raw_cosigs = q_doc.get("witness_cosignatures")
+            if not isinstance(raw_cosigs, list) or not raw_cosigs:
+                raise ValueError("scitt_quorum.json witness_cosignatures must be a non-empty list")
+            cosig_objs = [WitnessCosignature.from_dict(c) for c in raw_cosigs]
+            witness_cosignature_count = len(cosig_objs)
+            if expected_log_id is not None and q_sth.log_id != expected_log_id:
+                q_local_errs.append(
+                    f"scitt_quorum.json log_id ({q_sth.log_id}) does not match expected ({expected_log_id})"
+                )
+            if verified_scitt_sth is not None and (
+                q_sth.log_id != verified_scitt_sth.log_id
+                or q_sth.tree_size != verified_scitt_sth.tree_size
+                or q_sth.root_hash != verified_scitt_sth.root_hash
+            ):
+                q_local_errs.append(
+                    "SCITT quorum split-brain rejected: scitt_quorum.json STH diverges from scitt_receipt.json STH"
+                )
+            if verified_cose_meta is not None and (
+                (verified_cose_meta[0] is not None and q_sth.log_id != verified_cose_meta[0])
+                or q_sth.tree_size != verified_cose_meta[1]
+            ):
+                q_local_errs.append(
+                    "SCITT quorum split-brain rejected: scitt_quorum.json STH diverges from scitt_receipt.cose"
+                )
+            if witness_quorum_policy is not None:
+                if log_public_key_pem is None:
+                    q_local_errs.append("Transparency log public key required to verify SCITT witness quorum")
+                else:
+                    ok_q, _, q_errs = verify_witness_quorum(
+                        q_sth,
+                        cosig_objs,
+                        witness_quorum_policy,
+                        log_public_key_pem=log_public_key_pem,
+                    )
+                    if not ok_q:
+                        q_local_errs.extend(f"SCITT witness quorum failed: {qe}" for qe in q_errs)
+                if q_local_errs:
+                    witness_quorum_status = "FAILED"
+                    errors.extend(q_local_errs)
+                else:
+                    witness_quorum_status = "VERIFIED"
+            elif require_witness_quorum:
+                witness_quorum_status = "FAILED"
+                errors.extend(q_local_errs)
+                errors.append("witness_quorum_policy is required when require_witness_quorum=True")
+            else:
+                if q_local_errs:
+                    witness_quorum_status = "FAILED"
+                    errors.extend(q_local_errs)
+                else:
+                    witness_quorum_status = "PINNED_NOT_RECHECKED"
+        except Exception as exc:
+            witness_quorum_status = "FAILED"
+            errors.append(f"Malformed scitt_quorum.json: {exc}")
 
     # 5. Embedded full ledger snapshot & deterministic claim/policy re-verification
     claim_status = "FAILED"
@@ -2558,6 +2704,8 @@ def verify_bundle_files(
         ingestion_contract=verified_ingestion_contract,
         claim_ir_digest=verified_claim_ir_digest,
         claim_ir_status=claim_ir_status,
+        witness_quorum_status=witness_quorum_status,
+        witness_cosignature_count=witness_cosignature_count,
     )
 
 
@@ -2568,6 +2716,7 @@ def verify_bundle_zip(
     reviewer_public_key_pem: bytes | None = None,
     log_public_key_pem: bytes | None = None,
     expected_log_id: str | None = None,
+    witness_quorum_policy: WitnessQuorumPolicy | None = None,
     source_dir: Path | None = None,
     policy_pack: BankPolicyPack | None = None,
     expected_policy_digest: str | None = None,
@@ -2581,6 +2730,7 @@ def verify_bundle_zip(
     expected_intake_mapping_digest: str | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
+    require_witness_quorum: bool = False,
     strict_raise: bool = False,
     expected_knowledge_cutoff_utc: str | None = None,
 ) -> OfflineAuditReport:
@@ -2618,6 +2768,7 @@ def verify_bundle_zip(
     scitt_receipt_bytes = members.get("scitt_receipt.json")
     scitt_cose_bytes = members.get("scitt_receipt.cose")
     scitt_statement_bytes = members.get("scitt_statement.cose")
+    scitt_quorum_bytes = members.get("scitt_quorum.json")
     policy_pack_bytes = members.get("policy_pack.json")
     salts_bytes = members.get("salts.json")
 
@@ -2642,12 +2793,14 @@ def verify_bundle_zip(
         scitt_receipt_bytes=scitt_receipt_bytes,
         scitt_cose_bytes=scitt_cose_bytes,
         scitt_statement_bytes=scitt_statement_bytes,
+        scitt_quorum_bytes=scitt_quorum_bytes,
         policy_pack_bytes=policy_pack_bytes,
         salts_bytes=salts_bytes,
         compiler_public_key_pem=compiler_public_key_pem,
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
         expected_log_id=expected_log_id,
+        witness_quorum_policy=witness_quorum_policy,
         source_files_by_id=source_map,
         policy_pack=policy_pack,
         expected_policy_digest=expected_policy_digest,
@@ -2661,6 +2814,7 @@ def verify_bundle_zip(
         expected_intake_mapping_digest=expected_intake_mapping_digest,
         require_approval=require_approval,
         require_scitt=require_scitt,
+        require_witness_quorum=require_witness_quorum,
         require_embedded_policy_file=True,
         expected_knowledge_cutoff_utc=expected_knowledge_cutoff_utc,
     )

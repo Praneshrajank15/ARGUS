@@ -1,4 +1,4 @@
-"""Pure-stdlib RFC 8949 Deterministic CBOR, RFC 9052 COSE_Sign1 (EdDSA -8), and RFC 9942/9943 SCITT."""
+"""Pure-stdlib RFC 8949 Deterministic CBOR, RFC 9052/9964 COSE_Sign1 (EdDSA -8 & ML-DSA-65 -49), and RFC 9942/9943 SCITT."""
 from __future__ import annotations
 
 import hashlib
@@ -6,25 +6,22 @@ import struct
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
+from . import crypto as _cr
 from .canonical import parse_utc_timestamp
-from .crypto import Ed25519Signer, verify_ed25519_raw_bytes
+from .crypto import verify_ed25519_raw_bytes
 
-COSE_SIGN1_TAG, COSE_ALG_EDDSA, VDS_RFC9162_SHA256, VDP_INCLUSION_PROOF, VDP_CONSISTENCY_PROOF = 18, -8, 1, -1, -2
+COSE_SIGN1_TAG, COSE_ALG_EDDSA, COSE_ALG_ML_DSA_65, VDS_RFC9162_SHA256, VDP_INCLUSION_PROOF, VDP_CONSISTENCY_PROOF = 18, -8, -49, 1, -1, -2
 COSE_HDR_ALG, COSE_HDR_CRIT, COSE_HDR_CONTENT_TYPE, COSE_HDR_KID, COSE_HDR_CWT_CLAIMS, COSE_HDR_RECEIPTS, COSE_HDR_VDS, COSE_HDR_VDP = 1, 2, 3, 4, 15, 394, 395, 396
-_KNOWN_CRIT, _PROTECTED_ONLY, _MAX_CBOR_BYTES, _MAX_CBOR_DEPTH = frozenset({1, 2, 3, 4, 15, 395}), frozenset({1, 2, 15, 395}), 1_048_576, 32
+_SUPPORTED_COSE_ALGS, _KNOWN_CRIT, _PROTECTED_ONLY, _MAX_CBOR_BYTES, _MAX_CBOR_DEPTH = frozenset({-8, -49}), frozenset({1, 2, 3, 4, 15, 395}), frozenset({1, 2, 15, 395}), 1_048_576, 32
 _ARG_WIDTHS = {24: (1, "!B", 24), 25: (2, "!H", 0x100), 26: (4, "!I", 0x10000), 27: (8, "!Q", 0x100000000)}
-
 class CborError(ValueError):
     """Malformed, non-deterministic, floating-point, or indefinite-length CBOR."""
 class CborTag(NamedTuple):
-    tag: int
-    value: Any
-
+    tag: int; value: Any  # noqa: E702
 def _enc_head(major: int, val: int) -> bytes:
     if not (0 <= val <= 0xFFFFFFFFFFFFFFFF):
         raise CborError(f"CBOR integer out of 64-bit bounds: {val}")
     return bytes([(major << 5) | val]) if val < 24 else next(struct.pack(f, (major << 5) | c, val) for c, lim, f in ((24, 0xFF, "!BB"), (25, 0xFFFF, "!BH"), (26, 0xFFFFFFFF, "!BI"), (27, 0xFFFFFFFFFFFFFFFF, "!BQ")) if val <= lim)
-
 def cbor_dumps(obj: Any, *, _depth: int = 0) -> bytes:
     if _depth > _MAX_CBOR_DEPTH or isinstance(obj, float):
         raise CborError("CBOR depth limit exceeded or forbidden float")
@@ -41,7 +38,6 @@ def cbor_dumps(obj: Any, *, _depth: int = 0) -> bytes:
             raise CborError("Duplicate encoded CBOR map key")
         return _enc_head(5, len(pairs)) + b"".join(k + v for k, v in pairs)
     raise CborError(f"Unsupported CBOR type: {type(obj).__name__}")
-
 def _dec_item(buf: bytes, pos: int, depth: int) -> tuple[Any, int]:
     if depth > _MAX_CBOR_DEPTH or pos >= len(buf):
         raise CborError("CBOR depth exceeded or unexpected EOF")
@@ -81,7 +77,6 @@ def _dec_item(buf: bytes, pos: int, depth: int) -> tuple[Any, int]:
             prev_raw, (out[k], pos) = k_raw, _dec_item(buf, pos, depth + 1)
         return out, pos
     return CborTag(arg, (res := _dec_item(buf, pos, depth + 1))[0]), res[1]
-
 def cbor_loads(data: bytes) -> Any:
     try:
         val, end = _dec_item(data, 0, 0) if (0 < len(data) <= _MAX_CBOR_BYTES) else (None, -1)
@@ -90,20 +85,22 @@ def cbor_loads(data: bytes) -> Any:
     if end != len(data):
         raise CborError("Empty, oversized, or trailing bytes in deterministic CBOR payload")
     return val
-
-def encode_cose_sign1(protected: dict[int, Any], unprotected: dict[int, Any], payload: bytes | None, signer: Ed25519Signer, *, detached_payload: bytes | None = None, external_aad: bytes = b"") -> bytes:
-    prot_bstr = cbor_dumps(protected)
-    sig = signer.sign_bytes(cbor_dumps(["Signature1", prot_bstr, external_aad, payload if payload is not None else (detached_payload or b"")]))
+def encode_cose_sign1(protected: dict[int, Any], unprotected: dict[int, Any], payload: bytes | None, signer: Any, *, detached_payload: bytes | None = None, external_aad: bytes = b"") -> bytes:
+    alg, prot_bstr = protected.get(COSE_HDR_ALG), cbor_dumps(protected)
+    sig_struct = cbor_dumps(["Signature1", prot_bstr, external_aad, payload if payload is not None else (detached_payload or b"")])
+    try:
+        sig = _cr.sign_cose_sig_structure(int(alg) if isinstance(alg, int) and not isinstance(alg, bool) else 0, signer, sig_struct)
+    except _cr.CryptoError as exc:
+        raise CborError(str(exc)) from None
     return cbor_dumps(CborTag(COSE_SIGN1_TAG, [prot_bstr, unprotected, payload, sig]))
-
 def _unpack_sign1(cose_bytes: bytes) -> tuple[bytes, dict[Any, Any], dict[Any, Any], bytes | None, bytes, str | None] | str:
     try:
         obj = cbor_loads(cose_bytes)
         if not (isinstance(obj, CborTag) and obj.tag == COSE_SIGN1_TAG and isinstance(obj.value, list) and len(obj.value) == 4 and isinstance(obj.value[0], bytes) and isinstance(obj.value[1], dict) and isinstance(obj.value[3], bytes) and (obj.value[2] is None or isinstance(obj.value[2], bytes))):
             return "Invalid tagged COSE_Sign1 (#6.18)"
         prot, unprot = cbor_loads(obj.value[0]), obj.value[1]
-        if not isinstance(prot, dict) or prot.get(COSE_HDR_ALG) != COSE_ALG_EDDSA:
-            return "COSE_Sign1 protected header missing alg=-8"
+        if not isinstance(prot, dict) or prot.get(COSE_HDR_ALG) not in _SUPPORTED_COSE_ALGS:
+            return "COSE_Sign1 protected header missing supported alg (-8 EdDSA or -49 ML-DSA-65)"
         if (set(prot) & set(unprot)) or (_PROTECTED_ONLY & set(unprot)):
             return "COSE_Sign1 duplicate or protected-only header in unprotected map"
         if COSE_HDR_CRIT in prot and (not isinstance(prot[COSE_HDR_CRIT], list) or not prot[COSE_HDR_CRIT] or any(type(x) not in (int, str) or x not in prot or x not in _KNOWN_CRIT for x in prot[COSE_HDR_CRIT])):
@@ -114,17 +111,22 @@ def _unpack_sign1(cose_bytes: bytes) -> tuple[bytes, dict[Any, Any], dict[Any, A
         return obj.value[0], prot, unprot, obj.value[2], obj.value[3], (raw_kid.decode("utf-8") if isinstance(raw_kid, bytes) else None)
     except Exception as exc:
         return f"Malformed COSE_Sign1 CBOR: {exc}"
-
-def verify_cose_sign1(cose_bytes: bytes, public_key_pem: bytes, *, detached_payload: bytes | None = None, external_aad: bytes = b"") -> tuple[bool, dict[Any, Any], dict[Any, Any], bytes | None, str | None]:
+def inspect_cose_algorithm(cose_bytes: bytes) -> int | None:
+    return int(alg) if not isinstance((u := _unpack_sign1(cose_bytes)), str) and isinstance((alg := u[1].get(COSE_HDR_ALG)), int) and not isinstance(alg, bool) else None
+def verify_cose_sign1(cose_bytes: bytes, public_key_pem: bytes, *, detached_payload: bytes | None = None, external_aad: bytes = b"", allow_pqc_downgrade: bool = False) -> tuple[bool, dict[Any, Any], dict[Any, Any], bytes | None, str | None]:
     if isinstance((unpacked := _unpack_sign1(cose_bytes)), str):
         return False, {}, {}, None, unpacked
     prot_bstr, prot, unprot, wire_payload, sig, kid_str = unpacked
     if wire_payload is not None and detached_payload is not None and wire_payload != detached_payload:
         return False, prot, unprot, wire_payload, "COSE_Sign1 attached payload diverges from detached payload"
     signed_payload = wire_payload if wire_payload is not None else (detached_payload or b"")
+    if prot.get(COSE_HDR_ALG) == COSE_ALG_ML_DSA_65:
+        ok_ml, err_ml = _cr.verify_mldsa65_raw_bytes(public_key_pem, cbor_dumps(["Signature1", prot_bstr, external_aad, signed_payload]), sig, expected_key_id=kid_str, context=b"")
+        return ok_ml, prot, unprot, wire_payload, err_ml
+    if not allow_pqc_downgrade and _cr.has_mldsa65_public_key(public_key_pem):
+        return False, prot, unprot, wire_payload, "COSE_Sign1 PQC downgrade rejected: ML-DSA-65 public key requires RFC 9964 alg=-49"
     ok, err = verify_ed25519_raw_bytes(public_key_pem, cbor_dumps(["Signature1", prot_bstr, external_aad, signed_payload]), sig, expected_key_id=kid_str)
     return ok, prot, unprot, wire_payload, err
-
 def _extract_vdp(prot: dict[Any, Any], unprot: dict[Any, Any], label: int, expected_log_id: str | None) -> tuple[int, int, list[bytes]] | str:
     if prot.get(COSE_HDR_VDS) != VDS_RFC9162_SHA256 or (expected_log_id is not None and (not isinstance(prot.get(COSE_HDR_CWT_CLAIMS), dict) or prot[COSE_HDR_CWT_CLAIMS].get(1) != expected_log_id)):
         return "COSE receipt vds!=1 or CWT issuer (log_id) mismatch"
@@ -148,15 +150,15 @@ def _rfc9162_walk(fn: int, sn: int, r1: bytes, r2: bytes | None, nodes: list[byt
             fn, sn = fn >> 1, sn >> 1
         fn, sn = fn >> 1, sn >> 1
     return (r1, r2) if sn == 0 else None
-def _encode_vdp(signer: Ed25519Signer, log_id: str, label: int, a: int, b: int, root: bytes, path: list[bytes], ts: str | None) -> bytes:
+def _encode_vdp(signer: Any, log_id: str, label: int, a: int, b: int, root: bytes, path: list[bytes], ts: str | None) -> bytes:
     if not ((0 <= b < a) if label == VDP_INCLUSION_PROOF else (0 < a <= b)) or len(root) != 32 or any(len(h) != 32 for h in path):
         raise CborError("Invalid RFC 9162 receipt dimensions or hash length")
-    return encode_cose_sign1({COSE_HDR_ALG: COSE_ALG_EDDSA, COSE_HDR_KID: signer.key_id.encode("utf-8"), COSE_HDR_CWT_CLAIMS: {1: log_id, 6: int((parse_utc_timestamp(ts) if ts else datetime.now(UTC)).timestamp())}, COSE_HDR_VDS: VDS_RFC9162_SHA256}, {COSE_HDR_VDP: {label: [cbor_dumps([a, b, path])]}}, None, signer, detached_payload=root)
-def encode_cose_inclusion_receipt(signer: Ed25519Signer, *, log_id: str, tree_size: int, leaf_index: int, root_hash_bytes: bytes, audit_path_bytes: list[bytes], timestamp_utc: str | None = None) -> bytes:
+    alg, kid = _cr.resolve_cose_signer_alg_and_kid(signer)
+    return encode_cose_sign1({COSE_HDR_ALG: alg, COSE_HDR_KID: kid.encode("utf-8"), COSE_HDR_CWT_CLAIMS: {1: log_id, 6: int((parse_utc_timestamp(ts) if ts else datetime.now(UTC)).timestamp())}, COSE_HDR_VDS: VDS_RFC9162_SHA256}, {COSE_HDR_VDP: {label: [cbor_dumps([a, b, path])]}}, None, signer, detached_payload=root)
+def encode_cose_inclusion_receipt(signer: Any, *, log_id: str, tree_size: int, leaf_index: int, root_hash_bytes: bytes, audit_path_bytes: list[bytes], timestamp_utc: str | None = None) -> bytes:
     return _encode_vdp(signer, log_id, VDP_INCLUSION_PROOF, tree_size, leaf_index, root_hash_bytes, audit_path_bytes, timestamp_utc)
-def encode_cose_consistency_receipt(signer: Ed25519Signer, *, log_id: str, first_size: int, second_size: int, second_root_bytes: bytes, consistency_path_bytes: list[bytes], timestamp_utc: str | None = None) -> bytes:
+def encode_cose_consistency_receipt(signer: Any, *, log_id: str, first_size: int, second_size: int, second_root_bytes: bytes, consistency_path_bytes: list[bytes], timestamp_utc: str | None = None) -> bytes:
     return _encode_vdp(signer, log_id, VDP_CONSISTENCY_PROOF, first_size, second_size, second_root_bytes, consistency_path_bytes, timestamp_utc)
-
 def verify_cose_inclusion_receipt(entry_bytes: bytes, receipt_bytes: bytes, log_public_key_pem: bytes, *, expected_log_id: str | None = None) -> tuple[bool, str | None]:
     vdp = unpacked if isinstance((unpacked := _unpack_sign1(receipt_bytes)), str) else _extract_vdp(unpacked[1], unpacked[2], VDP_INCLUSION_PROOF, expected_log_id)
     if isinstance(vdp, str) or not (0 <= vdp[1] < vdp[0]):
@@ -166,7 +168,6 @@ def verify_cose_inclusion_receipt(entry_bytes: bytes, receipt_bytes: bytes, log_
     walked = _rfc9162_walk(fn, sn, r, None, path_nodes)
     ok, _, _, _, err = verify_cose_sign1(receipt_bytes, log_public_key_pem, detached_payload=walked[0]) if walked is not None else (False, {}, {}, None, "invalid inclusion path")
     return (True, None) if ok else (False, f"COSE_Sign1 receipt verification failed: {err}")
-
 def verify_cose_consistency_receipt(first_size: int, first_root_bytes: bytes, second_root_bytes: bytes, receipt_bytes: bytes, log_public_key_pem: bytes, *, expected_log_id: str | None = None) -> tuple[bool, str | None]:
     ok, prot, unprot, _, err = verify_cose_sign1(receipt_bytes, log_public_key_pem, detached_payload=second_root_bytes)
     vdp = _extract_vdp(prot, unprot, VDP_CONSISTENCY_PROOF, expected_log_id) if ok else f"COSE consistency signature failed: {err}"
@@ -180,11 +181,11 @@ def verify_cose_consistency_receipt(first_size: int, first_root_bytes: bytes, se
         fn, sn = fn >> 1, sn >> 1
     walked = _rfc9162_walk(fn, sn, path[0], path[0], path[1:])
     return (True, None) if (walked is not None and walked[0] == first_root_bytes and walked[1] == second_root_bytes) else (False, "RFC 9162 consistency reconstruction failed")
-
-def encode_scitt_transparent_statement(issuer_signer: Ed25519Signer, payload_bytes: bytes, *, issuer: str, subject: str, cose_receipts: list[bytes], content_type: str = "application/argus.audit-receipt+json", timestamp_utc: str | None = None) -> bytes:
+def encode_scitt_transparent_statement(issuer_signer: Any, payload_bytes: bytes, *, issuer: str, subject: str, cose_receipts: list[bytes], content_type: str = "application/argus.audit-receipt+json", timestamp_utc: str | None = None) -> bytes:
     if not payload_bytes or not cose_receipts or any(not isinstance(r, bytes) or not r for r in cose_receipts):
         raise CborError("RFC 9943 Transparent Statement requires non-empty payload and >=1 COSE receipt")
-    return encode_cose_sign1({COSE_HDR_ALG: COSE_ALG_EDDSA, COSE_HDR_CONTENT_TYPE: content_type, COSE_HDR_KID: issuer_signer.key_id.encode("utf-8"), COSE_HDR_CWT_CLAIMS: {1: issuer, 2: subject, 6: int((parse_utc_timestamp(timestamp_utc) if timestamp_utc else datetime.now(UTC)).timestamp())}}, {COSE_HDR_RECEIPTS: list(cose_receipts)}, payload_bytes, issuer_signer)
+    alg, kid = _cr.resolve_cose_signer_alg_and_kid(issuer_signer)
+    return encode_cose_sign1({COSE_HDR_ALG: alg, COSE_HDR_CONTENT_TYPE: content_type, COSE_HDR_KID: kid.encode("utf-8"), COSE_HDR_CWT_CLAIMS: {1: issuer, 2: subject, 6: int((parse_utc_timestamp(timestamp_utc) if timestamp_utc else datetime.now(UTC)).timestamp())}}, {COSE_HDR_RECEIPTS: list(cose_receipts)}, payload_bytes, issuer_signer)
 def verify_scitt_transparent_statement(statement_bytes: bytes, issuer_public_key_pem: bytes, log_public_key_pem: bytes, *, expected_subject: str | None = None, expected_log_id: str | None = None) -> tuple[bool, bytes | None, str | None]:
     ok, prot, unprot, payload, err = verify_cose_sign1(statement_bytes, issuer_public_key_pem)
     cwt, receipts = prot.get(COSE_HDR_CWT_CLAIMS), unprot.get(COSE_HDR_RECEIPTS)

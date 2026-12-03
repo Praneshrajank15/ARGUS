@@ -88,6 +88,9 @@ from .transparency import (
     InclusionProof,
     SignedTreeHead,
     TransparencyLog,
+    compute_merkle_root,
+    merkle_leaf_hash,
+    merkle_node_hash,
     verify_consistency_proof,
     verify_inclusion_proof,
     verify_signed_tree_head,
@@ -98,6 +101,7 @@ FEDERATION_WITNESS_COSIG_DOMAIN = b"argus.scitt.witness.cosig.v1"
 FEDERATION_WITNESS_SIG_DOMAIN = b"argus.scitt.witness.sig.v1"
 FEDERATION_EQUIVOCATION_DOMAIN = b"argus.scitt.equivocation.v1"
 FEDERATION_DIRECTORY_ENTRY_DOMAIN = b"argus.federation.directory.v1"
+C2SP_TILES_MANIFEST_DOMAIN = b"argus.c2sp.tiles.v1"
 
 EquivocationKind = Literal[
     "TREE_SIZE_ROLLBACK",
@@ -1972,5 +1976,362 @@ def verify_federated_statutory_floors(
                 f"STATUTORY_FLOOR UBO subset drift detected on rule '{ubo_id}': rule deleted, disabled, "
                 f"downgraded, or modified relative to witness-quorum-anchored floor"
             )
+
+    return len(errors) == 0, errors
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Zero-Server Static C2SP `tlog-tiles` Export & O(log N) Offline Tile Verifier
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _encode_c2sp_tile_index(index: int) -> str:
+    """Encode a non-negative C2SP tile index into base-1000 path segments (`000`, `x001/234`)."""
+    if isinstance(index, bool) or index < 0:
+        raise FederationError(f"C2SP tile index must be a non-negative integer, got {index!r}")
+    parts: list[str] = [f"{index % 1000:03d}"]
+    rem = index // 1000
+    while rem > 0:
+        parts.append(f"x{rem % 1000:03d}")
+        rem //= 1000
+    parts.reverse()
+    return "/".join(parts)
+
+
+def format_c2sp_tile_path(
+    level: int | Literal["data"],
+    index: int,
+    *,
+    partial_width: int = 0,
+    tile_width: int = 256,
+) -> str:
+    """Format a canonical relative `c2sp.org/tlog-tiles` path (`tile/<L>/<idx>[.p/<W>]`)."""
+    encoded_idx = _encode_c2sp_tile_index(index)
+    lvl_seg = "data" if level == "data" else str(int(level))
+    base = f"tile/{lvl_seg}/{encoded_idx}"
+    if partial_width > 0 and partial_width < tile_width:
+        return f"{base}.p/{partial_width}"
+    return base
+
+
+@dataclass(frozen=True)
+class C2SPTileExportManifest:
+    """Static `c2sp.org/tlog-tiles` archive manifest for `$0.00/mo` zero-DB transparency hosting."""
+
+    manifest_version: str
+    log_id: str
+    tree_size: int
+    root_hash: str
+    tile_height: int
+    tile_width: int
+    checkpoint_sha256: str
+    tile_file_digests: dict[str, str]
+    sth: SignedTreeHead
+    witness_cosignatures: tuple[WitnessCosignature, ...]
+    manifest_digest: str
+
+    def body_dict(self) -> dict[str, Any]:
+        return {
+            "manifest_version": self.manifest_version,
+            "log_id": self.log_id,
+            "tree_size": self.tree_size,
+            "root_hash": self.root_hash,
+            "tile_height": self.tile_height,
+            "tile_width": self.tile_width,
+            "checkpoint_sha256": self.checkpoint_sha256,
+            "tile_file_digests": dict(sorted(self.tile_file_digests.items())),
+            "sth": self.sth.to_dict(),
+            "witness_cosignatures": [c.to_dict() for c in self.witness_cosignatures],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        out = self.body_dict()
+        out["manifest_digest"] = self.manifest_digest
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> C2SPTileExportManifest:
+        raw_sth = data.get("sth")
+        if not isinstance(raw_sth, Mapping):
+            raise FederationError("C2SPTileExportManifest missing sth object")
+        raw_digests = data.get("tile_file_digests")
+        if not isinstance(raw_digests, Mapping):
+            raise FederationError("C2SPTileExportManifest missing tile_file_digests map")
+        raw_cosigs = data.get("witness_cosignatures") or []
+        cosigs = tuple(
+            c if isinstance(c, WitnessCosignature) else WitnessCosignature.from_dict(c)
+            for c in raw_cosigs
+        )
+        obj = cls(
+            manifest_version=str(data["manifest_version"]),
+            log_id=str(data["log_id"]),
+            tree_size=int(data["tree_size"]),
+            root_hash=str(data["root_hash"]),
+            tile_height=int(data["tile_height"]),
+            tile_width=int(data["tile_width"]),
+            checkpoint_sha256=str(data["checkpoint_sha256"]),
+            tile_file_digests={str(k): str(v) for k, v in raw_digests.items()},
+            sth=SignedTreeHead.from_dict(raw_sth),
+            witness_cosignatures=cosigs,
+            manifest_digest=str(data["manifest_digest"]),
+        )
+        expected = canonical_digest(obj.body_dict(), domain=C2SP_TILES_MANIFEST_DOMAIN)
+        if obj.manifest_digest != expected:
+            raise FederationError("C2SPTileExportManifest digest mismatch")
+        return obj
+
+
+def export_c2sp_tiles(
+    log: TransparencyLog,
+    out_dir: Path,
+    *,
+    tile_height: int = 8,
+    cosignatures: Sequence[WitnessCosignature] = (),
+    timestamp_utc: str | None = None,
+) -> C2SPTileExportManifest:
+    """Export a `TransparencyLog` into static, CDN-cacheable `c2sp.org/tlog-tiles` files + cosigned checkpoint."""
+    if isinstance(tile_height, bool) or not (1 <= tile_height <= 8):
+        raise FederationError(f"tile_height must be in 1..8, got {tile_height!r}")
+    tile_width = 1 << tile_height
+    entries = log.store.load_entries()
+    if not entries:
+        raise FederationError("Cannot export C2SP tiles for an empty TransparencyLog")
+    leaf_hashes = [merkle_leaf_hash(e) for e in entries]
+    sth = log.current_sth(timestamp_utc=timestamp_utc)
+    if sth.tree_size != len(entries) or sth.root_hash != compute_merkle_root(leaf_hashes).hex():
+        raise FederationError("TransparencyLog state changed concurrently during tile export")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tile_digests: dict[str, str] = {}
+
+    def _write_tile(rel_path: str, payload: bytes) -> None:
+        dest = out_dir / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        tile_digests[rel_path] = sha256_hex(payload)
+
+    # 1. Data tiles (canonical single-line LF-delimited leaf records)
+    for idx in range(0, len(entries), tile_width):
+        chunk = entries[idx : idx + tile_width]
+        tile_idx = idx // tile_width
+        partial = len(chunk) if len(chunk) < tile_width else 0
+        rel = format_c2sp_tile_path("data", tile_idx, partial_width=partial, tile_width=tile_width)
+        _write_tile(rel, b"\n".join(chunk) + b"\n")
+
+    # 2. Hash tiles across levels L = 0, 1, ... (complete 2**(L*H) subtrees per level)
+    level = 0
+    level_hashes = list(leaf_hashes)
+    while level_hashes:
+        for idx in range(0, len(level_hashes), tile_width):
+            h_chunk = level_hashes[idx : idx + tile_width]
+            tile_idx = idx // tile_width
+            partial = len(h_chunk) if len(h_chunk) < tile_width else 0
+            rel = format_c2sp_tile_path(level, tile_idx, partial_width=partial, tile_width=tile_width)
+            _write_tile(rel, b"".join(h_chunk))
+        # Build next level from complete `tile_width`-sized subtrees only
+        next_level: list[bytes] = []
+        for idx in range(0, len(level_hashes) - tile_width + 1, tile_width):
+            next_level.append(compute_merkle_root(level_hashes[idx : idx + tile_width]))
+        level_hashes = next_level
+        level += 1
+
+    # 3. Canonical C2SP checkpoint + optional witness signed-note cosignature lines
+    cp_body = format_c2sp_checkpoint(sth)
+    note_lines: list[str] = []
+    for cosig in cosignatures:
+        if cosig.log_id != sth.log_id or cosig.tree_size != sth.tree_size or cosig.root_hash != sth.root_hash:
+            raise FederationError(
+                f"WitnessCosignature from '{cosig.witness_id}' does not match exported STH ({sth.tree_size})"
+            )
+        if cosig.c2sp_note_line:
+            note_lines.append(cosig.c2sp_note_line.rstrip("\n") + "\n")
+    checkpoint_bytes = (cp_body + "\n" + "".join(note_lines) if note_lines else cp_body).encode("utf-8")
+    (out_dir / "checkpoint").write_bytes(checkpoint_bytes)
+    cp_sha = sha256_hex(checkpoint_bytes)
+
+    body = {
+        "manifest_version": "argus-c2sp-tiles-v1",
+        "log_id": sth.log_id,
+        "tree_size": sth.tree_size,
+        "root_hash": sth.root_hash,
+        "tile_height": tile_height,
+        "tile_width": tile_width,
+        "checkpoint_sha256": cp_sha,
+        "tile_file_digests": dict(sorted(tile_digests.items())),
+        "sth": sth.to_dict(),
+        "witness_cosignatures": [c.to_dict() for c in cosignatures],
+    }
+    manifest_digest = canonical_digest(body, domain=C2SP_TILES_MANIFEST_DOMAIN)
+    manifest = C2SPTileExportManifest(
+        manifest_version="argus-c2sp-tiles-v1",
+        log_id=sth.log_id,
+        tree_size=sth.tree_size,
+        root_hash=sth.root_hash,
+        tile_height=tile_height,
+        tile_width=tile_width,
+        checkpoint_sha256=cp_sha,
+        tile_file_digests=dict(sorted(tile_digests.items())),
+        sth=sth,
+        witness_cosignatures=tuple(cosignatures),
+        manifest_digest=manifest_digest,
+    )
+    (out_dir / "tile_manifest.json").write_bytes(canonical_json(manifest.to_dict()))
+    return manifest
+
+
+def verify_c2sp_tile_inclusion(
+    tile_dir: Path,
+    leaf_bytes: bytes,
+    *,
+    leaf_index: int,
+    log_public_key_pem: bytes,
+    quorum_policy: WitnessQuorumPolicy | None = None,
+    expected_log_id: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify leaf inclusion purely from O(log N) static `c2sp.org/tlog-tiles` files, STH & optional witness quorum."""
+    errors: list[str] = []
+    base_dir = tile_dir.resolve()
+    manifest_path = base_dir / "tile_manifest.json"
+    checkpoint_path = base_dir / "checkpoint"
+    if not manifest_path.is_file() or not checkpoint_path.is_file():
+        return False, ["Static tile directory missing tile_manifest.json or checkpoint"]
+
+    try:
+        manifest_raw = manifest_path.read_bytes()
+        manifest_dict = json.loads(manifest_raw.decode("utf-8"))
+        if canonical_json(manifest_dict) != manifest_raw:
+            errors.append("tile_manifest.json is not canonical RFC-8785")
+        manifest = C2SPTileExportManifest.from_dict(manifest_dict)
+    except Exception as exc:
+        return False, [f"Malformed tile_manifest.json: {exc}"]
+
+    if expected_log_id is not None and manifest.log_id != expected_log_id:
+        errors.append(f"Tile manifest log_id ({manifest.log_id!r}) != expected ({expected_log_id!r})")
+    if not (1 <= manifest.tile_height <= 8) or manifest.tile_width != (1 << manifest.tile_height):
+        return False, [f"Invalid tile_height/tile_width ({manifest.tile_height}/{manifest.tile_width})"]
+    if isinstance(leaf_index, bool) or not (0 <= leaf_index < manifest.tree_size):
+        return False, [f"leaf_index {leaf_index} out of bounds for tile tree_size {manifest.tree_size}"]
+
+    cp_bytes = checkpoint_path.read_bytes()
+    if sha256_hex(cp_bytes) != manifest.checkpoint_sha256:
+        errors.append("Static checkpoint file SHA-256 diverges from tile_manifest.json")
+    cp_text = cp_bytes.decode("utf-8", errors="replace")
+    cp_head = cp_text.split("\n\n", 1)[0].rstrip("\n") + "\n"
+    try:
+        cp_origin, cp_size, cp_root = parse_c2sp_checkpoint(cp_head)
+    except FederationError as exc:
+        return False, [f"Malformed C2SP checkpoint: {exc}"]
+    if (cp_origin, cp_size, cp_root) != (manifest.sth.log_id, manifest.sth.tree_size, manifest.sth.root_hash):
+        errors.append("Split-brain detected: static checkpoint header diverges from SignedTreeHead")
+
+    ok_sth, err_sth = verify_signed_tree_head(manifest.sth, log_public_key_pem)
+    if not ok_sth:
+        errors.append(f"Tile archive SignedTreeHead signature invalid: {err_sth}")
+
+    if quorum_policy is not None:
+        ok_q, _, q_errs = verify_witness_quorum(
+            manifest.sth,
+            manifest.witness_cosignatures,
+            quorum_policy,
+            log_public_key_pem=log_public_key_pem,
+        )
+        if not ok_q:
+            errors.extend(q_errs)
+
+    tile_width = manifest.tile_width
+    tile_height = manifest.tile_height
+    tree_size = manifest.tree_size
+    tile_cache: dict[tuple[int, int], list[bytes]] = {}
+
+    def _safe_read_tile(rel_path: str) -> bytes | None:
+        candidate = (base_dir / rel_path).resolve()
+        if not candidate.is_relative_to(base_dir) or not candidate.is_file():
+            errors.append(f"Missing or unsafe static tile file: {rel_path}")
+            return None
+        raw = candidate.read_bytes()
+        pinned = manifest.tile_file_digests.get(rel_path)
+        if pinned is not None and sha256_hex(raw) != pinned:
+            errors.append(f"Static tile hash mismatch (tampered tile): {rel_path}")
+            return None
+        return raw
+
+    def _load_hash_tile(level: int, tile_idx: int) -> list[bytes] | None:
+        key = (level, tile_idx)
+        if key in tile_cache:
+            return tile_cache[key]
+        level_count = tree_size >> (level * tile_height)
+        remaining = level_count - tile_idx * tile_width
+        if remaining <= 0:
+            errors.append(f"Out-of-bounds hash tile lookup level={level}, index={tile_idx}")
+            return None
+        expected_w = min(tile_width, remaining)
+        partial = expected_w if expected_w < tile_width else 0
+        rel = format_c2sp_tile_path(level, tile_idx, partial_width=partial, tile_width=tile_width)
+        raw = _safe_read_tile(rel)
+        if raw is None:
+            return None
+        if len(raw) != expected_w * 32:
+            errors.append(f"Corrupted hash tile byte length in {rel}: {len(raw)} != {expected_w * 32}")
+            return None
+        hashes = [raw[i : i + 32] for i in range(0, len(raw), 32)]
+        tile_cache[key] = hashes
+        return hashes
+
+    # Verify leaf bytes against static data tile and level-0 hash tile
+    data_tile_idx = leaf_index // tile_width
+    data_expected_w = min(tile_width, tree_size - data_tile_idx * tile_width)
+    data_rel = format_c2sp_tile_path(
+        "data",
+        data_tile_idx,
+        partial_width=data_expected_w if data_expected_w < tile_width else 0,
+        tile_width=tile_width,
+    )
+    data_raw = _safe_read_tile(data_rel)
+    if data_raw is not None:
+        if not data_raw.endswith(b"\n"):
+            errors.append(f"Unterminated static data tile: {data_rel}")
+        else:
+            data_lines = data_raw[:-1].split(b"\n")
+            offset = leaf_index % tile_width
+            if len(data_lines) != data_expected_w or data_lines[offset] != leaf_bytes:
+                errors.append(f"Static data tile entry mismatch at leaf_index={leaf_index} in {data_rel}")
+
+    target_leaf_hash = merkle_leaf_hash(leaf_bytes)
+    l0_tile = _load_hash_tile(0, leaf_index // tile_width)
+    if l0_tile is not None and l0_tile[leaf_index % tile_width] != target_leaf_hash:
+        errors.append(f"Level-0 hash tile mismatch for leaf_index={leaf_index}")
+
+    # Reconstruct exact RFC 9162 Merkle root reading strictly O(log N) static tiles
+    def _subtree_root(start: int, end: int) -> bytes | None:
+        size = end - start
+        if size <= 0:
+            return None
+        # Check whether [start, end) is a complete power-of-(2^H) subtree NOT containing leaf_index
+        if not (start <= leaf_index < end) and (size & (size - 1)) == 0:
+            bits = size.bit_length() - 1
+            if bits % tile_height == 0 and (start % size) == 0:
+                lvl = bits // tile_height
+                pos = start >> bits
+                tile_hashes = _load_hash_tile(lvl, pos // tile_width)
+                if tile_hashes is None:
+                    return None
+                return tile_hashes[pos % tile_width]
+        if size == 1:
+            if start == leaf_index:
+                return target_leaf_hash
+            tile_hashes = _load_hash_tile(0, start // tile_width)
+            if tile_hashes is None:
+                return None
+            return tile_hashes[start % tile_width]
+        k = 1 << ((size - 1).bit_length() - 1)
+        left_h = _subtree_root(start, start + k)
+        right_h = _subtree_root(start + k, end)
+        if left_h is None or right_h is None:
+            return None
+        return merkle_node_hash(left_h, right_h)
+
+    reconstructed_root = _subtree_root(0, tree_size)
+    if reconstructed_root is None or reconstructed_root.hex() != manifest.sth.root_hash:
+        errors.append("O(log N) static tile Merkle root reconstruction does not match SignedTreeHead root_hash")
 
     return len(errors) == 0, errors

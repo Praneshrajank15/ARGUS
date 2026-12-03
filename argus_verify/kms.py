@@ -762,6 +762,10 @@ class SplitCustodyHybridSigner:
             ml_pem += b"\n"
         return ed_pem + ml_pem
 
+    def sign_mldsa65_bytes(self, message: bytes, *, context: bytes = b"") -> bytes:
+        """Sign raw protocol bytes via the independent post-quantum ML-DSA-65 custody root (RFC 9964 COSE alg=-49)."""
+        return self._mldsa65_signer.sign_mldsa65_bytes(message, context=context)
+
     def sign_digest(self, domain: bytes, digest_hex: str) -> HybridSignatureEnvelope:
         """Sign with both independent custody roots and self-verify fail-closed before emitting."""
         transcript = _hybrid_signing_input(
