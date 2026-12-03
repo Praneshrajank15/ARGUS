@@ -1,9 +1,9 @@
-# `argus-verify` v2.3 — Proof-Carrying Financial Compliance Verification Protocol
+# `argus-verify` v2.4 — Proof-Carrying Financial Compliance Verification Protocol
 
-**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_INTAKE -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface WebCrypto + CaMeL`), zero-extra-dep sovereign Cloud KMS/HSM & Split-Custody `FIPS 204` Hybrid signing (`AWSKMSSigner` SigV4 `ML_DSA_65`, `AzureKeyVaultSigner` v7.4, `HttpEnclaveSigner`, `SplitCustodyHybridSigner`), audience-scoped `31 U.S.C. § 5318(g)(2)` tipping-off firewall, post-quantum (`Q=2` HMAC + `Q=3` FIPS 204) FinCEN Section `314(b)` collaborative risk exchange, `31 CFR § 1010.410(f)` / `FATF Rec. 16` `IVMS101` + `GENIUS Act` Travel Rule prover, signed Below-the-Line (`BTL`) counterfactual policy governance with Z3 Symbolic-to-Concrete Witness Synthesis & `[80%, 100%)` Near-Miss Margin Bands, zero-dep air-gapped `MCP 2025-06-18` verification firewall (`8` annotated tools + `Origin`/`Host` DNS-rebinding `403` guard), 64-case zero-false-rejection Canary CI Gate (`FP == 0 & FN == 0`), anti-Goodhart `FinBench-AML-Verify` RLVR, FinCEN SAR XML 2.0, AST-locked CycloneDX `1.6` `SBOM + CBOM` (`6` locked primitives, `37` AST domains), self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `18/18` E2E journeys, `232/232` compliance mutants).**
+**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_INTAKE -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> C2SP k-of-n Witness Quorum -> Dual-Surface WebCrypto + CaMeL`), federated C2SP `tlog-checkpoint`/`cosignature/v1`/`tlog-witness` anti-equivocation counter-signing (`SCITTWitness` atomic `0o600` monotonic state + cryptographic `EquivocationProof` + SPKI-disjoint `FIPS 204` quorums) & 100% offline zero-PII head-leaf-authenticated interbank directory (`FederatedComplianceDirectory` for `31 CFR § 1010.540(b)(3)` Section `314(b)` revocation enforcement & `STATUTORY_FLOOR` drift gating), zero-extra-dep sovereign Cloud KMS/HSM & Split-Custody `FIPS 204` Hybrid signing (`AWSKMSSigner` SigV4 `ML_DSA_65`, `AzureKeyVaultSigner` v7.4, `HttpEnclaveSigner`, `SplitCustodyHybridSigner`), audience-scoped `31 U.S.C. § 5318(g)(2)` tipping-off firewall, post-quantum (`Q=2` HMAC + `Q=3` FIPS 204) FinCEN Section `314(b)` collaborative risk exchange, `31 CFR § 1010.410(f)` / `FATF Rec. 16` `IVMS101` + `GENIUS Act` Travel Rule prover, signed Below-the-Line (`BTL`) counterfactual policy governance with Z3 Symbolic-to-Concrete Witness Synthesis & `[80%, 100%)` Near-Miss Margin Bands, zero-dep air-gapped `MCP 2025-06-18` verification firewall (`9` annotated tools + `Origin`/`Host` DNS-rebinding `403` guard), 64-case zero-false-rejection Canary CI Gate (`FP == 0 & FN == 0`), anti-Goodhart `FinBench-AML-Verify` RLVR, FinCEN SAR XML 2.0, AST-locked CycloneDX `1.6` `SBOM + CBOM` (`6` locked primitives, `41` AST domains), self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `20/20` E2E journeys, `240/240` compliance mutants).**
 
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](#installation)
-[![Release Architecture](https://img.shields.io/badge/architecture-v2.3%20(6--Morphism%20%2B%20KMS%20%2B%20314b%20%2B%20Travel%20Rule)-indigo.svg)](CHANGELOG.md)
+[![Release Architecture](https://img.shields.io/badge/architecture-v2.4%20(Federated%20SCITT%20Quorum%20%2B%206--Morphism%20%2B%20KMS)-indigo.svg)](CHANGELOG.md)
 [![Wire Protocol](https://img.shields.io/badge/wire%20semver-1.1.0%20(argus--pc--sar--v1.1)-emerald.svg)](SPEC.md)
 [![SBOM + CBOM](https://img.shields.io/badge/CycloneDX-1.6%20SBOM%2BCBOM-0f766e.svg)](sbom.cdx.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
@@ -61,7 +61,7 @@ pip install -e ".[smt]"   # or `pip install -e .` for strict 4-dependency pure-P
 argus demo                # runs live pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE + tamper rejection in <= 2.0s
 argus demo --format json  # machine-verifiable JSON output for agents and CI
 
-# One-command 18-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
+# One-command 20-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
 python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail
 ```
 
@@ -99,11 +99,12 @@ argus verify ./case_sealed.zip --compiler-pub ./compiler.pub.pem --intake-pub ./
 argus verify --ledger ./ledger.json --proposal - --seal ./out.zip --kms-uri "split://?ed25519=...&mldsa65=..."
 argus verify --travel-rule ./ivms101.json --travel-rule-profile US_FINCEN_31_CFR_1010_410F_3000 --key ./k.pem
 argus verify --314b-exchange ./exchange_314b.json
+argus verify --federated-proof ./fed_314b.json --quorum-policy ./quorum.json --log-pub ./dir_log.pub.pem
 argus verify --policy-pack ./bank_sop.yaml --diff-against ./baseline_sop.json    # Z3 static audit & regression diff
 argus audit-sql --sql "SELECT * FROM transactions" --warehouse ./warehouse.db    # anti-LIMIT / fan-out / float proof
 argus replay --cohort ./unit21.csv --intake-map unit21 --baseline-policy ./base.json --policy-pack ./cand.json --key ./k.pem --export-workpaper ./btl_wp
-argus serve --mcp-stdio                                                          # air-gapped 0-extra-dep 8-tool MCP 2025-06-18 verification firewall
-argus serve --host 127.0.0.1 --port 8080 --kms-uri "awskms://..."                # hardened FastAPI sidecar (+ POST /mcp, /v1/travel-rule/verify, /v1/interbank/314b/verify)
+argus serve --mcp-stdio                                                          # air-gapped 0-extra-dep 9-tool MCP 2025-06-18 verification firewall
+argus serve --host 127.0.0.1 --port 8080 --kms-uri "awskms://..."                # hardened FastAPI sidecar (+ POST /mcp, /v1/federation/verify, /v1/witness/cosign)
 ```
 
 *(All 14 legacy `argus-verify` subcommands — `keygen`, `policy-check`, `verify-proposal`, `compile`, `approve`, `verify-bundle`, `validate-fincen`, `log-append`, `log-verify-consistency`, `disclose`, `verify-disclosure`, `ingest-iso20022`, `reconcile-fbo`, `benchmark` — remain supported as hidden 400-day backward-compatible aliases.)*

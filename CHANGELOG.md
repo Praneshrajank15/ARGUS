@@ -5,6 +5,24 @@ The package and wire protocol maintain backward-compatible SemVer **`1.1.0`** (`
 
 ---
 
+## [v2.4 — Federated Threshold-Witness SCITT Counter-Signing & Verifiable Offline Interbank Directory] — 2026-12-03
+
+### Added & Hardened
+- **Pure 4-Dep Cohort Replay Closure (`argus_verify/verifier.py`, `replay.py`, `__init__.py`, `cli.py`, `server.py`, `mcp_server.py`):**
+  - Added opt-in `allow_exact_policy_fallback` with Cedar-DRT isomorphic `_evaluate_proposal_with_policy_exact` enabling pure 4-dep `argus_verify.replay(...)`, CLI `argus replay --cohort`, Sidecar `/v1/replay`, and MCP `argus_replay_cohort` without Z3 while keeping bare low-level `verify_investigation` and `replay_historical_cohort` strictly fail-closed (`SMTUnavailableError`), closing `v2.3` to `9/9` green GitHub Actions CI across Python `3.11`–`3.14`.
+- **C2SP `tlog-checkpoint` + `cosignature/v1` + Stateful Anti-Equivocation Witness (`argus_verify/federation.py`):**
+  - Implemented canonical 3-line C2SP checkpoints, `cosignature/v1\ntime <unix>\n<checkpoint>` formatting, and interoperable RFC 8032 C2SP note lines (`— <witness_id> <base64(key_hash4 || sig64)>`) paired with ARGUS `Ed25519` / `FIPS 204` Hybrid / `SplitCustodyHybridSigner` signature envelopes (`b"argus.scitt.witness.cosig.v1"`, `b"argus.scitt.witness.sig.v1"`).
+  - Built crash-safe `SCITTWitness` (atomic `0o600` temp + `os.replace` under `RLock`) verifying log STH signatures BEFORE equivocation checks (`M233`, blocking false framing), verifying RFC 9162 `ConsistencyProof` on every growth step (`M235`), idempotently refreshing timestamps on identical `(tree_size, root_hash)`, and emitting third-party-verifiable cryptographic `EquivocationProof`s (`b"argus.scitt.equivocation.v1"`, containing BOTH conflicting log-signed STHs) on rollbacks (`M234`), same-size divergent roots, or failed consistency proofs.
+- **SPKI-Disjoint Sybil-Resistant `k-of-n` Quorums & C2SP `tlog-witness` HTTP Protocol (`argus_verify/federation.py`):**
+  - Added `WitnessDescriptor`, `WitnessQuorumPolicy`, and `verify_witness_quorum` extracting per-component SPKI DER hashes (`ed25519` and `mldsa65`) to defeat exact key reuse AND partial-hybrid Sybil key splitting (`M236`), enforcing `k-of-n` distinct witnesses (`M237`), `require_pqc_hybrid=True` anti-downgrade, and timestamp freshness/skew bounds.
+  - Added `dispatch_witness_http_add_checkpoint` (`200` / `409 Conflict` with `expected_old_size` + `X-Tlog-Size` / `403 Forbidden` with `EquivocationProof` / `400 Bad Request`) and socket-pinned anti-SSRF `RemoteHTTPWitnessClient` (reusing `kms.py` IMDS `169.254.0.0/16` & non-loopback HTTP blocks).
+- **100% Offline Verifiable Zero-PII Interbank Directory (`argus_verify/federation.py`):**
+  - Built `FederatedComplianceDirectory` (`b"argus.federation.directory.v1"`) anchoring `REGISTER_314B_PARTICIPANT`, `REVOKE_314B_PARTICIPANT`, and `ANCHOR_STATUTORY_FLOOR` entries committing cumulative `revoked_notice_ids` + `active_revocations_digest` on every leaf (zero customer PII).
+  - Hardened `FederatedDirectoryProof` with mandatory **head-leaf (`leaf_index == sth.tree_size - 1`) inclusion binding** under the same witness-quorum-cosigned STH, pinned `expected_quorum_policy.policy_digest()` (`M240`), `expected_log_public_key_pem`, `min_tree_size`, and `max_checkpoint_age_seconds` — powering offline `verify_federated_314b_exchange` (`31 CFR § 1010.540(b)(3)` revocation blocking, `M238`) and `verify_federated_statutory_floors` (`STATUTORY_FLOOR` PolicyRule & UBOSubsetRule drift blocking, `M239`).
+- **Surface Wiring, Mutants, E2E Journeys & 41-Domain CBOM:** Wired PEP 562 lazy SDK exports (`__all__` locked at `18`, `0` eager submodules), CLI (`argus verify --federated-proof|--quorum-policy|--min-tree-size` + positional auto-detect + `--schema`, `5` visible verbs), Sidecar (`POST /v1/federation/verify`, `POST /v1/witness/cosign`), and MCP (9th read-only tool `argus_verify_federated_proof`); added zero-mock `tests/test_v24_federated_scitt_witness_quorum.py`, `8` compliance mutants (`M233`–`M240` -> **`240 / 240`** total), `2` ranked E2E actor journeys (`J19`–`J20` -> **`20 / 20`** with `20/20 red=YES`), and regenerated AST-locked `sbom.cdx.json` (`4` core deps, `6` locked CBOM primitives, `41` AST domains).
+
+---
+
 ## [v2.3 — Sovereign Custody, Audience-Safe Section 314(b), IVMS101 Travel Rule & Soundness Closure] — 2026-12-03
 
 ### Added & Hardened

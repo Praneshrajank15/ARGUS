@@ -41,7 +41,7 @@ jobs:
         run: pytest tests/ -v
       - name: Run zero-key 5-Morphism argus demo & static UI export (pure-Python core)
         run: argus demo --export-ui /tmp/argus_swa_dist --format json
-      - name: Run 18-journey End-to-End Verification Gate with red-to-green proof (pure-Python core)
+      - name: Run 20-journey End-to-End Verification Gate with red-to-green proof (pure-Python core)
         env:
           PYTHONHASHSEED: "0"
         run: python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2
@@ -84,7 +84,7 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
-      - name: Run 232-mutant source-level compliance mutation gate (100% kill required)
+      - name: Run 240-mutant source-level compliance mutation gate (100% kill required)
         env:
           PYTHONHASHSEED: "0"
           PYTHONDONTWRITEBYTECODE: "1"
@@ -95,7 +95,7 @@ jobs:
         run: argus verify --canary --format json
       - name: Run zero-key 5-Morphism argus demo (Z3 SMT)
         run: argus demo --format json
-      - name: Run 18-journey End-to-End Verification Gate with red-to-green proof (Z3 SMT)
+      - name: Run 20-journey End-to-End Verification Gate with red-to-green proof (Z3 SMT)
         env:
           PYTHONHASHSEED: "0"
         run: python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2
