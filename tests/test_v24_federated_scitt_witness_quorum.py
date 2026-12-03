@@ -38,10 +38,13 @@ from argus_verify.federation import (
     FederationError,
     RemoteHTTPWitnessClient,
     SCITTWitness,
+    WitnessCheckpointState,
     WitnessConflictError,
     WitnessCosignature,
     WitnessDescriptor,
     WitnessQuorumPolicy,
+    _verify_directory_leaf_integrity,
+    _witness_post_json_status,
     collect_quorum_cosignatures,
     dispatch_witness_http_add_checkpoint,
     extract_public_key_spki_hashes,
@@ -64,7 +67,7 @@ from argus_verify.interbank import (
     create_314b_inquiry,
     create_314b_response,
 )
-from argus_verify.kms import AWSKMSSigner, AzureKeyVaultSigner, SplitCustodyHybridSigner
+from argus_verify.kms import MAX_KMS_RESPONSE_BYTES, AWSKMSSigner, AzureKeyVaultSigner, SplitCustodyHybridSigner
 from argus_verify.mcp_server import ArgusMCPServer, export_agent_tool_schemas
 from argus_verify.policy import (
     BankPolicyPack,
@@ -572,9 +575,12 @@ def test_real_loopback_http_c2sp_witness_protocol_and_ssrf_imds_guards() -> None
             return
 
         def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            raw_in = self.rfile.read(ln)
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", "http://127.0.0.1/w1")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             w_obj = witness_map.get(self.path)
@@ -586,8 +592,7 @@ def test_real_loopback_http_c2sp_witness_protocol_and_ssrf_imds_guards() -> None
                 self.end_headers()
                 self.wfile.write(raw)
                 return
-            ln = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            body = json.loads(raw_in.decode("utf-8"))
             status, hdrs, out_obj = dispatch_witness_http_add_checkpoint(
                 w_obj, body, trusted_log_keys=trusted_logs, cosigned_at_unix=1_781_520_100
             )
@@ -1115,3 +1120,596 @@ def test_v24_sdk_lazy_purity_cli_sidecar_and_mcp_federated_surfaces(tmp_path: Pa
         },
     )
     assert not mcp_err_eq and mcp_res_eq["verified"] is True
+
+
+def test_v24_c2sp_quorum_equivocation_and_witness_state_edge_validations(tmp_path: Path) -> None:
+    """Exercise every fail-closed C2SP, SPKI, WitnessCosignature, EquivocationProof, and Quorum validation branch."""
+    log_signer = Ed25519Signer.generate()
+    w1_signer = Ed25519Signer.generate()
+    w2_signer = Ed25519Signer.generate()
+    w1 = SCITTWitness("edge-w1", w1_signer)
+    assert w1.signer is w1_signer
+
+    # 1. Single-line ID, SPKI PEM, and C2SP checkpoint format edge failures
+    with pytest.raises(FederationError, match="without whitespace"):
+        SCITTWitness("bad witness\nid", w1_signer)
+    with pytest.raises(FederationError, match="Invalid public key PEM"):
+        extract_public_key_spki_hashes(b"not-a-pem-key")
+    bad_second_pem = (
+        w1_signer.public_key_pem().strip()
+        + b"\n-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+    )
+    with pytest.raises(FederationError, match="Invalid public key PEM"):
+        extract_public_key_spki_hashes(bad_second_pem)
+
+    tlog = TransparencyLog("consortium.example/edge-log", log_signer)
+    tlog.append_digest_leaf({"seq": 0})
+    sth1 = tlog.current_sth(timestamp_utc="2026-06-15T10:00:00Z")
+    tlog.append_digest_leaf({"seq": 1})
+    sth2 = tlog.current_sth(timestamp_utc="2026-06-15T10:01:00Z")
+    cp12 = tlog.consistency_proof(1, second_sth=sth2)
+
+    with pytest.raises(FederationError, match="Invalid tree_size"):
+        format_c2sp_checkpoint(replace(sth1, tree_size=-1))
+    with pytest.raises(FederationError, match="valid 64-char hex"):
+        format_c2sp_checkpoint(replace(sth1, root_hash="zzzz"))
+    with pytest.raises(FederationError, match="decode to 32 bytes"):
+        format_c2sp_checkpoint(replace(sth1, root_hash="aa" * 16))
+
+    # 2. C2SP cosignature note line structural failures
+    cosig_bytes = format_c2sp_cosignature_v1_input(sth1, cosigned_at_unix=1_781_520_000)
+    ok_n, err_n = verify_c2sp_cosignature_note_line(
+        "\u2014 edge-w1 extra token\n",
+        witness_id="edge-w1",
+        ed25519_public_key_pem=w1_signer.public_key_pem(),
+        cosig_v1_bytes=cosig_bytes,
+    )
+    assert not ok_n and "exactly '<witness_id> <base64>'" in (err_n or "")
+    ok_n2, err_n2 = verify_c2sp_cosignature_note_line(
+        "\u2014 other-w AAAA\n",
+        witness_id="edge-w1",
+        ed25519_public_key_pem=w1_signer.public_key_pem(),
+        cosig_v1_bytes=cosig_bytes,
+    )
+    assert not ok_n2 and "witness_id mismatch" in (err_n2 or "")
+    ok_n3, err_n3 = verify_c2sp_cosignature_note_line(
+        "\u2014 edge-w1 !!!not-b64!!!\n",
+        witness_id="edge-w1",
+        ed25519_public_key_pem=w1_signer.public_key_pem(),
+        cosig_v1_bytes=cosig_bytes,
+    )
+    assert not ok_n3 and "Malformed base64" in (err_n3 or "")
+    ok_n4, err_n4 = verify_c2sp_cosignature_note_line(
+        "\u2014 edge-w1 AAAA\n",
+        witness_id="edge-w1",
+        ed25519_public_key_pem=w1_signer.public_key_pem(),
+        cosig_v1_bytes=cosig_bytes,
+    )
+    assert not ok_n4 and "expected 68" in (err_n4 or "")
+
+    # 3. WitnessCosignature parsing & field verification failures
+    with pytest.raises(FederationError, match="missing signature"):
+        WitnessCosignature.from_dict({"witness_id": "edge-w1"})
+    cosig1 = w1.cosign_sth(sth1, log_public_key_pem=log_signer.public_key_pem(), old_size=0, cosigned_at_unix=1_781_520_000)
+    assert verify_witness_cosignature({"bad": "shape"}, sth1, w1_signer.public_key_pem())[0] is False
+    assert (
+        verify_witness_cosignature(cosig1, sth1, w1_signer.public_key_pem(), expected_witness_id="wrong")[0]
+        is False
+    )
+    assert verify_witness_cosignature(replace(cosig1, tree_size=99), sth1, w1_signer.public_key_pem())[0] is False
+    assert (
+        verify_witness_cosignature(replace(cosig1, checkpoint_text="wrong\n"), sth1, w1_signer.public_key_pem())[0]
+        is False
+    )
+    assert (
+        verify_witness_cosignature(replace(cosig1, cosig_digest="0" * 64), sth1, w1_signer.public_key_pem())[0]
+        is False
+    )
+    assert verify_witness_cosignature(cosig1, sth1, w2_signer.public_key_pem())[0] is False
+
+    # 4. WitnessCheckpointState & SCITTWitness disk-corruption / input guards
+    with pytest.raises(FederationError, match="missing sth"):
+        WitnessCheckpointState.from_dict({"log_id": "x"})
+    with pytest.raises(FederationError, match="inconsistent with embedded STH"):
+        WitnessCheckpointState.from_dict(
+            {
+                "log_id": "wrong-log",
+                "tree_size": sth1.tree_size,
+                "root_hash": sth1.root_hash,
+                "sth": sth1.to_dict(),
+                "last_cosigned_at_unix": 100,
+            }
+        )
+
+    bad_json_path = tmp_path / "corrupt.json"
+    bad_json_path.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(FederationError, match="Corrupt witness state file"):
+        SCITTWitness("edge-w1", w1_signer, state_path=bad_json_path)
+
+    no_logs_path = tmp_path / "no_logs.json"
+    no_logs_path.write_text(json.dumps({"witness_id": "edge-w1", "logs": "bad"}), encoding="utf-8")
+    with pytest.raises(FederationError, match="missing 'logs' map"):
+        SCITTWitness("edge-w1", w1_signer, state_path=no_logs_path)
+
+    mismatch_key_path = tmp_path / "mismatch_key.json"
+    mismatch_key_path.write_text(
+        json.dumps(
+            {
+                "witness_id": "edge-w1",
+                "logs": {
+                    "wrong-key": WitnessCheckpointState(
+                        log_id=sth1.log_id,
+                        tree_size=sth1.tree_size,
+                        root_hash=sth1.root_hash,
+                        sth=sth1,
+                        last_cosigned_at_unix=1_781_520_000,
+                    ).to_dict()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(FederationError, match="does not match state.log_id"):
+        SCITTWitness("edge-w1", w1_signer, state_path=mismatch_key_path)
+
+    empty_log = TransparencyLog("consortium.example/empty", log_signer)
+    empty_sth = empty_log.current_sth(timestamp_utc="2026-06-15T10:00:00Z")
+    with pytest.raises(FederationError, match="empty tree_size"):
+        w1.cosign_sth(empty_sth, log_public_key_pem=log_signer.public_key_pem(), old_size=0)
+    with pytest.raises(FederationError, match="non-negative integer"):
+        w1.cosign_sth(sth2, log_public_key_pem=log_signer.public_key_pem(), old_size=-1)
+    with pytest.raises(FederationError, match="non-negative integer"):
+        w1.cosign_sth(sth2, log_public_key_pem=log_signer.public_key_pem(), old_size=True)
+
+    # 5. EquivocationProof parsing & verification edge branches
+    with pytest.raises(FederationError, match="Unsupported EquivocationProof violation_kind"):
+        EquivocationProof.from_dict({"violation_kind": "UNKNOWN"})
+    with pytest.raises(FederationError, match="requires both prior_sth and conflicting_sth"):
+        EquivocationProof.from_dict({"violation_kind": "TREE_SIZE_ROLLBACK", "prior_sth": None})
+    assert verify_equivocation_proof({"bad": 1}, log_public_key_pem=log_signer.public_key_pem())[0] is False
+
+    # Construct valid rollback proof by advancing w1 to sth2 then submitting sth1
+    w1.cosign_sth(sth2, log_public_key_pem=log_signer.public_key_pem(), old_size=1, consistency_proof=cp12)
+    with pytest.raises(FederationEquivocationError) as exc_rb:
+        w1.cosign_sth(sth1, log_public_key_pem=log_signer.public_key_pem(), old_size=0)
+    rb = exc_rb.value.equivocation_proof
+
+    ok_v, errs_v = verify_equivocation_proof(
+        replace(rb, proof_version="v0"), log_public_key_pem=log_signer.public_key_pem()
+    )
+    assert not ok_v and any("Unsupported EquivocationProof version" in e for e in errs_v)
+    ok_l, errs_l = verify_equivocation_proof(
+        replace(rb, log_id="different-log"), log_public_key_pem=log_signer.public_key_pem()
+    )
+    assert not ok_l and any("STH log_id mismatch" in e for e in errs_l)
+    ok_r, errs_r = verify_equivocation_proof(
+        replace(rb, prior_sth=sth1, conflicting_sth=sth2), log_public_key_pem=log_signer.public_key_pem()
+    )
+    assert not ok_r and any("TREE_SIZE_ROLLBACK requires" in e for e in errs_r)
+    ok_s, errs_s = verify_equivocation_proof(
+        replace(rb, violation_kind="SAME_SIZE_ROOT_CONFLICT", prior_sth=sth1, conflicting_sth=sth1),
+        log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_s and any("SAME_SIZE_ROOT_CONFLICT requires" in e for e in errs_s)
+    ok_c1, errs_c1 = verify_equivocation_proof(
+        replace(rb, violation_kind="CONSISTENCY_PROOF_FAILURE", prior_sth=sth2, conflicting_sth=sth1),
+        log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_c1 and any("CONSISTENCY_PROOF_FAILURE requires conflicting_sth.tree_size" in e for e in errs_c1)
+    ok_c2, errs_c2 = verify_equivocation_proof(
+        replace(
+            rb,
+            violation_kind="CONSISTENCY_PROOF_FAILURE",
+            prior_sth=sth1,
+            conflicting_sth=sth2,
+            consistency_proof=None,
+        ),
+        log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_c2 and any("requires attached failed consistency_proof" in e for e in errs_c2)
+    ok_c3, errs_c3 = verify_equivocation_proof(
+        replace(
+            rb,
+            violation_kind="CONSISTENCY_PROOF_FAILURE",
+            prior_sth=sth1,
+            conflicting_sth=sth2,
+            consistency_proof={"malformed": True},
+        ),
+        log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_c3 and any("Malformed attached consistency_proof" in e for e in errs_c3)
+    ok_nw, errs_nw = verify_equivocation_proof(
+        replace(rb, witness_signature=None),
+        log_public_key_pem=log_signer.public_key_pem(),
+        witness_public_key_pem=w1_signer.public_key_pem(),
+    )
+    assert not ok_nw and any("missing witness_signature" in e for e in errs_nw)
+    ok_ww, errs_ww = verify_equivocation_proof(
+        rb,
+        log_public_key_pem=log_signer.public_key_pem(),
+        witness_public_key_pem=w2_signer.public_key_pem(),
+    )
+    assert not ok_ww and any("witness_signature invalid" in e for e in errs_ww)
+
+    # 6. WitnessDescriptor, WitnessQuorumPolicy & verify_witness_quorum edge failures
+    d1 = w1.descriptor(operator_name="Op1", endpoint_url="https://w1.example/cosign")
+    assert d1.to_dict()["endpoint_url"] == "https://w1.example/cosign"
+    d2 = WitnessDescriptor(witness_id="edge-w2", public_key_pem=w2_signer.public_key_pem().decode("utf-8"))
+    with pytest.raises(FederationError, match="at least one"):
+        WitnessQuorumPolicy("empty", 1, ())
+    with pytest.raises(FederationError, match="threshold must satisfy"):
+        WitnessQuorumPolicy("bad-k", 0, (d1,))
+    with pytest.raises(FederationError, match="Duplicate witness_id"):
+        WitnessQuorumPolicy("dup-id", 1, (d1, d1))
+    with pytest.raises(FederationError, match="FIPS 204 hybrid witnesses"):
+        WitnessQuorumPolicy("pqc-short", 2, (d1, d2), require_pqc_hybrid=True)
+    with pytest.raises(FederationError, match="requires 'witnesses' list"):
+        WitnessQuorumPolicy.from_dict({"policy_id": "bad", "threshold": 1, "witnesses": "not-list"})
+
+    pol = WitnessQuorumPolicy("edge-1of2", 1, (d1, d2))
+    unknown_w = SCITTWitness("unknown-w", Ed25519Signer.generate())
+    unknown_c = unknown_w.cosign_sth(sth1, log_public_key_pem=log_signer.public_key_pem(), old_size=0)
+    bad_cosig = replace(cosig1, cosig_digest="f" * 64)
+    ok_q, counted_q, errs_q = verify_witness_quorum(
+        sth1,
+        [{"malformed": True}, unknown_c, bad_cosig],
+        pol,
+        log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_q and counted_q == []
+    assert any("malformed" in e for e in errs_q)
+    assert any("not in pinned quorum policy" in e for e in errs_q)
+    assert any("verification failed" in e for e in errs_q)
+
+
+def test_v24_http_witness_protocol_and_directory_edge_validations(tmp_path: Path) -> None:
+    """Exercise HTTP witness dispatch/client error paths, directory rehydration, and federated verifier error edges."""
+    log_signer = Ed25519Signer.generate()
+    w1_signer = Ed25519Signer.generate()
+    w2_signer = Ed25519Signer.generate()
+    w1 = SCITTWitness("http-w1", w1_signer)
+    w2 = SCITTWitness("http-w2", w2_signer)
+    tlog = TransparencyLog("consortium.example/http-edge", log_signer)
+    tlog.append_digest_leaf({"seq": 0})
+    sth1 = tlog.current_sth(timestamp_utc="2026-06-15T11:00:00Z")
+    tlog.append_digest_leaf({"seq": 1})
+    sth2 = tlog.current_sth(timestamp_utc="2026-06-15T11:01:00Z")
+
+    # 1. dispatch_witness_http_add_checkpoint 400 branches
+    s_nm, _, _ = dispatch_witness_http_add_checkpoint(w1, "not-mapping", trusted_log_keys={})  # type: ignore[arg-type]
+    assert s_nm == 400
+    s_ms, _, _ = dispatch_witness_http_add_checkpoint(w1, {"old_size": 0}, trusted_log_keys={})
+    assert s_ms == 400
+    s_bl, _, _ = dispatch_witness_http_add_checkpoint(
+        w1, {"old_size": True, "sth": sth1.to_dict()}, trusted_log_keys={sth1.log_id: log_signer.public_key_pem()}
+    )
+    assert s_bl == 400
+    # Register sth1 then trigger missing consistency_proof FederationError -> 400
+    s_ok, _, _ = dispatch_witness_http_add_checkpoint(
+        w1, {"old_size": 0, "sth": sth1.to_dict()}, trusted_log_keys={sth1.log_id: log_signer.public_key_pem()}
+    )
+    assert s_ok == 200
+    s_ncp, _, b_ncp = dispatch_witness_http_add_checkpoint(
+        w1, {"old_size": 1, "sth": sth2.to_dict()}, trusted_log_keys={sth1.log_id: log_signer.public_key_pem()}
+    )
+    assert s_ncp == 400 and "ConsistencyProof required" in b_ncp["detail"]
+
+    # 2. Real loopback TCP server for _witness_post_json_status & RemoteHTTPWitnessClient edge responses
+    seen_auth: list[str | None] = []
+    seen_paths: list[str] = []
+
+    class _EdgeWitnessHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            seen_auth.append(self.headers.get("Authorization"))
+            seen_paths.append(self.path)
+            if self.path.startswith("/oversized"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"x" * (MAX_KMS_RESPONSE_BYTES + 1024))
+                return
+            if self.path.startswith("/bad-json"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{broken-json")
+                return
+            if self.path.startswith("/list-json"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"[1, 2, 3]")
+                return
+            if self.path.startswith("/missing-cosig"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+                return
+            if self.path.startswith("/bad-cosig"):
+                bad_c = w2.cosign_sth(sth1, log_public_key_pem=log_signer.public_key_pem(), old_size=0)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"cosignature": bad_c.to_dict()}).encode("utf-8"))
+                return
+            if self.path.startswith("/bad-eq-403"):
+                fake_eq = {
+                    "proof_version": FEDERATION_PROTOCOL_VERSION,
+                    "violation_kind": "TREE_SIZE_ROLLBACK",
+                    "witness_id": "http-w1",
+                    "log_id": sth1.log_id,
+                    "detected_at_utc": "2026-06-15T11:02:00Z",
+                    "prior_sth": sth1.to_dict(),
+                    "conflicting_sth": sth2.to_dict(),
+                    "consistency_proof": None,
+                    "proof_digest": "0" * 64,
+                }
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(json.dumps({"equivocation_proof": fake_eq}).encode("utf-8"))
+                return
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b'{"detail": "internal witness failure"}')
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EdgeWitnessHandler)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with pytest.raises(FederationError, match="control character"):
+            _witness_post_json_status(
+                f"{base}/missing-cosig?k=1",
+                {"a": 1},
+                headers={"X-Bad": "val\r\nEvil: 1"},
+                allow_insecure_loopback_http=True,
+            )
+        with pytest.raises(FederationError, match="exceeded"):
+            _witness_post_json_status(f"{base}/oversized?x=1", {"a": 1}, allow_insecure_loopback_http=True)
+        with pytest.raises(FederationError, match="Malformed JSON"):
+            _witness_post_json_status(f"{base}/bad-json", {"a": 1}, allow_insecure_loopback_http=True)
+        with pytest.raises(FederationError, match="must be an object"):
+            _witness_post_json_status(f"{base}/list-json", {"a": 1}, allow_insecure_loopback_http=True)
+        # HTTPS path against plain HTTP port raises wrapped transport OSError
+        with pytest.raises(FederationError, match="Witness transport error"):
+            _witness_post_json_status(f"https://127.0.0.1:{port}/missing-cosig", {"a": 1}, allow_private_network=True)
+
+        client_mc = RemoteHTTPWitnessClient(
+            witness_id="http-w1",
+            endpoint_url=f"{base}/missing-cosig?tag=v1",
+            witness_public_key_pem=w1_signer.public_key_pem(),
+            bearer_token="secret-bearer-token",
+            allow_insecure_loopback_http=True,
+        )
+        assert client_mc.public_key_pem == w1_signer.public_key_pem()
+        with pytest.raises(FederationError, match="missing 'cosignature'"):
+            client_mc.submit_checkpoint(sth1, log_public_key_pem=log_signer.public_key_pem())
+        assert "Bearer secret-bearer-token" in seen_auth
+        assert "/missing-cosig?tag=v1" in seen_paths
+
+        client_bc = RemoteHTTPWitnessClient(
+            witness_id="http-w1",
+            endpoint_url=f"{base}/bad-cosig",
+            witness_public_key_pem=w1_signer.public_key_pem(),
+            allow_insecure_loopback_http=True,
+        )
+        with pytest.raises(FederationError, match="returned invalid cosignature"):
+            client_bc.submit_checkpoint(sth1, log_public_key_pem=log_signer.public_key_pem())
+
+        client_eq = RemoteHTTPWitnessClient(
+            witness_id="http-w1",
+            endpoint_url=f"{base}/bad-eq-403",
+            witness_public_key_pem=w1_signer.public_key_pem(),
+            allow_insecure_loopback_http=True,
+        )
+        with pytest.raises(FederationError, match="unverifiable EquivocationProof"):
+            client_eq.submit_checkpoint(sth1, log_public_key_pem=log_signer.public_key_pem())
+
+        client_500 = RemoteHTTPWitnessClient(
+            witness_id="http-w1",
+            endpoint_url=f"{base}/server-err",
+            witness_public_key_pem=w1_signer.public_key_pem(),
+            allow_insecure_loopback_http=True,
+        )
+        with pytest.raises(FederationError, match="HTTP 500"):
+            client_500.submit_checkpoint(sth1, log_public_key_pem=log_signer.public_key_pem())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5.0)
+
+    # 3. Directory leaf integrity, disk JSONL rehydration, and proof verification edge paths
+    leaf_errs = _verify_directory_leaf_integrity(
+        {
+            "record_type": "WRONG",
+            "protocol_version": "v0",
+            "sequence_index": 99,
+            "revoked_notice_ids": "not-list",
+            "entry_digest": "0" * 64,
+        },
+        expected_index=0,
+    )
+    assert len(leaf_errs) >= 5
+    leaf_errs2 = _verify_directory_leaf_integrity(
+        {
+            "record_type": "DIRECTORY_LEAF",
+            "protocol_version": FEDERATION_PROTOCOL_VERSION,
+            "sequence_index": 0,
+            "revoked_notice_ids": ["N1"],
+            "active_revocations_digest": "0" * 64,
+            "entry_digest": "0" * 64,
+        },
+        expected_index=0,
+    )
+    assert any("active_revocations_digest mismatch" in e for e in leaf_errs2)
+    with pytest.raises(FederationError, match="Malformed FederatedDirectoryProof"):
+        FederatedDirectoryProof.from_dict({"protocol_version": FEDERATION_PROTOCOL_VERSION})
+
+    dir_store_path = tmp_path / "dir_rehydrate.jsonl"
+    dir_tlog = TransparencyLog("consortium.example/rehydrate-dir", log_signer, store=JsonlFileLogStore(dir_store_path))
+    directory = FederatedComplianceDirectory(dir_tlog)
+    assert directory.transparency_log is dir_tlog
+    assert directory.log_id == "consortium.example/rehydrate-dir"
+
+    bank_a = Ed25519Signer.generate()
+    bank_b = Ed25519Signer.generate()
+    cert_a, cert_b, inq, resp = _make_314b_exchange_bundle(bank_a, bank_b)
+    pack = _sample_statutory_policy_pack()
+    no_floor_pack = BankPolicyPack(
+        policy_id="POL-NO-FLOOR",
+        policy_version="1.0",
+        institution_name="No Floor Bank",
+        rules=[
+            PolicyRule(
+                rule_id="MAND_ONLY",
+                description="Mandatory non-floor rule",
+                effect="MANDATORY_ESCALATE",
+                condition=MetricComparison(metric="total_volume", op=">=", value="10000"),
+            )
+        ],
+    )
+    with pytest.raises(FederationError, match="non-empty fincen_314b_notice_id"):
+        directory.revoke_314b_participant("  ", institution_id="BANK-FED-A")
+    with pytest.raises(FederationError, match="non-empty institution_id"):
+        directory.anchor_statutory_floor_pack("   ", pack)
+    with pytest.raises(FederationError, match="zero enabled STATUTORY_FLOOR"):
+        directory.anchor_statutory_floor_pack("BANK-FED-A", no_floor_pack)
+    with pytest.raises(FederationError, match="out of bounds"):
+        directory.export_directory_proof(0, witnesses=[], quorum_policy=WitnessQuorumPolicy("q", 1, (w1.descriptor(),)))
+
+    idx_a, _, _ = directory.register_314b_participant(cert_a, timestamp_utc="2026-06-15T11:10:00Z")
+    idx_b, _, _ = directory.register_314b_participant(cert_b, timestamp_utc="2026-06-15T11:11:00Z")
+    idx_sf, _, _ = directory.anchor_statutory_floor_pack("BANK-FED-A", pack, anchored_at_utc="2026-06-15T11:12:00Z")
+    directory.revoke_314b_participant(
+        cert_a.fincen_314b_notice_id,
+        institution_id=cert_a.institution_id,
+        revoked_at_utc="2026-06-15T11:13:00Z",
+    )
+
+    # Rehydrate directory from JSONL disk store -> revoked_notice_ids restored!
+    reloaded_dir = FederatedComplianceDirectory(
+        TransparencyLog("consortium.example/rehydrate-dir", log_signer, store=JsonlFileLogStore(dir_store_path))
+    )
+    assert cert_a.fincen_314b_notice_id in reloaded_dir.revoked_notice_ids
+
+    # Corrupt non-dict leaf in a log store fails closed on rehydration
+    bad_tlog = TransparencyLog("consortium.example/bad-dir", log_signer)
+    bad_tlog.store.append_entry(b"[1, 2, 3]")
+    with pytest.raises(FederationError, match="Corrupt directory leaf"):
+        FederatedComplianceDirectory(bad_tlog)
+
+    # Verify directory proof edge cases
+    dw1 = SCITTWitness("dir-w1", Ed25519Signer.generate())
+    dw2 = SCITTWitness("dir-w2", Ed25519Signer.generate())
+    qpol = WitnessQuorumPolicy("dir-2of2", 2, (dw1.descriptor(), dw2.descriptor()))
+    pa = reloaded_dir.export_directory_proof(idx_a, witnesses=[dw1, dw2], quorum_policy=qpol, cosigned_at_unix=1_781_525_000)
+    pb = reloaded_dir.export_directory_proof(idx_b, witnesses=[dw1, dw2], quorum_policy=qpol, cosigned_at_unix=1_781_525_000)
+    psf = reloaded_dir.export_directory_proof(idx_sf, witnesses=[dw1, dw2], quorum_policy=qpol, cosigned_at_unix=1_781_525_000)
+
+    # Self-keyed verification (expected_log_public_key_pem=None) works cleanly
+    ok_self, errs_self = verify_federated_directory_proof(pa, expected_quorum_policy=qpol)
+    assert ok_self and not errs_self
+
+    assert verify_federated_directory_proof({"bad": 1})[0] is False
+    ok_pv, errs_pv = verify_federated_directory_proof(
+        replace(pa, protocol_version="v0"),
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_pv and any("protocol_version" in e for e in errs_pv)
+    ok_pk, errs_pk = verify_federated_directory_proof(
+        replace(pa, log_public_key_pem="not-a-pem"),
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_pk and any("Invalid public key PEM" in e for e in errs_pk)
+    ok_lid, errs_lid = verify_federated_directory_proof(
+        replace(pa, log_id="wrong-log"),
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_lid and any("does not match sth.log_id" in e for e in errs_lid)
+    other_sth = replace(pa.sth, root_hash="0" * 64)
+    ok_sthm, errs_sthm = verify_federated_directory_proof(
+        replace(
+            pa,
+            entry_inclusion_proof=replace(pa.entry_inclusion_proof, sth=other_sth),
+            latest_state_inclusion_proof=replace(pa.latest_state_inclusion_proof, sth=other_sth),
+        ),
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_sthm
+    assert any("entry_inclusion_proof STH" in e for e in errs_sthm)
+    assert any("latest_state_inclusion_proof STH" in e for e in errs_sthm)
+
+    # 4. verify_federated_314b_exchange & verify_federated_statutory_floors error edges
+    # Requester revocation blocked (cert_a was revoked above!)
+    ok_rev_req, errs_rev_req = verify_federated_314b_exchange(
+        inquiry=inq,
+        response=resp,
+        requester_cert=cert_a,
+        responder_cert=cert_b,
+        requester_directory_proof=pa,
+        responder_directory_proof=pb,
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_rev_req and any("requester notice" in e and "revoked" in e for e in errs_rev_req)
+
+    # Tampered inquiry + swapped proofs (cert mismatch) + wrong entry_type
+    bad_inq = replace(inq, inquiry_digest="0" * 64)
+    ok_mix, errs_mix = verify_federated_314b_exchange(
+        inquiry=bad_inq,
+        response=resp,
+        requester_cert=cert_a,
+        responder_cert=cert_b,
+        requester_directory_proof=psf,
+        responder_directory_proof=pa,
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_mix
+    assert any("REGISTER_314B_PARTICIPANT" in e for e in errs_mix)
+    assert any("does not match quorum-anchored directory registration" in e for e in errs_mix)
+
+    # Malformed dict in verify_federated_314b_exchange
+    ok_mal314, errs_mal314 = verify_federated_314b_exchange(
+        inquiry=inq,
+        requester_cert=cert_a,
+        responder_cert=cert_b,
+        requester_directory_proof={"malformed": True},
+        responder_directory_proof=pb,
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_mal314 and any("Malformed federated Section 314(b) payload" in e for e in errs_mal314)
+
+    # verify_federated_statutory_floors error branches
+    ok_sf_bad, _ = verify_federated_statutory_floors(
+        pack,
+        institution_id="BANK-FED-A",
+        floor_directory_proof={"bad": 1},
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_sf_bad
+    ok_sf_et, errs_sf_et = verify_federated_statutory_floors(
+        pack,
+        institution_id="BANK-FED-A",
+        floor_directory_proof=pa,
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_sf_et and any("ANCHOR_STATUTORY_FLOOR" in e for e in errs_sf_et)
+    ok_sf_inst, errs_sf_inst = verify_federated_statutory_floors(
+        pack,
+        institution_id="WRONG-BANK",
+        floor_directory_proof=psf,
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert not ok_sf_inst and any("institution_id mismatch" in e for e in errs_sf_inst)
