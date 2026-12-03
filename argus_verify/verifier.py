@@ -26,7 +26,11 @@ from .completeness import (
     verify_disposition_claims_and_counterfactuals,
 )
 from .ledger import CanonicalLedger
-from .policy import BankPolicyPack
+from .policy import (
+    BankPolicyPack,
+    evaluate_policy_pack_exact,
+    extract_subject_policy_metrics,
+)
 from .proposer import (
     CountEventsClaim,
     FlowPathClaim,
@@ -46,7 +50,7 @@ from .prose_ast import (
     scan_unicode_smuggling,
     strip_invisible_and_normalize_for_audit,
 )
-from .smt_policy import SMTConfig, verify_proposal_with_policy_smt
+from .smt_policy import SMTConfig, is_smt_available, verify_proposal_with_policy_smt
 
 VERIFIER_VERSION = "argus-verify-engine-v1.1"
 
@@ -294,6 +298,7 @@ class VerificationPolicy:
     counterfactual: CounterfactualPolicy = field(default_factory=CounterfactualPolicy)
     bank_policy_pack: BankPolicyPack | None = None
     smt_config: SMTConfig | None = None
+    allow_exact_policy_fallback: bool = False
     knowledge_cutoff_utc: str | None = None
     run_legacy_counterfactual_with_pack: bool = False
     allowed_reference_amounts: dict[str, tuple[str, ...]] = field(
@@ -464,6 +469,102 @@ def _normalize_country_codes(raw_countries: set[str]) -> set[str]:
         if not matched and cleaned:
             codes.add(upper)
     return codes
+
+
+def _evaluate_proposal_with_policy_exact(
+    proposal: ProposedInvestigation,
+    ledger: CanonicalLedger,
+    pack: BankPolicyPack,
+    *,
+    config: SMTConfig | None = None,
+    completeness_report: CompletenessReport | None = None,
+) -> tuple[str, list[str], list[str], list[str], list[Violation]]:
+    """Pure 4-dep exact 3-tier deontic policy evaluator (Cedar-DRT isomorphic to Z3 QF_LIA)."""
+    max_dfs = config.max_dfs_expansions if config is not None else 10_000
+    try:
+        snapshots = extract_subject_policy_metrics(
+            proposal,
+            ledger,
+            pack,
+            max_dfs_expansions=max_dfs,
+            completeness_report=completeness_report,
+        )
+    except Exception as exc:
+        return (
+            "UNKNOWN_ESCALATE",
+            [],
+            [],
+            [],
+            [
+                Violation(
+                    code="SMT_SOLVER_UNKNOWN_ESCALATE",
+                    field="disposition",
+                    message=(
+                        f"Fail-closed: pure-Python exact policy metric extraction failed "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                    expected="ESCALATE_HUMAN_REVIEW",
+                    observed=type(exc).__name__,
+                )
+            ],
+        )
+
+    exact_eval = evaluate_policy_pack_exact(pack, snapshots)
+    triggered_ids = sorted(set(exact_eval.effective_triggered_ids))
+    triggered_set = set(triggered_ids)
+    witness_ids: set[str] = set()
+    for snap in snapshots.values():
+        if set(snap.ubo_triggered_rule_ids) & triggered_set:
+            witness_ids.update(snap.ubo_witness_event_ids)
+    sorted_witness_ids = sorted(witness_ids)
+
+    violations: list[Violation] = []
+    unsat_core: list[str] = []
+    status = "EXACT_4DEP_SAT"
+
+    if proposal.disposition == "AUTO_DISPOSITION_NO_SAR" and exact_eval.escalation_required:
+        status = "EXACT_4DEP_UNSAT"
+        unsat_core = [*(f"policy:{rid}" for rid in triggered_ids), "proposal:disposition=AUTO_DISPOSITION_NO_SAR"]
+        violations.append(
+            Violation(
+                code="SMT_POLICY_VIOLATION",
+                field="disposition",
+                message=(
+                    f"Exact 4-dep 3-tier deontic policy gate rejected AUTO_DISPOSITION_NO_SAR on pack "
+                    f"'{pack.policy_id}': triggered rules={triggered_ids}"
+                ),
+                expected="ESCALATE_HUMAN_REVIEW or SAR_ESCALATION_DRAFT",
+                observed=f"AUTO_DISPOSITION_NO_SAR violates rules {triggered_ids}",
+            )
+        )
+    elif proposal.disposition == "SAR_ESCALATION_DRAFT" and not exact_eval.escalation_required:
+        has_qualitative_hole = any(h.qualifies_for_qualitative_sar_override for h in proposal.typed_holes)
+        if not has_qualitative_hole:
+            status = "UNGROUNDED_DEFENSIVE_SAR"
+            unsat_core = ["proposal:disposition=SAR_ESCALATION_DRAFT", "policy:zero_triggered_rules"]
+            exempt_note = (
+                f" (safe-harbor AUTO_EXEMPT active: {sorted(exact_eval.triggered_exempt_ids)})"
+                if exact_eval.triggered_exempt_ids
+                else ""
+            )
+            violations.append(
+                Violation(
+                    code="UNGROUNDED_DEFENSIVE_SAR",
+                    field="disposition",
+                    message=(
+                        f"Bidirectional 4-dep policy gate rejected ungrounded defensive SAR_ESCALATION_DRAFT "
+                        f"on policy pack '{pack.policy_id}': zero escalation rules or UBO witnesses triggered"
+                        f"{exempt_note} and no qualitative MLRO TypedHole supplied"
+                    ),
+                    expected=(
+                        "AUTO_DISPOSITION_NO_SAR, ESCALATE_HUMAN_REVIEW, or attach a qualitative "
+                        "MLRO TypedHole (OFF_LEDGER_EVIDENCE / QUALITATIVE_SUSPICION_OVERRIDE)"
+                    ),
+                    observed="SAR_ESCALATION_DRAFT with triggered_rule_ids=[] and zero qualitative TypedHoles",
+                )
+            )
+
+    return status, triggered_ids, unsat_core, sorted_witness_ids, violations
 
 
 def verify_investigation(
@@ -1023,28 +1124,44 @@ def verify_investigation(
     smt_triggered_rule_ids: list[str] = []
     if pol.bank_policy_pack is not None:
         policy_digest = pol.bank_policy_pack.policy_digest()
-        smt_res = verify_proposal_with_policy_smt(
-            proposal,
-            ledger,
-            pol.bank_policy_pack,
-            config=pol.smt_config,
-            completeness_report=completeness_report,
-            policy_digest=policy_digest,
-        )
-        smt_status = smt_res.status
-        smt_unsat_core = list(smt_res.smt_unsat_core)
-        smt_witness_event_ids = list(smt_res.smt_witness_event_ids)
-        smt_triggered_rule_ids = list(smt_res.triggered_rule_ids)
-        for sv in smt_res.violations:
-            violations.append(
-                Violation(
-                    code=sv.code,
-                    field=sv.field,
-                    message=sv.message,
-                    expected=sv.expected,
-                    observed=sv.observed,
-                )
+        if is_smt_available() or not pol.allow_exact_policy_fallback:
+            smt_res = verify_proposal_with_policy_smt(
+                proposal,
+                ledger,
+                pol.bank_policy_pack,
+                config=pol.smt_config,
+                completeness_report=completeness_report,
+                policy_digest=policy_digest,
             )
+            smt_status = smt_res.status
+            smt_unsat_core = list(smt_res.smt_unsat_core)
+            smt_witness_event_ids = list(smt_res.smt_witness_event_ids)
+            smt_triggered_rule_ids = list(smt_res.triggered_rule_ids)
+            for sv in smt_res.violations:
+                violations.append(
+                    Violation(
+                        code=sv.code,
+                        field=sv.field,
+                        message=sv.message,
+                        expected=sv.expected,
+                        observed=sv.observed,
+                    )
+                )
+        else:
+            (
+                smt_status,
+                smt_triggered_rule_ids,
+                smt_unsat_core,
+                smt_witness_event_ids,
+                exact_viols,
+            ) = _evaluate_proposal_with_policy_exact(
+                proposal,
+                ledger,
+                pol.bank_policy_pack,
+                config=pol.smt_config,
+                completeness_report=completeness_report,
+            )
+            violations.extend(exact_viols)
 
     # ── 4. Free-Form Narrative Hallucination & Semantic Prose Audit ──
     narrative_amounts_checked = 0

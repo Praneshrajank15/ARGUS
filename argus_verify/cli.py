@@ -1138,6 +1138,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             cohort_cases,
             default_ledger=default_ledger,
             policy_pack=pack,
+            allow_exact_policy_fallback=True,
         )
     except SMTUnavailableError as exc:
         _emit({"error": str(exc), "passed": False}, fmt=fmt, text_summary=str(exc), err=True)

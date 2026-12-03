@@ -564,12 +564,17 @@ def replay_historical_cohort(
     smt_config: SMTConfig | None = None,
     sql_public_key_pem: bytes | None = None,
     replayed_at_utc: str | None = None,
+    allow_exact_policy_fallback: bool = False,
 ) -> CohortReplayReport:
     """Shadow-audit a historical disposition cohort in strictly read-only mode ($0 LLM tokens)."""
     t0 = time.perf_counter()
     ts = replayed_at_utc or datetime.now(UTC).isoformat()
     ver_policy = (
-        VerificationPolicy(bank_policy_pack=policy_pack, smt_config=smt_config)
+        VerificationPolicy(
+            bank_policy_pack=policy_pack,
+            smt_config=smt_config,
+            allow_exact_policy_fallback=allow_exact_policy_fallback,
+        )
         if policy_pack is not None
         else VerificationPolicy()
     )

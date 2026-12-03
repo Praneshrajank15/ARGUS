@@ -2406,6 +2406,7 @@ def create_sidecar_app(
                 default_ledger=default_ledger,
                 policy_pack=pack,
                 smt_config=smt_cfg,
+                allow_exact_policy_fallback=True,
             )
             _put_replay_workpaper(report.cohort_id, report, None)
             out_rep = report.to_dict()

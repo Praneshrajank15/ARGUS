@@ -642,12 +642,38 @@ def test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper(tmp_path: Pa
     assert "CLIENT_WEBCRYPTO_BTL_TAMPER_CAUGHT" in js_text
     assert "argus.replay.btl.sig.v1" in js_text
 
-    # Also verify single-policy shadow replay HTML/MD rendering
+    # Also verify single-policy shadow replay HTML/MD rendering (works in both Z3 and pure 4-dep modes)
     shadow_rep = argus_verify.replay(u21.cohort_cases, ledger=u21.ledger, policy=baseline)
     shadow_html = render_replay_workpaper_html(shadow_rep)
     shadow_md = render_replay_workpaper_markdown(shadow_rep)
     assert "HISTORICAL COHORT SHADOW-AUDIT WORKPAPER" in shadow_html
     assert "<<<UNTRUSTED_LEDGER_TEXT_NONCE_" in shadow_md
+
+    # Cedar-DRT differential parity: pure-Python _evaluate_proposal_with_policy_exact matches Z3 on all cases
+    from argus_verify.proposer import ProposedInvestigation
+    from argus_verify.verifier import _evaluate_proposal_with_policy_exact
+
+    for outcome in shadow_rep.case_outcomes:
+        prop_obj = ProposedInvestigation.model_validate(outcome.proposal_dict)
+        ex_status, ex_rules, _ex_core, _ex_wit, ex_viols = _evaluate_proposal_with_policy_exact(
+            prop_obj, u21.ledger, baseline
+        )
+        assert sorted(ex_rules) == sorted(outcome.smt_triggered_rule_ids)
+        assert ex_status in ("EXACT_4DEP_SAT", "EXACT_4DEP_UNSAT", "UNGROUNDED_DEFENSIVE_SAR")
+        ex_codes = {v.code for v in ex_viols}
+        if outcome.legacy_disposition == "NO_SAR" and "SMT_POLICY_VIOLATION" in outcome.violation_codes:
+            assert "SMT_POLICY_VIOLATION" in ex_codes
+    # Also exercise bidirectional defensive-SAR rejection on clean low-volume case
+    low_case = next(o for o in shadow_rep.case_outcomes if o.case_id == "ALERT-LOW-03")
+    low_sar_prop = ProposedInvestigation.model_validate(low_case.proposal_dict).model_copy(
+        update={"disposition": "SAR_ESCALATION_DRAFT", "classification": "BSA_PRIVILEGED_SAR_DRAFT"}
+    )
+    def_status, def_rules, _, _, def_viols = _evaluate_proposal_with_policy_exact(
+        low_sar_prop, u21.ledger, baseline
+    )
+    assert def_status == "UNGROUNDED_DEFENSIVE_SAR"
+    assert def_rules == []
+    assert any(v.code == "UNGROUNDED_DEFENSIVE_SAR" for v in def_viols)
 
     # 5. CLI `argus replay --intake-map unit21 --baseline-policy ... --export-workpaper`
     u21_csv_path = tmp_path / "u21_cohort.csv"

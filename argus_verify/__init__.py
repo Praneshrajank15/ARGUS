@@ -1739,6 +1739,7 @@ def _replay_sdk(
         policy_pack=pack,
         smt_config=smt_config,
         replayed_at_utc=replayed_at_utc,
+        allow_exact_policy_fallback=True,
     )
 
 

@@ -973,7 +973,12 @@ class ArgusMCPServer:
                 out["workpaper_markdown"] = render_replay_workpaper_markdown(btl)
             return out
 
-        rep = replay_historical_cohort(cases, default_ledger=default_ledger, policy_pack=cand_pack)
+        rep = replay_historical_cohort(
+            cases,
+            default_ledger=default_ledger,
+            policy_pack=cand_pack,
+            allow_exact_policy_fallback=True,
+        )
         out = {"mode": "COHORT_SHADOW_REPLAY", "replay_report": rep.to_dict()}
         if intake_cert_dict is not None:
             out["intake_certificate"] = intake_cert_dict
