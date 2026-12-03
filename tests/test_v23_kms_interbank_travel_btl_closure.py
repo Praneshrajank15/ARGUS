@@ -97,7 +97,7 @@ from argus_verify.policy import (
     MetricComparison,
     PolicyRule,
 )
-from argus_verify.proposer import ClaimIRSubmission, ProposedInvestigation
+from argus_verify.proposer import ClaimIRSubmission, NarrativeSections, ProposedInvestigation
 from argus_verify.replay import (
     HistoricalCohortCase,
     compare_cohort_policies_btl,
@@ -1368,3 +1368,535 @@ def test_d3_travel_rule_31_cfr_1010_410f_ivms101_genius_freeze_cli_and_sidecar(t
         cert_us.certificate_digest,
         cert_us.signature or {},
     )[0] is True
+
+
+def test_v22_v23_comprehensive_mcp_kms_tms_interbank_and_4dep_btl_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-mock branch coverage & Cedar-DRT 4-dep parity across replay, MCP, KMS, TMS intake, and interbank."""
+    import io
+    import ipaddress
+
+    from argus_verify.adapters.tms_intake import (
+        TMSIntakeError,
+        TMSMappingSpec,
+        detect_tms_preset,
+        load_tms_mapping_spec,
+    )
+    from argus_verify.interbank import InterbankProtocolError
+    from argus_verify.kms import _is_forbidden_kms_ip, _resolve_pinned_kms_ip
+    from argus_verify.mcp_server import (
+        MCPProtocolError,
+        list_mcp_tool_names,
+        parse_mcp_json_strict,
+        run_mcp_stdio_server,
+    )
+    from argus_verify.replay import _evaluate_effective_policy_action
+
+    # ── 1. Pure 4-dep vs Z3 BTL differential parity (Cedar-DRT isomorphic fallback) ──
+    btl_ledger = _build_btl_cohort_ledger()
+    pack_10k = BankPolicyPack(
+        policy_id="BTL-PARITY-10K",
+        policy_version="2026.1",
+        institution_name="Parity Bank",
+        rules=[
+            PolicyRule(
+                rule_id="PARITY-FLOOR-10K",
+                description="Escalate >= $10,000",
+                effect="STATUTORY_FLOOR",
+                citation="31 CFR 1020.320",
+                condition=MetricComparison(metric="total_volume", op=">=", value="10000"),
+            ),
+        ],
+    )
+    for subj, tx_id, expected_act in (
+        ("ENT-HIGH", "TX-HIGH-1", "ESCALATE_OR_SAR"),
+        ("ENT-HOLE", "TX-HOLE-1", "AUTO_CLEAR_NO_SAR"),
+    ):
+        probe_p = ProposedInvestigation(
+            case_id=f"CASE-{subj}",
+            subject_id=subj,
+            disposition="AUTO_DISPOSITION_NO_SAR",
+            classification="PRE_SAR_INVESTIGATION",
+            cited_event_ids=[tx_id],
+            sections=NarrativeSections(
+                who=subj,
+                what="Audit",
+                where="US",
+                when="2026-06",
+                why="Audit",
+                how="WIRE",
+            ),
+        )
+        act_4dep, trig_4dep = _evaluate_effective_policy_action(
+            probe_p, btl_ledger, pack_10k, smt_config=None, use_smt=False
+        )
+        assert act_4dep == expected_act
+        if is_smt_available():
+            act_z3, trig_z3 = _evaluate_effective_policy_action(
+                probe_p, btl_ledger, pack_10k, smt_config=None, use_smt=True
+            )
+            assert act_4dep == act_z3
+            assert trig_4dep == trig_z3
+
+    # ── 2. Full MCP 8-tool, 4-resource, 4-provider, JSON-RPC error & Content-Length framing coverage ──
+    for prov in ("mcp", "openai", "anthropic", "gemini"):
+        schemas = export_agent_tool_schemas(prov)
+        assert len(schemas) == len(list_mcp_tool_names())
+    with pytest.raises(ValueError, match="Unsupported tool provider"):
+        export_agent_tool_schemas("invalid_provider")  # type: ignore[arg-type]
+
+    for bad_raw in (b"", b"\x00{}", b"\xff\xfe", b'{"a":1,"a":2}', b'{"amt":12.34}'):
+        with pytest.raises(MCPProtocolError):
+            parse_mcp_json_strict(bad_raw)
+
+    signer = Ed25519Signer.generate()
+    mcp_srv = ArgusMCPServer(signer=signer, spotlight_output=False)
+    assert mcp_srv.signer is signer
+    assert mcp_srv.transparency_log.log_id == "argus-mcp-scitt-log"
+
+    # Resources list & read all 4 URIs + unknown URI error
+    res_list = mcp_srv.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
+    assert res_list is not None and len(res_list["result"]["resources"]) == 4
+    for r_item in res_list["result"]["resources"]:
+        read_res = mcp_srv.handle_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": r_item["uri"]}}
+        )
+        assert read_res is not None and len(read_res["result"]["contents"]) == 1
+    bad_uri = mcp_srv.handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "argus://unknown"}}
+    )
+    assert bad_uri is not None and bad_uri["error"]["code"] == -32602
+
+    # Initialize, ping, notification, and malformed JSON-RPC protocol envelopes
+    init_res = mcp_srv.handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": "i1", "method": "initialize", "params": {"protocolVersion": MCP_PROTOCOL_VERSION}}
+    )
+    assert init_res is not None and init_res["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
+    assert mcp_srv.handle_jsonrpc_message({"jsonrpc": "2.0", "id": "p1", "method": "ping"}) == {
+        "jsonrpc": "2.0",
+        "id": "p1",
+        "result": {},
+    }
+    assert mcp_srv.handle_jsonrpc_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    for bad_msg in (
+        "[]",
+        {"jsonrpc": "1.0", "id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "id": True, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 1, "method": ""},
+        {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": "bad"},
+        {"jsonrpc": "2.0", "id": 1, "method": "unknown/method"},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": ""}},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ping", "arguments": "bad"}},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "argus_unknown_tool", "arguments": {}}},
+    ):
+        err_resp = mcp_srv.handle_jsonrpc_message(bad_msg)
+        assert err_resp is not None and "error" in err_resp
+
+    # Tool: argus_audit_sql (inline CSV + sandboxed warehouse_path block + empty SQL error)
+    sql_csv = "id,amount,currency,event_at\nT1,9500.00,USD,2026-06-01T10:00:00Z\n"
+    sql_ok, sql_err = mcp_srv.call_tool(
+        "argus_audit_sql",
+        {"sql": "SELECT id, amount, currency, event_at FROM txns", "csv_tables": {"txns": sql_csv}, "base_table": "txns"},
+    )
+    assert not sql_err and sql_ok["passed"] is True
+    _, sql_fs_err = mcp_srv.call_tool("argus_audit_sql", {"sql": "SELECT * FROM txns", "warehouse_path": "/etc/passwd"})
+    assert sql_fs_err is True
+    _, sql_empty_err = mcp_srv.call_tool("argus_audit_sql", {"sql": "  ", "csv_tables": {"txns": sql_csv}})
+    assert sql_empty_err is True
+
+    # Tool: argus_compile_policy (policy_pack JSON + error on both provided)
+    pol_ok, pol_err = mcp_srv.call_tool("argus_compile_policy", {"policy_pack": pack_10k.model_dump(mode="json")})
+    assert not pol_err and pol_ok["policy_digest"] == pack_10k.policy_digest()
+    _, pol_both_err = mcp_srv.call_tool(
+        "argus_compile_policy",
+        {"policy_pack": pack_10k.model_dump(mode="json"), "sop_source": "{}"},
+    )
+    assert pol_both_err is True
+
+    # Tool: argus_ingest_tms (inline records + both-provided error)
+    tms_recs = [
+        {
+            "txn_id": "TX-REC-1",
+            "sender_account_id": "ACC-R1",
+            "receiver_account_id": "ACC-R2",
+            "sender_entity_id": "ENT-R1",
+            "sender_name": "Rec Alpha",
+            "sender_country": "US",
+            "receiver_entity_id": "ENT-R2",
+            "receiver_name": "Rec Beta",
+            "receiver_country": "US",
+            "txn_amount": "5500.00",
+            "currency_code": "USD",
+            "txn_timestamp": "2026-06-01T10:00:00Z",
+            "posted_timestamp": "2026-06-01T10:00:05Z",
+            "txn_type": "WIRE",
+            "txn_status": "SETTLED",
+            "payment_rail": "Wire",
+            "parent_txn_id": "",
+            "alert_id": "AL-R1",
+            "subject_entity_id": "ENT-R1",
+            "disposition": "FILE_SAR",
+            "analyst_id": "mlro-1",
+        }
+    ]
+    tms_ok, tms_err = mcp_srv.call_tool("argus_ingest_tms", {"records": tms_recs, "preset_or_spec": "unit21"})
+    assert not tms_err and tms_ok["cohort_case_count"] == 1
+    _, tms_both_err = mcp_srv.call_tool("argus_ingest_tms", {"records": tms_recs, "source_text": MULTI_YEAR_UNIT21_CSV})
+    assert tms_both_err is True
+
+    # Tools: argus_verify_investigation (pass + repair feedback) & argus_seal_bundle (with markdown + failure)
+    sar_led, sar_prop = _build_simple_sar_ledger_and_proposal()
+    ver_ok, ver_err = mcp_srv.call_tool(
+        "argus_verify_investigation",
+        {"ledger": sar_led.to_dict(), "proposal": sar_prop.model_dump(mode="json")},
+    )
+    assert not ver_err and ver_ok["passed"] is True
+    bad_prop = sar_prop.model_copy(update={"cited_event_ids": ["TX-HALLUCINATED"]})
+    ver_bad, ver_bad_err = mcp_srv.call_tool(
+        "argus_verify_investigation",
+        {"ledger": sar_led.to_dict(), "proposal": bad_prop.model_dump(mode="json")},
+    )
+    assert not ver_bad_err and ver_bad["passed"] is False and ver_bad["repair_feedback"]["violation_count"] >= 1
+    seal_ok, seal_err = mcp_srv.call_tool(
+        "argus_seal_bundle",
+        {
+            "ledger": sar_led.to_dict(),
+            "proposal": sar_prop.model_dump(mode="json"),
+            "include_inspector_markdown": True,
+        },
+    )
+    assert not seal_err and "inspector_markdown" in seal_ok
+    seal_bad, seal_bad_err = mcp_srv.call_tool(
+        "argus_seal_bundle",
+        {"ledger": sar_led.to_dict(), "proposal": bad_prop.model_dump(mode="json")},
+    )
+    assert seal_bad_err is True and seal_bad["error"] == "VERIFICATION_FAILED"
+
+    # Tool: argus_replay_cohort (shadow replay + BTL diff + workpaper markdown)
+    rep_ok, rep_err = mcp_srv.call_tool(
+        "argus_replay_cohort",
+        {"tms_source_text": MULTI_YEAR_UNIT21_CSV, "include_workpaper_markdown": True},
+    )
+    assert not rep_err and rep_ok["mode"] == "COHORT_SHADOW_REPLAY" and "workpaper_markdown" in rep_ok
+    btl_mcp, btl_mcp_err = mcp_srv.call_tool(
+        "argus_replay_cohort",
+        {
+            "ledger": btl_ledger.to_dict(),
+            "cases": [{"case_id": "C-M1", "subject_id": "ENT-HIGH", "legacy_disposition": "FILE_SAR", "cited_event_ids": ["TX-HIGH-1"]}],
+            "baseline_policy_pack": pack_10k.model_dump(mode="json"),
+            "policy_pack": pack_10k.model_dump(mode="json"),
+            "include_workpaper_markdown": True,
+        },
+    )
+    assert not btl_mcp_err and btl_mcp["mode"] == "BELOW_THE_LINE_POLICY_DIFF" and "workpaper_markdown" in btl_mcp
+    _, rep_no_in_err = mcp_srv.call_tool("argus_replay_cohort", {})
+    assert rep_no_in_err is True
+
+    # Tool: argus_verify_travel_rule (VERIFY_CERTIFICATE + errors)
+    tr_rec = IVMS101TransmittalRecord(
+        tx_id="TX-MCP-TR-1",
+        rail="ISO20022_PACS008",
+        amount="3500.00",
+        currency="USD",
+        execution_date_utc="2026-06-15T11:00:00Z",
+        originator_name="Northwind Logistics LLC",
+        originator_account_or_wallet="ACC-NW-1",
+        originator_address="100 Harbor Way, Boston, MA 02110, US",
+        originator_fi_id="BOFAUS3NXXX",
+        beneficiary_fi_id="CITIUS33XXX",
+    )
+    tr_cert = audit_travel_rule_ivms101([tr_rec], signer=signer)
+    tr_v_ok, tr_v_err = mcp_srv.call_tool(
+        "argus_verify_travel_rule",
+        {"certificate": tr_cert.to_dict(), "public_key_pem": signer.public_key_pem().decode("utf-8")},
+    )
+    assert not tr_v_err and tr_v_ok["verified"] is True
+    _, tr_bad_err = mcp_srv.call_tool("argus_verify_travel_rule", {})
+    assert tr_bad_err is True
+
+    # Tool: argus_disclose_314b_safe (all 3 modes + tipping-off violation + mode error)
+    aud_ok, aud_err = mcp_srv.call_tool(
+        "argus_disclose_314b_safe",
+        {"reveal_fields": ["bundle_id", "typologies"], "audience": "SECTION_314B_PARTNER"},
+    )
+    assert not aud_err and aud_ok["allowed"] is True
+    sd_tree = SaltedClaimTree.build({"bundle_id": "B-MCP-1", "typologies": ["STRUCTURING"], "disposition": "FILE_SAR"})
+    sd_proof = create_selective_disclosure(
+        "B-MCP-1",
+        sd_tree,
+        ["bundle_id", "typologies"],
+        audience="SECTION_314B_PARTNER",
+    )
+    sd_mcp, sd_mcp_err = mcp_srv.call_tool(
+        "argus_disclose_314b_safe",
+        {
+            "disclosure_proof": sd_proof.to_dict(),
+            "expected_field_root": sd_proof.field_merkle_root,
+            "audience": "SECTION_314B_PARTNER",
+        },
+    )
+    assert not sd_mcp_err and sd_mcp["verified"] is True
+    aud_blk, aud_blk_err = mcp_srv.call_tool(
+        "argus_disclose_314b_safe",
+        {"reveal_fields": ["disposition"], "audience": "SECTION_314B_PARTNER"},
+    )
+    assert not aud_blk_err and aud_blk["allowed"] is False and aud_blk["violation"] is not None
+    _, aud_bad_err = mcp_srv.call_tool("argus_disclose_314b_safe", {})
+    assert aud_bad_err is True
+
+    # Content-Length LSP framing over run_mcp_stdio_server
+    ping_bytes = b'{"jsonrpc":"2.0","id":99,"method":"ping"}'
+    framed_in = io.BytesIO(f"Content-Length: {len(ping_bytes)}\r\n\r\n".encode("ascii") + ping_bytes + b"\nnot-json\n")
+    framed_out = io.BytesIO()
+    assert run_mcp_stdio_server(mcp_srv, in_stream=framed_in, out_stream=framed_out) == 0
+    assert b"Content-Length:" in framed_out.getvalue() and b"-32700" in framed_out.getvalue()
+
+    # ── 3. KMS / Enclave SSRF & URI Resolver Branch Coverage ──
+    assert _is_forbidden_kms_ip(ipaddress.ip_address("::ffff:169.254.169.254"), allow_private_or_loopback=True)[0]
+    assert _is_forbidden_kms_ip(ipaddress.ip_address("0.0.0.0"), allow_private_or_loopback=True)[0]
+    assert _is_forbidden_kms_ip(ipaddress.ip_address("fe80::1"), allow_private_or_loopback=True)[0]
+    assert _is_forbidden_kms_ip(ipaddress.ip_address("10.0.0.5"), allow_private_or_loopback=False)[0]
+    with pytest.raises(KMSError):
+        _resolve_pinned_kms_ip("bad\nhost", 443, scheme="https", allow_private_network=False, allow_insecure_loopback_http=False)
+    pem_file = tmp_path / "local_ed.pem"
+    pem_file.write_bytes(signer.private_key_pem())
+    assert resolve_signer_from_uri(pem_file).key_id == signer.key_id
+    assert resolve_signer_from_uri(f"file://{pem_file}").key_id == signer.key_id
+    with pytest.raises(KMSError):
+        resolve_signer_from_uri("azkv://vault.azure.net/onlyone")
+    with pytest.raises(KMSError):
+        resolve_signer_from_uri("azkv://vault.azure.net/k/v")
+    with pytest.raises(KMSError):
+        resolve_signer_from_uri("enclave+https://enclave.local/sign")
+    with pytest.raises(KMSError):
+        resolve_signer_from_uri("split://local?ed25519=onlyone")
+
+    # ── 4. TMS Intake YAML/JSON/Epoch/Tamper Branch Coverage ──
+    spec_inline = load_tms_mapping_spec(TMS_PRESETS["unit21"].model_dump(mode="json"))
+    assert spec_inline.spec_id == TMS_PRESETS["unit21"].spec_id
+    spec_json_path = tmp_path / "unit21_spec.json"
+    spec_json_path.write_text(json.dumps(TMS_PRESETS["unit21"].model_dump(mode="json")), encoding="utf-8")
+    assert load_tms_mapping_spec(spec_json_path).spec_id == TMS_PRESETS["unit21"].spec_id
+    spec_yaml_path = tmp_path / "custom_tms.yaml"
+    spec_yaml_path.write_text(
+        "# Custom Bank TMS Spec\n"
+        "spec_id: custom-bank-yaml-v1\n"
+        "vendor: 'CustomCore'\n"
+        "tx_id_col: id\n"
+        "source_account_col: src_acct\n"
+        "target_account_col: dst_acct\n"
+        "amount_col: amt\n"
+        "currency_col: ccy\n"
+        "event_at_col: ts\n"
+        "timestamp_mode: EPOCH_SECONDS\n"
+        "allow_signed_amounts: false\n"
+        "assume_naive_utc: true\n"
+        "posted_at_col: null\n",
+        encoding="utf-8",
+    )
+    loaded_yaml = load_tms_mapping_spec(spec_yaml_path)
+    assert isinstance(loaded_yaml, TMSMappingSpec) and loaded_yaml.allow_signed_amounts is False
+    epoch_csv = "id,src_acct,dst_acct,amt,ccy,ts\nE1,A1,A2,1200.50,USD,1780272000\n"
+    epoch_res = ingest_external_tms_export(epoch_csv.encode("utf-8"), spec_or_preset=loaded_yaml)
+    assert epoch_res.certificate.input_row_count == 1
+    bad_cert = dict(epoch_res.certificate.to_dict())
+    bad_cert["input_row_count"] = 999
+    ok_bc, errs_bc = verify_intake_mapping_certificate(bad_cert, epoch_res.ledger)
+    assert not ok_bc and errs_bc
+
+    for bad_yaml in (
+        "spec_id:\tbad",
+        "---",
+        "no_colon_line",
+        "spec_id: a\nspec_id: b",
+        "spec_id: &anchor val",
+        "spec_id: 12.34",
+        "allow_signed_amounts: maybe",
+    ):
+        p_bad = tmp_path / "bad_spec.yaml"
+        p_bad.write_text(bad_yaml, encoding="utf-8")
+        with pytest.raises(TMSIntakeError):
+            load_tms_mapping_spec(p_bad)
+    with pytest.raises(TMSIntakeError):
+        load_tms_mapping_spec(tmp_path / "does_not_exist.yaml")
+    with pytest.raises(TMSIntakeError):
+        detect_tms_preset(["unrecognized_col"])
+    with pytest.raises(TMSIntakeError):
+        detect_tms_preset(list(TMS_PRESETS["unit21"].required_columns()) + list(TMS_PRESETS["sardine"].required_columns()))
+
+    # ── 5. Interbank 314(b) & Travel Rule Fail-Closed Edge Branch Coverage ──
+    with pytest.raises(InterbankProtocolError):
+        compute_blinded_314b_subject_token(b"short", identifier_kind="TIN_EIN", identifier_value="12-3456789")
+    with pytest.raises(InterbankProtocolError):
+        compute_blinded_314b_subject_token(b"k" * 32, identifier_kind="TIN_EIN", identifier_value="   ")
+    bank_a = Ed25519Signer.generate()
+    bank_b = Ed25519Signer.generate()
+    cert_a = Section314bParticipantCert.create(
+        institution_id="BANK-A",
+        institution_name="Bank A",
+        fincen_314b_notice_id="314B-A",
+        valid_from_utc="2026-01-01T00:00:00Z",
+        expires_at_utc="2026-12-31T23:59:59Z",
+        public_key_pem=bank_a.public_key_pem(),
+    )
+    cert_b = Section314bParticipantCert.create(
+        institution_id="BANK-B",
+        institution_name="Bank B",
+        fincen_314b_notice_id="314B-B",
+        valid_from_utc="2026-01-01T00:00:00Z",
+        expires_at_utc="2026-12-31T23:59:59Z",
+        public_key_pem=bank_b.public_key_pem(),
+    )
+    tok = compute_blinded_314b_subject_token(b"s" * 32, identifier_kind="WALLET_ADDRESS", identifier_value="0xAbCd1234")
+    inq = create_314b_inquiry(
+        requester_cert=cert_a,
+        requester_signer=bank_a,
+        responder_institution_id="BANK-B",
+        blinded_subject_tokens=[tok],
+        typology_indicators=["RAPID_PASS_THROUGH"],
+        risk_summary="Bilateral velocity corroboration inquiry.",
+        issued_at_utc="2026-06-15T10:00:00Z",
+    )
+    resp = create_314b_response(
+        inquiry=inq,
+        responder_cert=cert_b,
+        responder_signer=bank_b,
+        matched_subject_tokens=[tok],
+        corroborated_typologies=["RAPID_PASS_THROUGH"],
+        corroborated_volume_by_currency={"USD": "12000.00"},
+        response_summary="Corroborated high-velocity counterparty flow.",
+        issued_at_utc="2026-06-15T10:05:00Z",
+    )
+    # Verify MCP 314(b) exchange verification mode
+    ex_mcp, ex_mcp_err = mcp_srv.call_tool(
+        "argus_disclose_314b_safe",
+        {
+            "exchange_314b": {
+                "requester_cert": cert_a.to_dict(),
+                "responder_cert": cert_b.to_dict(),
+                "inquiry": inq.to_dict(),
+                "response": resp.to_dict(),
+            }
+        },
+    )
+    assert not ex_mcp_err and ex_mcp["verified"] is True
+
+    # Tampered inquiry digest, wrong protocol_version, extra matched token, and tipping-off in response
+    bad_inq = dict(inq.to_dict())
+    bad_inq["protocol_version"] = "bad-ver"
+    bad_inq["risk_summary"] = "We have filed a SAR on this customer"
+    bad_resp = dict(resp.to_dict())
+    bad_resp["matched_subject_tokens"] = ["0" * 64]
+    bad_resp["response_summary"] = "SAR_ESCALATION_DRAFT pending"
+    ok_tamp, errs_tamp = verify_314b_exchange(bad_inq, bad_resp, requester_cert=cert_a, responder_cert=cert_b)
+    assert not ok_tamp and len(errs_tamp) >= 4
+
+    # FATF Rec 16 ($1,000) threshold & Travel Rule certificate tamper verification
+    fatf_rec = tr_rec.model_copy(update={"tx_id": "TX-FATF-1200", "amount": "1200.00", "originator_name": "UNKNOWN"})
+    cert_fatf = audit_travel_rule_ivms101([fatf_rec], regulatory_profile="FATF_REC16_1000")
+    assert cert_fatf.status == "FAILED" and cert_fatf.in_scope_transmittal_count == 1
+    bad_tr = dict(tr_cert.to_dict())
+    bad_tr["in_scope_transmittal_count"] = 99
+    ok_btr, errs_btr = verify_travel_rule_certificate(bad_tr, public_key_pem=signer.public_key_pem())
+    assert not ok_btr and errs_btr
+    monkeypatch.setenv("ARGUS_ENCLAVE_TOKEN", "tok-encl")
+    encl_pub = tmp_path / "encl.pub.pem"
+    encl_pub.write_bytes(signer.public_key_pem())
+    encl_res = resolve_signer_from_uri(
+        f"enclave+http://127.0.0.1:9999/sign?key=encl1&pub={encl_pub}",
+        allow_insecure_loopback_http=True,
+    )
+    assert isinstance(encl_res, HttpEnclaveSigner)
+    assert encl_res.key_id == signer.key_id and encl_res.algorithm == "Ed25519"
+    assert encl_res.public_key_pem() == signer.public_key_pem()
+    with pytest.raises(KMSError):
+        encl_res.sign_mldsa65_bytes(b"wrong-spec")
+    with pytest.raises(KMSError):
+        HttpEnclaveSigner(endpoint_url="", key_name="k", public_key_pem=signer.public_key_pem())
+    with pytest.raises(KMSError):
+        AzureKeyVaultSigner(vault_url="", key_name="k", key_version="v1", public_key_pem=signer.public_key_pem(), bearer_token="t")
+    with pytest.raises(KMSError):
+        AWSKMSSigner(key_id="", region="us-east-1", access_key_id="A", secret_access_key="B", public_key_pem=signer.public_key_pem())
+    aws_ed_stub = AWSKMSSigner(
+        key_id="arn:aws:kms:us-east-1:111122223333:key/ed-test",
+        region="us-east-1",
+        key_spec="ED25519",
+        access_key_id="A",
+        secret_access_key="B",
+        endpoint_url="https://kms.us-east-1.amazonaws.com/",
+        public_key_pem=signer.public_key_pem(),
+    )
+    assert aws_ed_stub.key_id == signer.key_id and aws_ed_stub.algorithm == "Ed25519"
+    assert aws_ed_stub.kms_key_arn.endswith("ed-test")
+    with pytest.raises(KMSError):
+        aws_ed_stub.sign_mldsa65_bytes(b"wrong-spec")
+
+    # Travel Rule ledger parity mismatch (amount mismatch + below-threshold + missing FI)
+    mismatch_tr = tr_rec.model_copy(
+        update={
+            "tx_id": "TX-SAR-01",
+            "amount": "9999.00",
+            "originator_fi_id": "",
+            "beneficiary_fi_id": "",
+        }
+    )
+    below_tr = tr_rec.model_copy(update={"tx_id": "TX-BELOW-100", "amount": "100.00"})
+    cert_mm = audit_travel_rule_ivms101([mismatch_tr, below_tr], ledger=sar_led)
+    assert cert_mm.status == "FAILED"
+    mm_codes = {v.code for v in cert_mm.violations}
+    assert "TRAVEL_RULE_LEDGER_AMOUNT_MISMATCH" in mm_codes or "TRAVEL_RULE_MISSING_FI_IDENTITY" in mm_codes
+
+    # Additional TMS JSONL/epoch-ms/negative-amount & AzureKeyVaultSigner callback + PEP 562 branches
+    ms_spec = loaded_yaml.model_copy(update={"timestamp_mode": "EPOCH_MILLISECONDS", "allow_signed_amounts": True})
+    jsonl_payload = (
+        '{"id":"J1","src_acct":"A1","dst_acct":"A2","amt":"-2500.00","ccy":"USD","ts":"1780272000000"}\n'
+        '{"id":"J2","src_acct":"A2","dst_acct":"A3","amt":"2500.00","ccy":"USD","ts":"1780272060000"}\n'
+    )
+    res_jsonl = ingest_external_tms_export(jsonl_payload.encode("utf-8"), spec_or_preset=ms_spec, source_format="JSONL")
+    assert res_jsonl.certificate.input_row_count == 2
+    with pytest.raises(TMSIntakeError):
+        ingest_external_tms_export(b"id,src_acct\n1,A1\n", spec_or_preset=loaded_yaml, source_format="CSV")
+    with pytest.raises(TMSIntakeError):
+        ingest_external_tms_export(b'{"id":"J1","src_acct":"A1","dst_acct":"A2","amt":"-10.00","ccy":"USD","ts":"1780272000"}\n', spec_or_preset=loaded_yaml, source_format="JSONL")
+    with pytest.raises(TMSIntakeError):
+        ingest_external_tms_export(b"not-valid-json\n", spec_or_preset=loaded_yaml, source_format="JSONL")
+    bad_json_spec = tmp_path / "list_spec.json"
+    bad_json_spec.write_text("[]", encoding="utf-8")
+    with pytest.raises(TMSIntakeError):
+        load_tms_mapping_spec(bad_json_spec)
+    with pytest.raises(TMSIntakeError):
+        load_tms_mapping_spec({"spec_id": "bad", "unknown_field": 1})
+
+    # AzureKeyVaultSigner token_provider callback & sign_digest + Enclave sign_digest on real loopback
+    if is_mldsa65_available():
+        with _run_loopback_kms_emulators() as kms_cov:
+            akv_cb = AzureKeyVaultSigner(
+                vault_url=kms_cov["base_url"],
+                key_name="akv-cb",
+                key_version="v1",
+                public_key_pem=kms_cov["akv_ed_pub_pem"],
+                token_provider=lambda: "dynamic-tok-123",
+                allow_insecure_loopback_http=True,
+            )
+            sig_akv = akv_cb.sign_digest(b"argus.bundle.payload.v1", "a" * 64)
+            assert isinstance(sig_akv, str) and len(sig_akv) > 20
+            encl_cov = HttpEnclaveSigner(
+                endpoint_url=f"{kms_cov['base_url']}/enclave/sign",
+                key_name="encl-cb",
+                public_key_pem=kms_cov["enclave_ed_pub_pem"],
+                auth_header_value="Bearer encl-tok",
+                allow_insecure_loopback_http=True,
+            )
+            sig_encl = encl_cov.sign_digest(b"argus.bundle.payload.v1", "b" * 64)
+            assert isinstance(sig_encl, str) and len(sig_encl) > 20
+
+    # PEP 562 __dir__ and AttributeError branch on argus_verify
+    assert "verify" in dir(argus_verify)
+    missing_attr = "NON_EXISTENT_SYMBOL_XYZ"
+    with pytest.raises(AttributeError):
+        getattr(argus_verify, missing_attr)
+
+
+

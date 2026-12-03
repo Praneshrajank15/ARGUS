@@ -36,7 +36,7 @@ from .claim_ir import (
     TypedHole,
     compile_claim_ir_to_proposal,
 )
-from .completeness import resolve_subject_accounts
+from .completeness import check_material_completeness, resolve_subject_accounts
 from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 from .ledger import CanonicalLedger
 from .policy import (
@@ -1360,6 +1360,7 @@ def _evaluate_effective_policy_action(
     pack: BankPolicyPack,
     *,
     smt_config: SMTConfig | None,
+    use_smt: bool | None = None,
 ) -> tuple[EffectivePolicyAction, tuple[str, ...]]:
     """Determine exact policy decision (ESCALATE_OR_SAR / AUTO_CLEAR_NO_SAR / HUMAN_TYPED_HOLE)."""
     if any(not h.is_resolved for h in proposal.typed_holes):
@@ -1374,14 +1375,34 @@ def _evaluate_effective_policy_action(
             "span_proofs": [],
         }
     )
-    ver_pol = VerificationPolicy(bank_policy_pack=pack, smt_config=smt_config)
-    ver = verify_investigation(probe_prop, ledger, policy=ver_pol)
-    codes = {v.code for v in ver.violations}
-    if codes & _MLRO_HOLE_CODES:
-        return "HUMAN_TYPED_HOLE", tuple(sorted(set(ver.smt_triggered_rule_ids)))
-    if codes & _FALSE_DISMISSAL_CODES:
-        return "ESCALATE_OR_SAR", tuple(sorted(set(ver.smt_triggered_rule_ids)))
-    return "AUTO_CLEAR_NO_SAR", tuple(sorted(set(ver.smt_triggered_rule_ids)))
+    run_smt = is_smt_available() if use_smt is None else use_smt
+    if run_smt:
+        ver_pol = VerificationPolicy(bank_policy_pack=pack, smt_config=smt_config)
+        ver = verify_investigation(probe_prop, ledger, policy=ver_pol)
+        codes = {v.code for v in ver.violations}
+        if codes & _MLRO_HOLE_CODES:
+            return "HUMAN_TYPED_HOLE", tuple(sorted(set(ver.smt_triggered_rule_ids)))
+        if codes & _FALSE_DISMISSAL_CODES:
+            return "ESCALATE_OR_SAR", tuple(sorted(set(ver.smt_triggered_rule_ids)))
+        return "AUTO_CLEAR_NO_SAR", tuple(sorted(set(ver.smt_triggered_rule_ids)))
+
+    # Pure 4-dep exact 3-tier deontic lattice fallback (Cedar-DRT isomorphic to Z3 QF_LIA)
+    base_pol = VerificationPolicy()
+    comp_rep, comp_viols = check_material_completeness(probe_prop, ledger, base_pol.completeness)
+    comp_codes = {v.code for v in comp_viols}
+    if comp_codes & _MLRO_HOLE_CODES:
+        return "HUMAN_TYPED_HOLE", ()
+    snapshots = extract_subject_policy_metrics(
+        probe_prop,
+        ledger,
+        pack,
+        completeness_report=comp_rep,
+    )
+    exact_eval = evaluate_policy_pack_exact(pack, snapshots)
+    triggered = tuple(sorted(set(exact_eval.effective_triggered_ids)))
+    if exact_eval.escalation_required or bool(comp_codes & _FALSE_DISMISSAL_CODES):
+        return "ESCALATE_OR_SAR", triggered
+    return "AUTO_CLEAR_NO_SAR", triggered
 
 
 def compare_cohort_policies_btl(
