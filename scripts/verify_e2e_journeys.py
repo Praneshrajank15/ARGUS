@@ -1659,7 +1659,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         (
             "Subprocess MCP server ran ingest -> seal loop with zero salts/private keys (rc=0)",
             "Float smuggling rejected fail-closed with JSON-RPC -32602",
-            "Sidecar POST /mcp enforced Bearer auth and returned all 6 MCP tools",
+            "Sidecar POST /mcp enforced Bearer auth and returned all 8 MCP tools",
         ),
     )
 
@@ -1780,13 +1780,455 @@ def _journey_j15_btl_counterfactual_policy_governance(
     )
 
 
+def _journey_j16_split_custody_kms_and_6morphism_pi_intake(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    import base64 as _b64
+    import http.server as _hs
+    import importlib as _imp
+    from urllib.parse import parse_qs as _pqs
+    from urllib.parse import urlparse as _up
+
+    from cryptography.hazmat.primitives import serialization as _ser
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as _EdPriv
+
+    from argus_verify.adapters.tms_intake import ingest_external_tms_export
+    from argus_verify.bundle import compile_signed_bundle, write_bundle_zip
+    from argus_verify.claim_ir import compile_claim_ir_submission_to_proposal
+    from argus_verify.crypto import Ed25519Signer, is_mldsa65_available
+    from argus_verify.kms import AWSKMSSigner, AzureKeyVaultSigner, SplitCustodyHybridSigner
+    from argus_verify.proposer import ClaimIRSubmission
+    from argus_verify.ui.view_model import SealedInspectorArtifact, build_inspector_view_model
+
+    assert is_mldsa65_available(), "Native OpenSSL FIPS 204 ML-DSA-65 required for J16"
+    mldsa_mod = _imp.import_module("cryptography.hazmat.primitives.asymmetric.mldsa")
+    ml_priv = mldsa_mod.MLDSA65PrivateKey.generate()
+    ml_spki_der: bytes = ml_priv.public_key().public_bytes(
+        encoding=_ser.Encoding.DER,
+        format=_ser.PublicFormat.SubjectPublicKeyInfo,
+    )
+    akv_priv = _EdPriv.generate()
+    akv_pub_pem: bytes = akv_priv.public_key().public_bytes(
+        encoding=_ser.Encoding.PEM,
+        format=_ser.PublicFormat.SubjectPublicKeyInfo,
+    )
+
+    class _LoopbackKMS(_hs.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _reply(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            tgt = self.headers.get("X-Amz-Target", "")
+            if tgt == "TrentService.GetPublicKey":
+                self._reply(200, {"KeyId": body["KeyId"], "PublicKey": _b64.b64encode(ml_spki_der).decode("ascii")})
+                return
+            if tgt == "TrentService.Sign":
+                msg = _b64.b64decode(body["Message"])
+                ctx = _b64.b64decode(body["Context"]) if body.get("Context") else b""
+                sig = bytearray(ml_priv.sign(msg, context=ctx))
+                if inject_fault:
+                    sig[0] ^= 0xFF
+                self._reply(200, {"KeyId": body["KeyId"], "Signature": _b64.b64encode(bytes(sig)).decode("ascii")})
+                return
+            parsed = _up(self.path)
+            if parsed.path.startswith("/keys/") and parsed.path.endswith("/sign"):
+                assert _pqs(parsed.query).get("api-version") == ["7.4"]
+                v = str(body["value"])
+                msg = _b64.urlsafe_b64decode((v + "=" * ((4 - len(v) % 4) % 4)).encode("ascii"))
+                sig_ed = akv_priv.sign(msg)
+                self._reply(200, {"value": _b64.urlsafe_b64encode(sig_ed).decode("ascii").rstrip("=")})
+                return
+            self._reply(404, {"error": "unknown"})
+
+    srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackKMS)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        aws_pq = AWSKMSSigner(
+            key_id="arn:aws:kms:us-east-1:111122223333:key/j16-mldsa65",
+            region="us-east-1",
+            key_spec="ML_DSA_65",
+            access_key_id="TESTJ16KEYID",
+            secret_access_key="test-j16-secret",
+            endpoint_url=f"{base_url}/",
+            allow_insecure_loopback_http=True,
+        )
+        akv_ed = AzureKeyVaultSigner(
+            vault_url=base_url,
+            key_name="argus-j16-ed",
+            key_version="001",
+            public_key_pem=akv_pub_pem,
+            bearer_token="eyJ-j16-akv-token",
+            allow_insecure_loopback_http=True,
+        )
+        split_signer = SplitCustodyHybridSigner(ed25519_signer=akv_ed, mldsa65_signer=aws_pq)
+        assert not hasattr(split_signer, "private_key_pem")
+
+        intake_signer = Ed25519Signer.generate()
+        ingested = ingest_external_tms_export(
+            _J13_UNIT21_CSV.encode("utf-8"),
+            spec_or_preset="unit21",
+            source_format="CSV",
+            source_filename="j16_unit21.csv",
+            signer=intake_signer,
+        )
+        sub = ClaimIRSubmission.model_validate({
+            "disposition": "SAR_ESCALATION_DRAFT",
+            "classification": "BSA_PRIVILEGED_SAR_DRAFT",
+            "typologies": ["STRUCTURING"],
+            "proposer_model": "j16-kms-proposer",
+            "contributors": ["analyst-j16"],
+            "claim_ir": {
+                "case_id": "CASE-J16-KMS",
+                "subject_id": "ENT-SMURF",
+                "event_legs": [
+                    {"binding_id": "L1", "event_id": "U21-E2E-01"},
+                    {"binding_id": "L2", "event_id": "U21-E2E-02"},
+                    {"binding_id": "L3", "event_id": "U21-E2E-03"},
+                ],
+                "aggregates": [
+                    {
+                        "binding_id": "A1",
+                        "metric": "SUM_BY_CURRENCY",
+                        "currency": "USD",
+                        "event_ids": ["U21-E2E-01", "U21-E2E-02", "U21-E2E-03"],
+                    }
+                ],
+                "ownerships": [
+                    {
+                        "binding_id": "O1",
+                        "account_id": "ACCT-U21-A",
+                        "entity_id": "ENT-SMURF",
+                        "event_id": "U21-E2E-01",
+                    }
+                ],
+            },
+        })
+        prop, _ = compile_claim_ir_submission_to_proposal(sub, ingested.ledger)
+        bundle = compile_signed_bundle(prop, ingested.ledger, split_signer)
+        assert bundle.audit_receipt["signer_custody_mode"] == "SPLIT_CUSTODY_HYBRID"
+
+        zpath = write_bundle_zip(bundle, tmp / "j16_split_custody.zip")
+        comp_pub_p = tmp / "j16_split.pub.pem"
+        intake_pub_p = tmp / "j16_intake.pub.pem"
+        comp_pub_p.write_bytes(split_signer.public_key_pem())
+        intake_pub_p.write_bytes(intake_signer.public_key_pem())
+
+        rc, out, err = _run_cli([
+            "verify",
+            str(zpath),
+            "--compiler-pub",
+            str(comp_pub_p),
+            "--intake-pub",
+            str(intake_pub_p),
+            "--format",
+            "json",
+        ])
+        assert rc == 0, f"CLI split-custody verify failed: {out} {err}"
+        rep = json.loads(out)
+        assert rep["verified"] is True and rep["intake_mapping_status"] == "VERIFIED"
+
+        art = SealedInspectorArtifact.from_compiled_bundle(
+            bundle,
+            compiler_public_key_pem=split_signer.public_key_pem(),
+            intake_public_key_pem=intake_signer.public_key_pem(),
+        )
+        vm = build_inspector_view_model(art)
+        assert len(vm.morphism_chain) == 6 and vm.morphism_chain[0].morphism_id == "pi_INTAKE"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)
+
+    return (
+        ("Real loopback TCP ThreadingHTTPServer (AKV Ed25519 + AWS KMS SigV4 ML-DSA-65)", "CLI argus verify --intake-pub", "6-Morphism Dual-Surface ViewModel"),
+        (),
+        (
+            "SplitCustodyHybridSigner sealed 6-Morphism bundle with 0 local private key bytes",
+            "CLI offline audit verified Hybrid FIPS 204 signature & signed pi_INTAKE certificate",
+            "Injected remote HSM ML-DSA-65 byte corruption caught fail-closed",
+        ),
+    )
+
+
+def _journey_j17_section_314b_and_tipping_off_firewall(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    import hashlib as _hl
+
+    from fastapi.testclient import TestClient
+
+    from argus_verify.bundle import compile_signed_bundle
+    from argus_verify.claim_ir import compile_claim_ir_submission_to_proposal
+    from argus_verify.crypto import Ed25519Signer, HybridEd25519MLDSA65Signer, is_mldsa65_available
+    from argus_verify.interbank import (
+        Section314bParticipantCert,
+        compute_blinded_314b_subject_token,
+        create_314b_inquiry,
+        create_314b_response,
+    )
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.proposer import ClaimIRSubmission
+    from argus_verify.selective_disclosure import SaltedClaimTree, create_selective_disclosure
+    from argus_verify.server import create_sidecar_app
+
+    comp_signer = Ed25519Signer.generate()
+    ledger = CanonicalLedger.from_dict(_base_ledger_dict())
+    sub = ClaimIRSubmission.model_validate(_e2e_claim_ir_submission(with_open_hole=False))
+    prop, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+    bundle = compile_signed_bundle(prop, ledger, comp_signer)
+    salts_dict = json.loads(bundle.salts_bytes.decode("utf-8"))
+    tree = SaltedClaimTree.from_salts_dict(salts_dict)
+
+    app = create_sidecar_app(compiler_signer=comp_signer)
+    client = TestClient(app)
+
+    # DNS-rebinding guard on /mcp blocks foreign Origin even with Sec-Fetch-Site: same-origin
+    r_dns = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        headers={"Origin": "http://rebind.evil.example", "Sec-Fetch-Site": "same-origin"},
+    )
+    assert r_dns.status_code == 403
+
+    # 31 U.S.C. 5318(g)(2) tipping-off guard on /v1/disclose blocks disposition to SECTION_314B_PARTNER (HTTP 403)
+    r_tip = client.post(
+        "/v1/disclose",
+        json={
+            "bundle_id": bundle.bundle_id,
+            "salts": salts_dict,
+            "reveal_fields": ["bundle_id", "disposition"],
+            "audience": "SECTION_314B_PARTNER",
+        },
+    )
+    assert r_tip.status_code == 403
+
+    reveal_fields = ["bundle_id", "disposition"] if inject_fault else ["bundle_id", "typologies"]
+    safe_sd = create_selective_disclosure(
+        bundle.bundle_id,
+        tree,
+        reveal_fields,
+        audience="SECTION_314B_PARTNER",
+    )
+
+    bank_a = HybridEd25519MLDSA65Signer.generate() if is_mldsa65_available() else Ed25519Signer.generate()
+    bank_b = HybridEd25519MLDSA65Signer.generate() if is_mldsa65_available() else Ed25519Signer.generate()
+    cert_a = Section314bParticipantCert.create(
+        institution_id="BANK-J17-A",
+        institution_name="First Sovereign Bank",
+        fincen_314b_notice_id="FINCEN-314B-2026-J17A",
+        valid_from_utc="2026-01-01T00:00:00Z",
+        expires_at_utc="2026-12-31T23:59:59Z",
+        public_key_pem=bank_a.public_key_pem(),
+    )
+    cert_b = Section314bParticipantCert.create(
+        institution_id="BANK-J17-B",
+        institution_name="Pacific Meridian Bank",
+        fincen_314b_notice_id="FINCEN-314B-2026-J17B",
+        valid_from_utc="2026-01-01T00:00:00Z",
+        expires_at_utc="2026-12-31T23:59:59Z",
+        public_key_pem=bank_b.public_key_pem(),
+    )
+    chan_key = _hl.sha256(b"j17-bilateral-channel-key-2026").digest()
+    tok = compute_blinded_314b_subject_token(chan_key, identifier_kind="TIN_EIN", identifier_value="98-7654321")
+    inq = create_314b_inquiry(
+        requester_cert=cert_a,
+        requester_signer=bank_a,
+        responder_institution_id=cert_b.institution_id,
+        blinded_subject_tokens=[tok],
+        typology_indicators=["STRUCTURING"],
+        risk_summary="Corroborating cross-bank inbound structuring velocity inquiry.",
+        issued_at_utc="2026-06-15T12:00:00Z",
+    )
+    resp = create_314b_response(
+        inquiry=inq,
+        responder_cert=cert_b,
+        responder_signer=bank_b,
+        matched_subject_tokens=[tok],
+        corroborated_typologies=["STRUCTURING"],
+        corroborated_volume_by_currency={"USD": "28500.00"},
+        response_summary="Confirmed three sub-threshold inbound wires matching blinded subject.",
+        selective_disclosure_proof=safe_sd,
+        issued_at_utc="2026-06-15T12:05:00Z",
+    )
+    ex_obj = {
+        "requester_cert": cert_a.to_dict(),
+        "responder_cert": cert_b.to_dict(),
+        "inquiry": inq.to_dict(),
+        "response": resp.to_dict(),
+    }
+    ex_path = tmp / "j17_314b_exchange.json"
+    ex_path.write_text(json.dumps(ex_obj), encoding="utf-8")
+
+    rc, out, err = _run_cli(["verify", "--314b-exchange", str(ex_path), "--format", "json"])
+    assert rc == 0 and json.loads(out)["verified"] is True, f"CLI 314(b) verify failed: {out} {err}"
+
+    r_api = client.post("/v1/interbank/314b/verify", json=ex_obj)
+    assert r_api.status_code == 200 and r_api.json()["verified"] is True
+
+    return (
+        ("CLI argus verify --314b-exchange", "Sidecar POST /v1/disclose + /v1/interbank/314b/verify + /mcp DNS-rebinding guard", "Q=2 HMAC-SHA256 PSI + FIPS 204 Hybrid"),
+        (),
+        (
+            "31 U.S.C. 5318(g)(2) tipping-off firewall blocked disposition to SECTION_314B_PARTNER (HTTP 403)",
+            "Post-quantum bilateral Section 314(b) inquiry & response verified via CLI and Sidecar",
+            "Foreign Origin DNS-rebinding request to /mcp blocked with HTTP 403",
+        ),
+    )
+
+
+def _journey_j18_travel_rule_genius_and_z3_concrete_btl_witness(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from fastapi.testclient import TestClient
+
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.policy import BankPolicyPack, MetricComparison, PolicyRule
+    from argus_verify.replay import HistoricalCohortCase, compare_cohort_policies_btl
+    from argus_verify.server import create_sidecar_app
+    from argus_verify.smt_policy import is_smt_available
+    from argus_verify.ui.html_renderer import render_replay_workpaper_html
+    from argus_verify.ui.markdown_renderer import render_replay_workpaper_markdown
+
+    signer = Ed25519Signer.generate()
+    key_p = tmp / "j18_key.pem"
+    pub_p = tmp / "j18_key.pub.pem"
+    key_p.write_bytes(signer.private_key_pem())
+    pub_p.write_bytes(signer.public_key_pem())
+
+    records = [
+        {
+            "tx_id": "TX-J18-WIRE-3500",
+            "rail": "ISO20022_PACS008",
+            "amount": "3500.00",
+            "currency": "USD",
+            "execution_date_utc": "2026-06-15T10:00:00Z",
+            "originator_name": "Meridian Logistics LLC",
+            "originator_account_or_wallet": "US89-0011223344",
+            "originator_address": "450 Lexington Ave, New York, NY 10017, US",
+            "originator_fi_id": "CHASUS33XXX",
+            "beneficiary_name": "Harbor Freight Partners",
+            "beneficiary_fi_id": "NWBKGB2LXXX",
+        },
+        {
+            "tx_id": "TX-J18-USDC-4200",
+            "rail": "STABLECOIN_USDC",
+            "amount": "4200.000000",
+            "currency": "USDC",
+            "execution_date_utc": "2026-06-15T10:10:00Z",
+            "originator_name": "Pacific Treasury Services Inc",
+            "originator_account_or_wallet": "0x111122223333444455556666777788889999aaaa",
+            "originator_address": "100 Spear St, San Francisco, CA 94105, US",
+            "originator_fi_id": "VASP-US-CIRCLE-01",
+            "beneficiary_name": "Atlantic Clearing Corp",
+            "beneficiary_fi_id": "VASP-US-PAXOS-02",
+            "issuer_freeze_capable": not inject_fault,
+            "sanctions_screened": True,
+        },
+    ]
+    tr_in = tmp / "j18_ivms101.json"
+    tr_cert_p = tmp / "j18_tr_cert.json"
+    tr_in.write_text(json.dumps({"records": records}), encoding="utf-8")
+
+    rc, out, err = _run_cli([
+        "verify",
+        "--travel-rule",
+        str(tr_in),
+        "--key",
+        str(key_p),
+        "--out",
+        str(tr_cert_p),
+        "--format",
+        "json",
+    ])
+    assert rc == 0 and json.loads(out)["status"] == "VERIFIED", f"CLI travel-rule audit failed: {out} {err}"
+
+    rc_v, out_v, err_v = _run_cli(["verify", str(tr_cert_p), "--compiler-pub", str(pub_p), "--format", "json"])
+    assert rc_v == 0 and json.loads(out_v)["verified"] is True, f"CLI travel-rule cert verify failed: {out_v} {err_v}"
+
+    app = create_sidecar_app(compiler_signer=signer)
+    client = TestClient(app)
+    r_tr = client.post("/v1/travel-rule/verify", json={"records": records, "sign": True})
+    assert r_tr.status_code == 200 and r_tr.json()["status"] == "VERIFIED"
+
+    # Also prove Z3 Symbolic-to-Concrete BTL Witness Synthesis + SR 26-2 Near-Miss Band on statutory floor loosening
+    if is_smt_available():
+        from argus_verify.adapters.tms_intake import ingest_external_tms_export
+
+        ing = ingest_external_tms_export(_J13_UNIT21_CSV.encode("utf-8"), spec_or_preset="unit21")
+        base_pack = BankPolicyPack(
+            policy_id="POL-J18-BASE",
+            policy_version="2026.1",
+            institution_name="J18 Bank N.A.",
+            rules=[
+                PolicyRule(
+                    rule_id="STAT_CTR_10K",
+                    description="Statutory CTR $10k",
+                    effect="STATUTORY_FLOOR",
+                    citation="31 CFR 1010.311",
+                    condition=MetricComparison(metric="total_volume", op=">=", value="10000"),
+                ),
+            ],
+        )
+        weak_pack = BankPolicyPack(
+            policy_id="POL-J18-WEAK",
+            policy_version="2026.2",
+            institution_name="J18 Bank N.A.",
+            rules=[
+                PolicyRule(
+                    rule_id="STAT_CTR_10K",
+                    description="Weakened CTR $15k",
+                    effect="STATUTORY_FLOOR",
+                    citation="31 CFR 1010.311",
+                    condition=MetricComparison(metric="total_volume", op=">=", value="15000"),
+                ),
+            ],
+        )
+        btl = compare_cohort_policies_btl(
+            [HistoricalCohortCase(case_id="ALERT-SAR-01", subject_id="ENT-SMURF", legacy_disposition="FILE_SAR")],
+            baseline_policy_pack=base_pack,
+            candidate_policy_pack=weak_pack,
+            default_ledger=ing.ledger,
+            signer=signer,
+        )
+        assert btl.statutory_floor_regression_detected is True
+        assert btl.btl_gate_passed is False
+        assert len(btl.synthetic_stress_cases) >= 1 and btl.synthetic_stress_cases[0].verified_on_exact_oracle is True
+        html_wp = render_replay_workpaper_html(btl)
+        md_wp = render_replay_workpaper_markdown(btl)
+        assert btl.synthetic_stress_cases[0].witness_id in html_wp
+        assert btl.synthetic_stress_cases[0].witness_id in md_wp
+
+    return (
+        ("CLI argus verify --travel-rule", "Sidecar POST /v1/travel-rule/verify", "Z3 Concrete BTL Witness & HTML/MD Workpaper"),
+        (),
+        (
+            "31 CFR 1010.410(f) IVMS101 & GENIUS Act USDC freeze-readiness certificate signed and verified via CLI + Sidecar",
+            "Z3 symbolic relaxation lowered into verified concrete dollar SyntheticBTLStressCase",
+            "Missing GENIUS Act issuer_freeze_capable fails closed with rc=1",
+        ),
+    )
+
+
 def run_all_journeys(
     *,
     prove_checks_can_fail: bool = False,
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 15 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 18 ranked actor journeys, optionally proving each check fails on injected fault."""
     specs: list[
         tuple[
             str,
@@ -1820,6 +2262,9 @@ def run_all_journeys(
         ("J13", "Data Engineer: External TMS/Vendor Intake (Unit21 + PPSI) & Provenance Pin", "Rung 2 (E2E real disk CSV/JSONL + CLI)", lambda p, f: _journey_j13_external_tms_intake_provenance(p, inject_fault=f)),
         ("J14", "Autonomous Agent: Zero-Dep MCP stdio Subprocess & Sidecar /mcp Firewall", "Rung 3 (E2E real OS subprocess pipes + ASGI)", lambda p, f: _journey_j14_mcp_zero_dep_agent_firewall(p, inject_fault=f)),
         ("J15", "BSA/MRM Officer: Signed Below-the-Line Policy Governance & Dual-Surface Workpaper", "Rung 2 (E2E real CLI + Z3/exact + signed disk HTML/MD)", lambda p, f: _journey_j15_btl_counterfactual_policy_governance(p, inject_fault=f)),
+        ("J16", "Bank CISO: Split-Custody Hybrid FIPS 204 KMS (AKV+AWS) & 6-Morphism pi_INTAKE", "Rung 3 (E2E real loopback KMS TCP + CLI + ViewModel)", lambda p, f: _journey_j16_split_custody_kms_and_6morphism_pi_intake(p, inject_fault=f)),
+        ("J17", "Section 314(b) Fraud Desk: PQ Bilateral Risk Exchange, Tipping-Off & MCP DNS Guard", "Rung 3 (E2E real CLI + ASGI Sidecar + FIPS 204/HMAC)", lambda p, f: _journey_j17_section_314b_and_tipping_off_firewall(p, inject_fault=f)),
+        ("J18", "GENIUS Act & MRM Officer: IVMS101 Travel Rule & Z3 Concrete Witness BTL Workpaper", "Rung 2 (E2E real CLI + Sidecar + Z3 Concrete Witness)", lambda p, f: _journey_j18_travel_rule_genius_and_z3_concrete_btl_witness(p, inject_fault=f)),
     ]
 
     results: list[JourneyResult] = []
@@ -1867,7 +2312,7 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 15 ranked argus-verify v2.2 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 18 ranked argus-verify v2.3 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -1919,7 +2364,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"argus-verify v2.2 E2E Journey Verification "
+            f"argus-verify v2.3 E2E Journey Verification "
             f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
             f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
         )
@@ -1935,7 +2380,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 15 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL 18 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 

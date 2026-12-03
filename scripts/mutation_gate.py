@@ -1,10 +1,10 @@
 """In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–7).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 205 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 232 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`205 / 205` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`232 / 232` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
@@ -2342,6 +2342,128 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
             "            f'<script src=\"{js_href}\" defer></script>\\n'"
         ),
         fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper",),
+    ),
+    # ── v2.3 Highest-Frontier Mutants: S1-S3 Closure, KMS Split-Custody, 314(b) & Travel Rule (M221–M232) ──
+    ComplianceMutant(
+        mutant_id="M221",
+        module="argus_verify.adapters.tms_intake",
+        description="v2.3 S1 temporal non-clairvoyance regression: backdate all TMS ownership valid_from to global earliest timestamp",
+        target='        pair_valid_from = owner_pairs[(eid, aid)].isoformat().replace("+00:00", "Z")',
+        replacement='        pair_valid_from = min(owner_pairs.values()).isoformat().replace("+00:00", "Z")',
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_s1_tms_per_pair_valid_from_double_posting_signed_cert_and_6morphism_bundle",),
+    ),
+    ComplianceMutant(
+        mutant_id="M222",
+        module="argus_verify.bundle",
+        description="v2.3 S1 6-Morphism pi_INTAKE regression: ignore failed IntakeMappingCertificate verification in verify_bundle_files",
+        target="                if ok_im and not im_local_errs:\n                    intake_mapping_status = (",
+        replacement="                if True or (ok_im and not im_local_errs):\n                    intake_mapping_status = (",
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_s1_tms_per_pair_valid_from_double_posting_signed_cert_and_6morphism_bundle",),
+    ),
+    ComplianceMutant(
+        mutant_id="M223",
+        module="argus_verify.server",
+        description="v2.3 S2 MCP 2025-06-18 DNS-rebinding regression: bypass Origin header allowlist allowing foreign browser origins onto /mcp",
+        target=(
+            '        if origin_headers and (path == "/mcp" or method not in ("GET", "HEAD", "OPTIONS")):\n'
+            "            if len(origin_headers) > 1 or not _is_origin_allowed(origin_headers[0], self.allowed_origins):"
+        ),
+        replacement=(
+            '        if False and origin_headers and (path == "/mcp" or method not in ("GET", "HEAD", "OPTIONS")):\n'
+            "            if len(origin_headers) > 1 or not _is_origin_allowed(origin_headers[0], self.allowed_origins):"
+        ),
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_s2_mcp_2025_06_18_origin_host_dns_rebinding_annotations_and_spotlighting",),
+    ),
+    ComplianceMutant(
+        mutant_id="M224",
+        module="argus_verify.replay",
+        description="v2.3 S3 BTL STATUTORY_FLOOR gate regression: ignore formal statutory-floor regression when 0 historical SARs suppressed",
+        target="    if statutory_floor_regressed:\n        btl_gate_passed = False",
+        replacement="    if False and statutory_floor_regressed:\n        btl_gate_passed = False",
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_s3_btl_statutory_floor_typed_hole_z3_concrete_witness_and_near_miss_band",),
+    ),
+    ComplianceMutant(
+        mutant_id="M225",
+        module="argus_verify.replay",
+        description="v2.3 S3 BTL strict zero-loosening regression: ignore forbid_any_smt_loosening when Z3 proves REGRESSION_DETECTED",
+        target='    if forbid_any_smt_loosening and smt_reg_status == "REGRESSION_DETECTED":\n        btl_gate_passed = False',
+        replacement='    if False and forbid_any_smt_loosening and smt_reg_status == "REGRESSION_DETECTED":\n        btl_gate_passed = False',
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_s3_btl_statutory_floor_typed_hole_z3_concrete_witness_and_near_miss_band",),
+    ),
+    ComplianceMutant(
+        mutant_id="M226",
+        module="argus_verify.replay",
+        description="v2.3 S3 Z3-to-concrete BTL witness regression: break exact-oracle verification of synthesized SyntheticBTLStressCase",
+        target="    verified_exact = bool(base_eval.escalation_required and not cand_eval.escalation_required)",
+        replacement="    verified_exact = False",
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_s3_btl_statutory_floor_typed_hole_z3_concrete_witness_and_near_miss_band",),
+    ),
+    ComplianceMutant(
+        mutant_id="M227",
+        module="argus_verify.kms",
+        description="v2.3 D2 KMS SSRF/IMDS guard regression: allow requests to cloud metadata 169.254.0.0/16 (IMDSv1/v2 credential theft)",
+        target=(
+            "    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IMDS_NET_V4:\n"
+            '        return True, f"Cloud metadata/link-local IP {ip_obj} is unconditionally blocked (IMDS SSRF guard)"'
+        ),
+        replacement=(
+            "    if False and isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IMDS_NET_V4:\n"
+            '        return True, f"Cloud metadata/link-local IP {ip_obj} is unconditionally blocked (IMDS SSRF guard)"'
+        ),
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_d2_kms_sigv4_akv_enclave_ssrf_and_split_custody_hybrid_pqc_loopback",),
+    ),
+    ComplianceMutant(
+        mutant_id="M228",
+        module="argus_verify.kms",
+        description="v2.3 D2 FIPS 204 AWS KMS fault-attack regression: skip local ML-DSA-65 signature self-verification in AWSKMSSigner",
+        target=(
+            "        sig_bytes = base64.b64decode(sig_b64)\n"
+            "        _verify_mldsa65_component_bytes(self._public_pem, sig_bytes, transcript, context=context)\n"
+            "        return sig_bytes"
+        ),
+        replacement=(
+            "        sig_bytes = base64.b64decode(sig_b64)\n"
+            "        return sig_bytes"
+        ),
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_d2_kms_sigv4_akv_enclave_ssrf_and_split_custody_hybrid_pqc_loopback",),
+    ),
+    ComplianceMutant(
+        mutant_id="M229",
+        module="argus_verify.selective_disclosure",
+        description="v2.3 D3 31 U.S.C. 5318(g)(2) tipping-off firewall regression: allow disposition/classification disclosure to SECTION_314B_PARTNER",
+        target="    forbidden = sorted(set(reveal_fields) - allowed)\n    if forbidden:",
+        replacement="    forbidden = sorted(set(reveal_fields) - allowed)\n    if False and forbidden:",
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_d3_audience_tipping_off_firewall_and_pq_section_314b_protocol",),
+    ),
+    ComplianceMutant(
+        mutant_id="M230",
+        module="argus_verify.interbank",
+        description="v2.3 D3 FinCEN Section 314(b) recertification regression: accept expired annual Section 314(b) institution certificates",
+        target="    if not req_c.is_active_at(inq.issued_at_utc):\n        errors.append(",
+        replacement="    if False and not req_c.is_active_at(inq.issued_at_utc):\n        errors.append(",
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_d3_audience_tipping_off_firewall_and_pq_section_314b_protocol",),
+    ),
+    ComplianceMutant(
+        mutant_id="M231",
+        module="argus_verify.interbank",
+        description="v2.3 D3 31 CFR 1010.410(f) Travel Rule regression: allow pseudonymous or hex-wallet originator names on >= $3,000 transmittals",
+        target="        if _is_pseudonymous_or_empty_name(rec.originator_name):\n            violations.append(",
+        replacement="        if False and _is_pseudonymous_or_empty_name(rec.originator_name):\n            violations.append(",
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_d3_travel_rule_31_cfr_1010_410f_ivms101_genius_freeze_cli_and_sidecar",),
+    ),
+    ComplianceMutant(
+        mutant_id="M232",
+        module="argus_verify.interbank",
+        description="v2.3 D3 GENIUS Act Pub. L. 119-27 regression: allow stablecoin USDC/PYUSD transmittals without issuer_freeze_capable=True",
+        target=(
+            '        if rec.rail in ("STABLECOIN_USDC", "STABLECOIN_PYUSD"):\n'
+            "            if rec.issuer_freeze_capable is not True or not rec.sanctions_screened:"
+        ),
+        replacement=(
+            '        if rec.rail in ("STABLECOIN_USDC", "STABLECOIN_PYUSD"):\n'
+            "            if False and (rec.issuer_freeze_capable is not True or not rec.sanctions_screened):"
+        ),
+        fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_d3_travel_rule_31_cfr_1010_410f_ivms101_genius_freeze_cli_and_sidecar",),
     ),
 )
 

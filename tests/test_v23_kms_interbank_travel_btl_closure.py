@@ -850,7 +850,7 @@ def test_d2_kms_sigv4_akv_enclave_ssrf_and_split_custody_hybrid_pqc_loopback(
 
     # 2. M227 Falsifiers: IMDS 169.254.169.254 SSRF & non-loopback plaintext HTTP MUST fail closed!
     dummy_pub = Ed25519Signer.generate().public_key_pem()
-    with pytest.raises(KMSError):
+    with pytest.raises(KMSError, match="IMDS|link-local|metadata"):
         AWSKMSSigner(
             key_id="arn:aws:kms:us-east-1:123456789012:key/imds-test",
             region="us-east-1",
@@ -858,15 +858,17 @@ def test_d2_kms_sigv4_akv_enclave_ssrf_and_split_custody_hybrid_pqc_loopback(
             access_key_id="AKIA",
             secret_access_key="SECRET",
             endpoint_url="https://169.254.169.254/",
+            timeout_s=0.3,
             allow_private_network=True,
         )
-    with pytest.raises(KMSError):
+    with pytest.raises(KMSError, match="IMDS|link-local|metadata"):
         akv_imds = AzureKeyVaultSigner(
             vault_url="https://169.254.169.254",
             key_name="argus-ed",
             key_version="v1",
             public_key_pem=dummy_pub,
             bearer_token="tok-123",
+            timeout_s=0.3,
             allow_private_network=True,
         )
         akv_imds.sign_bytes(b"test")
@@ -967,8 +969,10 @@ def test_d2_kms_sigv4_akv_enclave_ssrf_and_split_custody_hybrid_pqc_loopback(
         assert h_resp.json()["signer_custody_mode"] == "SPLIT_CUSTODY_HYBRID"
         assert h_resp.json()["compiler_key_id"] == split_signer.key_id
 
-        # M228 Falsifier: Remote HSM returns corrupted ML-DSA-65 byte -> SplitCustodyHybridSigner MUST reject fail-closed!
+        # M228 Falsifier: Remote HSM returns corrupted ML-DSA-65 byte -> both AWSKMSSigner & SplitCustodyHybridSigner MUST reject fail-closed!
         kms["state"]["corrupt_mldsa_sig"] = True
+        with pytest.raises(KMSError):
+            aws_mldsa.sign_mldsa65_bytes(b"tamper-direct-hsm-output")
         with pytest.raises(KMSError):
             split_signer.sign_digest(b"argus.bundle.payload.v1", hashlib.sha256(b"tamper").hexdigest())
 
