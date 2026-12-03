@@ -1,15 +1,20 @@
-"""Salted Field-Level Merkle Selective Disclosure (BSA Tipping-Off & Section 314(b) Safe).
+"""Salted Field-Level Merkle Selective Disclosure & Audience-Scoped Tipping-Off Firewall.
 
-Aligned with IETF `draft-jangra-scitt-digest-evidence`:
-  Every attribute of a sealed investigation bundle is committed independently with a
-  fresh 256-bit cryptographic salt using HMAC-SHA256(salt, canonical_json({field, value}))
-  and aggregated into an RFC 9162 Merkle root (`field_merkle_root`).
+Aligned with IETF `draft-jangra-scitt-digest-evidence`, `31 U.S.C. § 5318(g)(2)`, and FinCEN
+USA PATRIOT Act Section 314(b) (`31 CFR § 1010.540`):
+  Every attribute of a sealed investigation bundle is committed independently with a fresh
+  256-bit cryptographic salt using HMAC-SHA256(salt, canonical_json({field, value})) and
+  aggregated into an RFC 9162 Merkle root (`field_merkle_root`).
 
-  A compliance team can reveal ONLY authorized non-PII fields (e.g., `reconciliation_status`,
-  `verification_status`, `disposition`, `claims_checked`) to an OCC examiner, internal MRM
-  validator, or Section 314(b) partner bank with cryptographic Merkle inclusion proofs
-  against the timestamped SCITT Transparency Log—without exposing PII or unlawfully
-  confirming SAR existence under 31 U.S.C. § 5318(g)(2).
+  Audience-Scoped Tipping-Off Boundary (Fail-Closed):
+  - `PUBLIC_SCITT_VERIFIER`: integrity & reconciliation proofs ONLY (zero PII, zero amounts,
+    zero SAR existence/disposition).
+  - `SECTION_314B_PARTNER`: underlying verification/typology/volume indicators permitted under
+    Section 314(b) safe harbor, STRICTLY FORBIDDING `disposition`, `classification`, `subject_id`,
+    and `case_id` so SAR existence or filing intent can NEVER be unlawfully disclosed.
+  - `JOINT_SAR_COFILER`: permits `disposition`/`classification` ONLY when bound to an explicit
+    64-hex co-signed `joint_sar_agreement_digest`.
+  - `INTERNAL_MRM_VALIDATOR` / `SOVEREIGN_EXAMINER`: full 14-field statutory examiner scope.
 """
 from __future__ import annotations
 
@@ -17,8 +22,9 @@ import base64
 import hashlib
 import hmac
 import secrets
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .canonical import canonical_json
 from .cose_scitt import inspect_cose_inclusion_metadata, verify_cose_inclusion_receipt
@@ -32,6 +38,125 @@ from .transparency import (
 )
 
 SD_COMMITMENT_DOMAIN = b"argus.sd.field.v1\x00"
+
+DisclosureAudience = Literal[
+    "PUBLIC_SCITT_VERIFIER",
+    "SECTION_314B_PARTNER",
+    "JOINT_SAR_COFILER",
+    "INTERNAL_MRM_VALIDATOR",
+    "SOVEREIGN_EXAMINER",
+]
+
+SAR_EXISTENCE_PRIVILEGED_FIELDS: frozenset[str] = frozenset({"disposition", "classification"})
+
+AUDIENCE_ALLOWED_FIELDS: Mapping[str, frozenset[str]] = {
+    "PUBLIC_SCITT_VERIFIER": frozenset({
+        "bundle_id",
+        "reconciliation_status",
+        "verification_status",
+        "claims_checked",
+        "ledger_digest",
+        "policy_digest",
+        "payload_digest",
+    }),
+    "SECTION_314B_PARTNER": frozenset({
+        "bundle_id",
+        "reconciliation_status",
+        "verification_status",
+        "claims_checked",
+        "computed_totals_by_currency",
+        "ledger_digest",
+        "policy_digest",
+        "payload_digest",
+        "typologies",
+        "proposer_model",
+    }),
+    "JOINT_SAR_COFILER": frozenset({
+        "bundle_id",
+        "case_id",
+        "subject_id",
+        "disposition",
+        "classification",
+        "typologies",
+        "reconciliation_status",
+        "verification_status",
+        "claims_checked",
+        "computed_totals_by_currency",
+        "ledger_digest",
+        "policy_digest",
+        "payload_digest",
+        "proposer_model",
+    }),
+    "INTERNAL_MRM_VALIDATOR": frozenset({
+        "bundle_id",
+        "case_id",
+        "subject_id",
+        "disposition",
+        "classification",
+        "typologies",
+        "reconciliation_status",
+        "verification_status",
+        "claims_checked",
+        "computed_totals_by_currency",
+        "ledger_digest",
+        "policy_digest",
+        "payload_digest",
+        "proposer_model",
+    }),
+    "SOVEREIGN_EXAMINER": frozenset({
+        "bundle_id",
+        "case_id",
+        "subject_id",
+        "disposition",
+        "classification",
+        "typologies",
+        "reconciliation_status",
+        "verification_status",
+        "claims_checked",
+        "computed_totals_by_currency",
+        "ledger_digest",
+        "policy_digest",
+        "payload_digest",
+        "proposer_model",
+    }),
+}
+
+
+class TippingOffViolationError(ValueError):
+    """Raised fail-closed when a selective disclosure violates 31 U.S.C. § 5318(g)(2) audience rules."""
+
+
+def validate_audience_disclosure_fields(
+    reveal_fields: Sequence[str],
+    *,
+    audience: DisclosureAudience,
+    joint_sar_agreement_digest: str | None = None,
+) -> None:
+    """Enforce fail-closed 31 U.S.C. § 5318(g)(2) & FinCEN 314(b) field allowlist for `audience`."""
+    allowed = AUDIENCE_ALLOWED_FIELDS.get(audience)
+    if allowed is None:
+        raise TippingOffViolationError(f"Unsupported DisclosureAudience: {audience!r}")
+    if audience == "JOINT_SAR_COFILER":
+        if (
+            not joint_sar_agreement_digest
+            or len(joint_sar_agreement_digest) != 64
+            or any(c not in "0123456789abcdef" for c in joint_sar_agreement_digest)
+        ):
+            raise TippingOffViolationError(
+                "31 U.S.C. § 5318(g)(2): JOINT_SAR_COFILER audience requires a valid 64-hex "
+                "joint_sar_agreement_digest proving an active Joint SAR co-filing agreement"
+            )
+    forbidden = sorted(set(reveal_fields) - allowed)
+    if forbidden:
+        sar_hit = sorted(set(forbidden) & SAR_EXISTENCE_PRIVILEGED_FIELDS)
+        if sar_hit:
+            raise TippingOffViolationError(
+                f"31 U.S.C. § 5318(g)(2) tipping-off violation blocked: field(s) {sar_hit} "
+                f"reveal SAR existence/filing status and are strictly forbidden for audience {audience!r}"
+            )
+        raise TippingOffViolationError(
+            f"Audience scope violation for {audience!r}: field(s) {forbidden} are outside allowed scope"
+        )
 
 
 def _field_commitment_bytes(field_name: str, value: Any, salt_hex: str) -> bytes:
@@ -152,6 +277,8 @@ class SelectiveDisclosureProof:
     scitt_leaf_payload: dict[str, Any] | None = None
     scitt_inclusion_proof: InclusionProof | None = None
     scitt_cose_receipt_b64: str | None = None
+    audience: DisclosureAudience | None = None
+    joint_sar_agreement_digest: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -165,10 +292,31 @@ class SelectiveDisclosureProof:
         }
         if self.scitt_cose_receipt_b64 is not None:
             out["scitt_cose_receipt_b64"] = self.scitt_cose_receipt_b64
+        if self.audience is not None:
+            out["audience"] = self.audience
+        if self.joint_sar_agreement_digest is not None:
+            out["joint_sar_agreement_digest"] = self.joint_sar_agreement_digest
         return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SelectiveDisclosureProof:
+        raw_aud = data.get("audience")
+        aud_val: DisclosureAudience | None = None
+        if raw_aud is not None:
+            aud_s = str(raw_aud)
+            if aud_s == "PUBLIC_SCITT_VERIFIER":
+                aud_val = "PUBLIC_SCITT_VERIFIER"
+            elif aud_s == "SECTION_314B_PARTNER":
+                aud_val = "SECTION_314B_PARTNER"
+            elif aud_s == "JOINT_SAR_COFILER":
+                aud_val = "JOINT_SAR_COFILER"
+            elif aud_s == "INTERNAL_MRM_VALIDATOR":
+                aud_val = "INTERNAL_MRM_VALIDATOR"
+            elif aud_s == "SOVEREIGN_EXAMINER":
+                aud_val = "SOVEREIGN_EXAMINER"
+            else:
+                raise TippingOffViolationError(f"Unsupported SelectiveDisclosureProof audience: {aud_s!r}")
+        raw_joint = data.get("joint_sar_agreement_digest")
         return cls(
             bundle_id=str(data["bundle_id"]),
             field_merkle_root=str(data["field_merkle_root"]),
@@ -185,6 +333,8 @@ class SelectiveDisclosureProof:
                 if data.get("scitt_cose_receipt_b64")
                 else None
             ),
+            audience=aud_val,
+            joint_sar_agreement_digest=str(raw_joint) if raw_joint is not None else None,
         )
 
 
@@ -236,12 +386,20 @@ def create_selective_disclosure(
     scitt_leaf_payload: dict[str, Any] | None = None,
     scitt_inclusion_proof: InclusionProof | None = None,
     scitt_cose_receipt_bytes: bytes | None = None,
+    audience: DisclosureAudience | None = None,
+    joint_sar_agreement_digest: str | None = None,
 ) -> SelectiveDisclosureProof:
     """Create a cryptographic disclosure revealing ONLY `reveal_fields` from a sealed claim tree."""
     if not reveal_fields:
         raise ValueError("reveal_fields must contain at least one field name")
     if len(reveal_fields) != len(set(reveal_fields)):
         raise ValueError("Duplicate field names are forbidden in reveal_fields")
+    if audience is not None:
+        validate_audience_disclosure_fields(
+            reveal_fields,
+            audience=audience,
+            joint_sar_agreement_digest=joint_sar_agreement_digest,
+        )
     by_name = {lf.field_name: lf for lf in claim_tree.leaves}
     missing = [f for f in reveal_fields if f not in by_name]
     if missing:
@@ -275,6 +433,8 @@ def create_selective_disclosure(
         scitt_cose_receipt_b64=(
             base64.b64encode(effective_cose).decode("ascii") if effective_cose is not None else None
         ),
+        audience=audience,
+        joint_sar_agreement_digest=joint_sar_agreement_digest,
     )
 
 
@@ -310,9 +470,25 @@ def verify_selective_disclosure(
     expected_total_fields: int | None = None,
     log_public_key_pem: bytes | None = None,
     expected_log_id: str | None = None,
+    expected_audience: DisclosureAudience | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify every selectively disclosed field against the sealed Merkle root, bound count, and SCITT log."""
+    """Verify every selectively disclosed field against the sealed Merkle root, audience policy, and SCITT log."""
     errors: list[str] = []
+    effective_audience = expected_audience or proof.audience
+    if expected_audience is not None and proof.audience is not None and proof.audience != expected_audience:
+        errors.append(
+            f"Selective disclosure audience mismatch: proof declares {proof.audience!r}, "
+            f"expected {expected_audience!r}"
+        )
+    if effective_audience is not None:
+        try:
+            validate_audience_disclosure_fields(
+                [df.field_name for df in proof.disclosed_fields],
+                audience=effective_audience,
+                joint_sar_agreement_digest=proof.joint_sar_agreement_digest,
+            )
+        except TippingOffViolationError as exc:
+            errors.append(str(exc))
     target_root = expected_field_root or proof.field_merkle_root
     if expected_field_root and proof.field_merkle_root != expected_field_root:
         errors.append("Selective disclosure field_merkle_root does not match expected_field_root")

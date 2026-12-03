@@ -616,7 +616,28 @@ def verify_hybrid_ed25519_mldsa65_signature(
     return True, None
 
 
-AnySigner = Signer | HybridEd25519MLDSA65Signer
+@runtime_checkable
+class HybridSigner(Protocol):
+    """Protocol for Strongly Non-Separable Hybrid Ed25519 + FIPS 204 ML-DSA-65 signers (local or split-custody KMS)."""
+
+    @property
+    def key_id(self) -> str: ...
+
+    @property
+    def ed25519_key_id(self) -> str: ...
+
+    @property
+    def mldsa65_key_id(self) -> str: ...
+
+    @property
+    def algorithm(self) -> str: ...
+
+    def public_key_pem(self) -> bytes: ...
+
+    def sign_digest(self, domain: bytes, digest_hex: str) -> HybridSignatureEnvelope: ...
+
+
+AnySigner = Signer | HybridEd25519MLDSA65Signer | HybridSigner
 
 _PEM_PUBLIC_BLOCK_RE = re.compile(
     rb"-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+?-----END PUBLIC KEY-----\r?\n?"
@@ -728,6 +749,8 @@ def serialize_signature_envelope(
     if isinstance(signer, HybridEd25519MLDSA65Signer):
         return signer.sign_digest(domain, digest_hex).to_dict()
     sig_val = signer.sign_digest(domain, digest_hex)
+    if isinstance(sig_val, HybridSignatureEnvelope):
+        return sig_val.to_dict()
     if not isinstance(sig_val, str):
         raise CryptoError(
             f"Unsupported signature return type from signer {type(signer).__name__}: {type(sig_val).__name__}"

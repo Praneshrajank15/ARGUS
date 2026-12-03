@@ -669,6 +669,9 @@ def compile_signed_bundle(
     if intake_digest_val is not None:
         receipt_body["intake_mapping_digest"] = intake_digest_val
         receipt_body["intake_mapping_status"] = intake_status_val
+    custody_mode = getattr(compiler_signer, "custody_mode", None)
+    if isinstance(custody_mode, str) and custody_mode.strip():
+        receipt_body["signer_custody_mode"] = custody_mode.strip()
     receipt_digest = canonical_digest(receipt_body, domain=RECEIPT_DIGEST_DOMAIN)
     audit_receipt = {
         **receipt_body,
@@ -683,13 +686,17 @@ def compile_signed_bundle(
     if transparency_log is not None:
         _, scitt_proof = transparency_log.append_digest_leaf(audit_receipt, timestamp_utc=compiled_at)
         scitt_cose_bytes = scitt_proof.cose_receipt_bytes
-        cose_ed_signer: Ed25519Signer | None = (
+        cose_ed_signer: Any = (
             compiler_signer
             if isinstance(compiler_signer, Ed25519Signer)
             else (
                 compiler_signer.ed25519_signer
                 if isinstance(compiler_signer, HybridEd25519MLDSA65Signer)
-                else None
+                else (
+                    getattr(compiler_signer, "ed25519_signer", None)
+                    if hasattr(compiler_signer, "ed25519_signer")
+                    else (compiler_signer if hasattr(compiler_signer, "sign_bytes") else None)
+                )
             )
         )
         if scitt_cose_bytes is not None and cose_ed_signer is not None:
@@ -746,6 +753,11 @@ def _signer_key_ids(signer: AnySigner) -> set[str]:
     if isinstance(signer, HybridEd25519MLDSA65Signer):
         ids.add(signer.ed25519_key_id)
         ids.add(signer.mldsa65_key_id)
+    else:
+        for attr in ("ed25519_key_id", "mldsa65_key_id"):
+            val = getattr(signer, attr, None)
+            if isinstance(val, str) and val:
+                ids.add(val)
     return ids
 
 

@@ -40,7 +40,7 @@ from .claim_ir import (
     compile_claim_ir_submission_to_proposal,
     compile_claim_ir_to_proposal,
 )
-from .crypto import AnySigner, Ed25519Signer
+from .crypto import AnySigner, Ed25519Signer, Signer
 from .ledger import CanonicalLedger
 from .policy import (
     BankPolicyPack,
@@ -456,10 +456,9 @@ class ArgusMCPServer:
         if transparency_log is not None:
             self._tlog = transparency_log
         else:
-            log_signer = (
-                self._signer.ed25519_signer
-                if hasattr(self._signer, "ed25519_signer")
-                else self._signer
+            raw_log_signer: Any = getattr(self._signer, "ed25519_signer", self._signer)
+            log_signer: Signer = (
+                raw_log_signer if isinstance(raw_log_signer, Signer) else Ed25519Signer.generate()
             )
             self._tlog = TransparencyLog("argus-mcp-scitt-log", log_signer)
         self._allow_filesystem_paths = bool(allow_filesystem_paths)
