@@ -34,7 +34,7 @@ import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import parse_qs, quote, urlparse
 
 from cryptography.hazmat.primitives import serialization
@@ -47,6 +47,7 @@ from .crypto import (
     AnySigner,
     CryptoError,
     HybridSignatureEnvelope,
+    Signer,
     _ed25519_pub_and_spki_der,
     _hybrid_signing_input,
     _mldsa65_pub_and_spki_der,
@@ -115,7 +116,8 @@ def _resolve_pinned_kms_ip(
     for _, _, _, _, sockaddr in infos:
         raw_ip = str(sockaddr[0])
         ip_obj = ipaddress.ip_address(raw_ip)
-        blocked, reason = _is_forbidden_kms_ip(ip_obj, allow_private_or_loopback=allow_private_network)
+        allow_ip = allow_private_network or (allow_insecure_loopback_http and ip_obj.is_loopback)
+        blocked, reason = _is_forbidden_kms_ip(ip_obj, allow_private_or_loopback=allow_ip)
         if blocked:
             raise KMSError(reason)
         if scheme == "http":
@@ -698,6 +700,11 @@ class HttpEnclaveSigner:
         return base64.urlsafe_b64encode(sig).decode("ascii")
 
 
+@runtime_checkable
+class _RawBytesEd25519Signer(Signer, Protocol):
+    def sign_bytes(self, data: bytes) -> bytes: ...
+
+
 class SplitCustodyHybridSigner:
     """Split-Custody Strongly Non-Separable Hybrid `Ed25519 + FIPS 204 ML-DSA-65` Signer.
 
@@ -713,14 +720,14 @@ class SplitCustodyHybridSigner:
 
     def __init__(
         self,
-        ed25519_signer: Any,
+        ed25519_signer: _RawBytesEd25519Signer,
         mldsa65_signer: AWSKMSSigner | HttpEnclaveSigner,
     ) -> None:
         if not hasattr(ed25519_signer, "sign_bytes") or not hasattr(ed25519_signer, "public_key_pem"):
             raise KMSError("ed25519_signer must implement sign_bytes() and public_key_pem()")
         if not hasattr(mldsa65_signer, "sign_mldsa65_bytes") or not hasattr(mldsa65_signer, "public_key_pem"):
             raise KMSError("mldsa65_signer must implement sign_mldsa65_bytes() and public_key_pem()")
-        self._ed25519_signer = ed25519_signer
+        self._ed25519_signer: _RawBytesEd25519Signer = ed25519_signer
         self._mldsa65_signer = mldsa65_signer
         self._ed25519_public_pem = bytes(ed25519_signer.public_key_pem())
         self._mldsa65_public_pem = bytes(mldsa65_signer.public_key_pem())
@@ -743,7 +750,7 @@ class SplitCustodyHybridSigner:
         return self._mldsa65_key_id
 
     @property
-    def ed25519_signer(self) -> Any:
+    def ed25519_signer(self) -> Signer:
         return self._ed25519_signer
 
     def public_key_pem(self) -> bytes:
@@ -870,6 +877,31 @@ def resolve_signer_from_uri(
             allow_private_network=allow_private_network,
             allow_insecure_loopback_http=allow_insecure_loopback_http,
         )
+
+    if raw.startswith(("split://", "hybrid+split://")):
+        parsed = urlparse(raw)
+        qs = parse_qs(parsed.query)
+        ed_uri = (qs.get("ed25519", [""])[0]).strip()
+        pq_uri = (qs.get("mldsa65", [""])[0]).strip()
+        if not ed_uri or not pq_uri:
+            raise KMSError("split:// URI requires both ?ed25519=<uri>&mldsa65=<uri> parameters")
+        ed_resolved = resolve_signer_from_uri(
+            ed_uri,
+            allow_private_network=allow_private_network,
+            allow_insecure_loopback_http=allow_insecure_loopback_http,
+        )
+        pq_resolved = resolve_signer_from_uri(
+            pq_uri,
+            allow_private_network=allow_private_network,
+            allow_insecure_loopback_http=allow_insecure_loopback_http,
+        )
+        if not isinstance(ed_resolved, _RawBytesEd25519Signer):
+            raise KMSError(f"split:// ed25519 half must resolve to an Ed25519 raw-bytes Signer, got {type(ed_resolved).__name__}")
+        if not isinstance(pq_resolved, (AWSKMSSigner, HttpEnclaveSigner)):
+            raise KMSError(
+                f"split:// mldsa65 half must resolve to an AWSKMSSigner or HttpEnclaveSigner, got {type(pq_resolved).__name__}"
+            )
+        return SplitCustodyHybridSigner(ed25519_signer=ed_resolved, mldsa65_signer=pq_resolved)
 
     if raw.startswith("file://"):
         raw = raw[len("file://") :]

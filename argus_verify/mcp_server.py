@@ -41,6 +41,11 @@ from .claim_ir import (
     compile_claim_ir_to_proposal,
 )
 from .crypto import AnySigner, Ed25519Signer, Signer
+from .interbank import (
+    audit_travel_rule_ivms101,
+    verify_314b_exchange,
+    verify_travel_rule_certificate,
+)
 from .ledger import CanonicalLedger
 from .policy import (
     BankPolicyPack,
@@ -56,6 +61,13 @@ from .replay import (
     load_historical_cohort_csv,
     normalize_legacy_disposition,
     replay_historical_cohort,
+)
+from .selective_disclosure import (
+    AUDIENCE_ALLOWED_FIELDS,
+    SelectiveDisclosureProof,
+    TippingOffViolationError,
+    validate_audience_disclosure_fields,
+    verify_selective_disclosure,
 )
 from .smt_policy import SMTConfig, is_smt_available
 from .sql_proof import SQLAuditConfig, audit_sql_query, load_csv_tables_to_readonly_sqlite
@@ -366,11 +378,86 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "argus_verify_travel_rule",
+            "annotations": read_only_ann,
+            "description": (
+                "Deterministically audit transmittal orders against 31 CFR 1010.410(f) / FATF Rec. 16 IVMS101 "
+                "and GENIUS Act (Pub. L. 119-27) stablecoin freeze-readiness controls, or verify a signed "
+                "TravelRuleComplianceCertificate."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "records": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "List of IVMS101TransmittalRecord JSON objects (amounts encoded as exact strings).",
+                    },
+                    "ledger": {
+                        "type": "object",
+                        "description": "Optional CanonicalLedger JSON object for exact amount/currency and coverage parity.",
+                    },
+                    "regulatory_profile": {
+                        "type": "string",
+                        "enum": ["US_FINCEN_31_CFR_1010_410F_3000", "FATF_REC16_1000"],
+                        "default": "US_FINCEN_31_CFR_1010_410F_3000",
+                    },
+                    "fx_rates_to_usd": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "sign": {"type": "boolean", "default": True},
+                    "certificate": {
+                        "type": "object",
+                        "description": "Alternative to records: pre-signed TravelRuleComplianceCertificate JSON to verify.",
+                    },
+                    "public_key_pem": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "argus_disclose_314b_safe",
+            "annotations": read_only_ann,
+            "description": (
+                "Enforce the 31 U.S.C. 5318(g)(2) audience-scoped tipping-off firewall without ever touching raw "
+                "salts: pre-validate disclosure field allowlists, verify an audience-scoped SelectiveDisclosureProof, "
+                "or verify a post-quantum bilateral FinCEN Section 314(b) risk exchange."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "audience": {
+                        "type": "string",
+                        "enum": sorted(AUDIENCE_ALLOWED_FIELDS.keys()),
+                        "default": "SECTION_314B_PARTNER",
+                    },
+                    "reveal_fields": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Field names to pre-check against the statutory audience tipping-off allowlist.",
+                    },
+                    "joint_sar_agreement_digest": {"type": "string"},
+                    "disclosure_proof": {
+                        "type": "object",
+                        "description": "SelectiveDisclosureProof JSON to verify under expected audience policy.",
+                    },
+                    "expected_field_root": {"type": "string"},
+                    "log_public_key_pem": {"type": "string"},
+                    "exchange_314b": {
+                        "type": "object",
+                        "description": "Bilateral Section 314(b) exchange object {requester_cert, responder_cert, inquiry, response?}.",
+                    },
+                },
+            },
+        },
     ]
 
 
 def export_agent_tool_schemas(provider: ToolProvider = "mcp") -> list[dict[str, Any]]:
-    """Export all 6 deterministic argus-verify tool definitions for MCP, OpenAI, Anthropic, or Gemini."""
+    """Export all 8 deterministic argus-verify tool definitions for MCP, OpenAI, Anthropic, or Gemini."""
     base = _mcp_tool_definitions()
     if provider == "mcp":
         return base
@@ -588,6 +675,10 @@ class ArgusMCPServer:
                 result = self._tool_seal_bundle(args)
             elif name == "argus_replay_cohort":
                 result = self._tool_replay_cohort(args)
+            elif name == "argus_verify_travel_rule":
+                result = self._tool_verify_travel_rule(args)
+            elif name == "argus_disclose_314b_safe":
+                result = self._tool_disclose_314b_safe(args)
             else:
                 raise MCPProtocolError(-32601, f"Unknown MCP tool: {name!r}")
             _assert_zero_salts_and_keys(result, f"tool_result.{name}")
@@ -891,6 +982,119 @@ class ArgusMCPServer:
 
             out["workpaper_markdown"] = render_replay_workpaper_markdown(rep)
         return out
+
+    def _tool_verify_travel_rule(self, args: dict[str, Any]) -> dict[str, Any]:
+        cert_raw = args.get("certificate")
+        records_raw = args.get("records")
+        if (cert_raw is None) == (records_raw is None):
+            raise ValueError("Provide exactly one of 'records' or 'certificate'")
+        if cert_raw is not None:
+            pub_raw = args.get("public_key_pem")
+            pub_pem = str(pub_raw).encode("utf-8") if pub_raw else None
+            ok, errs = verify_travel_rule_certificate(dict(cert_raw), public_key_pem=pub_pem)
+            return {
+                "mode": "VERIFY_CERTIFICATE",
+                "verified": ok,
+                "status": str(cert_raw.get("status", "UNKNOWN")),
+                "certificate_digest": cert_raw.get("certificate_digest"),
+                "errors": errs,
+            }
+        if not isinstance(records_raw, list):
+            raise ValueError("'records' must be a JSON array of IVMS101 transmittal records")
+        led = CanonicalLedger.from_dict(dict(args["ledger"])) if args.get("ledger") is not None else None
+        prof: Any = str(args.get("regulatory_profile") or "US_FINCEN_31_CFR_1010_410F_3000")
+        fx_raw = args.get("fx_rates_to_usd")
+        fx_map = {str(k): str(v) for k, v in dict(fx_raw).items()} if isinstance(fx_raw, Mapping) else None
+        want_sign = bool(args.get("sign", True))
+        cert = audit_travel_rule_ivms101(
+            records_raw,
+            ledger=led,
+            regulatory_profile=prof,
+            fx_rates_to_usd=fx_map,
+            signer=self._signer if want_sign else None,
+        )
+        out: dict[str, Any] = {
+            "mode": "AUDIT_TRANSMITTALS",
+            "verified": cert.status == "VERIFIED",
+            "certificate": cert.to_dict(),
+        }
+        if want_sign:
+            out["signer_public_key_pem"] = self._signer.public_key_pem().decode("utf-8")
+        return out
+
+    def _tool_disclose_314b_safe(self, args: dict[str, Any]) -> dict[str, Any]:
+        exchange_raw = args.get("exchange_314b")
+        proof_raw = args.get("disclosure_proof")
+        reveal_raw = args.get("reveal_fields")
+        mode_count = sum(int(x is not None) for x in (exchange_raw, proof_raw, reveal_raw))
+        if mode_count != 1:
+            raise ValueError("Provide exactly one of 'reveal_fields', 'disclosure_proof', or 'exchange_314b'")
+
+        log_pub_raw = args.get("log_public_key_pem")
+        log_pub_pem = str(log_pub_raw).encode("utf-8") if log_pub_raw else None
+
+        if exchange_raw is not None:
+            ex = dict(exchange_raw)
+            ok_ex, errs_ex = verify_314b_exchange(
+                ex["inquiry"],
+                ex.get("response"),
+                requester_cert=ex["requester_cert"],
+                responder_cert=ex["responder_cert"],
+                log_public_key_pem=log_pub_pem,
+            )
+            return {
+                "mode": "VERIFY_314B_EXCHANGE",
+                "verified": ok_ex,
+                "errors": errs_ex,
+            }
+
+        aud: Any = str(args.get("audience") or "SECTION_314B_PARTNER")
+        joint_dig = str(args["joint_sar_agreement_digest"]) if args.get("joint_sar_agreement_digest") else None
+
+        if reveal_raw is not None:
+            if not isinstance(reveal_raw, list):
+                raise ValueError("'reveal_fields' must be a list of field names")
+            fields_list = [str(f) for f in reveal_raw]
+            try:
+                validate_audience_disclosure_fields(
+                    fields_list,
+                    audience=aud,
+                    joint_sar_agreement_digest=joint_dig,
+                )
+            except TippingOffViolationError as exc:
+                return {
+                    "mode": "AUDIENCE_POLICY_CHECK",
+                    "allowed": False,
+                    "audience": aud,
+                    "requested_fields": fields_list,
+                    "violation": str(exc),
+                }
+            return {
+                "mode": "AUDIENCE_POLICY_CHECK",
+                "allowed": True,
+                "audience": aud,
+                "requested_fields": fields_list,
+                "violation": None,
+            }
+
+        assert proof_raw is not None
+        proof_obj = SelectiveDisclosureProof.from_dict(dict(proof_raw))
+        exp_root = str(args["expected_field_root"]) if args.get("expected_field_root") else None
+        ok_sd, errs_sd = verify_selective_disclosure(
+            proof_obj,
+            expected_field_root=exp_root,
+            log_public_key_pem=log_pub_pem,
+            expected_audience=aud,
+        )
+        return {
+            "mode": "VERIFY_AUDIENCE_DISCLOSURE",
+            "verified": ok_sd,
+            "audience": aud,
+            "bundle_id": proof_obj.bundle_id,
+            "field_merkle_root": proof_obj.field_merkle_root,
+            "disclosed_values": {d.field_name: d.value for d in proof_obj.disclosed_fields},
+            "errors": errs_sd,
+        }
 
     def handle_jsonrpc_message(self, raw_message: str | bytes | Mapping[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 MCP message. Returns response dict, or `None` for notifications."""

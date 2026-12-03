@@ -65,12 +65,34 @@ def _load_signing_key(pem_path: str) -> Any:
     return load_any_signer_from_private_pem(Path(pem_path).read_bytes())
 
 
+def _load_signing_key_or_kms(
+    pem_path: str | None,
+    kms_uri: str | None,
+    *,
+    allow_insecure_loopback_http: bool = False,
+) -> Any:
+    """Resolve either a local PEM key path or a zero-dep KMS/Enclave/Split-Custody URI."""
+    if pem_path and kms_uri:
+        raise ValueError("Specify either --key or --kms-uri, not both")
+    if kms_uri:
+        from .kms import resolve_signer_from_uri
+
+        return resolve_signer_from_uri(
+            kms_uri,
+            allow_insecure_loopback_http=allow_insecure_loopback_http,
+        )
+    if pem_path:
+        return _load_signing_key(pem_path)
+    return None
+
+
 def _load_log_signing_key(pem_path: str) -> Any:
     """Load an Ed25519 signer for RFC 9052 SCITT logs (extracting Ed25519 from Hybrid PEM if needed)."""
     from .crypto import HybridEd25519MLDSA65Signer
+    from .kms import SplitCustodyHybridSigner
 
     signer = _load_signing_key(pem_path)
-    if isinstance(signer, HybridEd25519MLDSA65Signer):
+    if isinstance(signer, (HybridEd25519MLDSA65Signer, SplitCustodyHybridSigner)):
         return signer.ed25519_signer
     return signer
 
@@ -241,12 +263,15 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
             "settlement_anchor",
             "fbo_attestation",
             "override_fixture",
+            "travel_rule",
+            "exchange_314b",
         )
     )
     if explicit_conflict:
         raise ValueError(
             "Do not combine a positional target with explicit --ledger/--proposal/--claim-ir/--canary/--bundle/"
-            "--fincen-xml/--disclosure-proof/--camt053/--sql-cert/--settlement-anchor/--fbo-attestation/--override-fixture flags"
+            "--fincen-xml/--disclosure-proof/--camt053/--sql-cert/--settlement-anchor/--fbo-attestation/"
+            "--override-fixture/--travel-rule/--314b-exchange flags"
         )
 
     tp = Path(target)
@@ -303,9 +328,20 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
         if "fixture_version" in raw_obj and "fixture_digest" in raw_obj and "override_disposition" in raw_obj:
             args.override_fixture = target
             return
+        if (
+            raw_obj.get("certificate_version") == "argus-travel-rule-ivms101-v1"
+            or "transmittals" in raw_obj
+            or "records" in raw_obj
+        ):
+            args.travel_rule = target
+            return
+        if "inquiry" in raw_obj and "requester_cert" in raw_obj and "responder_cert" in raw_obj:
+            args.exchange_314b = target
+            return
         raise ValueError(
             f"Could not auto-detect JSON target {tp.name}; use explicit --ledger/--proposal, --policy-pack, "
-            "--disclosure-proof, --sql-cert, --settlement-anchor, --fbo-attestation, or --override-fixture"
+            "--disclosure-proof, --sql-cert, --settlement-anchor, --fbo-attestation, --override-fixture, "
+            "--travel-rule, or --314b-exchange"
         )
     raise ValueError(f"Unsupported positional target extension {sfx!r}; specify an explicit verification flag")
 
@@ -329,6 +365,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     settlement_cert_mode = bool(getattr(args, "settlement_anchor", None)) and not proposal_mode
     fbo_attestation_mode = bool(getattr(args, "fbo_attestation", None))
     override_fixture_mode = bool(getattr(args, "override_fixture", None))
+    travel_rule_mode = bool(getattr(args, "travel_rule", None))
+    exchange_314b_mode = bool(getattr(args, "exchange_314b", None))
 
     active_count = sum(
         int(x)
@@ -346,6 +384,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             settlement_cert_mode,
             fbo_attestation_mode,
             override_fixture_mode,
+            travel_rule_mode,
+            exchange_314b_mode,
         )
     )
     if active_count != 1:
@@ -353,7 +393,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             "Specify exactly one verification target: <target-file>, (--ledger & --proposal|--claim-ir), "
             "(--ledger & --prove-settlement), (--bundle & --approve-out), "
             "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, --sql-cert, "
-            "--settlement-anchor, --fbo-attestation, --override-fixture, or (--camt053 & --owners)"
+            "--settlement-anchor, --fbo-attestation, --override-fixture, --travel-rule, --314b-exchange, "
+            "or (--camt053 & --owners)"
         )
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
@@ -452,8 +493,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             from .crypto import Ed25519Signer, HybridEd25519MLDSA65Signer
             from .transparency import JsonlFileLogStore, TransparencyLog
 
-            if args.key:
-                signer = _load_signing_key(args.key)
+            kms_uri = getattr(args, "kms_uri", None)
+            allow_lb = bool(getattr(args, "allow_insecure_loopback_http", False))
+            if args.key or kms_uri:
+                signer = _load_signing_key_or_kms(args.key, kms_uri, allow_insecure_loopback_http=allow_lb)
             elif args.ephemeral_key:
                 signer = (
                     HybridEd25519MLDSA65Signer.generate()
@@ -461,7 +504,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                     else Ed25519Signer.generate()
                 )
             else:
-                msg = "--seal requires --key PEM (or explicit --ephemeral-key for non-production runs)"
+                msg = "--seal requires --key PEM or --kms-uri (or explicit --ephemeral-key for non-production runs)"
                 _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
                 return 2
 
@@ -538,6 +581,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
         sql_pub = Path(args.sql_pub).read_bytes() if args.sql_pub else None
         settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
+        intake_pub = Path(args.intake_pub).read_bytes() if getattr(args, "intake_pub", None) else None
         src_dir = Path(args.source_dir) if args.source_dir else None
         pack = _load_policy_pack(args.policy_pack)
         try:
@@ -548,6 +592,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 log_public_key_pem=log_pub,
                 sql_public_key_pem=sql_pub,
                 settlement_public_key_pem=settle_pub,
+                intake_public_key_pem=intake_pub,
                 source_dir=src_dir,
                 policy_pack=pack,
                 require_approval=args.require_approval,
@@ -612,14 +657,17 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             json.loads(Path(args.disclosure_proof).read_text(encoding="utf-8"))
         )
         log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
+        exp_aud: Any = getattr(args, "audience", None)
         ok_sd, errors_sd = verify_selective_disclosure(
             proof,
             expected_field_root=args.expected_root,
             log_public_key_pem=log_pub,
+            expected_audience=exp_aud,
         )
         sd_payload: dict[str, Any] = {
             "verified": ok_sd,
             "bundle_id": proof.bundle_id,
+            "audience": proof.audience,
             "field_merkle_root": proof.field_merkle_root,
             "disclosed_fields": {d.field_name: d.value for d in proof.disclosed_fields},
             "errors": errors_sd,
@@ -734,6 +782,89 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             text_summary=f"OVERRIDE FIXTURE {'VERIFIED' if ok_fx else 'FAILED'}",
         )
         return 0 if ok_fx else 1
+
+    if travel_rule_mode:
+        from .interbank import audit_travel_rule_ivms101, verify_travel_rule_certificate
+
+        raw_tr = json.loads(Path(args.travel_rule).read_text(encoding="utf-8"))
+        if isinstance(raw_tr, dict) and raw_tr.get("certificate_version") == "argus-travel-rule-ivms101-v1":
+            pub_path = getattr(args, "compiler_pub", None)
+            pub_pem = Path(pub_path).read_bytes() if pub_path else None
+            ok_tr, errs_tr = verify_travel_rule_certificate(raw_tr, public_key_pem=pub_pem)
+            tr_status = str(raw_tr.get("status", "UNKNOWN"))
+            if tr_status != "VERIFIED":
+                errs_tr.append(f"TravelRuleComplianceCertificate status is {tr_status}, not VERIFIED")
+            ok_final = ok_tr and not errs_tr and tr_status == "VERIFIED"
+            _emit(
+                {
+                    "verified": ok_final,
+                    "certificate_type": "TravelRuleComplianceCertificate",
+                    "status": tr_status,
+                    "certificate_digest": raw_tr.get("certificate_digest"),
+                    "errors": errs_tr,
+                },
+                fmt=fmt,
+                text_summary=f"TRAVEL RULE {'VERIFIED' if ok_final else 'FAILED'} (status={tr_status})",
+            )
+            return 0 if ok_final else 1
+        if isinstance(raw_tr, list):
+            tr_records: list[Any] = raw_tr
+            fx_rates = None
+        elif isinstance(raw_tr, dict):
+            tr_records_raw = raw_tr.get("records") or raw_tr.get("transmittals")
+            fx_rates = raw_tr.get("fx_rates_to_usd")
+            if not isinstance(tr_records_raw, list):
+                raise ValueError("--travel-rule JSON object must contain 'records' or 'transmittals' array")
+            tr_records = tr_records_raw
+        else:
+            raise ValueError("--travel-rule JSON must be a certificate object, records array, or {records/transmittals}")
+        tr_signer = _load_signing_key_or_kms(
+            args.key,
+            getattr(args, "kms_uri", None),
+            allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+        )
+        tr_prof: Any = getattr(args, "travel_rule_profile", "US_FINCEN_31_CFR_1010_410F_3000")
+        tr_cert = audit_travel_rule_ivms101(
+            tr_records,
+            regulatory_profile=tr_prof,
+            fx_rates_to_usd=fx_rates,
+            signer=tr_signer,
+        )
+        tr_dict = tr_cert.to_dict()
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(tr_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _emit(
+            tr_dict,
+            fmt=fmt,
+            text_summary=f"TRAVEL RULE {tr_cert.status} (in_scope={tr_cert.in_scope_transmittal_count}, violations={len(tr_cert.violations)})",
+        )
+        return 0 if tr_cert.status == "VERIFIED" else 1
+
+    if exchange_314b_mode:
+        from .interbank import verify_314b_exchange
+
+        raw_ex = json.loads(Path(args.exchange_314b).read_text(encoding="utf-8"))
+        if not isinstance(raw_ex, dict):
+            raise ValueError("--314b-exchange JSON must be an object with requester_cert, responder_cert, inquiry")
+        log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
+        ok_314b, errs_314b = verify_314b_exchange(
+            raw_ex["inquiry"],
+            raw_ex.get("response"),
+            requester_cert=raw_ex["requester_cert"],
+            responder_cert=raw_ex["responder_cert"],
+            log_public_key_pem=log_pub,
+        )
+        _emit(
+            {
+                "verified": ok_314b,
+                "protocol": "SECTION_314B_COLLABORATIVE_RISK",
+                "errors": errs_314b,
+            },
+            fmt=fmt,
+            text_summary=f"SECTION 314(B) EXCHANGE {'VERIFIED' if ok_314b else 'FAILED'}",
+        )
+        return 0 if ok_314b else 1
 
     # FBO / GENIUS Act 1:1 Reserve reconciliation mode
     if not (args.camt053 and args.owners):
@@ -960,7 +1091,11 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         from .replay import compare_cohort_policies_btl
 
         baseline_pack = _load_policy_pack(baseline_policy_path)
-        btl_signer = _load_signing_key(key_path) if key_path else None
+        btl_signer = _load_signing_key_or_kms(
+            key_path,
+            getattr(args, "kms_uri", None),
+            allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+        )
         try:
             btl_report = compare_cohort_policies_btl(
                 cohort_cases,
@@ -1032,7 +1167,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         from .mcp_server import ArgusMCPServer, run_mcp_stdio_server
         from .transparency import JsonlFileLogStore, TransparencyLog
 
-        signer = _load_signing_key(args.key) if args.key else None
+        signer = _load_signing_key_or_kms(
+            args.key,
+            getattr(args, "kms_uri", None),
+            allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+        )
         tlog = None
         if args.log_file and args.log_key:
             log_signer = _load_log_signing_key(args.log_key)
@@ -1053,7 +1192,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     from .server import create_sidecar_app
     from .transparency import JsonlFileLogStore, TransparencyLog
 
-    signer = _load_signing_key(args.key) if args.key else None
+    signer = _load_signing_key_or_kms(
+        args.key,
+        getattr(args, "kms_uri", None),
+        allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+    )
     tlog = None
     if args.log_file and args.log_key:
         log_signer = _load_log_signing_key(args.log_key)
@@ -1611,7 +1754,11 @@ def _cmd_disclose(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .bundle import BundleError, BundleSecurityError, read_hardened_bundle_zip
-    from .selective_disclosure import SaltedClaimTree, create_selective_disclosure
+    from .selective_disclosure import (
+        SaltedClaimTree,
+        TippingOffViolationError,
+        create_selective_disclosure,
+    )
     from .transparency import InclusionProof
 
     try:
@@ -1629,14 +1776,22 @@ def _cmd_disclose(args: argparse.Namespace) -> int:
 
     tree = SaltedClaimTree.from_salts_dict(salts)
     fields = [f.strip() for f in args.fields.split(",") if f.strip()]
-    proof = create_selective_disclosure(
-        sigs["bundle_id"],
-        tree,
-        fields,
-        scitt_leaf_payload=receipt,
-        scitt_inclusion_proof=InclusionProof.from_dict(scitt_raw) if scitt_raw else None,
-        scitt_cose_receipt_bytes=members.get("scitt_receipt.cose"),
-    )
+    aud_arg: Any = getattr(args, "audience", None)
+    joint_arg = getattr(args, "joint_sar_digest", None)
+    try:
+        proof = create_selective_disclosure(
+            sigs["bundle_id"],
+            tree,
+            fields,
+            scitt_leaf_payload=receipt,
+            scitt_inclusion_proof=InclusionProof.from_dict(scitt_raw) if scitt_raw else None,
+            scitt_cose_receipt_bytes=members.get("scitt_receipt.cose"),
+            audience=aud_arg,
+            joint_sar_agreement_digest=joint_arg,
+        )
+    except TippingOffViolationError as exc:
+        _emit({"error": str(exc), "error_type": "TippingOffViolationError", "verified": False}, fmt="json", err=True)
+        return 1
     out_text = json.dumps(proof.to_dict(), indent=2, sort_keys=True) + "\n"
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -1653,14 +1808,17 @@ def _cmd_verify_disclosure(args: argparse.Namespace) -> int:
 
     proof = SelectiveDisclosureProof.from_dict(json.loads(Path(args.proof).read_text(encoding="utf-8")))
     log_pub = Path(args.log_pub).read_bytes() if args.log_pub else None
+    exp_aud: Any = getattr(args, "audience", None)
     ok, errors = verify_selective_disclosure(
         proof,
         expected_field_root=args.expected_root,
         log_public_key_pem=log_pub,
+        expected_audience=exp_aud,
     )
     print(json.dumps({
         "verified": ok,
         "bundle_id": proof.bundle_id,
+        "audience": proof.audience,
         "field_merkle_root": proof.field_merkle_root,
         "disclosed_fields": {d.field_name: d.value for d in proof.disclosed_fields},
         "errors": errors,
@@ -1854,9 +2012,13 @@ def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
         from .adapters.tms_intake import TMS_PRESET_NAMES
         from .mcp_server import export_agent_tool_schemas
         from .replay import BTL_REPORT_VERSION
+        from .selective_disclosure import AUDIENCE_ALLOWED_FIELDS
 
         schema_doc["intake_presets"] = list(TMS_PRESET_NAMES)
         schema_doc["btl_report_version"] = BTL_REPORT_VERSION
+        schema_doc["kms_uri_schemes"] = ["awskms://", "azkv://", "enclave+https://", "split://", "file://"]
+        schema_doc["disclosure_audiences"] = sorted(AUDIENCE_ALLOWED_FIELDS.keys())
+        schema_doc["travel_rule_profiles"] = ["US_FINCEN_31_CFR_1010_410F_3000", "FATF_REC16_1000"]
         schema_doc["mcp_tools"] = export_agent_tool_schemas("mcp")
     return schema_doc
 
@@ -1928,12 +2090,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--log-pub", default=None, help="SCITT transparency log Ed25519 public key PEM")
     p_ver.add_argument("--sql-pub", default=None, help="SQL completeness certificate public key PEM")
     p_ver.add_argument("--settlement-pub", default=None, help="Settlement anchor certificate public key PEM")
+    p_ver.add_argument("--intake-pub", default=None, help="Signed IntakeMappingCertificate public key PEM")
     p_ver.add_argument("--sql-cert", default=None, help="SQLCompletenessCertificate JSON (verify standalone or bind to --ledger)")
     p_ver.add_argument("--settlement-anchor", default=None, help="SettlementAnchorCertificate JSON (verify standalone or bind to --ledger)")
     p_ver.add_argument("--fbo-attestation", default=None, help="Standalone FboReconciliationAttestation JSON to verify")
     p_ver.add_argument("--fbo-pub", default=None, help="Public key PEM for standalone FBO attestation verification")
     p_ver.add_argument("--override-fixture", default=None, help="Standalone MLROOverrideFixture JSON to verify")
     p_ver.add_argument("--mlro-pub", default=None, help="MLRO public key PEM for standalone override fixture verification")
+    p_ver.add_argument("--travel-rule", default=None, help="IVMS101 transmittals JSON or TravelRuleComplianceCertificate JSON")
+    p_ver.add_argument(
+        "--travel-rule-profile",
+        default="US_FINCEN_31_CFR_1010_410F_3000",
+        choices=("US_FINCEN_31_CFR_1010_410F_3000", "FATF_REC16_1000"),
+        help="Travel Rule statutory profile (31 CFR 1010.410(f) $3k or FATF Rec. 16 $1k)",
+    )
+    p_ver.add_argument("--314b-exchange", dest="exchange_314b", default=None, help="Signed Section 314(b) interbank exchange JSON")
+    p_ver.add_argument(
+        "--audience",
+        default=None,
+        choices=(
+            "PUBLIC_SCITT_VERIFIER",
+            "SECTION_314B_PARTNER",
+            "JOINT_SAR_COFILER",
+            "INTERNAL_MRM_VALIDATOR",
+            "SOVEREIGN_EXAMINER",
+        ),
+        help="Expected 31 U.S.C. 5318(g)(2) statutory audience when verifying --disclosure-proof",
+    )
     p_ver.add_argument("--source-dir", default=None, help="Optional original CSV source directory")
     p_ver.add_argument("--require-approval", action="store_true")
     p_ver.add_argument("--require-scitt", action="store_true")
@@ -2008,7 +2191,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="PROPOSED_FDIC_12_CFR_PART_375_FBO",
         choices=("PROPOSED_FDIC_12_CFR_PART_375_FBO", "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"),
     )
-    p_ver.add_argument("--key", default=None, help="Ed25519 or Hybrid private key PEM (for --seal, --approve-out, --prove-settlement, or FBO)")
+    p_ver.add_argument("--key", default=None, help="Ed25519 or Hybrid private key PEM (for --seal, --approve-out, --prove-settlement, --travel-rule, or FBO)")
+    p_ver.add_argument(
+        "--kms-uri",
+        default=None,
+        help="Sovereign KMS/HSM/Split-Custody URI (awskms://, azkv://, enclave+https://, split://, file://)",
+    )
+    p_ver.add_argument(
+        "--allow-insecure-loopback-http",
+        action="store_true",
+        help="Allow plaintext HTTP strictly on 127.0.0.1/::1/localhost KMS/enclave emulators (non-production testing only)",
+    )
     p_ver.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
     p_ver.add_argument("--log-key", default=None, help="Ed25519 private key PEM for SCITT log")
     p_ver.add_argument("--log-id", default="argus-local-log")
@@ -2058,6 +2251,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Baseline BankPolicyPack JSON/YAML/CSV SOP for Below-the-Line (BTL) counterfactual policy diff against --policy-pack",
     )
     p_rep.add_argument("--key", default=None, help="Optional Ed25519 or Hybrid private key PEM to sign BTL governance report")
+    p_rep.add_argument("--kms-uri", default=None, help="Optional sovereign KMS/HSM/Split-Custody URI to sign BTL governance report")
+    p_rep.add_argument("--allow-insecure-loopback-http", action="store_true", help="Allow loopback HTTP KMS emulator")
     p_rep.add_argument(
         "--export-workpaper",
         default=None,
@@ -2093,6 +2288,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow local SQLite file paths inside argus_audit_sql over --mcp-stdio (disabled by default)",
     )
     p_srv.add_argument("--key", default=None, help="Optional persistent Ed25519 or Hybrid private key PEM")
+    p_srv.add_argument("--kms-uri", default=None, help="Optional persistent sovereign KMS/HSM/Split-Custody URI")
+    p_srv.add_argument("--allow-insecure-loopback-http", action="store_true", help="Allow loopback HTTP KMS emulator")
     p_srv.add_argument("--log-file", default=None, help="Optional persistent SCITT JSONL log path")
     p_srv.add_argument("--log-key", default=None, help="Optional persistent SCITT Ed25519 private key PEM")
     p_srv.set_defaults(func=_cmd_serve)
@@ -2189,6 +2386,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_sd = sub.add_parser("disclose")
     p_sd.add_argument("--bundle", required=True)
     p_sd.add_argument("--fields", required=True)
+    p_sd.add_argument(
+        "--audience",
+        default=None,
+        choices=(
+            "PUBLIC_SCITT_VERIFIER",
+            "SECTION_314B_PARTNER",
+            "JOINT_SAR_COFILER",
+            "INTERNAL_MRM_VALIDATOR",
+            "SOVEREIGN_EXAMINER",
+        ),
+    )
+    p_sd.add_argument("--joint-sar-digest", default=None)
     p_sd.add_argument("--out", default=None)
     p_sd.set_defaults(func=_cmd_disclose)
 
@@ -2196,6 +2405,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_vsd.add_argument("--proof", required=True)
     p_vsd.add_argument("--expected-root", default=None)
     p_vsd.add_argument("--log-pub", default=None)
+    p_vsd.add_argument(
+        "--audience",
+        default=None,
+        choices=(
+            "PUBLIC_SCITT_VERIFIER",
+            "SECTION_314B_PARTNER",
+            "JOINT_SAR_COFILER",
+            "INTERNAL_MRM_VALIDATOR",
+            "SOVEREIGN_EXAMINER",
+        ),
+    )
     p_vsd.set_defaults(func=_cmd_verify_disclosure)
 
     p_iso = sub.add_parser("ingest-iso20022")

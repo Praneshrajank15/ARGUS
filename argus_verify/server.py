@@ -71,11 +71,19 @@ from .crypto import (
     AnySigner,
     Ed25519Signer,
     HybridEd25519MLDSA65Signer,
+    Signer,
     load_any_signer_from_private_pem,
     parse_public_key_pem_bundle,
     verify_any_signature_envelope,
 )
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
+from .interbank import (
+    TravelRuleProfile,
+    audit_travel_rule_ivms101,
+    verify_314b_exchange,
+    verify_travel_rule_certificate,
+)
+from .kms import SplitCustodyHybridSigner, resolve_signer_from_uri
 from .ledger import CanonicalLedger
 from .mcp_server import (
     SUPPORTED_MCP_PROTOCOL_VERSIONS,
@@ -95,7 +103,12 @@ from .replay import (
     normalize_legacy_disposition,
     replay_historical_cohort,
 )
-from .selective_disclosure import SaltedClaimTree, create_selective_disclosure
+from .selective_disclosure import (
+    DisclosureAudience,
+    SaltedClaimTree,
+    TippingOffViolationError,
+    create_selective_disclosure,
+)
 from .settlement_anchor import (
     EvmBlockAnchor,
     EvmReceiptInclusionProof,
@@ -528,6 +541,7 @@ class VerifyBundleRequest(BaseModel):
     log_public_key_pem: str | None = None
     sql_public_key_pem: str | None = None
     settlement_public_key_pem: str | None = None
+    intake_public_key_pem: str | None = None
     expected_log_id: str | None = None
     policy_pack: dict[str, Any] | None = None
     expected_policy_digest: str | None = None
@@ -562,6 +576,30 @@ class SelectiveDiscloseRequest(BaseModel):
     scitt_leaf_payload: dict[str, Any] | None = None
     scitt_inclusion_proof: dict[str, Any] | None = None
     scitt_cose_receipt_b64: str | None = None
+    audience: DisclosureAudience | None = None
+    joint_sar_agreement_digest: str | None = None
+
+
+class TravelRuleVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[dict[str, Any]] | None = Field(default=None, max_length=10_000)
+    ledger: dict[str, Any] | None = None
+    regulatory_profile: TravelRuleProfile = "US_FINCEN_31_CFR_1010_410F_3000"
+    fx_rates_to_usd: dict[str, str] | None = None
+    sign: bool = True
+    certificate: dict[str, Any] | None = None
+    public_key_pem: str | None = None
+
+
+class Interbank314bVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    requester_cert: dict[str, Any]
+    responder_cert: dict[str, Any]
+    inquiry: dict[str, Any]
+    response: dict[str, Any] | None = None
+    log_public_key_pem: str | None = None
 
 
 class SQLAuditRequest(BaseModel):
@@ -768,15 +806,29 @@ def _load_public_key_pem_from_env(env_var: str) -> bytes | None:
     return pem_bytes
 
 
-def _extract_ed25519_log_signer(candidate: AnySigner | None) -> Ed25519Signer:
-    """Resolve an Ed25519Signer for RFC 9052 COSE SCITT log signing (extracting classical half if hybrid)."""
-    if isinstance(candidate, Ed25519Signer):
-        return candidate
+def _extract_ed25519_log_signer(candidate: AnySigner | None) -> Signer:
+    """Resolve an Ed25519-capable Signer for RFC 9052 COSE SCITT log signing."""
     if isinstance(candidate, HybridEd25519MLDSA65Signer):
         return candidate.ed25519_signer
+    if isinstance(candidate, SplitCustodyHybridSigner):
+        return candidate.ed25519_signer
+    if isinstance(candidate, Signer):
+        return candidate
     if candidate is None:
         return Ed25519Signer.generate()
     raise ValueError(f"Unsupported SCITT log signer type: {type(candidate).__name__}")
+
+
+def _load_kms_signer_from_env(env_var: str) -> AnySigner | None:
+    """Resolve a sovereign KMS/Enclave/Split-Custody signer from a URI environment variable."""
+    raw = os.environ.get(env_var)
+    if not raw or not raw.strip():
+        return None
+    allow_loopback = os.environ.get("ARGUS_KMS_ALLOW_LOOPBACK_HTTP", "").strip().lower() in ("1", "true", "yes")
+    return resolve_signer_from_uri(
+        raw.strip(),
+        allow_insecure_loopback_http=allow_loopback,
+    )
 
 
 def _resolve_sidecar_proposal(
@@ -831,7 +883,12 @@ def create_sidecar_app(
     allowed_mcp_hosts: Sequence[str] | None = None,
 ) -> FastAPI:
     """Create the hardened argus-verify HTTP sidecar with Dual-Surface Inspector & zero-salt boundary."""
-    signer: AnySigner = compiler_signer or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM") or Ed25519Signer.generate()
+    signer: AnySigner = (
+        compiler_signer
+        or _load_kms_signer_from_env("ARGUS_SIGNING_KMS_URI")
+        or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM")
+        or Ed25519Signer.generate()
+    )
     default_reviewer_signer: AnySigner | None = reviewer_signer or _load_signer_from_env("ARGUS_REVIEWER_KEY_PEM")
     default_sql_pub: bytes | None = sql_public_key_pem or _load_public_key_pem_from_env("ARGUS_SQL_PUBLIC_KEY_PEM")
     default_settle_pub: bytes | None = settlement_public_key_pem or _load_public_key_pem_from_env(
@@ -928,6 +985,7 @@ def create_sidecar_app(
             "verifier_version": VERIFIER_VERSION,
             "smt_available": is_smt_available(),
             "compiler_key_id": signer.key_id,
+            "signer_custody_mode": str(getattr(signer, "custody_mode", "LOCAL_MEMORY")),
             "log_id": tlog.log_id,
             "log_key_id": tlog.signer.key_id,
             "scitt_tree_size": tlog.tree_size,
@@ -977,6 +1035,8 @@ def create_sidecar_app(
                 "POST /v1/transparency/append",
                 "GET /v1/transparency/sth",
                 "POST /v1/disclose",
+                "POST /v1/travel-rule/verify",
+                "POST /v1/interbank/314b/verify",
             ],
         }
 
@@ -1978,6 +2038,7 @@ def create_sidecar_app(
             rev_pem = req.reviewer_public_key_pem.encode("utf-8") if req.reviewer_public_key_pem else None
             sql_pem = req.sql_public_key_pem.encode("utf-8") if req.sql_public_key_pem else None
             settle_pem = req.settlement_public_key_pem.encode("utf-8") if req.settlement_public_key_pem else None
+            intake_pem = req.intake_public_key_pem.encode("utf-8") if req.intake_public_key_pem else None
             log_pem = (
                 req.log_public_key_pem.encode("utf-8")
                 if req.log_public_key_pem
@@ -2004,6 +2065,7 @@ def create_sidecar_app(
                 log_public_key_pem=log_pem,
                 sql_public_key_pem=sql_pem,
                 settlement_public_key_pem=settle_pem,
+                intake_public_key_pem=intake_pem,
                 expected_log_id=req.expected_log_id,
                 policy_pack=pack,
                 expected_policy_digest=req.expected_policy_digest,
@@ -2074,10 +2136,64 @@ def create_sidecar_app(
                 scitt_leaf_payload=req.scitt_leaf_payload,
                 scitt_inclusion_proof=scitt_proof,
                 scitt_cose_receipt_bytes=cose_raw,
+                audience=req.audience,
+                joint_sar_agreement_digest=req.joint_sar_agreement_digest,
             )
+        except TippingOffViolationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid selective disclosure request: {exc}") from None
         return proof.to_dict()
+
+    @app.post("/v1/travel-rule/verify")
+    def travel_rule_verify_endpoint(req: TravelRuleVerifyRequest) -> dict[str, Any]:
+        """Audit IVMS101 / 31 CFR § 1010.410(f) & GENIUS Act Travel Rule transmittals or verify a signed cert."""
+        if (req.records is None) == (req.certificate is None):
+            raise HTTPException(status_code=400, detail="Provide exactly one of 'records' or 'certificate'")
+        try:
+            if req.certificate is not None:
+                pub_pem = req.public_key_pem.encode("utf-8") if req.public_key_pem else None
+                ok_tr, errs_tr = verify_travel_rule_certificate(req.certificate, public_key_pem=pub_pem)
+                return {
+                    "verified": ok_tr,
+                    "status": str(req.certificate.get("status", "UNKNOWN")),
+                    "certificate_digest": req.certificate.get("certificate_digest"),
+                    "errors": errs_tr,
+                }
+            assert req.records is not None
+            led = CanonicalLedger.from_dict(req.ledger) if req.ledger is not None else None
+            cert = audit_travel_rule_ivms101(
+                req.records,
+                ledger=led,
+                regulatory_profile=req.regulatory_profile,
+                fx_rates_to_usd=req.fx_rates_to_usd,
+                signer=signer if req.sign else None,
+            )
+            out_tr: dict[str, Any] = cert.to_dict()
+            if req.sign:
+                out_tr["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
+            return out_tr
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Travel Rule verification failed: {exc}") from None
+
+    @app.post("/v1/interbank/314b/verify")
+    def interbank_314b_verify_endpoint(req: Interbank314bVerifyRequest) -> dict[str, Any]:
+        """Verify a post-quantum bilateral FinCEN Section 314(b) collaborative risk exchange."""
+        try:
+            log_pem = req.log_public_key_pem.encode("utf-8") if req.log_public_key_pem else None
+            ok_ex, errs_ex = verify_314b_exchange(
+                req.inquiry,
+                req.response,
+                requester_cert=req.requester_cert,
+                responder_cert=req.responder_cert,
+                log_public_key_pem=log_pem,
+            )
+            return {
+                "verified": ok_ex,
+                "errors": errs_ex,
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Section 314(b) verification failed: {exc}") from None
 
     @app.post("/v1/sql/audit")
     def sql_audit_endpoint(req: SQLAuditRequest) -> dict[str, Any]:

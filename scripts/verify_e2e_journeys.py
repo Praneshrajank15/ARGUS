@@ -1563,7 +1563,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         assert init_r["result"]["serverInfo"]["name"] == "argus-verify"
 
         tools_r = _rpc_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8"))
-        assert len(tools_r["result"]["tools"]) == 6
+        assert len(tools_r["result"]["tools"]) == 8
 
         if inject_fault:
             # Smuggle IEEE-754 float literal -> firewall rejects with -32602 (breaks expected "result")
@@ -1651,7 +1651,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         headers={"Authorization": "Bearer j14-secret"},
         json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
     )
-    assert r_ok.status_code == 200 and len(r_ok.json()["result"]["tools"]) == 6
+    assert r_ok.status_code == 200 and len(r_ok.json()["result"]["tools"]) == 8
 
     return (
         ("Real OS subprocess argus serve --mcp-stdio", "JSON-RPC 2.0 NDJSON pipes", "FastAPI Sidecar ASGI POST /mcp"),

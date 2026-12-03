@@ -323,7 +323,7 @@ def test_mcp_stdio_subprocess_full_agent_loop_and_float_salt_defenses() -> None:
     # Provider tool schema exports for all 4 ecosystems
     for provider in ("mcp", "openai", "anthropic", "gemini"):
         schemas = export_agent_tool_schemas(provider)
-        assert len(schemas) == 6
+        assert len(schemas) == 8
     res_inproc, is_err = dispatch_agent_tool_call(
         "argus_ingest_tms", {"source_text": UNIT21_SAMPLE_CSV, "preset_or_spec": "unit21"}
     )
@@ -363,7 +363,7 @@ def test_mcp_stdio_subprocess_full_agent_loop_and_float_salt_defenses() -> None:
 
         tools_resp = _rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-        assert len(tool_names) == 6 and "argus_seal_bundle" in tool_names
+        assert len(tool_names) == 8 and "argus_seal_bundle" in tool_names
 
         res_read = _rpc({
             "jsonrpc": "2.0",
@@ -727,7 +727,7 @@ def test_sidecar_mcp_http_tms_intake_and_btl_workpaper_endpoints() -> None:
     r_tools = client.post(
         "/mcp", headers=auth, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
     )
-    assert r_tools.status_code == 200 and len(r_tools.json()["result"]["tools"]) == 6
+    assert r_tools.status_code == 200 and len(r_tools.json()["result"]["tools"]) == 8
     r_notif = client.post(
         "/mcp", headers=auth, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
     )
@@ -779,7 +779,7 @@ def test_cli_v22_schema_5_mece_verbs_and_4dep_mcp_stdio_purity(
     assert cli_main(["--schema"]) == 0
     schema = json.loads(capsys.readouterr().out)
     assert schema["visible_verbs"] == list(VISIBLE_VERBS)
-    assert len(schema["mcp_tools"]) == 6
+    assert len(schema["mcp_tools"]) == 8
     assert "unit21" in schema["intake_presets"]
     assert schema["btl_report_version"] == BTL_REPORT_VERSION
 
@@ -841,7 +841,7 @@ in_b = io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n')
 out_b = io.BytesIO()
 rc = run_mcp_stdio_server(ArgusMCPServer(), in_stream=in_b, out_stream=out_b)
 resp = json.loads(out_b.getvalue().decode("utf-8"))
-assert rc == 0 and len(resp["result"]["tools"]) == 6
+assert rc == 0 and len(resp["result"]["tools"]) == 8
 assert "fastapi" not in sys.modules and "uvicorn" not in sys.modules
 print("OK_4DEP_MCP")
 """

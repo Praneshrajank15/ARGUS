@@ -80,7 +80,7 @@ TravelRuleRail = Literal[
 ]
 
 _ISO_CCY_RE = re.compile(r"^[A-Z]{3,5}$")
-_HEX_WALLET_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{16,}$")
+_HEX_WALLET_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]{16,}$")
 _DIGITS_ONLY_RE = re.compile(r"^[0-9\s\-_./#]+$")
 
 _FORBIDDEN_PSEUDONYMS: frozenset[str] = frozenset({
@@ -885,13 +885,13 @@ def audit_travel_rule_ivms101(
                 )
             )
         if rec.rail in ("STABLECOIN_USDC", "STABLECOIN_PYUSD"):
-            if rec.issuer_freeze_capable is False or not rec.sanctions_screened:
+            if rec.issuer_freeze_capable is not True or not rec.sanctions_screened:
                 violations.append(
                     TravelRuleViolation(
                         code="GENIUS_ACT_FREEZE_OR_SANCTIONS_CONTROL_FAILED",
                         tx_id=rec.tx_id,
                         citation="GENIUS Act Pub. L. 119-27 § 4(a) / OFAC",
-                        message="Payment stablecoin transmittal requires active OFAC screening and issuer freeze/block capability",
+                        message="Payment stablecoin transmittal requires explicit issuer_freeze_capable=True and active OFAC screening",
                     )
                 )
 
