@@ -608,7 +608,7 @@ def test_s2_mcp_2025_06_18_origin_host_dns_rebinding_annotations_and_spotlightin
     )
     assert r_ok.status_code == 200
     tools = r_ok.json()["result"]["tools"]
-    assert len(tools) == 8
+    assert len(tools) == 9
     by_name = {t["name"]: t for t in tools}
     assert "argus_verify_travel_rule" in by_name
     assert "argus_disclose_314b_safe" in by_name
@@ -644,7 +644,7 @@ def test_s2_mcp_2025_06_18_origin_host_dns_rebinding_annotations_and_spotlightin
 
     # Provider schemas all export 8 tools
     for prov in ("mcp", "openai", "anthropic", "gemini"):
-        assert len(export_agent_tool_schemas(prov)) == 8
+        assert len(export_agent_tool_schemas(prov)) == 9
 
 
 # ── Test 3: Seam S3 (M224, M225, M226) — Fail-Closed BTL, Z3 Concrete Witness & Near-Miss Band ──

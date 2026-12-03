@@ -1563,7 +1563,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         assert init_r["result"]["serverInfo"]["name"] == "argus-verify"
 
         tools_r = _rpc_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8"))
-        assert len(tools_r["result"]["tools"]) == 8
+        assert len(tools_r["result"]["tools"]) == 9
 
         if inject_fault:
             # Smuggle IEEE-754 float literal -> firewall rejects with -32602 (breaks expected "result")
@@ -1651,7 +1651,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         headers={"Authorization": "Bearer j14-secret"},
         json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
     )
-    assert r_ok.status_code == 200 and len(r_ok.json()["result"]["tools"]) == 8
+    assert r_ok.status_code == 200 and len(r_ok.json()["result"]["tools"]) == 9
 
     return (
         ("Real OS subprocess argus serve --mcp-stdio", "JSON-RPC 2.0 NDJSON pipes", "FastAPI Sidecar ASGI POST /mcp"),
@@ -1659,7 +1659,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         (
             "Subprocess MCP server ran ingest -> seal loop with zero salts/private keys (rc=0)",
             "Float smuggling rejected fail-closed with JSON-RPC -32602",
-            "Sidecar POST /mcp enforced Bearer auth and returned all 8 MCP tools",
+            "Sidecar POST /mcp enforced Bearer auth and returned all 9 MCP tools",
         ),
     )
 
@@ -2222,13 +2222,304 @@ def _journey_j18_travel_rule_genius_and_z3_concrete_btl_witness(
     )
 
 
+def _journey_j19_c2sp_loopback_witness_quorum_and_equivocation(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    import http.server as _hs
+
+    from argus_verify.crypto import Ed25519Signer, HybridEd25519MLDSA65Signer, is_mldsa65_available
+    from argus_verify.federation import (
+        FederationEquivocationError,
+        RemoteHTTPWitnessClient,
+        SCITTWitness,
+        WitnessQuorumPolicy,
+        collect_quorum_cosignatures,
+        dispatch_witness_http_add_checkpoint,
+        verify_witness_quorum,
+    )
+    from argus_verify.transparency import TransparencyLog
+
+    log_signer = Ed25519Signer.generate()
+    tlog = TransparencyLog("consortium.example/j19-log", log_signer)
+    tlog.append_digest_leaf({"seq": 0, "event": "genesis"}, timestamp_utc="2026-06-15T10:00:00Z")
+    sth1 = tlog.current_sth(timestamp_utc="2026-06-15T10:00:00Z")
+
+    w1_state = tmp / "j19_w1_state.json"
+    w1_signer = Ed25519Signer.generate()
+    w1 = SCITTWitness("j19-w1-disk", w1_signer, state_path=w1_state)
+    w2 = SCITTWitness(
+        "j19-w2-pqc",
+        HybridEd25519MLDSA65Signer.generate() if is_mldsa65_available() else Ed25519Signer.generate(),
+    )
+    w3 = SCITTWitness("j19-w3-audit", Ed25519Signer.generate())
+    w_map = {"/w1": w1, "/w2": w2, "/w3": w3}
+    trusted = {tlog.log_id: log_signer.public_key_pem()}
+
+    class _J19Handler(_hs.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            st, hdrs, resp = dispatch_witness_http_add_checkpoint(
+                w_map[self.path], body, trusted_log_keys=trusted, cosigned_at_unix=1_781_520_100
+            )
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(st)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for hk, hv in hdrs.items():
+                self.send_header(hk, hv)
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _J19Handler)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        clients = [
+            RemoteHTTPWitnessClient(
+                witness_id=w.witness_id,
+                endpoint_url=f"{base}{p}",
+                witness_public_key_pem=w.public_key_pem,
+                allow_insecure_loopback_http=True,
+            )
+            for p, w in w_map.items()
+        ]
+        pol = WitnessQuorumPolicy("j19-2of3", 2, tuple(c.descriptor() for c in clients))
+
+        cosigs1 = collect_quorum_cosignatures(tlog, sth1, clients)
+        ok1, ids1, errs1 = verify_witness_quorum(sth1, cosigs1, pol, log_public_key_pem=log_signer.public_key_pem())
+        assert ok1 and not errs1 and len(ids1) == 3
+
+        # Restart witness 1 from atomic 0o600 disk checkpoint state before log growth
+        w_map["/w1"] = SCITTWitness("j19-w1-disk", w1_signer, state_path=w1_state)
+        tlog.append_digest_leaf({"seq": 1, "event": "growth"}, timestamp_utc="2026-06-15T10:05:00Z")
+        sth2 = tlog.current_sth(timestamp_utc="2026-06-15T10:05:00Z")
+        cosigs2 = collect_quorum_cosignatures(tlog, sth2, clients[:1] if inject_fault else clients)
+        ok2, _, errs2 = verify_witness_quorum(sth2, cosigs2, pol, log_public_key_pem=log_signer.public_key_pem())
+        assert ok2, f"2-of-3 quorum failed: {errs2}"
+
+        # Rollback submitted over HTTP -> 403 Forbidden + CLI-verified EquivocationProof
+        eq_proof = None
+        try:
+            clients[0].submit_checkpoint(sth1, log_public_key_pem=log_signer.public_key_pem(), old_size=0)
+        except FederationEquivocationError as exc:
+            eq_proof = exc.equivocation_proof
+        assert eq_proof is not None and eq_proof.violation_kind == "TREE_SIZE_ROLLBACK"
+
+        eq_p = tmp / "j19_equivocation.json"
+        log_pub_p = tmp / "j19_log.pub.pem"
+        w1_pub_p = tmp / "j19_w1.pub.pem"
+        eq_p.write_text(json.dumps(eq_proof.to_dict()), encoding="utf-8")
+        log_pub_p.write_bytes(log_signer.public_key_pem())
+        w1_pub_p.write_bytes(w1_signer.public_key_pem())
+        rc, out, err = _run_cli([
+            "verify",
+            str(eq_p),
+            "--log-pub",
+            str(log_pub_p),
+            "--compiler-pub",
+            str(w1_pub_p),
+            "--format",
+            "json",
+        ])
+        assert rc == 0 and json.loads(out)["verified"] is True, f"CLI equivocation verify failed: {out} {err}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)
+
+    return (
+        ("Real loopback TCP ThreadingHTTPServer (3 C2SP tlog-witness nodes)", "0o600 disk witness reload", "CLI verify EquivocationProof"),
+        (),
+        (
+            "2-of-3 witness quorum verified genesis + HTTP 409 consistency-synced growth after disk reload",
+            "Rollback attempt returned HTTP 403 + cryptographic EquivocationProof verified via CLI",
+            "Under-quorum 1-of-3 fault injection rejected fail-closed",
+        ),
+    )
+
+
+def _journey_j20_federated_314b_revocation_and_statutory_floor_gate(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    import hashlib as _hl
+
+    from fastapi.testclient import TestClient
+
+    from argus_verify.crypto import Ed25519Signer, HybridEd25519MLDSA65Signer, is_mldsa65_available
+    from argus_verify.federation import (
+        FederatedComplianceDirectory,
+        SCITTWitness,
+        WitnessQuorumPolicy,
+    )
+    from argus_verify.interbank import (
+        Section314bParticipantCert,
+        compute_blinded_314b_subject_token,
+        create_314b_inquiry,
+        create_314b_response,
+    )
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.policy import BankPolicyPack, MetricComparison, PolicyRule
+    from argus_verify.server import create_sidecar_app
+    from argus_verify.transparency import JsonlFileLogStore, TransparencyLog
+
+    log_signer = Ed25519Signer.generate()
+    tlog = TransparencyLog("consortium.example/j20-dir", log_signer, store=JsonlFileLogStore(tmp / "j20.jsonl"))
+    directory = FederatedComplianceDirectory(tlog)
+    w1 = SCITTWitness("j20-w1", Ed25519Signer.generate())
+    w2 = SCITTWitness(
+        "j20-w2",
+        HybridEd25519MLDSA65Signer.generate() if is_mldsa65_available() else Ed25519Signer.generate(),
+    )
+    qpol = WitnessQuorumPolicy("j20-2of2", 2, (w1.descriptor(), w2.descriptor()))
+
+    bank_a = Ed25519Signer.generate()
+    bank_b = Ed25519Signer.generate()
+    cert_a = Section314bParticipantCert.create(
+        institution_id="BANK-J20-A",
+        institution_name="First Sovereign Bank",
+        fincen_314b_notice_id="FINCEN-314B-2026-J20A",
+        valid_from_utc="2026-01-01T00:00:00Z",
+        expires_at_utc="2026-12-31T23:59:59Z",
+        public_key_pem=bank_a.public_key_pem(),
+    )
+    cert_b = Section314bParticipantCert.create(
+        institution_id="BANK-J20-B",
+        institution_name="Pacific Meridian Bank",
+        fincen_314b_notice_id="FINCEN-314B-2026-J20B",
+        valid_from_utc="2026-01-01T00:00:00Z",
+        expires_at_utc="2026-12-31T23:59:59Z",
+        public_key_pem=bank_b.public_key_pem(),
+    )
+    floor_pack = BankPolicyPack(
+        policy_id="POL-J20-FLOOR",
+        policy_version="2026.1",
+        institution_name="First Sovereign Bank",
+        rules=[
+            PolicyRule(
+                rule_id="STAT_CTR_10K",
+                description="Statutory CTR $10,000 floor",
+                effect="STATUTORY_FLOOR",
+                citation="31 CFR 1010.311",
+                condition=MetricComparison(metric="total_volume", op=">=", value="10000"),
+            ),
+        ],
+    )
+
+    idx_a, _, _ = directory.register_314b_participant(cert_a, timestamp_utc="2026-06-15T09:00:00Z")
+    idx_b, _, _ = directory.register_314b_participant(cert_b, timestamp_utc="2026-06-15T09:01:00Z")
+    idx_sf, _, _ = directory.anchor_statutory_floor_pack("BANK-J20-A", floor_pack, anchored_at_utc="2026-06-15T09:02:00Z")
+    if inject_fault:
+        directory.revoke_314b_participant(
+            cert_b.fincen_314b_notice_id,
+            institution_id=cert_b.institution_id,
+            revoked_at_utc="2026-06-15T11:50:00Z",
+        )
+
+    pa = directory.export_directory_proof(idx_a, witnesses=[w1, w2], quorum_policy=qpol, cosigned_at_unix=1_781_524_500)
+    pb = directory.export_directory_proof(idx_b, witnesses=[w1, w2], quorum_policy=qpol, cosigned_at_unix=1_781_524_500)
+    psf = directory.export_directory_proof(idx_sf, witnesses=[w1, w2], quorum_policy=qpol, cosigned_at_unix=1_781_524_500)
+
+    chan_key = _hl.sha256(b"j20-channel-key").digest()
+    tok = compute_blinded_314b_subject_token(chan_key, identifier_kind="TIN_EIN", identifier_value="55-1234567")
+    inq = create_314b_inquiry(
+        requester_cert=cert_a,
+        requester_signer=bank_a,
+        responder_institution_id=cert_b.institution_id,
+        blinded_subject_tokens=[tok],
+        typology_indicators=["STRUCTURING"],
+        risk_summary="Corroborating cross-bank velocity inquiry.",
+        issued_at_utc="2026-06-15T12:00:00Z",
+    )
+    resp = create_314b_response(
+        inquiry=inq,
+        responder_cert=cert_b,
+        responder_signer=bank_b,
+        matched_subject_tokens=[tok],
+        corroborated_typologies=["STRUCTURING"],
+        corroborated_volume_by_currency={"USD": "19000.00"},
+        response_summary="Confirmed matched inbound structuring wires.",
+        issued_at_utc="2026-06-15T12:05:00Z",
+    )
+
+    f314_obj = {
+        "inquiry": inq.to_dict(),
+        "response": resp.to_dict(),
+        "requester_cert": cert_a.to_dict(),
+        "responder_cert": cert_b.to_dict(),
+        "requester_directory_proof": pa.to_dict(),
+        "responder_directory_proof": pb.to_dict(),
+    }
+    f314_p = tmp / "j20_fed_314b.json"
+    qpol_p = tmp / "j20_qpol.json"
+    lpub_p = tmp / "j20_log.pub.pem"
+    f314_p.write_text(json.dumps(f314_obj), encoding="utf-8")
+    qpol_p.write_text(json.dumps(qpol.to_dict()), encoding="utf-8")
+    lpub_p.write_bytes(log_signer.public_key_pem())
+
+    rc, out, err = _run_cli([
+        "verify",
+        "--federated-proof",
+        str(f314_p),
+        "--quorum-policy",
+        str(qpol_p),
+        "--log-pub",
+        str(lpub_p),
+        "--format",
+        "json",
+    ])
+    assert rc == 0 and json.loads(out)["verified"] is True, f"CLI federated 314(b) failed: {out} {err}"
+
+    app = create_sidecar_app()
+    client = TestClient(app)
+    r_sf = client.post(
+        "/v1/federation/verify",
+        json={
+            "statutory_floor_check": {
+                "institution_id": "BANK-J20-A",
+                "candidate_policy_pack": floor_pack.model_dump(mode="json"),
+                "floor_directory_proof": psf.to_dict(),
+            },
+            "expected_quorum_policy": qpol.to_dict(),
+            "expected_log_public_key_pem": log_signer.public_key_pem().decode(),
+        },
+    )
+    assert r_sf.status_code == 200 and r_sf.json()["verified"] is True
+
+    mcp_srv = ArgusMCPServer()
+    mcp_out, mcp_err = mcp_srv.call_tool(
+        "argus_verify_federated_proof",
+        {
+            "federated_314b": f314_obj,
+            "expected_quorum_policy": qpol.to_dict(),
+            "expected_log_public_key_pem": log_signer.public_key_pem().decode(),
+        },
+    )
+    assert not mcp_err and mcp_out["verified"] is True
+
+    return (
+        ("CLI argus verify --federated-proof", "Sidecar POST /v1/federation/verify", "MCP tool argus_verify_federated_proof"),
+        (),
+        (
+            "Quorum-cosigned 314(b) registration + head-leaf non-revocation verified 100% offline across CLI/Sidecar/MCP",
+            "Quorum-anchored STATUTORY_FLOOR policy verified via Sidecar /v1/federation/verify",
+            "Injected post-registration 314(b) revocation fails closed with rc=1",
+        ),
+    )
+
+
 def run_all_journeys(
     *,
     prove_checks_can_fail: bool = False,
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 18 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 20 ranked actor journeys, optionally proving each check fails on injected fault."""
     specs: list[
         tuple[
             str,
@@ -2265,6 +2556,8 @@ def run_all_journeys(
         ("J16", "Bank CISO: Split-Custody Hybrid FIPS 204 KMS (AKV+AWS) & 6-Morphism pi_INTAKE", "Rung 3 (E2E real loopback KMS TCP + CLI + ViewModel)", lambda p, f: _journey_j16_split_custody_kms_and_6morphism_pi_intake(p, inject_fault=f)),
         ("J17", "Section 314(b) Fraud Desk: PQ Bilateral Risk Exchange, Tipping-Off & MCP DNS Guard", "Rung 3 (E2E real CLI + ASGI Sidecar + FIPS 204/HMAC)", lambda p, f: _journey_j17_section_314b_and_tipping_off_firewall(p, inject_fault=f)),
         ("J18", "GENIUS Act & MRM Officer: IVMS101 Travel Rule & Z3 Concrete Witness BTL Workpaper", "Rung 2 (E2E real CLI + Sidecar + Z3 Concrete Witness)", lambda p, f: _journey_j18_travel_rule_genius_and_z3_concrete_btl_witness(p, inject_fault=f)),
+        ("J19", "Consortium Witness Operator: Loopback C2SP 2-of-3 Quorum, Disk Reload & EquivocationProof", "Rung 3 (E2E real loopback TCP witnesses + disk + CLI)", lambda p, f: _journey_j19_c2sp_loopback_witness_quorum_and_equivocation(p, inject_fault=f)),
+        ("J20", "Interbank BSA Officer: Offline Quorum 314(b) Revocation Firewall & STATUTORY_FLOOR Drift Gate", "Rung 3 (E2E real CLI + Sidecar + MCP + disk JSONL)", lambda p, f: _journey_j20_federated_314b_revocation_and_statutory_floor_gate(p, inject_fault=f)),
     ]
 
     results: list[JourneyResult] = []
@@ -2312,7 +2605,7 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 18 ranked argus-verify v2.3 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 20 ranked argus-verify v2.4 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -2364,7 +2657,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"argus-verify v2.3 E2E Journey Verification "
+            f"argus-verify v2.4 E2E Journey Verification "
             f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
             f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
         )
@@ -2380,7 +2673,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 18 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL 20 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 

@@ -2465,6 +2465,161 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         ),
         fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_d3_travel_rule_31_cfr_1010_410f_ivms101_genius_freeze_cli_and_sidecar",),
     ),
+    # ── v2.4 Federated Threshold-Witness SCITT Counter-Signing & Verifiable Directory Mutants (M233–M240) ──
+    ComplianceMutant(
+        mutant_id="M233",
+        module="argus_verify.federation",
+        description="v2.4 C2SP witness auth regression: bypass verify_signed_tree_head in SCITTWitness.cosign_sth",
+        target=(
+            "        ok_sth, err_sth = verify_signed_tree_head(new_sth, log_public_key_pem)\n"
+            "        if not ok_sth:\n"
+            '            raise FederationError(f"SignedTreeHead signature verification failed: {err_sth}")'
+        ),
+        replacement=(
+            "        ok_sth, err_sth = True, None\n"
+            "        if not ok_sth:\n"
+            '            raise FederationError(f"SignedTreeHead signature verification failed: {err_sth}")'
+        ),
+        fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_c2sp_checkpoint_cosignature_and_witness_disk_monotonicity_equivocation",),
+    ),
+    ComplianceMutant(
+        mutant_id="M234",
+        module="argus_verify.federation",
+        description="v2.4 anti-equivocation regression: accept tree_size rollback in SCITTWitness.cosign_sth",
+        target=(
+            "            if new_sth.tree_size < prior.tree_size:\n"
+            "                eq_proof = self._build_equivocation_proof("
+        ),
+        replacement=(
+            "            if False and new_sth.tree_size < prior.tree_size:\n"
+            "                eq_proof = self._build_equivocation_proof("
+        ),
+        fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_c2sp_checkpoint_cosignature_and_witness_disk_monotonicity_equivocation",),
+    ),
+    ComplianceMutant(
+        mutant_id="M235",
+        module="argus_verify.federation",
+        description="v2.4 RFC 9162 monotonicity regression: bypass verify_consistency_proof in SCITTWitness.cosign_sth",
+        target=(
+            "            ok_cons, err_cons = verify_consistency_proof(\n"
+            "                prior.sth, new_sth, consistency_proof, log_public_key_pem\n"
+            "            )\n"
+            "            if not ok_cons:"
+        ),
+        replacement=(
+            "            ok_cons, err_cons = True, None\n"
+            "            if not ok_cons:"
+        ),
+        fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_c2sp_checkpoint_cosignature_and_witness_disk_monotonicity_equivocation",),
+    ),
+    ComplianceMutant(
+        mutant_id="M236",
+        module="argus_verify.federation",
+        description="v2.4 Sybil quorum regression: bypass SPKI component overlap deduplication in verify_witness_quorum",
+        target=(
+            "        comp_hashes = desc.spki_component_hashes()\n"
+            "        if comp_hashes & seen_spki:\n"
+            "            errors.append(\n"
+            '                f"Sybil key collision detected for witness {cosig.witness_id!r}: overlapping SPKI component"\n'
+            "            )\n"
+            "            continue"
+        ),
+        replacement=(
+            "        comp_hashes = desc.spki_component_hashes()\n"
+            "        if False and (comp_hashes & seen_spki):\n"
+            "            errors.append(\n"
+            '                f"Sybil key collision detected for witness {cosig.witness_id!r}: overlapping SPKI component"\n'
+            "            )\n"
+            "            continue"
+        ),
+        fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_sybil_spki_quorum_pqc_antidowngrade_and_split_custody_witness",),
+    ),
+    ComplianceMutant(
+        mutant_id="M237",
+        module="argus_verify.federation",
+        description="v2.4 threshold quorum regression: weaken k-of-n quorum gate in verify_witness_quorum to accept 1 witness",
+        target=(
+            "    if len(counted_ids) < policy.threshold:\n"
+            "        errors.append(\n"
+            '            f"Under-quorum checkpoint: verified {len(counted_ids)} distinct witnesses, "\n'
+            '            f"required >= {policy.threshold} ({policy.policy_id})"\n'
+            "        )\n"
+            "        return False, counted_ids, errors"
+        ),
+        replacement=(
+            "    if len(counted_ids) < 1:\n"
+            "        errors.append(\n"
+            '            f"Under-quorum checkpoint: verified {len(counted_ids)} distinct witnesses, "\n'
+            '            f"required >= {policy.threshold} ({policy.policy_id})"\n'
+            "        )\n"
+            "        return False, counted_ids, errors"
+        ),
+        fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_sybil_spki_quorum_pqc_antidowngrade_and_split_custody_witness",),
+    ),
+    ComplianceMutant(
+        mutant_id="M238",
+        module="argus_verify.federation",
+        description="v2.4 FinCEN 31 CFR 1010.540(b)(3) revocation regression: allow revoked Section 314(b) participant in verify_federated_314b_exchange",
+        target=(
+            "    if resp_c.fincen_314b_notice_id in all_revoked:\n"
+            "        errors.append(\n"
+            '            f"31 CFR 1010.540(b)(3) revocation block: responder notice \'{resp_c.fincen_314b_notice_id}\' "\n'
+            '            f"is revoked in quorum-verified directory"\n'
+            "        )"
+        ),
+        replacement=(
+            "    if False and resp_c.fincen_314b_notice_id in all_revoked:\n"
+            "        errors.append(\n"
+            '            f"31 CFR 1010.540(b)(3) revocation block: responder notice \'{resp_c.fincen_314b_notice_id}\' "\n'
+            '            f"is revoked in quorum-verified directory"\n'
+            "        )"
+        ),
+        fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_federated_interbank_directory_314b_revocation_and_statutory_floor_drift",),
+    ),
+    ComplianceMutant(
+        mutant_id="M239",
+        module="argus_verify.federation",
+        description="v2.4 statutory floor anchoring regression: bypass STATUTORY_FLOOR rule digest drift check in verify_federated_statutory_floors",
+        target=(
+            "    for rule_id, expected_digest in sorted(anchored_rules.items()):\n"
+            "        actual_digest = cand_rules.get(str(rule_id))\n"
+            "        if actual_digest != str(expected_digest):\n"
+            "            errors.append(\n"
+            '                f"STATUTORY_FLOOR drift detected on rule \'{rule_id}\': rule deleted, disabled, downgraded, "\n'
+            '                f"or modified relative to witness-quorum-anchored floor"\n'
+            "            )"
+        ),
+        replacement=(
+            "    for rule_id, expected_digest in sorted(anchored_rules.items()):\n"
+            "        actual_digest = cand_rules.get(str(rule_id))\n"
+            "        if False and actual_digest != str(expected_digest):\n"
+            "            errors.append(\n"
+            '                f"STATUTORY_FLOOR drift detected on rule \'{rule_id}\': rule deleted, disabled, downgraded, "\n'
+            '                f"or modified relative to witness-quorum-anchored floor"\n'
+            "            )"
+        ),
+        fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_federated_interbank_directory_314b_revocation_and_statutory_floor_drift",),
+    ),
+    ComplianceMutant(
+        mutant_id="M240",
+        module="argus_verify.federation",
+        description="v2.4 quorum-policy pinning regression: allow rogue self-signed WitnessQuorumPolicy substitution in verify_federated_directory_proof",
+        target=(
+            "    if expected_quorum_policy is not None:\n"
+            "        if obj.quorum_policy.policy_digest() != expected_quorum_policy.policy_digest():\n"
+            "            errors.append(\n"
+            '                "Quorum policy substitution rejected: proof quorum_policy digest does not match expected_quorum_policy"\n'
+            "            )"
+        ),
+        replacement=(
+            "    if False and expected_quorum_policy is not None:\n"
+            "        if obj.quorum_policy.policy_digest() != expected_quorum_policy.policy_digest():\n"
+            "            errors.append(\n"
+            '                "Quorum policy substitution rejected: proof quorum_policy digest does not match expected_quorum_policy"\n'
+            "            )"
+        ),
+        fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_federated_interbank_directory_314b_revocation_and_statutory_floor_drift",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""
