@@ -10,12 +10,14 @@ from .html_renderer import (
     render_inspector_html,
     render_inspector_overview_html,
     render_openapi_docs_html,
+    render_replay_workpaper_html,
 )
 from .markdown_renderer import (
     render_canary_workpaper_markdown,
     render_inspector_markdown,
     render_inspector_overview_markdown,
     render_llms_txt,
+    render_replay_workpaper_markdown,
 )
 from .negotiation import estimate_markdown_tokens, negotiate_representation
 from .security import (
@@ -37,7 +39,11 @@ from .security import (
     spotlight_untrusted_text,
     validate_inspector_id,
 )
-from .showcase import build_showcase_artifacts, export_static_inspector_bundle
+from .showcase import (
+    build_showcase_artifacts,
+    export_replay_workpaper_bundle,
+    export_static_inspector_bundle,
+)
 from .spans import ResolvedProofSpan, SectionSegment, resolve_section_proof_spans
 from .view_model import (
     VERDICT_METADATA,
@@ -77,6 +83,7 @@ __all__ = [
     "dumps_html_safe_json",
     "escape_html_text",
     "estimate_markdown_tokens",
+    "export_replay_workpaper_bundle",
     "export_static_inspector_bundle",
     "generate_spotlighting_nonce",
     "load_inspector_asset_text",
@@ -91,6 +98,8 @@ __all__ = [
     "render_inspector_overview_markdown",
     "render_llms_txt",
     "render_openapi_docs_html",
+    "render_replay_workpaper_html",
+    "render_replay_workpaper_markdown",
     "resolve_section_proof_spans",
     "sanitize_inline_markdown_code",
     "sanitize_untrusted_markdown_text",

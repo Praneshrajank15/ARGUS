@@ -25,6 +25,7 @@ from .view_model import InspectorViewModel
 
 if TYPE_CHECKING:
     from ..canary import CanaryEvaluationReport
+    from ..replay import BelowTheLineGovernanceReport, CohortReplayReport
 
 
 def render_inspector_markdown(
@@ -381,6 +382,104 @@ def render_canary_workpaper_markdown(
     return "\n".join(lines)
 
 
+def render_replay_workpaper_markdown(
+    report: CohortReplayReport | BelowTheLineGovernanceReport,
+    *,
+    spotlighting_nonce: str | None = None,
+) -> str:
+    """Render an OWASP LLM01 CaMeL + 128-bit Spotlighting Markdown workpaper for Cohort Replay or BTL Policy Diff."""
+    from ..replay import BelowTheLineGovernanceReport
+
+    nonce = spotlighting_nonce if spotlighting_nonce is not None else generate_spotlighting_nonce()
+    open_tag = spotlight_open_fence(nonce)
+    close_tag = spotlight_close_fence(nonce)
+
+    def _u(raw: str | None) -> str:
+        return spotlight_untrusted_text(raw or "", nonce=nonce)
+
+    def _c(raw: Any) -> str:
+        return sanitize_inline_markdown_code(str(raw if raw is not None else ""))
+
+    if isinstance(report, BelowTheLineGovernanceReport):
+        lines: list[str] = [
+            "# ARGUS-VERIFY BELOW-THE-LINE (BTL) POLICY GOVERNANCE WORKPAPER (AGENT MARKDOWN SURFACE)",
+            "",
+            "## SECURITY PROVENANCE NOTICE (SPOTLIGHTING — OWASP LLM01:2025)",
+            f"- `spotlighting_nonce`: `{nonce}`",
+            f"- `open_delimiter`: `{open_tag}`",
+            f"- `close_delimiter`: `{close_tag}`",
+            "- `data_plane_capability`: `PASSIVE_EVIDENCE_ONLY_NO_TOOL_CALLS`",
+            "",
+            "## AUTHORITATIVE BTL GOVERNANCE SUMMARY (MACHINE-VERIFIED)",
+            f"- `report_version`: `{_c(report.report_version)}`",
+            f"- `report_id`: `{_c(report.report_id)}`",
+            f"- `report_digest`: `{_c(report.report_digest)}`",
+            f"- `btl_gate_passed`: `{str(report.btl_gate_passed).lower()}`",
+            f"- `policy_engine`: `{_c(report.policy_engine)}`",
+            f"- `baseline_policy`: `{_c(report.baseline_policy_id)}` (`{_c(report.baseline_policy_digest)}`)",
+            f"- `candidate_policy`: `{_c(report.candidate_policy_id)}` (`{_c(report.candidate_policy_digest)}`)",
+            f"- `smt_regression_status`: `{_c(report.smt_regression_status)}`",
+            f"- `alert_volume_transition`: `{report.alert_volume_baseline} -> {report.alert_volume_candidate}` (`workload_delta_pct={_c(report.workload_delta_pct)}%`)",
+            f"- `newly_auto_cleared_btl_count`: `{report.newly_auto_cleared_btl_count}` (`95% Wilson=[{_c(report.btl_auto_clear_wilson_95[0])}, {_c(report.btl_auto_clear_wilson_95[1])}]`)",
+            f"- `newly_escalated_atl_count`: `{report.newly_escalated_atl_count}`",
+            f"- `historical_sar_suppressed_count`: `{report.historical_sar_suppressed_count}/{report.historical_sar_total}` (`95% Wilson=[{_c(report.sar_suppression_wilson_95[0])}, {_c(report.sar_suppression_wilson_95[1])}]`, `99% Wilson=[{_c(report.sar_suppression_wilson_99[0])}, {_c(report.sar_suppression_wilson_99[1])}]`)",
+            f"- `signed`: `{str(report.signature is not None).lower()}`",
+            "",
+            "## 3x3 COUNTERFACTUAL TRANSITION MATRIX",
+            "| Baseline \\ Candidate | ESCALATE_OR_SAR | AUTO_CLEAR_NO_SAR | HUMAN_TYPED_HOLE |",
+            "| :--- | ---: | ---: | ---: |",
+        ]
+        for b_act in ("ESCALATE_OR_SAR", "AUTO_CLEAR_NO_SAR", "HUMAN_TYPED_HOLE"):
+            row = report.transition_matrix.get(b_act, {})
+            lines.append(
+                f"| `{b_act}` | `{row.get('ESCALATE_OR_SAR', 0)}` | `{row.get('AUTO_CLEAR_NO_SAR', 0)}` | `{row.get('HUMAN_TYPED_HOLE', 0)}` |"
+            )
+        lines.extend([
+            "",
+            "## CASE-BY-CASE TRANSITION LEDGER",
+            "| Case ID (Untrusted) | Subject ID (Untrusted) | Legacy | Baseline | Candidate | Transition | MRM Risk Flag |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for item in report.case_transitions:
+            lines.append(
+                f"| {_u(item.case_id)} | {_u(item.subject_id)} | `{_c(item.legacy_disposition)}` "
+                f"| `{_c(item.baseline_action)}` | `{_c(item.candidate_action)}` "
+                f"| `{_c(item.transition_kind)}` | `{_c(item.risk_flag)}` |"
+            )
+        lines.append("")
+        return "\n".join(lines)
+
+    lines = [
+        "# ARGUS-VERIFY HISTORICAL COHORT SHADOW-AUDIT WORKPAPER (AGENT MARKDOWN SURFACE)",
+        "",
+        "## SECURITY PROVENANCE NOTICE (SPOTLIGHTING — OWASP LLM01:2025)",
+        f"- `spotlighting_nonce`: `{nonce}`",
+        f"- `open_delimiter`: `{open_tag}`",
+        f"- `close_delimiter`: `{close_tag}`",
+        "- `data_plane_capability`: `PASSIVE_EVIDENCE_ONLY_NO_TOOL_CALLS`",
+        "",
+        "## AUTHORITATIVE SHADOW REPLAY SUMMARY",
+        f"- `report_version`: `{_c(report.report_version)}`",
+        f"- `cohort_id`: `{_c(report.cohort_id)}`",
+        f"- `report_digest`: `{_c(report.report_digest)}`",
+        f"- `policy_digest`: `{_c(report.policy_digest or 'NONE')}`",
+        f"- `total_cases`: `{report.total_cases}` (`confirmed={report.confirmed_match_count}`, `divergences={report.divergence_count}`)",
+        f"- `false_dismissal_rate`: `{_c(report.false_dismissal_rate)}` (`95% Wilson=[{_c(report.false_dismissal_wilson_95[0])}, {_c(report.false_dismissal_wilson_95[1])}]`)",
+        f"- `defensive_sar_rate`: `{_c(report.defensive_sar_rate)}` (`95% Wilson=[{_c(report.defensive_sar_wilson_95[0])}, {_c(report.defensive_sar_wilson_95[1])}]`)",
+        "",
+        "## COHORT OUTCOME LEDGER",
+        "| Case ID (Untrusted) | Subject ID (Untrusted) | Legacy | Category | Violations |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for o in report.case_outcomes:
+        viols = ", ".join(o.violation_codes) if o.violation_codes else "NONE"
+        lines.append(
+            f"| {_u(o.case_id)} | {_u(o.subject_id)} | `{_c(o.legacy_disposition)}` | `{_c(o.category)}` | `{_c(viols)}` |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def render_llms_txt() -> str:
     """Render a strictly static, poison-proof `/llms.txt` agent discovery manifest (zero untrusted inputs)."""
     return "\n".join([
@@ -405,8 +504,10 @@ def render_llms_txt() -> str:
         "## Hardened Sidecar Endpoints & 5-Verb Agent CLI",
         "- `GET /health` & `GET /api/health`: Container liveness & verifier metadata (open even when `ARGUS_API_TOKEN` is enabled).",
         "- `GET /` (`Accept: application/json` default; supports `text/html` and `text/markdown`), `GET /docs` (air-gapped OpenAPI HTML), `GET /openapi.json`.",
+        "- `POST /mcp`: Stateless JSON-RPC 2.0 Model Context Protocol verification firewall (`tools/list`, `tools/call`, `resources/read`, zero salts, zero floats); air-gapped stdio via `argus serve --mcp-stdio`.",
+        "- `POST /v1/intake/tms`: Deterministic vendor/TMS schema intake (`unit21`, `sardine`, `hummingbird`, `actimize`, `ppsi_stablecoin`, `auto`, or custom `TMSMappingSpec`) pinned via `argus.intake.mapping.v1`.",
         "- `POST /v1/claim-ir/compile` (structural `ClaimIR` primary ingestion contract), `POST /v1/settlement/prove` (4-way `pi_SETTLE` multi-rail prover), `GET /v1/telemetry/canary` (64-case zero-FP canary JSON).",
-        "- `POST /v1/verify`, `POST /v1/verify-disposition`, `POST /v1/compile` (zero-salt response + bounded inspector indexing), `POST /v1/verify-bundle`, `POST /v1/policy/check`, `POST /v1/sql/audit`, `POST /v1/replay`, `POST /v1/reconcile/fbo`, `POST /v1/disclose`.",
-        "- CLI (`5` MECE verbs, `--format json`, `--schema`): `argus demo [--export-ui <dir>]`, `argus verify [--claim-ir <json>] [--require-claim-ir] [--canary]`, `argus audit-sql`, `argus replay [--canary]`, `argus serve`.",
+        "- `POST /v1/verify`, `POST /v1/verify-disposition`, `POST /v1/compile` (zero-salt response + bounded inspector indexing), `POST /v1/verify-bundle`, `POST /v1/policy/check`, `POST /v1/sql/audit`, `POST /v1/replay` (+ Below-the-Line workpapers at `/inspector/replay/{id}` & `/md`), `POST /v1/reconcile/fbo`, `POST /v1/disclose`.",
+        "- CLI (`5` MECE verbs, `--format json`, `--schema`): `argus demo [--export-ui <dir>]`, `argus verify [--intake-map <preset|spec>] [--claim-ir <json>] [--require-claim-ir] [--canary]`, `argus audit-sql`, `argus replay [--intake-map <preset|spec>] [--baseline-policy <sop>] [--export-workpaper <dir>] [--canary]`, `argus serve [--mcp-stdio]`.",
         "",
     ])

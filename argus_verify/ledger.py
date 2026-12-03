@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 if TYPE_CHECKING:
+    from .adapters.tms_intake import IntakeMappingCertificate
     from .settlement_anchor import SettlementAnchorCertificate
     from .sql_proof import SQLCompletenessCertificate
 
@@ -744,6 +745,7 @@ class CanonicalLedger:
         settlement_anchor: SettlementAnchorCertificate | Mapping[str, Any] | None = None,
         require_passed_settlement_anchor: bool = True,
         settlement_public_key_pem: bytes | None = None,
+        intake_mapping: IntakeMappingCertificate | Mapping[str, Any] | None = None,
         _allow_unkeyed_signed_sql_proof: bool = False,
     ) -> CanonicalLedger:
         ent_objs = [e if isinstance(e, EntityRecord) else EntityRecord.model_validate(dict(e)) for e in entities]
@@ -848,6 +850,8 @@ class CanonicalLedger:
             source_files=list(source_files or []),
             provenance=prov,
         )
+        if intake_mapping is not None:
+            built.bind_intake_mapping(intake_mapping)
         if settlement_anchor is not None:
             built.bind_settlement_anchor(
                 settlement_anchor,
@@ -855,6 +859,25 @@ class CanonicalLedger:
                 require_passed=require_passed_settlement_anchor,
             )
         return built
+
+    def bind_intake_mapping(
+        self,
+        intake_mapping: IntakeMappingCertificate | Mapping[str, Any],
+    ) -> None:
+        """Verify and bind a cryptographic `IntakeMappingCertificate` (`argus.intake.mapping.v1`) to this ledger."""
+        from .adapters.tms_intake import IntakeMappingCertificate, verify_intake_mapping_certificate
+
+        cert_obj = (
+            intake_mapping
+            if isinstance(intake_mapping, IntakeMappingCertificate)
+            else IntakeMappingCertificate.from_dict(intake_mapping)
+        )
+        ok_im, im_errs = verify_intake_mapping_certificate(cert_obj, self)
+        if not ok_im:
+            raise LedgerIntegrityError(
+                f"Invalid or tampered IntakeMappingCertificate: {'; '.join(im_errs)}"
+            )
+        self.reconciliation["intake_mapping"] = cert_obj.to_dict()
 
     def bind_settlement_anchor(
         self,
@@ -1003,11 +1026,17 @@ class CanonicalLedger:
                     self.reconciliation.get("settlement_anchor"), Mapping
                 ):
                     projected.reconciliation["settlement_anchor"] = dict(self.reconciliation["settlement_anchor"])
+                if "intake_mapping" in projected.reconciliation and isinstance(
+                    self.reconciliation.get("intake_mapping"), Mapping
+                ):
+                    projected.reconciliation["intake_mapping"] = dict(self.reconciliation["intake_mapping"])
             else:
                 if isinstance(self.reconciliation.get("sql_proof"), Mapping):
                     projected.reconciliation["sql_proof"] = dict(self.reconciliation["sql_proof"])
                 if isinstance(self.reconciliation.get("settlement_anchor"), Mapping):
                     projected.reconciliation["settlement_anchor"] = dict(self.reconciliation["settlement_anchor"])
+                if isinstance(self.reconciliation.get("intake_mapping"), Mapping):
+                    projected.reconciliation["intake_mapping"] = dict(self.reconciliation["intake_mapping"])
             sp = projected.reconciliation.get("sql_proof")
             if isinstance(sp, Mapping):
                 latest_ev = sp.get("latest_event_at_utc")
@@ -1105,6 +1134,9 @@ class CanonicalLedger:
         sql_proof = self.reconciliation.get("sql_proof")
         if isinstance(sql_proof, Mapping) and sql_proof.get("certificate_digest"):
             canonical_view["sql_proof_digest"] = str(sql_proof["certificate_digest"])
+        intake_mapping = self.reconciliation.get("intake_mapping")
+        if isinstance(intake_mapping, Mapping) and intake_mapping.get("certificate_digest"):
+            canonical_view["intake_mapping_digest"] = str(intake_mapping["certificate_digest"])
         return canonical_digest(canonical_view, domain=LEDGER_DIGEST_DOMAIN)
 
     def ledger_digest(self) -> str:
@@ -1121,6 +1153,9 @@ class CanonicalLedger:
         sql_proof = self.reconciliation.get("sql_proof")
         if isinstance(sql_proof, Mapping) and sql_proof.get("certificate_digest"):
             canonical_view["sql_proof_digest"] = str(sql_proof["certificate_digest"])
+        intake_mapping = self.reconciliation.get("intake_mapping")
+        if isinstance(intake_mapping, Mapping) and intake_mapping.get("certificate_digest"):
+            canonical_view["intake_mapping_digest"] = str(intake_mapping["certificate_digest"])
         settlement_anchor = self.reconciliation.get("settlement_anchor")
         if isinstance(settlement_anchor, Mapping) and settlement_anchor.get("anchor_digest"):
             canonical_view["settlement_anchor_digest"] = str(settlement_anchor["anchor_digest"])
@@ -1182,6 +1217,13 @@ class CanonicalLedger:
                 raise LedgerIntegrityError("reconciliation.settlement_anchor must be a JSON object")
             settlement_in = raw_sa
 
+        intake_in: Mapping[str, Any] | None = None
+        if recon_in is not None and recon_in.get("intake_mapping") is not None:
+            raw_im = recon_in["intake_mapping"]
+            if not isinstance(raw_im, Mapping):
+                raise LedgerIntegrityError("reconciliation.intake_mapping must be a JSON object")
+            intake_in = raw_im
+
         return cls.build(
             namespace=data["namespace"],
             entities=data.get("entities") or [],
@@ -1197,5 +1239,6 @@ class CanonicalLedger:
             settlement_anchor=settlement_in,
             settlement_public_key_pem=settlement_public_key_pem,
             require_passed_settlement_anchor=True,
+            intake_mapping=intake_in,
             _allow_unkeyed_signed_sql_proof=(sql_public_key_pem is None),
         )

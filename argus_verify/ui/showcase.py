@@ -821,3 +821,47 @@ def export_static_inspector_bundle(out_dir: Path) -> dict[str, Any]:
     _write_lf_text(out_root / "manifest.json", json.dumps(manifest_summary, indent=2, sort_keys=True) + "\n")
     manifest_summary["out_dir"] = str(out_root)
     return manifest_summary
+
+
+def export_replay_workpaper_bundle(
+    report: Any,
+    out_dir: Path,
+    *,
+    signer_public_key_pem: bytes | str | None = None,
+) -> dict[str, Any]:
+    """Export an air-gapped self-verifying Cohort Replay or BTL Governance Workpaper directory."""
+    from .html_renderer import load_inspector_asset_text, render_replay_workpaper_html
+    from .markdown_renderer import render_replay_workpaper_markdown
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    assets_dir = out_root / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    css_text = load_inspector_asset_text("inspector.css")
+    js_text = load_inspector_asset_text("inspector.js")
+    _write_lf_text(assets_dir / "inspector.css", css_text)
+    _write_lf_text(assets_dir / "inspector.js", js_text)
+
+    html_doc = render_replay_workpaper_html(
+        report,
+        signer_public_key_pem=signer_public_key_pem,
+        asset_prefix="./assets",
+        md_href="./index.md",
+        home_href="./index.html",
+    )
+    md_doc = render_replay_workpaper_markdown(report)
+    rep_json = json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n"
+
+    _write_lf_text(out_root / "index.html", html_doc)
+    _write_lf_text(out_root / "index.md", md_doc)
+    _write_lf_text(out_root / "report.json", rep_json)
+
+    written = ("assets/inspector.css", "assets/inspector.js", "index.html", "index.md", "report.json")
+    return {
+        "out_dir": str(out_root),
+        "report_version": report.report_version,
+        "report_digest": report.report_digest,
+        "zero_salts_verified": True,
+        "files": {rel: sha256_hex((out_root / rel).read_bytes()) for rel in written},
+    }

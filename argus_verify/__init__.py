@@ -84,6 +84,42 @@ if TYPE_CHECKING:
     from .adapters.iso20022 import (
         parse_iso20022_pacs008 as parse_iso20022_pacs008,
     )
+    from .adapters.tms_intake import (
+        INTAKE_MAPPING_DIGEST_DOMAIN as INTAKE_MAPPING_DIGEST_DOMAIN,
+    )
+    from .adapters.tms_intake import (
+        INTAKE_MAPPING_VERSION as INTAKE_MAPPING_VERSION,
+    )
+    from .adapters.tms_intake import (
+        TMS_PRESET_NAMES as TMS_PRESET_NAMES,
+    )
+    from .adapters.tms_intake import (
+        TMS_PRESETS as TMS_PRESETS,
+    )
+    from .adapters.tms_intake import (
+        IntakeMappingCertificate as IntakeMappingCertificate,
+    )
+    from .adapters.tms_intake import (
+        TMSIntakeError as TMSIntakeError,
+    )
+    from .adapters.tms_intake import (
+        TMSIntakeResult as TMSIntakeResult,
+    )
+    from .adapters.tms_intake import (
+        TMSMappingSpec as TMSMappingSpec,
+    )
+    from .adapters.tms_intake import (
+        detect_tms_preset as detect_tms_preset,
+    )
+    from .adapters.tms_intake import (
+        ingest_external_tms_export as ingest_external_tms_export,
+    )
+    from .adapters.tms_intake import (
+        load_tms_mapping_spec as load_tms_mapping_spec,
+    )
+    from .adapters.tms_intake import (
+        verify_intake_mapping_certificate as verify_intake_mapping_certificate,
+    )
     from .bundle import (
         ALLOWED_BUNDLE_MEMBERS as ALLOWED_BUNDLE_MEMBERS,
     )
@@ -573,6 +609,36 @@ if TYPE_CHECKING:
     from .llm_adapter import (
         strip_markdown_fences as strip_markdown_fences,
     )
+    from .mcp_server import (
+        MAX_MCP_MESSAGE_BYTES as MAX_MCP_MESSAGE_BYTES,
+    )
+    from .mcp_server import (
+        MCP_PROTOCOL_VERSION as MCP_PROTOCOL_VERSION,
+    )
+    from .mcp_server import (
+        SUPPORTED_MCP_PROTOCOL_VERSIONS as SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    )
+    from .mcp_server import (
+        ArgusMCPServer as ArgusMCPServer,
+    )
+    from .mcp_server import (
+        MCPProtocolError as MCPProtocolError,
+    )
+    from .mcp_server import (
+        dispatch_agent_tool_call as dispatch_agent_tool_call,
+    )
+    from .mcp_server import (
+        export_agent_tool_schemas as export_agent_tool_schemas,
+    )
+    from .mcp_server import (
+        list_mcp_tool_names as list_mcp_tool_names,
+    )
+    from .mcp_server import (
+        parse_mcp_json_strict as parse_mcp_json_strict,
+    )
+    from .mcp_server import (
+        run_mcp_stdio_server as run_mcp_stdio_server,
+    )
     from .policy import (
         ALL_POLICY_ATTRIBUTES as ALL_POLICY_ATTRIBUTES,
     )
@@ -808,7 +874,19 @@ if TYPE_CHECKING:
         verify_and_repair as verify_and_repair,
     )
     from .replay import (
+        ALL_EFFECTIVE_ACTIONS as ALL_EFFECTIVE_ACTIONS,
+    )
+    from .replay import (
         ALL_REPLAY_CATEGORIES as ALL_REPLAY_CATEGORIES,
+    )
+    from .replay import (
+        BTL_REPORT_DIGEST_DOMAIN as BTL_REPORT_DIGEST_DOMAIN,
+    )
+    from .replay import (
+        BTL_REPORT_SIG_DOMAIN as BTL_REPORT_SIG_DOMAIN,
+    )
+    from .replay import (
+        BTL_REPORT_VERSION as BTL_REPORT_VERSION,
     )
     from .replay import (
         OVERRIDE_FIXTURE_DIGEST_DOMAIN as OVERRIDE_FIXTURE_DIGEST_DOMAIN,
@@ -826,10 +904,19 @@ if TYPE_CHECKING:
         REPLAY_REPORT_VERSION as REPLAY_REPORT_VERSION,
     )
     from .replay import (
+        BelowTheLineGovernanceReport as BelowTheLineGovernanceReport,
+    )
+    from .replay import (
+        BTLRiskFlag as BTLRiskFlag,
+    )
+    from .replay import (
         CaseReplayOutcome as CaseReplayOutcome,
     )
     from .replay import (
         CohortReplayReport as CohortReplayReport,
+    )
+    from .replay import (
+        EffectivePolicyAction as EffectivePolicyAction,
     )
     from .replay import (
         HistoricalCohortCase as HistoricalCohortCase,
@@ -847,10 +934,19 @@ if TYPE_CHECKING:
         OverrideRegressionReport as OverrideRegressionReport,
     )
     from .replay import (
+        PolicyTransitionCase as PolicyTransitionCase,
+    )
+    from .replay import (
         ReplayCategory as ReplayCategory,
     )
     from .replay import (
         ReplayError as ReplayError,
+    )
+    from .replay import (
+        TransitionKind as TransitionKind,
+    )
+    from .replay import (
+        compare_cohort_policies_btl as compare_cohort_policies_btl,
     )
     from .replay import (
         export_mlro_override_fixture as export_mlro_override_fixture,
@@ -866,6 +962,9 @@ if TYPE_CHECKING:
     )
     from .replay import (
         replay_override_fixtures as replay_override_fixtures,
+    )
+    from .replay import (
+        verify_btl_governance_report as verify_btl_governance_report,
     )
     from .replay import (
         verify_mlro_override_fixture as verify_mlro_override_fixture,
@@ -1108,6 +1207,9 @@ if TYPE_CHECKING:
         compute_sri_sha384 as compute_sri_sha384,
     )
     from .ui import (
+        export_replay_workpaper_bundle as export_replay_workpaper_bundle,
+    )
+    from .ui import (
         export_static_inspector_bundle as export_static_inspector_bundle,
     )
     from .ui import (
@@ -1124,6 +1226,12 @@ if TYPE_CHECKING:
     )
     from .ui import (
         render_llms_txt as render_llms_txt,
+    )
+    from .ui import (
+        render_replay_workpaper_html as render_replay_workpaper_html,
+    )
+    from .ui import (
+        render_replay_workpaper_markdown as render_replay_workpaper_markdown,
     )
     from .verifier import (
         VERIFIER_VERSION as VERIFIER_VERSION,
@@ -1152,6 +1260,7 @@ def _coerce_ledger(
     ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
     *,
     namespace: str = "sdk_ledger",
+    intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
 ) -> CanonicalLedger:
     import json
     from pathlib import Path
@@ -1167,6 +1276,20 @@ def _coerce_ledger(
         )
     if isinstance(ledger, CanonicalLedger):
         return ledger
+    if intake_map is not None:
+        from .adapters.tms_intake import ingest_external_tms_export
+
+        if isinstance(ledger, (str, Path)):
+            return ingest_external_tms_export(
+                ledger, spec_or_preset=intake_map, namespace=namespace
+            ).ledger
+        raw_json = json.dumps(dict(ledger)).encode("utf-8")
+        return ingest_external_tms_export(
+            raw_json,
+            spec_or_preset=intake_map,
+            namespace=namespace,
+            source_format="JSON",
+        ).ledger
     if isinstance(ledger, (str, Path)):
         p = Path(ledger)
         if p.is_dir():
@@ -1300,11 +1423,12 @@ def verify(
     *,
     policy: VerificationPolicy | BankPolicyPack | Path | str | None = None,
     namespace: str = "sdk_ledger",
+    intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
 ) -> VerificationResult:
     """Deterministically verify an untrusted proposal or structural ClaimIR against a pinned CanonicalLedger."""
     from .verifier import verify_investigation
 
-    led = _coerce_ledger(ledger, namespace=namespace)
+    led = _coerce_ledger(ledger, namespace=namespace, intake_map=intake_map)
     prop = _coerce_proposal(proposal, ledger=led)
     ver_pol = _coerce_verification_policy(policy)
     return verify_investigation(prop, led, policy=ver_pol)
@@ -1405,6 +1529,7 @@ def seal(
     include_fincen_xml: bool = True,
     compiled_at_utc: str | None = None,
     namespace: str = "sdk_ledger",
+    intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
 ) -> CompiledBundle:
     """Verify and compile a signed RFC-8785 / RFC-9942 Evidence Bundle (optionally writing `.zip`)."""
     from pathlib import Path
@@ -1412,7 +1537,7 @@ def seal(
     from .bundle import compile_signed_bundle, write_bundle_zip
     from .crypto import Ed25519Signer
 
-    led = _coerce_ledger(ledger, namespace=namespace)
+    led = _coerce_ledger(ledger, namespace=namespace, intake_map=intake_map)
     prop = _coerce_proposal(proposal, ledger=led)
     ver_pol = _coerce_verification_policy(policy)
     eff_signer = signer if signer is not None else Ed25519Signer.generate()
@@ -1438,6 +1563,7 @@ def _replay_sdk(
     smt_config: SMTConfig | None = None,
     replayed_at_utc: str | None = None,
     namespace: str = "sdk_replay",
+    intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
 ) -> CohortReplayReport:
     """Shadow-audit a historical bank disposition cohort read-only against argus-verify."""
     from pathlib import Path
@@ -1445,12 +1571,28 @@ def _replay_sdk(
     from .policy import BankPolicyPack
     from .replay import load_historical_cohort_csv, replay_historical_cohort
 
-    cohort_cases = (
-        load_historical_cohort_csv(cases)
-        if isinstance(cases, (Path, str, bytes))
-        else list(cases)
-    )
-    default_led = _coerce_ledger(ledger, namespace=namespace) if ledger is not None else None
+    default_led: CanonicalLedger | None = None
+    if intake_map is not None and isinstance(cases, (Path, str, bytes)):
+        from .adapters.tms_intake import ingest_external_tms_export
+
+        ingested = ingest_external_tms_export(cases, spec_or_preset=intake_map, namespace=namespace)
+        cohort_cases = ingested.cohort_cases
+        default_led = (
+            _coerce_ledger(ledger, namespace=namespace, intake_map=intake_map)
+            if ledger is not None
+            else ingested.ledger
+        )
+    else:
+        cohort_cases = (
+            load_historical_cohort_csv(cases)
+            if isinstance(cases, (Path, str, bytes))
+            else list(cases)
+        )
+        default_led = (
+            _coerce_ledger(ledger, namespace=namespace, intake_map=intake_map)
+            if ledger is not None
+            else None
+        )
     pack: BankPolicyPack | None = None
     if isinstance(policy, BankPolicyPack):
         pack = policy
@@ -1473,6 +1615,7 @@ def replay(
     smt_config: SMTConfig | None = None,
     replayed_at_utc: str | None = None,
     namespace: str = "sdk_replay",
+    intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
 ) -> CohortReplayReport:
     """Shadow-audit a historical bank disposition cohort read-only against argus-verify."""
     return _replay_sdk(
@@ -1482,6 +1625,7 @@ def replay(
         smt_config=smt_config,
         replayed_at_utc=replayed_at_utc,
         namespace=namespace,
+        intake_map=intake_map,
     )
 
 
@@ -1511,6 +1655,20 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "parse_iso20022_camt053",
         "parse_iso20022_pacs004",
         "parse_iso20022_pacs008",
+    ),
+    ".adapters.tms_intake": (
+        "INTAKE_MAPPING_DIGEST_DOMAIN",
+        "INTAKE_MAPPING_VERSION",
+        "TMS_PRESET_NAMES",
+        "TMS_PRESETS",
+        "IntakeMappingCertificate",
+        "TMSIntakeError",
+        "TMSIntakeResult",
+        "TMSMappingSpec",
+        "detect_tms_preset",
+        "ingest_external_tms_export",
+        "load_tms_mapping_spec",
+        "verify_intake_mapping_certificate",
     ),
     ".bundle": (
         "ALLOWED_BUNDLE_MEMBERS",
@@ -1697,6 +1855,18 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "propose_with_repair",
         "strip_markdown_fences",
     ),
+    ".mcp_server": (
+        "MAX_MCP_MESSAGE_BYTES",
+        "MCP_PROTOCOL_VERSION",
+        "SUPPORTED_MCP_PROTOCOL_VERSIONS",
+        "ArgusMCPServer",
+        "MCPProtocolError",
+        "dispatch_agent_tool_call",
+        "export_agent_tool_schemas",
+        "list_mcp_tool_names",
+        "parse_mcp_json_strict",
+        "run_mcp_stdio_server",
+    ),
     ".policy": (
         "ALL_POLICY_ATTRIBUTES",
         "ALL_POLICY_METRICS",
@@ -1788,26 +1958,37 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "verify_and_repair",
     ),
     ".replay": (
+        "ALL_EFFECTIVE_ACTIONS",
         "ALL_REPLAY_CATEGORIES",
+        "BTL_REPORT_DIGEST_DOMAIN",
+        "BTL_REPORT_SIG_DOMAIN",
+        "BTL_REPORT_VERSION",
         "OVERRIDE_FIXTURE_DIGEST_DOMAIN",
         "OVERRIDE_FIXTURE_SIG_DOMAIN",
         "OVERRIDE_FIXTURE_VERSION",
         "REPLAY_REPORT_DIGEST_DOMAIN",
         "REPLAY_REPORT_VERSION",
+        "BTLRiskFlag",
+        "BelowTheLineGovernanceReport",
         "CaseReplayOutcome",
         "CohortReplayReport",
+        "EffectivePolicyAction",
         "HistoricalCohortCase",
         "LegacyDisposition",
         "MLROOverrideFixture",
         "OverrideRegressionItem",
         "OverrideRegressionReport",
+        "PolicyTransitionCase",
         "ReplayCategory",
         "ReplayError",
+        "TransitionKind",
+        "compare_cohort_policies_btl",
         "export_mlro_override_fixture",
         "load_historical_cohort_csv",
         "normalize_legacy_disposition",
         "replay_historical_cohort",
         "replay_override_fixtures",
+        "verify_btl_governance_report",
         "verify_mlro_override_fixture",
     ),
     ".selective_disclosure": (
@@ -1902,12 +2083,15 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "build_inspector_view_model",
         "build_inspector_view_model_from_zip",
         "compute_sri_sha384",
+        "export_replay_workpaper_bundle",
         "export_static_inspector_bundle",
         "render_canary_workpaper_html",
         "render_canary_workpaper_markdown",
         "render_inspector_html",
         "render_inspector_markdown",
         "render_llms_txt",
+        "render_replay_workpaper_html",
+        "render_replay_workpaper_markdown",
     ),
     ".verifier": (
         "VERIFIER_VERSION",

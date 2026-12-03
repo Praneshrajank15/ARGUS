@@ -18,6 +18,7 @@ from .view_model import InspectorViewModel
 
 if TYPE_CHECKING:
     from ..canary import CanaryEvaluationReport
+    from ..replay import BelowTheLineGovernanceReport, CohortReplayReport
 
 _ASSET_PACKAGE = "argus_verify.ui"
 
@@ -951,6 +952,302 @@ def render_canary_workpaper_html(
         "  </footer>\n"
         "</div>\n"
         f'<script id="argus-canary-data" type="application/json">{embedded_json}</script>\n'
+        f'<script src="{js_href}" integrity="{esc(js_sri)}" defer></script>\n'
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def render_replay_workpaper_html(
+    report: CohortReplayReport | BelowTheLineGovernanceReport,
+    *,
+    signer_public_key_pem: bytes | str | None = None,
+    asset_prefix: str = "/inspector/assets",
+    md_href: str | None = None,
+    home_href: str = "/",
+) -> str:
+    """Render an Archival Swiss-Ledger HTML workpaper for Cohort Shadow Replay or Below-the-Line (BTL) Policy Diff."""
+    from ..replay import BelowTheLineGovernanceReport
+
+    esc = escape_html_text
+    css_href = _safe_relative_href(f"{asset_prefix.rstrip('/')}/inspector.css")
+    js_href = _safe_relative_href(f"{asset_prefix.rstrip('/')}/inspector.js")
+    css_sri = _asset_sri("inspector.css")
+    js_sri = _asset_sri("inspector.js")
+    safe_home = _safe_relative_href(home_href)
+
+    switcher_items: list[str] = [f'<a class="case-tab" href="{safe_home}">INDEX</a>']
+    switcher_items.append('<a class="case-tab" href="/inspector/demo">DEMO</a>')
+    switcher_items.append('<a class="case-tab" href="/inspector/canary">CANARY</a>')
+    if md_href:
+        switcher_items.append(
+            f'<a class="case-tab case-tab-md" href="{_safe_relative_href(md_href)}">AGENT /MD SURFACE</a>'
+        )
+
+    if isinstance(report, BelowTheLineGovernanceReport):
+        pub_pem_str: str | None = None
+        if signer_public_key_pem is not None:
+            pub_pem_str = (
+                signer_public_key_pem.decode("utf-8")
+                if isinstance(signer_public_key_pem, bytes)
+                else str(signer_public_key_pem)
+            )
+            if "PRIVATE KEY" in pub_pem_str:
+                raise ValueError("PRIVATE KEY material is strictly forbidden in public BTL HTML workpapers")
+
+        gate_ok = report.btl_gate_passed
+        banner_cls = "verdict-approved" if gate_ok else "verdict-tampered"
+        banner_token = (
+            "[BTL GOVERNANCE GATE PASSED // ZERO HISTORICAL SAR SUPPRESSION]"
+            if gate_ok
+            else "[CRITICAL GOVERNANCE BREAK // HISTORICAL_SAR_SUPPRESSED_CRITICAL]"
+        )
+        banner_role = "status" if gate_ok else "alert"
+
+        actions = ("ESCALATE_OR_SAR", "AUTO_CLEAR_NO_SAR", "HUMAN_TYPED_HOLE")
+        matrix_rows = "".join(
+            "<tr>"
+            f'<td class="mono">{esc(b_act)}</td>'
+            + "".join(
+                f'<td class="num">{int(report.transition_matrix.get(b_act, {}).get(c_act, 0))}</td>'
+                for c_act in actions
+            )
+            + "</tr>"
+            for b_act in actions
+        )
+
+        case_rows: list[str] = []
+        for item in report.case_transitions:
+            risk_badge = _render_state_badge(item.risk_flag)
+            rules_delta = (
+                f"+{','.join(item.added_rules) or 'none'} / -{','.join(item.dropped_rules) or 'none'}"
+            )
+            case_rows.append(
+                f'<tr data-btl-transition="{esc(item.transition_kind)}" data-btl-risk="{esc(item.risk_flag)}">'
+                f'<td class="mono">{esc(item.case_id)}</td>'
+                f'<td class="mono">{esc(item.subject_id)}</td>'
+                f'<td class="mono">{esc(item.legacy_disposition)}</td>'
+                f'<td class="mono">{esc(item.baseline_action)}</td>'
+                f'<td class="mono">{esc(item.candidate_action)}</td>'
+                f'<td class="mono">{esc(item.transition_kind)}</td>'
+                f"<td>{risk_badge}</td>"
+                f'<td class="mono">{esc(rules_delta)}</td>'
+                "</tr>"
+            )
+
+        loosening_html = (
+            "".join(f'<li class="mono">{esc(f)}</li>' for f in report.smt_loosening_findings)
+            if report.smt_loosening_findings
+            else '<li class="mono">NONE — Z3 / exact policy diff reported zero relaxation counterexamples.</li>'
+        )
+        webcrypto_badge = (
+            '<span id="btl-webcrypto-status" class="state-badge" data-webcrypto-state="PENDING">'
+            "WEBCRYPTO BTL: VERIFYING...</span>"
+            if report.signature is not None and pub_pem_str is not None
+            else '<span id="btl-webcrypto-status" class="state-badge" data-webcrypto-state="UNSIGNED">'
+            "WEBCRYPTO BTL: UNSIGNED_REPORT</span>"
+        )
+        embedded_payload: dict[str, Any] = {
+            "report_version": report.report_version,
+            "report_id": report.report_id,
+            "report_digest": report.report_digest,
+            "btl_gate_passed": report.btl_gate_passed,
+            "historical_sar_suppressed_count": report.historical_sar_suppressed_count,
+            "signature": dict(report.signature) if report.signature is not None else None,
+            "signer_public_key_pem": pub_pem_str,
+        }
+        embedded_json = dumps_html_safe_json(embedded_payload)
+
+        return (
+            "<!DOCTYPE html>\n"
+            '<html lang="en">\n'
+            "<head>\n"
+            '  <meta charset="utf-8">\n'
+            '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f'  <meta http-equiv="Content-Security-Policy" content="{esc(HTML_META_CSP)}">\n'
+            f"  <title>argus-verify Below-the-Line MRM Governance Workpaper | {esc(report.baseline_policy_id)} -> {esc(report.candidate_policy_id)}</title>\n"
+            f'  <link rel="stylesheet" href="{css_href}" integrity="{esc(css_sri)}">\n'
+            "</head>\n"
+            "<body>\n"
+            '<a class="skip-link" href="#btl-workpaper">Skip to Below-the-Line governance workpaper</a>\n'
+            '<div class="page-shell">\n'
+            '  <header class="masthead">\n'
+            '    <div class="masthead-top">\n'
+            "      <div>\n"
+            "        <h1>ARGUS-VERIFY BELOW-THE-LINE (BTL) POLICY GOVERNANCE WORKPAPER</h1>\n"
+            f'        <p class="masthead-subtitle mono">Report ID: {esc(report.report_id)} | Engine: {esc(report.policy_engine)} | Digest (argus.replay.btl.v1): {esc(_short_digest(report.report_digest))}</p>\n'
+            "      </div>\n"
+            f'      <div class="mono panel-kicker">SR 26-2 Fn.3 / OCC BTL Validation · {webcrypto_badge}</div>\n'
+            "    </div>\n"
+            '    <nav class="case-switcher" aria-label="Governance workpaper navigation">\n'
+            '      <span class="switcher-label">Surface:</span>\n'
+            f"      {''.join(switcher_items)}\n"
+            "    </nav>\n"
+            "  </header>\n"
+            f'  <section id="verdict-banner" class="verdict-banner {banner_cls}" role="{banner_role}" aria-label="Below-the-Line governance gate status">\n'
+            '    <div class="verdict-header">\n'
+            f'      <span id="verdict-token" class="verdict-token">{esc(banner_token)}</span>\n'
+            f'      <span class="verdict-meta">Baseline: {esc(report.baseline_policy_id)} ({esc(_short_digest(report.baseline_policy_digest))}) -> Candidate: {esc(report.candidate_policy_id)} ({esc(_short_digest(report.candidate_policy_digest))}) | Z3 Diff: {esc(report.smt_regression_status)}</span>\n'
+            "    </div>\n"
+            '    <p class="verdict-guidance">Unites formal Z3 policy regression proofs with empirical historical cohort transitions. Any suppression of a previously filed historical SAR fails closed to protect against undocumented threshold loosening.</p>\n'
+            "  </section>\n"
+            '  <section class="confusion-grid" aria-label="Below-the-Line executive summary metrics">\n'
+            '    <article class="confusion-cell verdict-pending">\n'
+            "      <h3>ALERT WORKLOAD DELTA</h3>\n"
+            f'      <p class="confusion-value">{report.alert_volume_baseline} -> {report.alert_volume_candidate} ({esc(report.workload_delta_pct)}%)</p>\n'
+            f'      <p class="confusion-meta">Across {report.total_cases} cohort cases ({report.unchanged_count} unchanged)</p>\n'
+            "    </article>\n"
+            '    <article class="confusion-cell verdict-pending">\n'
+            "      <h3>NEWLY AUTO-CLEARED (BTL)</h3>\n"
+            f'      <p class="confusion-value">{report.newly_auto_cleared_btl_count} / {report.total_cases}</p>\n'
+            f'      <p class="confusion-meta">95% Wilson CI [{esc(report.btl_auto_clear_wilson_95[0])}, {esc(report.btl_auto_clear_wilson_95[1])}] · ATL Escalated: {report.newly_escalated_atl_count}</p>\n'
+            "    </article>\n"
+            f'    <article class="confusion-cell {"verdict-approved" if gate_ok else "verdict-tampered"}">\n'
+            "      <h3>HISTORICAL SARs SUPPRESSED (MUST BE 0)</h3>\n"
+            f'      <p class="confusion-value">{report.historical_sar_suppressed_count} / {report.historical_sar_total}</p>\n'
+            f'      <p class="confusion-meta">95% CI [{esc(report.sar_suppression_wilson_95[0])}, {esc(report.sar_suppression_wilson_95[1])}] · 99% [{esc(report.sar_suppression_wilson_99[0])}, {esc(report.sar_suppression_wilson_99[1])}]</p>\n'
+            "    </article>\n"
+            '    <article class="confusion-cell verdict-approved">\n'
+            "      <h3>NEWLY CAUGHT FALSE DISMISSALS</h3>\n"
+            f'      <p class="confusion-value">{report.newly_caught_false_dismissals_count}</p>\n'
+            f'      <p class="confusion-meta">Validated BTL false-positive reductions: {report.defensive_sar_reduced_count}</p>\n'
+            "    </article>\n"
+            "  </section>\n"
+            '  <main id="btl-workpaper" class="bento-grid">\n'
+            '    <section class="panel panel-span-6">\n'
+            '      <div class="panel-head">\n'
+            "        <h2>3x3 Counterfactual Disposition Transition Matrix</h2>\n"
+            '        <span class="panel-kicker">Rows = Baseline Policy · Columns = Candidate Policy</span>\n'
+            "      </div>\n"
+            '      <div class="table-scroll">\n'
+            '        <table class="forensic-table">\n'
+            '          <thead><tr><th>Baseline \\ Candidate</th><th class="num">ESCALATE_OR_SAR</th><th class="num">AUTO_CLEAR_NO_SAR</th><th class="num">HUMAN_TYPED_HOLE</th></tr></thead>\n'
+            f"          <tbody>{matrix_rows}</tbody>\n"
+            "        </table>\n"
+            "      </div>\n"
+            "    </section>\n"
+            '    <section class="panel panel-span-6">\n'
+            '      <div class="panel-head">\n'
+            "        <h2>Abstract Z3 Policy Regression Proof</h2>\n"
+            f'        <span class="panel-kicker">Status: {esc(report.smt_regression_status)}</span>\n'
+            "      </div>\n"
+            f'      <ul class="audit-list">{loosening_html}</ul>\n'
+            "    </section>\n"
+            '    <section class="panel panel-span-12">\n'
+            '      <div class="panel-head">\n'
+            f"        <h2>Case-by-Case Below-the-Line Transition Ledger ({report.total_cases} Cases)</h2>\n"
+            '        <span class="panel-kicker">Zero-Eval Filterable Matrix · Full No-JS Readability</span>\n'
+            "      </div>\n"
+            '      <div class="filter-bar" role="group" aria-label="Filter Below-the-Line case transitions">\n'
+            '        <span class="switcher-label">Transition Filter:</span>\n'
+            '        <button type="button" class="filter-btn" data-filter-group="btl" data-filter-value="ALL" aria-pressed="true">ALL</button>\n'
+            '        <button type="button" class="filter-btn" data-filter-group="btl" data-filter-value="NEWLY_AUTO_CLEARED_BTL" aria-pressed="false">BTL AUTO-CLEARED</button>\n'
+            '        <button type="button" class="filter-btn" data-filter-group="btl" data-filter-value="NEWLY_ESCALATED_ATL" aria-pressed="false">ATL ESCALATED</button>\n'
+            '        <button type="button" class="filter-btn" data-filter-group="btl" data-filter-value="CRITICAL" aria-pressed="false">CRITICAL SUPPRESSIONS</button>\n'
+            '        <button type="button" class="filter-btn" data-filter-group="btl" data-filter-value="UNCHANGED" aria-pressed="false">UNCHANGED</button>\n'
+            f'        <span id="btl-filter-count" class="panel-kicker">{report.total_cases}/{report.total_cases} cases</span>\n'
+            "      </div>\n"
+            '      <div class="table-scroll">\n'
+            '        <table class="forensic-table">\n'
+            "          <thead><tr><th>Case ID</th><th>Subject ID</th><th>Legacy</th><th>Baseline</th><th>Candidate</th><th>Transition</th><th>MRM Risk Flag</th><th>Rule Delta (+/-)</th></tr></thead>\n"
+            f"          <tbody>{''.join(case_rows)}</tbody>\n"
+            "        </table>\n"
+            "      </div>\n"
+            "    </section>\n"
+            "  </main>\n"
+            '  <footer class="workpaper-footer">\n'
+            f'    <p class="mono">Sealed Digest (argus.replay.btl.v1): {esc(report.report_digest)} | Zero Salts (31 U.S.C. 5318(g)(2)) | Generated: {esc(report.generated_at_utc)}</p>\n'
+            "  </footer>\n"
+            "</div>\n"
+            f'<script id="argus-btl-data" type="application/json">{embedded_json}</script>\n'
+            f'<script src="{js_href}" integrity="{esc(js_sri)}" defer></script>\n'
+            "</body>\n"
+            "</html>\n"
+        )
+
+    # Single-policy CohortReplayReport workpaper
+    fd_count = report.counts_by_category.get("FALSE_DISMISSAL_CAUGHT", 0)
+    ds_count = report.counts_by_category.get("DEFENSIVE_SAR_CAUGHT", 0)
+    gd_count = report.counts_by_category.get("GROUNDING_DEFECT_CAUGHT", 0)
+    mlro_count = report.counts_by_category.get("MLRO_TYPED_HOLE_REQUIRED", 0)
+    clean_cohort = fd_count == 0 and gd_count == 0
+    banner_cls = "verdict-approved" if clean_cohort else ("verdict-tampered" if fd_count > 0 else "verdict-hole")
+    banner_token = (
+        "[SHADOW COHORT VERIFIED // ZERO FALSE DISMISSALS]"
+        if clean_cohort
+        else (
+            "[FALSE DISMISSALS DETECTED // REMEDIATION REQUIRED]"
+            if fd_count > 0
+            else "[SHADOW DIVERGENCES LOGGED // REVIEW RECOMMENDED]"
+        )
+    )
+    outcome_rows = "".join(
+        "<tr>"
+        f'<td class="mono">{esc(o.case_id)}</td>'
+        f'<td class="mono">{esc(o.subject_id)}</td>'
+        f'<td class="mono">{esc(o.legacy_disposition)}</td>'
+        f"<td>{_render_state_badge(o.category)}</td>"
+        f'<td class="mono">{esc(", ".join(o.violation_codes) or "NONE")}</td>'
+        f'<td class="mono">{esc(", ".join(o.smt_triggered_rule_ids) or "NONE")}</td>'
+        "</tr>"
+        for o in report.case_outcomes
+    )
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="utf-8">\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f'  <meta http-equiv="Content-Security-Policy" content="{esc(HTML_META_CSP)}">\n'
+        f"  <title>argus-verify Historical Cohort Shadow Replay Workpaper | {report.total_cases} Cases</title>\n"
+        f'  <link rel="stylesheet" href="{css_href}" integrity="{esc(css_sri)}">\n'
+        "</head>\n"
+        "<body>\n"
+        '<a class="skip-link" href="#replay-workpaper">Skip to shadow replay workpaper</a>\n'
+        '<div class="page-shell">\n'
+        '  <header class="masthead">\n'
+        '    <div class="masthead-top">\n'
+        "      <div>\n"
+        "        <h1>ARGUS-VERIFY HISTORICAL COHORT SHADOW-AUDIT WORKPAPER</h1>\n"
+        f'        <p class="masthead-subtitle mono">Cohort ID: {esc(report.cohort_id)} | Policy Digest: {esc(_short_digest(report.policy_digest))} | Report Digest: {esc(_short_digest(report.report_digest))}</p>\n'
+        "      </div>\n"
+        '      <div class="mono panel-kicker">Read-Only Shadow Replay · $0 LLM Tokens</div>\n'
+        "    </div>\n"
+        '    <nav class="case-switcher" aria-label="Shadow replay navigation">\n'
+        '      <span class="switcher-label">Surface:</span>\n'
+        f"      {''.join(switcher_items)}\n"
+        "    </nav>\n"
+        "  </header>\n"
+        f'  <section id="verdict-banner" class="verdict-banner {banner_cls}" role="status" aria-label="Shadow cohort status">\n'
+        '    <div class="verdict-header">\n'
+        f'      <span id="verdict-token" class="verdict-token">{esc(banner_token)}</span>\n'
+        f'      <span class="verdict-meta">Cases: {report.total_cases} | Confirmed: {report.confirmed_match_count} | Divergences: {report.divergence_count} | False Dismissal 95% Wilson: [{esc(report.false_dismissal_wilson_95[0])}, {esc(report.false_dismissal_wilson_95[1])}]</span>\n'
+        "    </div>\n"
+        "  </section>\n"
+        '  <section class="confusion-grid" aria-label="Shadow cohort 5-bucket summary">\n'
+        f'    <article class="confusion-cell {"verdict-approved" if fd_count == 0 else "verdict-tampered"}"><h3>FALSE DISMISSALS CAUGHT</h3><p class="confusion-value">{fd_count} ({esc(report.false_dismissal_rate)})</p><p class="confusion-meta">95% CI [{esc(report.false_dismissal_wilson_95[0])}, {esc(report.false_dismissal_wilson_95[1])}]</p></article>\n'
+        f'    <article class="confusion-cell verdict-pending"><h3>DEFENSIVE SARs CAUGHT</h3><p class="confusion-value">{ds_count} ({esc(report.defensive_sar_rate)})</p><p class="confusion-meta">95% CI [{esc(report.defensive_sar_wilson_95[0])}, {esc(report.defensive_sar_wilson_95[1])}]</p></article>\n'
+        f'    <article class="confusion-cell verdict-hole"><h3>GROUNDING / MLRO HOLES</h3><p class="confusion-value">{gd_count} / {mlro_count}</p><p class="confusion-meta">Grounding defects / Open MLRO holes</p></article>\n'
+        f'    <article class="confusion-cell verdict-approved"><h3>CONFIRMED MATCHES</h3><p class="confusion-value">{report.confirmed_match_count} / {report.total_cases}</p><p class="confusion-meta">Replayed at {esc(report.replayed_at_utc)}</p></article>\n'
+        "  </section>\n"
+        '  <main id="replay-workpaper" class="bento-grid">\n'
+        '    <section class="panel panel-span-12">\n'
+        '      <div class="panel-head">\n'
+        f"        <h2>Historical Cohort Audit Ledger ({report.total_cases} Cases)</h2>\n"
+        '        <span class="panel-kicker">5 MECE Replay Buckets · Zero Salts</span>\n'
+        "      </div>\n"
+        '      <div class="table-scroll">\n'
+        '        <table class="forensic-table">\n'
+        "          <thead><tr><th>Case ID</th><th>Subject ID</th><th>Legacy</th><th>Category</th><th>Violations</th><th>Triggered Rules</th></tr></thead>\n"
+        f"          <tbody>{outcome_rows}</tbody>\n"
+        "        </table>\n"
+        "      </div>\n"
+        "    </section>\n"
+        "  </main>\n"
+        '  <footer class="workpaper-footer">\n'
+        f'    <p class="mono">Sealed Digest (argus.replay.report.v1): {esc(report.report_digest)} | Zero Salts (31 U.S.C. 5318(g)(2))</p>\n'
+        "  </footer>\n"
+        "</div>\n"
         f'<script src="{js_href}" integrity="{esc(js_sri)}" defer></script>\n'
         "</body>\n"
         "</html>\n"

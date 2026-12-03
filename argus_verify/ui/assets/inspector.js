@@ -545,6 +545,24 @@
         if (cCount) {
           cCount.textContent = String(cShown) + "/" + String(cRows.length) + " cases";
         }
+      } else if (group === "btl") {
+        var bRows = document.querySelectorAll("tr[data-btl-transition]");
+        var bShown = 0;
+        for (var b = 0; b < bRows.length; b++) {
+          var br = bRows[b];
+          var bShow =
+            val === "ALL" ||
+            (val === "CRITICAL" && br.dataset.btlRisk === "HISTORICAL_SAR_SUPPRESSED_CRITICAL") ||
+            br.dataset.btlTransition === val;
+          br.classList.toggle("row-hidden", !bShow);
+          if (bShow) {
+            bShown += 1;
+          }
+        }
+        var bCount = document.getElementById("btl-filter-count");
+        if (bCount) {
+          bCount.textContent = String(bShown) + "/" + String(bRows.length) + " cases";
+        }
       }
     }
 
@@ -557,8 +575,77 @@
     }
   }
 
+  async function runBtlWorkpaperWebCryptoAudit(btlModel) {
+    var badgeEl = document.getElementById("btl-webcrypto-status");
+    if (!badgeEl) {
+      return;
+    }
+    if (!btlModel || !btlModel.signature || !btlModel.signer_public_key_pem) {
+      badgeEl.dataset.webcryptoState = "UNSIGNED";
+      badgeEl.textContent = "WEBCRYPTO BTL: UNSIGNED_REPORT";
+      return;
+    }
+    if (!window.crypto || !window.crypto.subtle) {
+      badgeEl.dataset.webcryptoState = "UNAVAILABLE";
+      badgeEl.textContent = "WEBCRYPTO BTL: UNAVAILABLE";
+      return;
+    }
+    var failures = [];
+    try {
+      if (
+        typeof btlModel.report_digest !== "string" ||
+        !HEX64_RE.test(btlModel.report_digest) ||
+        btlModel.signature.signed_digest !== btlModel.report_digest
+      ) {
+        failures.push("BTL_DIGEST_MISMATCH");
+      } else {
+        var btlRes = await verifyArgusEd25519Signature(
+          btlModel.signer_public_key_pem,
+          btlModel.signature,
+          "argus.replay.btl.sig.v1"
+        );
+        if (!btlRes.ok) {
+          failures.push("BTL_" + btlRes.reason);
+        }
+      }
+    } catch (_err) {
+      failures.push("BTL_WEBCRYPTO_EXCEPTION");
+    }
+
+    if (failures.length === 0) {
+      badgeEl.dataset.webcryptoState = "VERIFIED";
+      badgeEl.textContent = "WEBCRYPTO BTL: VERIFIED (argus.replay.btl.sig.v1)";
+    } else {
+      badgeEl.dataset.webcryptoState = "TAMPER_CAUGHT";
+      badgeEl.textContent = "WEBCRYPTO BTL: CLIENT_WEBCRYPTO_BTL_TAMPER_CAUGHT (" + failures.join(",") + ")";
+      var banner = document.getElementById("verdict-banner");
+      var tokenEl = document.getElementById("verdict-token");
+      if (banner) {
+        banner.classList.remove("verdict-approved", "verdict-pending", "verdict-hole");
+        banner.classList.add("verdict-tampered");
+      }
+      if (tokenEl) {
+        tokenEl.textContent = "[CRITICAL BREAK // CLIENT_WEBCRYPTO_BTL_TAMPER_CAUGHT]";
+      }
+    }
+  }
+
   ready(function initInspector() {
     initDeclarativeFilters();
+
+    var btlDataEl = document.getElementById("argus-btl-data");
+    if (btlDataEl && btlDataEl.textContent) {
+      try {
+        var btlModel = JSON.parse(btlDataEl.textContent);
+        runBtlWorkpaperWebCryptoAudit(btlModel);
+      } catch (_btlErr) {
+        var btlBadge = document.getElementById("btl-webcrypto-status");
+        if (btlBadge) {
+          btlBadge.dataset.webcryptoState = "TAMPER_CAUGHT";
+          btlBadge.textContent = "WEBCRYPTO BTL: CLIENT_WEBCRYPTO_BTL_TAMPER_CAUGHT (JSON_PARSE_ERROR)";
+        }
+      }
+    }
 
     var dataEl = document.getElementById("argus-inspector-data");
     if (!dataEl || !dataEl.textContent) {

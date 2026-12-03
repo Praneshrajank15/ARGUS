@@ -1,0 +1,1079 @@
+"""Zero-Dependency Air-Gapped MCP (`Model Context Protocol`) Verification Firewall & Tool Bridge.
+
+Turns `argus-verify` into a native deterministic tool server callable directly by autonomous
+AI compliance agents (Claude / Anthropic MCP, OpenAI Agents SDK, Cursor / Codex, Gemini ADK,
+LangGraph, or internal VPC orchestrators) over:
+  1. Air-gapped `stdio` (`argus serve --mcp-stdio`) — strictly 4-dep pure Python (`0` FastAPI/mcp deps).
+  2. Hardened Sidecar HTTP (`POST /mcp`) behind `_HardenedSidecarASGIMiddleware`.
+  3. Direct in-process Python tool schemas (`export_agent_tool_schemas`) & dispatcher
+     (`dispatch_agent_tool_call`) for OpenAI, Anthropic, Gemini, and MCP runtimes.
+
+Hard Fail-Closed Security & Compliance Invariants:
+  - Strict JSON-RPC 2.0 parsing rejecting duplicate JSON keys (`object_pairs_hook`), IEEE-754
+    binary floats / `NaN` / `Infinity` (`parse_float` / `parse_constant`), NUL bytes, and
+    oversized frames (`> 4 MiB`).
+  - Zero `31 U.S.C. § 5318(g)(2)` salt or private-key leakage: every tool payload passes a
+    recursive zero-salt / zero-private-key assertion before serialization.
+  - Filesystem isolation: `argus_audit_sql` forbids host file paths unless `allow_filesystem_paths=True`.
+  - Zero runtime LLM calls inside any MCP tool or resource handler.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, BinaryIO, Literal
+
+from .adapters.tms_intake import (
+    TMS_PRESET_NAMES,
+    TMS_PRESETS,
+    ingest_external_tms_export,
+)
+from .bundle import VerificationFailedError, compile_signed_bundle
+from .claim_ir import (
+    ClaimIR,
+    build_claim_ir_json_schema,
+    compile_claim_ir_submission_to_proposal,
+    compile_claim_ir_to_proposal,
+)
+from .crypto import AnySigner, Ed25519Signer
+from .ledger import CanonicalLedger
+from .policy import (
+    BankPolicyPack,
+    amlworld_tuned_policy_pack,
+    baas_sponsor_bank_policy_pack,
+    us_bsa_institutional_policy_pack,
+)
+from .policy_compiler import compile_sop_policy
+from .proposer import ClaimIRSubmission, ProposedInvestigation
+from .repair import build_repair_feedback
+from .replay import (
+    HistoricalCohortCase,
+    load_historical_cohort_csv,
+    normalize_legacy_disposition,
+    replay_historical_cohort,
+)
+from .smt_policy import SMTConfig, is_smt_available
+from .sql_proof import SQLAuditConfig, audit_sql_query, load_csv_tables_to_readonly_sqlite
+from .transparency import TransparencyLog
+from .ui.markdown_renderer import render_inspector_markdown, render_llms_txt
+from .ui.view_model import SealedInspectorArtifact, build_inspector_view_model
+from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
+
+MCP_PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-06-18", "2024-11-05")
+MCP_SERVER_NAME = "argus-verify"
+MCP_SERVER_VERSION = "1.1.0"
+MAX_MCP_MESSAGE_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard JSON-RPC frame cap
+
+ToolProvider = Literal["mcp", "openai", "anthropic", "gemini"]
+
+_FORBIDDEN_PUBLIC_KEYS: frozenset[str] = frozenset({
+    "salts",
+    "salts_bytes",
+    "salts_json",
+    "salts_b64",
+    "salt_b64",
+    "private_key",
+    "private_key_pem",
+    "reviewer_private_key_pem",
+    "signing_key_pem",
+})
+
+
+class MCPProtocolError(ValueError):
+    """Fail-closed JSON-RPC 2.0 / MCP protocol or security violation."""
+
+    def __init__(self, code: int, message: str, *, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise MCPProtocolError(-32602, f"Duplicate JSON key rejected fail-closed: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_float_token(raw: str) -> Any:
+    raise MCPProtocolError(
+        -32602,
+        f"Binary IEEE-754 float literal {raw!r} rejected fail-closed: encode exact amounts as strings",
+    )
+
+
+def parse_mcp_json_strict(raw: str | bytes, *, max_bytes: int = MAX_MCP_MESSAGE_BYTES) -> Any:
+    """Strictly parse JSON-RPC 2.0 input forbidding NULs, >4 MiB payloads, duplicate keys, and floats."""
+    raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
+    if not raw_bytes or not raw_bytes.strip():
+        raise MCPProtocolError(-32700, "Empty JSON-RPC message")
+    if len(raw_bytes) > max_bytes:
+        raise MCPProtocolError(-32600, f"JSON-RPC message exceeds maximum size ({max_bytes} bytes)")
+    if b"\x00" in raw_bytes:
+        raise MCPProtocolError(-32700, "NUL byte rejected in JSON-RPC message")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MCPProtocolError(-32700, f"Invalid UTF-8 in JSON-RPC message: {exc}") from None
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_no_dup_pairs,
+            parse_float=_reject_float_token,
+            parse_constant=_reject_float_token,
+        )
+    except MCPProtocolError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise MCPProtocolError(-32700, f"JSON parse error: {exc}") from None
+
+
+def _reject_python_floats(obj: Any, path: str = "$") -> None:
+    if isinstance(obj, float):
+        raise MCPProtocolError(
+            -32602,
+            f"Binary IEEE-754 float rejected at {path}: encode monetary/numeric thresholds as exact strings",
+        )
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            _reject_python_floats(v, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _reject_python_floats(item, f"{path}[{idx}]")
+
+
+def _assert_zero_salts_and_keys(obj: Any, path: str = "$") -> None:
+    """Enforce 31 U.S.C. § 5318(g)(2) zero-salt & zero-private-key boundary on every MCP response."""
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            k_low = str(k).strip().lower()
+            if k_low in _FORBIDDEN_PUBLIC_KEYS:
+                raise MCPProtocolError(
+                    -32603,
+                    f"31 U.S.C. 5318(g)(2) security guard blocked privileged key '{k}' at {path}",
+                )
+            _assert_zero_salts_and_keys(v, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _assert_zero_salts_and_keys(item, f"{path}[{idx}]")
+    elif isinstance(obj, str):
+        if "PRIVATE KEY-----" in obj:
+            raise MCPProtocolError(
+                -32603,
+                f"Security guard blocked private key material in MCP output at {path}",
+            )
+
+
+def _mcp_tool_definitions() -> list[dict[str, Any]]:
+    """Canonical MCP tool schemas (strict additionalProperties=false, exact decimal strings)."""
+    return [
+        {
+            "name": "argus_ingest_tms",
+            "description": (
+                "Deterministically ingest a flat vendor/TMS CSV, JSONL, or JSON export "
+                "(Unit21, Sardine, Hummingbird, Actimize, PPSI stablecoin, auto, or custom TMSMappingSpec) "
+                "into a provenance-pinned CanonicalLedger + IntakeMappingCertificate + optional cohort cases."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "source_text": {
+                        "type": "string",
+                        "description": "Raw UTF-8 CSV, JSONL, or JSON TMS export text (exact decimal strings, no floats).",
+                    },
+                    "records": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Alternative to source_text: JSON array of flat TMS transaction/alert rows.",
+                    },
+                    "preset_or_spec": {
+                        "description": "Preset name ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', 'ppsi_stablecoin') or inline TMSMappingSpec object.",
+                        "oneOf": [{"type": "string"}, {"type": "object"}],
+                        "default": "auto",
+                    },
+                    "source_format": {
+                        "type": "string",
+                        "enum": ["AUTO", "CSV", "JSONL", "JSON"],
+                        "default": "AUTO",
+                    },
+                    "namespace": {"type": "string"},
+                    "include_ledger": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        {
+            "name": "argus_audit_sql",
+            "description": (
+                "Prove upstream SQL query completeness (pi_SQL) against CSV warehouse tables "
+                "(detects LIMIT truncation, INNER/LEFT join chasms, 1:N fan-out inflation, float drift, "
+                "3VL NULL drops, DISTINCT/HAVING collapse, and Clean-Too-Good anomalies) and emit a signed SQLCompletenessCertificate."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["sql"],
+                "properties": {
+                    "sql": {"type": "string", "description": "Read-only SELECT/WITH SQL query to audit."},
+                    "csv_tables": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Mapping of table_name -> UTF-8 CSV text loaded into an isolated read-only SQLite sandbox.",
+                    },
+                    "warehouse_path": {
+                        "type": "string",
+                        "description": "Optional read-only SQLite file path (only allowed when server enables allow_filesystem_paths).",
+                    },
+                    "base_table": {"type": "string"},
+                    "pk_column": {"type": "string", "default": "id"},
+                    "amount_column": {"type": "string", "default": "amount"},
+                    "currency_column": {"type": "string", "default": "currency"},
+                    "event_at_column": {"type": "string", "default": "event_at"},
+                    "sign": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        {
+            "name": "argus_compile_policy",
+            "description": (
+                "Compile an institutional BSA/AML SOP policy (JSON, YAML, or CSV) into a formally verified "
+                "BankPolicyPack (pi_Z3 static contradiction/dead-rule/statutory-floor audit + optional baseline diff)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "sop_source": {"type": "string", "description": "Raw JSON, YAML, or CSV institutional SOP policy text."},
+                    "sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
+                    "policy_pack": {"type": "object", "description": "Alternative to sop_source: BankPolicyPack JSON object."},
+                    "baseline_sop_source": {"type": "string"},
+                    "baseline_sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
+                    "baseline_policy_pack": {"type": "object"},
+                    "require_smt_audit": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "argus_verify_investigation",
+            "description": (
+                "Deterministically verify a structural ClaimIRSubmission (recommended) or ProposedInvestigation "
+                "against a pinned CanonicalLedger and optional BankPolicyPack (zero LLM calls). Returns exact "
+                "violations, Z3 minimal UNSAT core, and structured RepairFeedback directives for agent self-repair."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["ledger"],
+                "properties": {
+                    "ledger": {"type": "object", "description": "CanonicalLedger JSON object."},
+                    "claim_ir": {
+                        "type": "object",
+                        "description": "Primary structural ClaimIRSubmission or ClaimIR object (eliminates prose hallucination).",
+                    },
+                    "proposal": {
+                        "type": "object",
+                        "description": "Legacy ProposedInvestigation JSON object.",
+                    },
+                    "policy_pack": {"type": "object"},
+                    "sop_source": {"type": "string"},
+                    "sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
+                    "require_structural_claim_ir": {"type": "boolean", "default": False},
+                    "knowledge_cutoff_utc": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "argus_seal_bundle",
+            "description": (
+                "Verify and cryptographically seal an investigation into an Ed25519/Hybrid + RFC 9942 COSE SCITT "
+                "evidence bundle (with FinCEN SAR XML 2.0 when applicable). Strictly enforces 31 U.S.C. 5318(g)(2): "
+                "NEVER returns disclosure salts or private keys over MCP."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["ledger"],
+                "properties": {
+                    "ledger": {"type": "object"},
+                    "claim_ir": {"type": "object"},
+                    "proposal": {"type": "object"},
+                    "policy_pack": {"type": "object"},
+                    "sop_source": {"type": "string"},
+                    "sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
+                    "require_structural_claim_ir": {"type": "boolean", "default": False},
+                    "include_fincen_xml": {"type": "boolean", "default": True},
+                    "include_inspector_markdown": {"type": "boolean", "default": False},
+                    "log_to_scitt": {"type": "boolean", "default": True},
+                    "knowledge_cutoff_utc": {"type": "string"},
+                    "compiled_at_utc": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "argus_replay_cohort",
+            "description": (
+                "Run a read-only historical cohort shadow audit or Below-the-Line (BTL) baseline-vs-candidate "
+                "policy counterfactual governance diff over cohort cases (optionally ingested directly from a flat TMS export)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "ledger": {"type": "object"},
+                    "cases": {"type": "array", "items": {"type": "object"}},
+                    "cohort_csv": {"type": "string"},
+                    "tms_source_text": {"type": "string"},
+                    "tms_preset_or_spec": {
+                        "oneOf": [{"type": "string"}, {"type": "object"}],
+                        "default": "auto",
+                    },
+                    "policy_pack": {"type": "object"},
+                    "sop_source": {"type": "string"},
+                    "sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
+                    "baseline_policy_pack": {"type": "object"},
+                    "baseline_sop_source": {"type": "string"},
+                    "baseline_sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
+                    "sign_btl": {"type": "boolean", "default": True},
+                    "include_workpaper_markdown": {"type": "boolean", "default": False},
+                },
+            },
+        },
+    ]
+
+
+def export_agent_tool_schemas(provider: ToolProvider = "mcp") -> list[dict[str, Any]]:
+    """Export all 6 deterministic argus-verify tool definitions for MCP, OpenAI, Anthropic, or Gemini."""
+    base = _mcp_tool_definitions()
+    if provider == "mcp":
+        return base
+    if provider == "openai":
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["inputSchema"],
+                },
+            }
+            for t in base
+        ]
+    if provider == "anthropic":
+        return [
+            {
+                "name": t["name"],
+                "description": t["description"],
+                "input_schema": t["inputSchema"],
+            }
+            for t in base
+        ]
+    if provider == "gemini":
+        return [
+            {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["inputSchema"],
+            }
+            for t in base
+        ]
+    raise ValueError(f"Unsupported tool provider: {provider!r}")
+
+
+def _resolve_pack(
+    policy_pack: Mapping[str, Any] | None,
+    sop_source: str | None,
+    sop_format: str | None,
+) -> BankPolicyPack | None:
+    if policy_pack is not None:
+        return BankPolicyPack.model_validate(dict(policy_pack))
+    if sop_source is not None:
+        fmt_arg: Any = sop_format
+        return compile_sop_policy(sop_source, fmt=fmt_arg, require_smt_audit=False).pack
+    return None
+
+
+def _resolve_proposal(
+    ledger: CanonicalLedger,
+    proposal_dict: Mapping[str, Any] | None,
+    claim_ir_dict: Mapping[str, Any] | None,
+) -> ProposedInvestigation:
+    if claim_ir_dict is not None and proposal_dict is not None:
+        raise ValueError("Provide either 'claim_ir' or 'proposal', not both")
+    if claim_ir_dict is not None:
+        raw = dict(claim_ir_dict)
+        if "claim_ir" in raw:
+            sub = ClaimIRSubmission.model_validate(raw)
+            prop, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+            return prop
+        ir = ClaimIR.model_validate(raw)
+        prop, _ = compile_claim_ir_to_proposal(ir, ledger)
+        return prop
+    if proposal_dict is not None:
+        return ProposedInvestigation.model_validate(dict(proposal_dict))
+    raise ValueError("Provide either 'claim_ir' (recommended) or 'proposal'")
+
+
+class ArgusMCPServer:
+    """Stateful-optional, zero-LLM, zero-salt Model Context Protocol (JSON-RPC 2.0) server."""
+
+    def __init__(
+        self,
+        *,
+        signer: AnySigner | None = None,
+        transparency_log: TransparencyLog | None = None,
+        allow_filesystem_paths: bool = False,
+    ) -> None:
+        self._signer: AnySigner = signer if signer is not None else Ed25519Signer.generate()
+        if transparency_log is not None:
+            self._tlog = transparency_log
+        else:
+            log_signer = (
+                self._signer.ed25519_signer
+                if hasattr(self._signer, "ed25519_signer")
+                else self._signer
+            )
+            self._tlog = TransparencyLog("argus-mcp-scitt-log", log_signer)
+        self._allow_filesystem_paths = bool(allow_filesystem_paths)
+
+    @property
+    def signer(self) -> AnySigner:
+        return self._signer
+
+    @property
+    def transparency_log(self) -> TransparencyLog:
+        return self._tlog
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return _mcp_tool_definitions()
+
+    def list_resources(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "uri": "argus://llms.txt",
+                "name": "argus-verify Agent Protocol Manifest",
+                "description": "Static poison-proof protocol instructions, exit codes, and 5-morphism verification guide.",
+                "mimeType": "text/markdown",
+            },
+            {
+                "uri": "argus://schema/claim-ir",
+                "name": "ClaimIRSubmission Strict JSON Schema",
+                "description": "Recursive additionalProperties=false JSON Schema for hallucination-impossible ClaimIR submissions.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "argus://policy/presets",
+                "name": "Institutional BSA/AML Policy Presets",
+                "description": "Built-in BankPolicyPack presets (US BSA institutional, BaaS sponsor bank, AMLworld EFT) and policy digests.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "argus://intake/presets",
+                "name": "External Vendor/TMS Intake Presets",
+                "description": "Built-in Unit21, Sardine, Hummingbird, Actimize, and GENIUS Act PPSI stablecoin column mappings.",
+                "mimeType": "application/json",
+            },
+        ]
+
+    def read_resource(self, uri: str) -> dict[str, Any]:
+        if uri == "argus://llms.txt":
+            return {
+                "contents": [
+                    {"uri": uri, "mimeType": "text/markdown", "text": render_llms_txt()}
+                ]
+            }
+        if uri == "argus://schema/claim-ir":
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(build_claim_ir_json_schema(), indent=2, sort_keys=True),
+                    }
+                ]
+            }
+        if uri == "argus://policy/presets":
+            packs = [
+                us_bsa_institutional_policy_pack(),
+                baas_sponsor_bank_policy_pack(),
+                amlworld_tuned_policy_pack(),
+            ]
+            payload = {
+                "smt_available": is_smt_available(),
+                "presets": [
+                    {
+                        "policy_id": p.policy_id,
+                        "policy_version": p.policy_version,
+                        "policy_digest": p.policy_digest(),
+                        "rule_count": len(p.rules),
+                        "ubo_subset_rule_count": len(p.ubo_subset_rules),
+                    }
+                    for p in packs
+                ],
+            }
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(payload, indent=2, sort_keys=True),
+                    }
+                ]
+            }
+        if uri == "argus://intake/presets":
+            payload = {
+                "presets": {
+                    name: {
+                        "spec_id": TMS_PRESETS[name].spec_id,
+                        "vendor": TMS_PRESETS[name].vendor,
+                        "required_columns": list(TMS_PRESETS[name].required_columns()),
+                        "spec_digest": TMS_PRESETS[name].spec_digest(),
+                    }
+                    for name in TMS_PRESET_NAMES
+                }
+            }
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(payload, indent=2, sort_keys=True),
+                    }
+                ]
+            }
+        raise MCPProtocolError(-32602, f"Unknown resource URI: {uri!r}")
+
+    def call_tool(self, name: str, arguments: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Execute one deterministic compliance tool. Returns `(result_dict, is_error)`."""
+        _reject_python_floats(arguments, f"tools/call.{name}")
+        args = dict(arguments)
+        try:
+            if name == "argus_ingest_tms":
+                result = self._tool_ingest_tms(args)
+            elif name == "argus_audit_sql":
+                result = self._tool_audit_sql(args)
+            elif name == "argus_compile_policy":
+                result = self._tool_compile_policy(args)
+            elif name == "argus_verify_investigation":
+                result = self._tool_verify_investigation(args)
+            elif name == "argus_seal_bundle":
+                result = self._tool_seal_bundle(args)
+            elif name == "argus_replay_cohort":
+                result = self._tool_replay_cohort(args)
+            else:
+                raise MCPProtocolError(-32601, f"Unknown MCP tool: {name!r}")
+            _assert_zero_salts_and_keys(result, f"tool_result.{name}")
+            return result, False
+        except MCPProtocolError:
+            raise
+        except VerificationFailedError as exc:
+            fb = build_repair_feedback(1, exc.result)
+            err_payload: dict[str, Any] = {
+                "error": "VERIFICATION_FAILED",
+                "passed": False,
+                "verification": exc.result.to_dict(),
+                "repair_feedback": {
+                    "violation_count": fb.violation_count,
+                    "directives": [d.to_dict() for d in fb.directives],
+                    "smt_unsat_core": list(fb.smt_unsat_core),
+                    "smt_witness_event_ids": list(fb.smt_witness_event_ids),
+                    "prompt_text": fb.to_prompt_text(),
+                },
+            }
+            _assert_zero_salts_and_keys(err_payload, f"tool_error.{name}")
+            return err_payload, True
+        except Exception as exc:
+            err_out = {"error": type(exc).__name__, "detail": str(exc)}
+            _assert_zero_salts_and_keys(err_out, f"tool_error.{name}")
+            return err_out, True
+
+    def _tool_ingest_tms(self, args: dict[str, Any]) -> dict[str, Any]:
+        src_text = args.get("source_text")
+        records = args.get("records")
+        if (src_text is None) == (records is None):
+            raise ValueError("Provide either 'source_text' or 'records', not both")
+        preset_or_spec = args.get("preset_or_spec", "auto")
+        source_format: Any = args.get("source_format", "AUTO")
+        namespace = args.get("namespace")
+        include_ledger = bool(args.get("include_ledger", True))
+
+        if records is not None:
+            raw_bytes = json.dumps(records, separators=(",", ":")).encode("utf-8")
+            fmt_eff: Any = "JSON"
+            fname = "mcp_tms_records.json"
+        else:
+            raw_bytes = str(src_text).encode("utf-8")
+            fmt_eff = source_format
+            fname = "mcp_tms_export.csv" if fmt_eff == "CSV" else "mcp_tms_export.txt"
+
+        res = ingest_external_tms_export(
+            raw_bytes,
+            spec_or_preset=preset_or_spec,
+            namespace=str(namespace) if namespace else None,
+            source_format=fmt_eff,
+            source_filename=fname,
+        )
+        out: dict[str, Any] = {
+            "ledger_digest": res.ledger.ledger_digest(),
+            "namespace": res.ledger.namespace,
+            "certificate": res.certificate.to_dict(),
+            "cohort_case_count": len(res.cohort_cases),
+            "cohort_cases": [
+                {
+                    "case_id": c.case_id,
+                    "subject_id": c.subject_id,
+                    "legacy_disposition": c.legacy_disposition,
+                    "cited_event_ids": list(c.cited_event_ids),
+                    "legacy_analyst_id": c.legacy_analyst_id,
+                }
+                for c in res.cohort_cases
+            ],
+        }
+        if include_ledger:
+            out["ledger"] = res.ledger.to_dict()
+        return out
+
+    def _tool_audit_sql(self, args: dict[str, Any]) -> dict[str, Any]:
+        sql = str(args.get("sql") or "")
+        if not sql.strip():
+            raise ValueError("'sql' must be a non-empty SELECT/WITH query")
+        csv_tables = args.get("csv_tables")
+        wh_path = args.get("warehouse_path")
+        if (csv_tables is None) == (wh_path is None):
+            raise ValueError("Provide either 'csv_tables' or 'warehouse_path', not both")
+        if wh_path is not None and not self._allow_filesystem_paths:
+            raise PermissionError(
+                "Filesystem warehouse_path is disabled in sandboxed MCP mode; pass inline 'csv_tables'"
+            )
+        cfg = SQLAuditConfig(
+            base_table=str(args["base_table"]) if args.get("base_table") else None,
+            pk_column=str(args.get("pk_column", "id")),
+            amount_column=str(args.get("amount_column", "amount")),
+            currency_column=str(args.get("currency_column", "currency")),
+            event_time_column=str(args.get("event_at_column", "event_at")),
+        )
+        signer_eff = self._signer if bool(args.get("sign", True)) else None
+        if csv_tables is not None:
+            if not isinstance(csv_tables, Mapping) or not csv_tables:
+                raise ValueError("'csv_tables' must be a non-empty mapping of table_name -> CSV text")
+            conn = load_csv_tables_to_readonly_sqlite(
+                {str(k): str(v).encode("utf-8") for k, v in csv_tables.items()}
+            )
+            try:
+                cert = audit_sql_query(sql, conn, config=cfg, signer=signer_eff)
+            finally:
+                conn.close()
+        else:
+            cert = audit_sql_query(sql, Path(str(wh_path)), config=cfg, signer=signer_eff)
+        return {
+            "passed": cert.status == "VERIFIED",
+            "status": cert.status,
+            "certificate": cert.to_dict(),
+            "signer_public_key_pem": (
+                self._signer.public_key_pem().decode("utf-8") if signer_eff is not None else None
+            ),
+        }
+
+    def _tool_compile_policy(self, args: dict[str, Any]) -> dict[str, Any]:
+        sop_source = args.get("sop_source")
+        policy_pack = args.get("policy_pack")
+        if (sop_source is None) == (policy_pack is None):
+            raise ValueError("Provide either 'sop_source' or 'policy_pack', not both")
+        raw_src = (
+            json.dumps(dict(policy_pack), separators=(",", ":"))
+            if policy_pack is not None
+            else str(sop_source)
+        )
+        fmt: Any = "JSON" if policy_pack is not None else args.get("sop_format")
+        baseline = _resolve_pack(
+            args.get("baseline_policy_pack"),
+            args.get("baseline_sop_source"),
+            args.get("baseline_sop_format"),
+        )
+        compiled = compile_sop_policy(
+            raw_src,
+            fmt=fmt,
+            baseline_pack=baseline,
+            require_smt_audit=bool(args.get("require_smt_audit", False)),
+        )
+        return compiled.to_dict()
+
+    def _tool_verify_investigation(self, args: dict[str, Any]) -> dict[str, Any]:
+        ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
+        proposal = _resolve_proposal(ledger, args.get("proposal"), args.get("claim_ir"))
+        pack = _resolve_pack(args.get("policy_pack"), args.get("sop_source"), args.get("sop_format"))
+        req_ir = bool(args.get("require_structural_claim_ir", False))
+        cutoff = str(args["knowledge_cutoff_utc"]) if args.get("knowledge_cutoff_utc") else None
+        ver_pol = VerificationPolicy(
+            require_structural_claim_ir=req_ir,
+            bank_policy_pack=pack,
+            smt_config=SMTConfig() if (pack is not None and is_smt_available()) else None,
+            knowledge_cutoff_utc=cutoff,
+        )
+        res = verify_investigation(proposal, ledger, policy=ver_pol)
+        out: dict[str, Any] = res.to_dict()
+        if not res.passed:
+            fb = build_repair_feedback(1, res)
+            out["repair_feedback"] = {
+                "violation_count": fb.violation_count,
+                "directives": [d.to_dict() for d in fb.directives],
+                "smt_unsat_core": list(fb.smt_unsat_core),
+                "smt_witness_event_ids": list(fb.smt_witness_event_ids),
+                "prompt_text": fb.to_prompt_text(),
+            }
+        return out
+
+    def _tool_seal_bundle(self, args: dict[str, Any]) -> dict[str, Any]:
+        ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
+        proposal = _resolve_proposal(ledger, args.get("proposal"), args.get("claim_ir"))
+        pack = _resolve_pack(args.get("policy_pack"), args.get("sop_source"), args.get("sop_format"))
+        req_ir = bool(args.get("require_structural_claim_ir", False))
+        cutoff = str(args["knowledge_cutoff_utc"]) if args.get("knowledge_cutoff_utc") else None
+        ver_pol = VerificationPolicy(
+            require_structural_claim_ir=req_ir,
+            bank_policy_pack=pack,
+            smt_config=SMTConfig() if (pack is not None and is_smt_available()) else None,
+            knowledge_cutoff_utc=cutoff,
+        )
+        log_to_scitt = bool(args.get("log_to_scitt", True))
+        bundle = compile_signed_bundle(
+            proposal,
+            ledger,
+            self._signer,
+            policy=ver_pol,
+            include_fincen_xml=bool(args.get("include_fincen_xml", True)),
+            transparency_log=self._tlog if log_to_scitt else None,
+            compiled_at_utc=str(args["compiled_at_utc"]) if args.get("compiled_at_utc") else None,
+        )
+        # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER emit salts or private keys over MCP
+        out: dict[str, Any] = {
+            "bundle_id": bundle.bundle_id,
+            "disposition": bundle.disposition,
+            "classification": bundle.classification,
+            "payload_digest": bundle.payload_digest,
+            "ledger_digest": bundle.ledger_digest,
+            "policy_digest": bundle.policy_digest,
+            "field_merkle_root": bundle.field_merkle_root,
+            "compiler_key_id": self._signer.key_id,
+            "compiler_public_key_pem": self._signer.public_key_pem().decode("utf-8"),
+            "verification": bundle.verification.to_dict(),
+            "audit_receipt": bundle.audit_receipt,
+            "signatures": bundle.signatures,
+            "scitt_cose_receipt_b64": (
+                base64.b64encode(bundle.scitt_cose_bytes).decode("ascii")
+                if bundle.scitt_cose_bytes is not None
+                else None
+            ),
+            "scitt_statement_b64": (
+                base64.b64encode(bundle.scitt_statement_bytes).decode("ascii")
+                if bundle.scitt_statement_bytes is not None
+                else None
+            ),
+            "fincen_xml_present": bundle.fincen_xml_bytes is not None,
+        }
+        if bool(args.get("include_inspector_markdown", False)):
+            artifact = SealedInspectorArtifact.from_compiled_bundle(
+                bundle,
+                compiler_public_key_pem=self._signer.public_key_pem(),
+                log_public_key_pem=self._tlog.signer.public_key_pem() if log_to_scitt else None,
+                showcase_slug=bundle.bundle_id,
+                showcase_label=f"MCP Sealed Case {proposal.case_id}",
+            )
+            vm = build_inspector_view_model(artifact)
+            out["inspector_markdown"] = render_inspector_markdown(vm)
+        return out
+
+    def _tool_replay_cohort(self, args: dict[str, Any]) -> dict[str, Any]:
+        default_ledger: CanonicalLedger | None = None
+        cases: list[HistoricalCohortCase] = []
+        intake_cert_dict: dict[str, Any] | None = None
+
+        if args.get("tms_source_text") is not None:
+            ingested = ingest_external_tms_export(
+                str(args["tms_source_text"]).encode("utf-8"),
+                spec_or_preset=args.get("tms_preset_or_spec", "auto"),
+            )
+            default_ledger = ingested.ledger
+            cases = ingested.cohort_cases
+            intake_cert_dict = ingested.certificate.to_dict()
+        else:
+            if args.get("ledger") is not None:
+                default_ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
+            if args.get("cohort_csv") is not None:
+                cases = load_historical_cohort_csv(str(args["cohort_csv"]))
+            elif isinstance(args.get("cases"), list):
+                for raw_c in args["cases"]:
+                    c = dict(raw_c)
+                    cases.append(
+                        HistoricalCohortCase(
+                            case_id=str(c["case_id"]),
+                            subject_id=str(c["subject_id"]),
+                            legacy_disposition=normalize_legacy_disposition(str(c["legacy_disposition"])),
+                            ledger=c.get("ledger"),
+                            proposal=c.get("proposal"),
+                            window_start_utc=c.get("window_start_utc"),
+                            window_end_utc=c.get("window_end_utc"),
+                            cited_event_ids=tuple(str(x) for x in (c.get("cited_event_ids") or ())),
+                            legacy_analyst_id=c.get("legacy_analyst_id"),
+                            legacy_notes=str(c.get("legacy_notes") or ""),
+                        )
+                    )
+            else:
+                raise ValueError("Provide 'tms_source_text', 'cohort_csv', or 'cases'")
+
+        cand_pack = _resolve_pack(args.get("policy_pack"), args.get("sop_source"), args.get("sop_format"))
+        base_pack = _resolve_pack(
+            args.get("baseline_policy_pack"),
+            args.get("baseline_sop_source"),
+            args.get("baseline_sop_format"),
+        )
+        if base_pack is not None:
+            if cand_pack is None:
+                raise ValueError("Below-the-Line comparison requires both baseline policy and candidate policy")
+            from .replay import compare_cohort_policies_btl
+
+            btl = compare_cohort_policies_btl(
+                cases,
+                baseline_policy_pack=base_pack,
+                candidate_policy_pack=cand_pack,
+                default_ledger=default_ledger,
+                signer=self._signer if bool(args.get("sign_btl", True)) else None,
+            )
+            out: dict[str, Any] = {
+                "mode": "BELOW_THE_LINE_POLICY_DIFF",
+                "btl_report": btl.to_dict(),
+                "signer_public_key_pem": (
+                    self._signer.public_key_pem().decode("utf-8") if btl.signature is not None else None
+                ),
+            }
+            if intake_cert_dict is not None:
+                out["intake_certificate"] = intake_cert_dict
+            if bool(args.get("include_workpaper_markdown", False)):
+                from .ui.markdown_renderer import render_replay_workpaper_markdown
+
+                out["workpaper_markdown"] = render_replay_workpaper_markdown(btl)
+            return out
+
+        rep = replay_historical_cohort(cases, default_ledger=default_ledger, policy_pack=cand_pack)
+        out = {"mode": "COHORT_SHADOW_REPLAY", "replay_report": rep.to_dict()}
+        if intake_cert_dict is not None:
+            out["intake_certificate"] = intake_cert_dict
+        if bool(args.get("include_workpaper_markdown", False)):
+            from .ui.markdown_renderer import render_replay_workpaper_markdown
+
+            out["workpaper_markdown"] = render_replay_workpaper_markdown(rep)
+        return out
+
+    def handle_jsonrpc_message(self, raw_message: str | bytes | Mapping[str, Any]) -> dict[str, Any] | None:
+        """Process one JSON-RPC 2.0 MCP message. Returns response dict, or `None` for notifications."""
+        req_id: str | int | None = None
+        try:
+            msg: Any = (
+                parse_mcp_json_strict(raw_message)
+                if isinstance(raw_message, (str, bytes))
+                else raw_message
+            )
+            if not isinstance(msg, Mapping):
+                raise MCPProtocolError(-32600, "JSON-RPC request must be a JSON object")
+            _reject_python_floats(msg, "$")
+
+            has_id = "id" in msg
+            raw_id = msg.get("id")
+            if has_id:
+                if isinstance(raw_id, bool) or (raw_id is not None and not isinstance(raw_id, (str, int))):
+                    raise MCPProtocolError(-32600, "JSON-RPC 'id' must be string, integer, or null")
+                req_id = raw_id
+
+            if msg.get("jsonrpc") != "2.0":
+                raise MCPProtocolError(-32600, "JSON-RPC 'jsonrpc' field must be '2.0'")
+            method = msg.get("method")
+            if not isinstance(method, str) or not method.strip():
+                raise MCPProtocolError(-32600, "JSON-RPC 'method' must be a non-empty string")
+            params = msg.get("params")
+            if params is None:
+                params_map: Mapping[str, Any] = {}
+            elif isinstance(params, Mapping):
+                params_map = params
+            else:
+                raise MCPProtocolError(-32602, "JSON-RPC 'params' must be an object")
+
+            # Notifications produce zero response
+            if method.startswith("notifications/") or not has_id:
+                return None
+
+            if method == "initialize":
+                req_ver = str(params_map.get("protocolVersion") or MCP_PROTOCOL_VERSION)
+                chosen_ver = (
+                    req_ver if req_ver in SUPPORTED_MCP_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSION
+                )
+                result: dict[str, Any] = {
+                    "protocolVersion": chosen_ver,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
+                    "serverInfo": {
+                        "name": MCP_SERVER_NAME,
+                        "version": MCP_SERVER_VERSION,
+                        "verifierVersion": VERIFIER_VERSION,
+                    },
+                    "instructions": (
+                        "argus-verify deterministic AML/BSA verification firewall (zero runtime LLMs). "
+                        "Encode all monetary values as exact plain decimal strings (binary floats are rejected). "
+                        "Prefer structural ClaimIRSubmission on argus_verify_investigation and use returned "
+                        "repair_feedback directives to self-repair failed claims before calling argus_seal_bundle."
+                    ),
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": self.list_tools()}
+            elif method == "tools/call":
+                tool_name = params_map.get("name")
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    raise MCPProtocolError(-32602, "tools/call requires non-empty string 'name'")
+                tool_args = params_map.get("arguments")
+                if tool_args is None:
+                    tool_args_map: Mapping[str, Any] = {}
+                elif isinstance(tool_args, Mapping):
+                    tool_args_map = tool_args
+                else:
+                    raise MCPProtocolError(-32602, "tools/call 'arguments' must be a JSON object")
+                payload, is_error = self.call_tool(tool_name, tool_args_map)
+                result = {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                        }
+                    ],
+                    "structuredContent": payload,
+                    "isError": is_error,
+                }
+            elif method == "resources/list":
+                result = {"resources": self.list_resources()}
+            elif method == "resources/read":
+                uri = params_map.get("uri")
+                if not isinstance(uri, str) or not uri.strip():
+                    raise MCPProtocolError(-32602, "resources/read requires non-empty string 'uri'")
+                result = self.read_resource(uri)
+            else:
+                raise MCPProtocolError(-32601, f"Method not found: {method!r}")
+
+            _assert_zero_salts_and_keys(result, f"jsonrpc.{method}")
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except MCPProtocolError as exc:
+            err_body: dict[str, Any] = {"code": exc.code, "message": exc.message}
+            if exc.data is not None:
+                err_body["data"] = exc.data
+            return {"jsonrpc": "2.0", "id": req_id, "error": err_body}
+
+
+def dispatch_agent_tool_call(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    server: ArgusMCPServer | None = None,
+    signer: AnySigner | None = None,
+    allow_filesystem_paths: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Dispatch an in-process OpenAI / Anthropic / Gemini / LangGraph tool call deterministically."""
+    srv = (
+        server
+        if server is not None
+        else ArgusMCPServer(signer=signer, allow_filesystem_paths=allow_filesystem_paths)
+    )
+    return srv.call_tool(tool_name, arguments)
+
+
+def _read_next_stdio_frame(in_stream: BinaryIO, *, max_bytes: int = MAX_MCP_MESSAGE_BYTES) -> tuple[bytes | None, bool]:
+    """Read next MCP stdio message supporting both NDJSON lines and `Content-Length:` LSP framing.
+
+    Returns `(raw_payload_bytes, used_content_length_framing)` or `(None, False)` on clean EOF.
+    """
+    while True:
+        first_line = in_stream.readline(max_bytes + 1)
+        if not first_line:
+            return None, False
+        if len(first_line) > max_bytes:
+            raise MCPProtocolError(-32600, f"MCP stdio line exceeds maximum frame size ({max_bytes} bytes)")
+        stripped = first_line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(b"content-length:"):
+            raw_len = stripped.split(b":", 1)[1].strip()
+            if not raw_len.isdigit():
+                raise MCPProtocolError(-32700, "Malformed Content-Length header")
+            content_len = int(raw_len)
+            if content_len <= 0 or content_len > max_bytes:
+                raise MCPProtocolError(-32600, f"Content-Length {content_len} outside [1, {max_bytes}]")
+            # Consume remaining headers until blank line
+            header_count = 0
+            while True:
+                hdr = in_stream.readline(4096)
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+                header_count += 1
+                if header_count > 32:
+                    raise MCPProtocolError(-32600, "Too many MCP framing headers")
+            body = in_stream.read(content_len)
+            if len(body) != content_len:
+                raise MCPProtocolError(-32700, "Truncated MCP Content-Length frame")
+            return body, True
+        return stripped, False
+
+
+def _write_stdio_frame(out_stream: BinaryIO, response: Mapping[str, Any], *, content_length_framed: bool) -> None:
+    payload = json.dumps(response, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if content_length_framed:
+        header = f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+        out_stream.write(header + payload)
+    else:
+        out_stream.write(payload + b"\n")
+    out_stream.flush()
+
+
+def run_mcp_stdio_server(
+    server: ArgusMCPServer | None = None,
+    *,
+    in_stream: BinaryIO | None = None,
+    out_stream: BinaryIO | None = None,
+    allow_filesystem_paths: bool = False,
+) -> int:
+    """Run the air-gapped JSON-RPC 2.0 MCP server loop over stdin/stdout (zero stdout pollution)."""
+    srv = server if server is not None else ArgusMCPServer(allow_filesystem_paths=allow_filesystem_paths)
+    inp: BinaryIO = in_stream if in_stream is not None else sys.stdin.buffer
+    outp: BinaryIO = out_stream if out_stream is not None else sys.stdout.buffer
+
+    # Redirect any stray Python stdout prints strictly to stderr so wire JSON-RPC stays uncorrupted
+    stderr_redirect = io.StringIO()
+    with contextlib.redirect_stdout(stderr_redirect):
+        while True:
+            try:
+                raw_msg, framed = _read_next_stdio_frame(inp)
+            except MCPProtocolError as exc:
+                _write_stdio_frame(
+                    outp,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": exc.message}},
+                    content_length_framed=False,
+                )
+                continue
+            if raw_msg is None:
+                break
+            resp = srv.handle_jsonrpc_message(raw_msg)
+            if resp is not None:
+                _write_stdio_frame(outp, resp, content_length_framed=framed)
+    return 0
+
+
+def list_mcp_tool_names() -> Sequence[str]:
+    """Return sorted canonical names of all registered MCP verification firewall tools."""
+    return tuple(t["name"] for t in _mcp_tool_definitions())

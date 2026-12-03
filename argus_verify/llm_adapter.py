@@ -1575,3 +1575,24 @@ def propose_with_repair(
         extra_context=extra_context,
     )
     return verify_and_repair(fn, ledger, max_retries=max_retries, policy=policy)
+
+
+def export_agent_tool_schemas(
+    provider: Literal["mcp", "openai", "anthropic", "gemini"] = "openai",
+) -> list[dict[str, Any]]:
+    """Export deterministic argus-verify tool schemas for OpenAI, Anthropic, Gemini, or MCP agents."""
+    from .mcp_server import export_agent_tool_schemas as _export
+
+    return _export(provider=provider)
+
+
+def dispatch_agent_tool_call(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    allow_filesystem_paths: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Execute an agent tool call deterministically with zero LLM calls and zero salt leakage."""
+    from .mcp_server import dispatch_agent_tool_call as _dispatch
+
+    return _dispatch(tool_name, arguments, allow_filesystem_paths=allow_filesystem_paths)
