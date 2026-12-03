@@ -1,4 +1,4 @@
-# CLAUDE.md — `argus-verify` v2.1 Agent & Contributor Guardrails
+# CLAUDE.md — `argus-verify` v2.2 Agent & Contributor Guardrails
 
 ## 1. Architectural Law (Untrusted Proposer -> Trusted 5-Morphism Verifier)
 `argus-verify` is a deterministic, zero-LLM formal compliance verification firewall:
@@ -14,9 +14,9 @@
 - **PEP 561 & PEP 562 Lazy Loading:** Keep `argus_verify/py.typed` intact, `__all__` curated (`18` Tier-1 symbols), `argus_verify/__init__.py` (`< 60 ms` cold import, `0` eager submodules), and `argus_verify/cli.py` (`< 150 ms` `--help`).
 - **Line Endings & Hygiene:** Strict `LF` (`\n`, zero `\r\n`). Zero `unittest.mock` in `tests/` (use real Z3, SQLite, Ed25519/ML-DSA-65, and loopback `ThreadingHTTPServer`). Zero blanket `# type: ignore`. Never read or re-track `archive/`.
 
-## 3. Public Surfaces (5 MECE CLI Verbs & 5-Line Python SDK)
-- **CLI (`argus` / `argus-verify`):** `demo`, `verify` (with positional auto-detect for bundles/XML/certs/disclosures/policies & `-` stdin), `audit-sql` (`-` stdin), `replay`, `serve`, plus `--schema` & `--version` (14 legacy verbs remain hidden 400-day aliases).
-- **Python SDK (`import argus_verify`):** `verify(ledger, proposal)`, `audit_sql(sql, warehouse)`, `compile_policy(source)`, `seal(ledger, proposal)`, `replay(cases, ledger=...)`.
+## 3. Public Surfaces (5 MECE CLI Verbs, Zero-Dep MCP Firewall & 5-Line Python SDK)
+- **CLI (`argus` / `argus-verify`):** `demo`, `verify` (with `--intake-map`, `--claim-ir`, `--canary`, positional auto-detect & `-` stdin), `audit-sql` (`-` stdin), `replay` (`--intake-map`, `--baseline-policy`, `--export-workpaper`), `serve` (`--mcp-stdio` air-gapped JSON-RPC 2.0 MCP firewall), plus `--schema` & `--version` (14 hidden 400-day aliases).
+- **Python SDK (`import argus_verify`):** `verify(ledger, proposal, intake_map=...)`, `audit_sql(sql, warehouse)`, `compile_policy(source)`, `seal(ledger, proposal)`, `replay(cases, ledger=..., intake_map=...)` + lazy `ingest_external_tms_export`, `ArgusMCPServer`, `compare_cohort_policies_btl`.
 - **Module Map:** See `FEATURE_MAP.md` and `SPEC.md` (Clause-to-Proof Statutory Matrix).
 - **Pre-Commit Hook:** Run `git config core.hooksPath .githooks` to arm the self-enforcing `Exit Code 2` guardrail (`scripts/pre_commit_guard.py`).
 
@@ -31,4 +31,4 @@
 .venv/Scripts/python.exe -B scripts/verify_e2e_journeys.py --prove-checks-can-fail
 .venv/Scripts/python.exe -B scripts/pre_commit_guard.py --files <changed_files> --skip-tools
 ```
-- **GitHub Actions CI/CD (full heavy gate on push/PR/workflow dispatch):** full `pytest tests/ --cov=argus_verify --cov-fail-under=90.0`, full `scripts/mutation_gate.py` (`212/212`, `0` survivors, `0` incompetent), `scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2`, `scripts/generate_sbom.py --check`, `scripts/verify_deployment.py --audit-iac`, reproducible wheel/Docker/SCITT builds, and `argus demo` (`<= 2.0s`, `rc=0`).
+- **GitHub Actions CI/CD (full heavy gate on push/PR/workflow dispatch):** full `pytest tests/ --cov=argus_verify --cov-fail-under=90.0`, full `scripts/mutation_gate.py` (`220/220`, `0` survivors, `0` incompetent), `scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2` (`15/15`), `scripts/generate_sbom.py --check` (`29` AST domains), `scripts/verify_deployment.py --audit-iac`, reproducible wheel/Docker/SCITT builds, and `argus demo` (`<= 2.0s`, `rc=0`).

@@ -502,6 +502,17 @@ def test_mcp_stdio_subprocess_full_agent_loop_and_float_salt_defenses() -> None:
     assert run_mcp_stdio_server(ArgusMCPServer(), in_stream=in_buf, out_stream=out_buf) == 0
     assert out_buf.getvalue().startswith(b"Content-Length:")
 
+    # In-process firewall checks for float smuggling & 31 U.S.C. § 5318(g)(2) salt guard (M215, M216)
+    from argus_verify.mcp_server import _assert_zero_salts_and_keys
+
+    inproc_srv = ArgusMCPServer()
+    inproc_float = inproc_srv.handle_jsonrpc_message(
+        b'{"jsonrpc":"2.0","id":100,"method":"ping","params":{"v":1.25}}'
+    )
+    assert inproc_float is not None and inproc_float["error"]["code"] == -32602
+    with pytest.raises(MCPProtocolError, match="5318"):
+        _assert_zero_salts_and_keys({"bundle": {"salts": {"tx": "leak"}}})
+
 
 def test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper(tmp_path: Path) -> None:
     """Prove Below-the-Line policy counterfactual diff, fail-closed SAR suppression gate, signatures & UI (M217-M220)."""
@@ -555,6 +566,12 @@ def test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper(tmp_path: Pa
     ok_g, g_errs = verify_btl_governance_report(tampered_gate, public_key_pem=signer.public_key_pem())
     assert not ok_g and any("contradicts" in e for e in g_errs)
 
+    wrong_signer = Ed25519Signer.generate()
+    ok_wrong_key, wrong_errs = verify_btl_governance_report(
+        safe_rep, public_key_pem=wrong_signer.public_key_pem()
+    )
+    assert not ok_wrong_key and any("signature invalid" in e for e in wrong_errs)
+
     # 3. Unsafe loosening suppresses historical FILE_SAR -> fail-closed btl_gate_passed == False (M217)
     unsafe_rep = compare_cohort_policies_btl(
         u21.cohort_cases,
@@ -589,7 +606,7 @@ def test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper(tmp_path: Pa
     assert "btl-webcrypto-status" in html_text
     assert "PRIVATE KEY" not in html_text and '"salts"' not in html_text
     assert "PASSIVE_EVIDENCE_ONLY_NO_TOOL_CALLS" in md_text
-    assert "<<<UNTRUSTED_LEDGER_TEXT_NONCE_" in md_text
+    assert "| <<<UNTRUSTED_LEDGER_TEXT_NONCE_" in md_text
     assert "CLIENT_WEBCRYPTO_BTL_TAMPER_CAUGHT" in js_text
     assert "argus.replay.btl.sig.v1" in js_text
 

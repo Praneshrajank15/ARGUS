@@ -1,9 +1,9 @@
-# `argus-verify` v2.1 — Proof-Carrying Financial Compliance Verification Protocol
+# `argus-verify` v2.2 — Proof-Carrying Financial Compliance Verification Protocol
 
-**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface 5-Domain WebCrypto + CaMeL`), structural `ClaimIR`-first production ingestion (`ClaimIRSubmission` + deterministic re-compilation proofs + strict JSON Schema), external 4-way multi-rail settlement anchoring (`ISO 20022 camt.053/pacs.008/pacs.004`, Fedwire 22-char `IMAD`/`OMAD`, pure-Python Keccak-256 + `EIP-2718` Ethereum Receipt MPT), 64-case zero-false-rejection Benign Messy KYC & Adversarial Canary CI Gate (`FP == 0 & FN == 0`, 95%/99% Wilson Score CIs), anti-Goodhart `FinBench-AML-Verify` RLVR (`Engine 2`), FinCEN SAR XML 2.0 compilation, native NIST `FIPS 204` Hybrid `Ed25519 + ML-DSA-65` (`Q=3`) signatures, AST-locked CycloneDX `1.6` `SBOM + CBOM`, self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `212/212` compliance mutants).**
+**Air-gapped, zero-LLM-runtime formal AML verification kernel (`TMS Intake -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface WebCrypto + CaMeL`), provenance-pinned flat vendor/TMS intake (`unit21`, `sardine`, `hummingbird`, `actimize`, `ppsi_stablecoin`, `auto`, custom JSON/YAML under `argus.intake.mapping.v1`), zero-dep air-gapped Model Context Protocol (`MCP` JSON-RPC 2.0) verification firewall (`argus serve --mcp-stdio` & Sidecar `POST /mcp`), signed Below-the-Line (`BTL`) counterfactual policy governance workpapers (`argus.replay.btl.sig.v1`), structural `ClaimIR`-first production ingestion, external 4-way multi-rail settlement anchoring (`ISO 20022`, Fedwire `IMAD`, Ethereum `EIP-2718` MPT), 64-case zero-false-rejection Canary CI Gate (`FP == 0 & FN == 0`), anti-Goodhart `FinBench-AML-Verify` RLVR, FinCEN SAR XML 2.0, native NIST `FIPS 204` Hybrid `Ed25519 + ML-DSA-65` (`Q=3`), AST-locked CycloneDX `1.6` `SBOM + CBOM` (`29` domains), self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `15/15` E2E journeys, `220/220` compliance mutants).**
 
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](#installation)
-[![Release Architecture](https://img.shields.io/badge/architecture-v2.1%20(5--Morphism%20%2B%20Canary)-indigo.svg)](CHANGELOG.md)
+[![Release Architecture](https://img.shields.io/badge/architecture-v2.2%20(TMS%20%2B%20MCP%20%2B%20BTL)-indigo.svg)](CHANGELOG.md)
 [![Wire Protocol](https://img.shields.io/badge/wire%20semver-1.1.0%20(argus--pc--sar--v1.1)-emerald.svg)](SPEC.md)
 [![SBOM + CBOM](https://img.shields.io/badge/CycloneDX-1.6%20SBOM%2BCBOM-0f766e.svg)](sbom.cdx.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
@@ -61,7 +61,7 @@ pip install -e ".[smt]"   # or `pip install -e .` for strict 4-dependency pure-P
 argus demo                # runs live pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE + tamper rejection in <= 2.0s
 argus demo --format json  # machine-verifiable JSON output for agents and CI
 
-# One-command 12-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
+# One-command 15-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
 python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail
 ```
 
@@ -92,15 +92,16 @@ assert run.succeeded and run.proposal is not None
 
 ```bash
 argus demo                                                                       # <=2.0s zero-key 5-Morphism demo
-argus --schema                                                                   # machine-readable JSON CLI, proposal & ClaimIR schema
+argus --schema                                                                   # machine-readable JSON CLI, MCP tools, TMS presets & ClaimIR schema
 argus verify --canary --format json                                              # 64-case Benign Messy KYC + Adversarial CI gate (FP=0, FN=0)
-argus verify --ledger ./ledger.json --claim-ir ./ir.json --require-claim-ir      # primary structural ClaimIR ingestion contract
+argus verify --ledger ./unit21.csv --intake-map auto --claim-ir ./ir.json --require-claim-ir
 argus verify ./case_sealed.zip --compiler-pub ./compiler.pub.pem --settlement-pub ./settle.pub.pem --require-scitt
 argus verify --ledger ./ledger.json --proposal - --seal ./out.zip --key ./k.pem  # bounded stdin pipe ('-') for agents
 argus verify --policy-pack ./bank_sop.yaml --diff-against ./baseline_sop.json    # Z3 static audit & regression diff
 argus audit-sql --sql "SELECT * FROM transactions" --warehouse ./warehouse.db    # anti-LIMIT / fan-out / float proof
-argus replay --cohort ./legacy_cohort.csv --ledger ./ledger.json --policy-pack ./bank_sop.yaml
-argus serve --host 127.0.0.1 --port 8080                                         # hardened FastAPI sidecar
+argus replay --cohort ./unit21.csv --intake-map unit21 --baseline-policy ./base.json --policy-pack ./cand.json --key ./k.pem --export-workpaper ./btl_wp
+argus serve --mcp-stdio                                                          # air-gapped 0-extra-dep JSON-RPC 2.0 MCP verification firewall
+argus serve --host 127.0.0.1 --port 8080                                         # hardened FastAPI sidecar (+ POST /mcp, /v1/intake/tms, /inspector/replay/{id})
 ```
 
 *(All 14 legacy `argus-verify` subcommands — `keygen`, `policy-check`, `verify-proposal`, `compile`, `approve`, `verify-bundle`, `validate-fincen`, `log-append`, `log-verify-consistency`, `disclose`, `verify-disclosure`, `ingest-iso20022`, `reconcile-fbo`, `benchmark` — remain supported as hidden 400-day backward-compatible aliases.)*
@@ -264,7 +265,7 @@ See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–7 module map, [D
 
 ## Verification
 
-> **Local vs. CI/CD Policy:** Run only lightweight targeted checks locally (changed-file `ruff`/`mypy`, targeted single-test `pytest <file>::<test> -q`, and fast static `--check`/`--audit-iac` commands) to respect local laptop hardware limits (`14 GB RAM / RTX 3050`). Offload all heavy suites—full `pytest --cov`, full `212/212` `mutation_gate.py`, Docker/Harbor builds, full `FinBench` sweeps, and release/deploy pipelines—to **GitHub Actions** (`.github/workflows/`).
+> **Local vs. CI/CD Policy:** Run only lightweight targeted checks locally (changed-file `ruff`/`mypy`, targeted single-test `pytest <file>::<test> -q`, and fast static `--check`/`--audit-iac` commands) to respect local laptop hardware limits (`14 GB RAM / RTX 3050`). Offload all heavy suites—full `pytest --cov`, full `220/220` `mutation_gate.py`, Docker/Harbor builds, full `FinBench` sweeps, and release/deploy pipelines—to **GitHub Actions** (`.github/workflows/`).
 
 ```bash
 # Lightweight local checks (targeted files / tests)

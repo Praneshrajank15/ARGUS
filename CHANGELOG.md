@@ -5,6 +5,24 @@ The package and wire protocol maintain backward-compatible SemVer **`1.1.0`** (`
 
 ---
 
+## [v2.2 — Frontier Adoption: Provenance-Pinned TMS Intake, Zero-Dep MCP Firewall & Signed Below-the-Line Governance] — 2026-12-03
+
+### Added
+- **Bet 1 — Provenance-Pinned External TMS/Vendor Schema Intake Compiler (`argus_verify/adapters/tms_intake.py`, `ledger.py`, `__init__.py`, `cli.py`, `server.py`):**
+  - Added deterministic flat-export ingestion (`ingest_external_tms_export`, `detect_tms_preset`, `load_tms_mapping_spec`, `TMSMappingSpec`, `IntakeMappingCertificate`, `verify_intake_mapping_certificate`) covering `5` production presets (`unit21`, `sardine`, `hummingbird`, `actimize`, `ppsi_stablecoin` for 6-decimal `GENIUS Act` USDC/PYUSD logs), unambiguous `auto` detection, and custom bounded JSON/YAML mapping specs (strictly rejecting binary IEEE-754 floats, duplicate keys, NUL bytes, and YAML anchors/tabs).
+  - Emits cryptographic `IntakeMappingCertificate` (`b"argus.intake.mapping.v1"`) pinning `source_sha256`, `spec_digest`, row/entity/account/relationship/cohort counts, and exact per-currency `Decimal` totals, bound fail-closed into `CanonicalLedger.bind_intake_mapping()`, `reconciliation["intake_mapping"]`, `base_ledger_digest()`, `ledger_digest()`, and `CanonicalLedger.from_dict()` parity checks.
+  - Wired across SDK (`verify(..., intake_map=...)`, `seal(..., intake_map=...)`, `replay(..., intake_map=...)`), CLI (`argus verify --intake-map`, `argus replay --intake-map`), and Sidecar (`POST /v1/intake/tms`).
+- **Bet 2 — Zero-Dep Air-Gapped Model Context Protocol (`MCP`) Verification Firewall & Multi-Provider Tool Exporters (`argus_verify/mcp_server.py`, `llm_adapter.py`, `cli.py`, `server.py`):**
+  - Built pure-stdlib JSON-RPC 2.0 `ArgusMCPServer` (`2025-06-18` & `2024-11-05`) running over air-gapped `stdio` (`argus serve --mcp-stdio`, NDJSON + `Content-Length` framing, zero FastAPI/uvicorn required in 4-dep core mode) and hardened Sidecar HTTP (`POST /mcp` under `ARGUS_API_TOKEN`, `Sec-Fetch-Site`, and `10 MiB` body cap).
+  - Exposes `6` deterministic tools (`argus_ingest_tms`, `argus_audit_sql`, `argus_verify_investigation`, `argus_seal_bundle`, `argus_replay_cohort_btl`, `argus_policy_check`) and `4` `argus://` resources (`llms.txt`, `schemas/claim-ir`, `presets/tms`, `telemetry/canary`), with strict binary-float/duplicate-key rejection (`-32602`), recursive `31 U.S.C. § 5318(g)(2)` zero-salt & zero-private-key output firewall, and default `allow_filesystem_paths=False` sandboxing.
+  - Added `export_agent_tool_schemas(provider="mcp"|"openai"|"anthropic"|"gemini")` and `dispatch_agent_tool_call` in `argus_verify/llm_adapter.py`.
+- **Bet 3 — Signed Below-the-Line (`BTL`) Counterfactual Policy Governance Engine & Dual-Surface Workpaper (`argus_verify/replay.py`, `argus_verify/ui/{html_renderer,markdown_renderer,showcase,assets/inspector.js}`, `cli.py`, `server.py`):**
+  - Added `compare_cohort_policies_btl`, `BelowTheLineGovernanceReport`, `PolicyTransitionCase`, and `verify_btl_governance_report` (`b"argus.replay.btl.v1"`, `b"argus.replay.btl.sig.v1"`, Ed25519 + Hybrid FIPS 204 `ML-DSA-65`) unifying formal Z3 policy regression diff with empirical `3x3` counterfactual disposition transitions, `95%`/`99%` Wilson Score CIs, and fail-closed `btl_gate_passed = (historical_sar_suppressed_count == 0)`.
+  - Added zero-eval Archival Swiss-Ledger HTML workpapers (`render_replay_workpaper_html` with browser `WebCrypto` `argus.replay.btl.sig.v1` verification under `CSP3 + trusted-types 'none' + sha384 SRI`), OWASP `LLM01` `CaMeL` + 128-bit Spotlighting Markdown (`render_replay_workpaper_markdown`), static exporter (`export_replay_workpaper_bundle`), CLI `argus replay --baseline-policy ... --key ... --export-workpaper <dir>`, and Sidecar `/inspector/replay/{report_id}` & `/md`.
+- **Verification, Mutants, E2E Journeys & 29-Domain CBOM:** Added `tests/test_v22_tms_mcp_btl_workpaper.py` (6 zero-mock tests), `8` compliance mutants (`M213`–`M220` -> **`220 / 220`** total), `3` ranked E2E actor journeys (`J13`–`J15` -> **`15 / 15`** with red-to-green fault injection), and regenerated AST-locked `sbom.cdx.json` (`29` `argus.*` SHA-256 domains) while preserving `4` core PyPI deps, `5` visible CLI verbs, `18` `__all__` symbols, and `0` eager submodules.
+
+---
+
 ## [v2.1 — Three Survival Pillars & 5-Morphism Dual-Surface Proof Inspector] — 2026-12-02
 
 ### Added

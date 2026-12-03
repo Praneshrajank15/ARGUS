@@ -327,10 +327,10 @@ def test_rc7_deployment_verifier_resilient_and_accepts_hybrid_sidecar() -> None:
         th.join(timeout=5.0)
 
 
-def test_all_12_e2e_journeys_pass_with_red_to_green_fault_injection() -> None:
-    """Master E2E proof: all 12 ranked journeys pass AND every single check is proven to go red on fault."""
+def test_all_15_e2e_journeys_pass_with_red_to_green_fault_injection() -> None:
+    """Master E2E proof: all 15 ranked journeys pass AND every single check is proven to go red on fault."""
     results = run_all_journeys(prove_checks_can_fail=True)
-    assert len(results) == 12
+    assert len(results) == 15
     for item in results:
         assert item.passed is True, f"{item.journey_id} failed: {item.failure_reason}"
         assert item.check_seen_to_fail is True, f"{item.journey_id} check did not go red under injected fault"

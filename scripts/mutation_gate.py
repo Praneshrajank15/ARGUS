@@ -2234,6 +2234,115 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement="            elif False and default_sql_pub is not None and isinstance(sp_sig, dict):\n                sp_pub = default_sql_pub",
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_stage4_sidecar_approve_external_cert_keys_and_visible_cli_flags",),
     ),
+    # ── v2.2 Frontier Mutants: TMS Intake, MCP Firewall & Signed BTL Governance (M213–M220) ──
+    ComplianceMutant(
+        mutant_id="M213",
+        module="argus_verify.adapters.tms_intake",
+        description="v2.2 Bet 1 TMS intake regression: allow binary IEEE-754 JSON floats in vendor/TMS payloads",
+        target=(
+            "def _reject_json_float(raw: str) -> Any:\n"
+            "    raise TMSIntakeError(\n"
+            '        f"Binary IEEE-754 JSON float {raw!r} rejected fail-closed: encode exact decimal amounts as strings"\n'
+            "    )"
+        ),
+        replacement="def _reject_json_float(raw: str) -> Any:\n    return raw",
+        fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_tms_intake_fail_closed_floats_dups_tamper_and_ledger_parity",),
+    ),
+    ComplianceMutant(
+        mutant_id="M214",
+        module="argus_verify.ledger",
+        description="v2.2 Bet 1 ledger parity regression: bypass verify_intake_mapping_certificate allowing tampered IntakeMappingCertificate",
+        target=(
+            "        ok_im, im_errs = verify_intake_mapping_certificate(cert_obj, self)\n"
+            "        if not ok_im:"
+        ),
+        replacement=(
+            "        ok_im, im_errs = verify_intake_mapping_certificate(cert_obj, self)\n"
+            "        if False and not ok_im:"
+        ),
+        fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_tms_intake_fail_closed_floats_dups_tamper_and_ledger_parity",),
+    ),
+    ComplianceMutant(
+        mutant_id="M215",
+        module="argus_verify.mcp_server",
+        description="v2.2 Bet 2 MCP firewall regression: allow binary IEEE-754 float literals in JSON-RPC 2.0 payloads",
+        target=(
+            "def _reject_float_token(raw: str) -> Any:\n"
+            "    raise MCPProtocolError(\n"
+            "        -32602,\n"
+            '        f"Binary IEEE-754 float literal {raw!r} rejected fail-closed: encode exact amounts as strings",\n'
+            "    )"
+        ),
+        replacement="def _reject_float_token(raw: str) -> Any:\n    return raw",
+        fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_sidecar_mcp_http_tms_intake_and_btl_workpaper_endpoints",),
+    ),
+    ComplianceMutant(
+        mutant_id="M216",
+        module="argus_verify.mcp_server",
+        description="v2.2 Bet 2 31 U.S.C. 5318(g)(2) MCP zero-salt regression: bypass _FORBIDDEN_PUBLIC_KEYS output firewall",
+        target=(
+            "            if k_low in _FORBIDDEN_PUBLIC_KEYS:\n"
+            "                raise MCPProtocolError("
+        ),
+        replacement=(
+            "            if False and k_low in _FORBIDDEN_PUBLIC_KEYS:\n"
+            "                raise MCPProtocolError("
+        ),
+        fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_mcp_stdio_subprocess_full_agent_loop_and_float_salt_defenses",),
+    ),
+    ComplianceMutant(
+        mutant_id="M217",
+        module="argus_verify.replay",
+        description="v2.2 Bet 3 BTL governance gate regression: force btl_gate_passed=True ignoring suppressed historical SARs",
+        target="    btl_gate_passed = hist_sar_suppressed == 0",
+        replacement="    btl_gate_passed = True",
+        fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper",),
+    ),
+    ComplianceMutant(
+        mutant_id="M218",
+        module="argus_verify.replay",
+        description="v2.2 Bet 3 BTL signature regression: skip verify_any_signature_envelope in verify_btl_governance_report",
+        target=(
+            "            ok_sig, err_sig = verify_any_signature_envelope(\n"
+            "                public_key_pem,\n"
+            "                BTL_REPORT_SIG_DOMAIN,\n"
+            "                recomputed,\n"
+            "                sig,\n"
+            "            )"
+        ),
+        replacement="            ok_sig, err_sig = True, None",
+        fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper",),
+    ),
+    ComplianceMutant(
+        mutant_id="M219",
+        module="argus_verify.ui.markdown_renderer",
+        description="v2.2 Bet 3 OWASP LLM01 BTL Markdown regression: emit raw untrusted case_id/subject_id without 128-bit Spotlighting fence",
+        target=(
+            "        for item in report.case_transitions:\n"
+            "            lines.append(\n"
+            '                f"| {_u(item.case_id)} | {_u(item.subject_id)} | `{_c(item.legacy_disposition)}` "'
+        ),
+        replacement=(
+            "        for item in report.case_transitions:\n"
+            "            lines.append(\n"
+            '                f"| {item.case_id} | {item.subject_id} | `{_c(item.legacy_disposition)}` "'
+        ),
+        fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper",),
+    ),
+    ComplianceMutant(
+        mutant_id="M220",
+        module="argus_verify.ui.html_renderer",
+        description="v2.2 Bet 3 BTL HTML SRI regression: strip sha384 integrity pin from inspector.js on BTL governance workpaper",
+        target=(
+            "            f'<script id=\"argus-btl-data\" type=\"application/json\">{embedded_json}</script>\\n'\n"
+            "            f'<script src=\"{js_href}\" integrity=\"{esc(js_sri)}\" defer></script>\\n'"
+        ),
+        replacement=(
+            "            f'<script id=\"argus-btl-data\" type=\"application/json\">{embedded_json}</script>\\n'\n"
+            "            f'<script src=\"{js_href}\" defer></script>\\n'"
+        ),
+        fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_btl_policy_diff_gate_signatures_and_swiss_ledger_workpaper",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""

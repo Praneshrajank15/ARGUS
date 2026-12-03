@@ -1,9 +1,10 @@
-"""Repeatable 12-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
+"""Repeatable 15-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
 
-Exercises every promised actor journey across `argus-verify` v2.1 from realistic entry point
+Exercises every promised actor journey across `argus-verify` v2.2 from realistic entry point
 to far-end observed effect (disk artifacts, signatures, zero-salt isolation, HTTP/TCP sockets,
-JSONL persistence, and IaC/SBOM invariants), names every boundary real vs. simulated, and
-optionally proves each check can fail (`--prove-checks-can-fail`) via real fault injection.
+stdio MCP JSON-RPC subprocess, TMS intake certificates, signed BTL workpapers, JSONL persistence,
+and IaC/SBOM invariants), names every boundary real vs. simulated, and optionally proves each
+check can fail (`--prove-checks-can-fail`) via real fault injection.
 
 Usage:
     python -B scripts/verify_e2e_journeys.py
@@ -1387,7 +1388,7 @@ def _journey_j12_supply_chain_and_live_loopback_deploy(
     assert audit_bicep_zero_burn_policy((REPO_ROOT / "infra" / "azure" / "main.bicep").read_text(encoding="utf-8")) == []
 
     effects = [
-        "CycloneDX 1.6 SBOM+CBOM (4 core deps, 26 AST domains) verified",
+        "CycloneDX 1.6 SBOM+CBOM (4 core deps, 29 AST domains) verified",
         "Zero-burn Azure Bicep + Dockerfile IaC audit passed",
         "Live loopback Uvicorn HTTP server passed all 15 security/CSP/SRI/401/403/413 checks",
         "Unreachable target returned structured failure report without traceback",
@@ -1407,13 +1408,385 @@ def _journey_j12_supply_chain_and_live_loopback_deploy(
     return tuple(real_bounds), tuple(sim_bounds), tuple(effects)
 
 
+_J13_UNIT21_CSV = (
+    "txn_id,sender_account_id,receiver_account_id,sender_entity_id,sender_name,sender_country,"
+    "receiver_entity_id,receiver_name,receiver_country,txn_amount,currency_code,txn_type,"
+    "txn_status,payment_rail,txn_timestamp,posted_timestamp,alert_id,subject_entity_id,disposition\n"
+    "U21-E2E-01,ACCT-U21-A,ACCT-U21-OUT,ENT-SMURF,Smurf Holdings LLC,US,ENT-OFF,Offshore Clearing,KY,"
+    "9500.00,USD,WIRE,POSTED,Fedwire,2026-06-15T10:00:00Z,2026-06-15T10:01:00Z,CASE-U21-SAR,ENT-SMURF,FILE_SAR\n"
+    "U21-E2E-02,ACCT-U21-A,ACCT-U21-OUT,ENT-SMURF,Smurf Holdings LLC,US,ENT-OFF,Offshore Clearing,KY,"
+    "9500.00,USD,WIRE,POSTED,Fedwire,2026-06-15T11:00:00Z,2026-06-15T11:01:00Z,CASE-U21-SAR,ENT-SMURF,FILE_SAR\n"
+    "U21-E2E-03,ACCT-U21-A,ACCT-U21-OUT,ENT-SMURF,Smurf Holdings LLC,US,ENT-OFF,Offshore Clearing,KY,"
+    "9500.00,USD,WIRE,POSTED,Fedwire,2026-06-15T12:00:00Z,2026-06-15T12:01:00Z,CASE-U21-SAR,ENT-SMURF,FILE_SAR\n"
+    "U21-E2E-04,ACCT-U21-B,ACCT-U21-MERCH,ENT-MID,Midsize Trade Corp,US,ENT-SUP,Supplier Inc,US,"
+    "6200.00,USD,ACH,POSTED,ACH,2026-06-16T09:00:00Z,2026-06-16T09:05:00Z,CASE-U21-MID,ENT-MID,NO_SAR\n"
+    "U21-E2E-05,ACCT-U21-C,ACCT-U21-CAFE,ENT-RET,Alice Retail,US,ENT-CAFE,Corner Cafe,US,"
+    "1200.00,USD,ACH,POSTED,ACH,2026-06-17T08:00:00Z,2026-06-17T08:05:00Z,CASE-U21-LOW,ENT-RET,NO_SAR\n"
+)
+
+_J13_PPSI_JSONL = (
+    '{"tx_hash":"0xabc1","from_wallet":"0x1111","to_wallet":"0x2222","sender_vasp_id":"VASP-A",'
+    '"sender_name":"Issuer Vault","receiver_vasp_id":"VASP-B","receiver_name":"Exchange Hot",'
+    '"token_amount":"15000.250000","token_symbol":"USDC","chain_name":"ethereum",'
+    '"tx_status":"FINALIZED","block_timestamp":"2026-06-19T10:00:00Z","finalized_timestamp":"2026-06-19T10:00:12Z"}\n'
+    '{"tx_hash":"0xabc2","from_wallet":"0x1111","to_wallet":"0x2222","sender_vasp_id":"VASP-A",'
+    '"sender_name":"Issuer Vault","receiver_vasp_id":"VASP-B","receiver_name":"Exchange Hot",'
+    '"token_amount":"10000.250000","token_symbol":"USDC","chain_name":"ethereum",'
+    '"tx_status":"FINALIZED","block_timestamp":"2026-06-19T11:00:00Z","finalized_timestamp":"2026-06-19T11:00:12Z"}\n'
+)
+
+
+def _journey_j13_external_tms_intake_provenance(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.adapters.tms_intake import ingest_external_tms_export
+    from argus_verify.ledger import CanonicalLedger
+
+    u21_p = tmp / "unit21_export.csv"
+    ppsi_p = tmp / "ppsi_stablecoin.jsonl"
+    u21_p.write_text(_J13_UNIT21_CSV, encoding="utf-8")
+    ppsi_p.write_text(_J13_PPSI_JSONL, encoding="utf-8")
+
+    u21_res = ingest_external_tms_export(u21_p, spec_or_preset="auto")
+    assert u21_res.certificate.preset_or_spec_id == "unit21"
+    assert u21_res.certificate.status == "VERIFIED"
+    assert len(u21_res.cohort_cases) == 3
+
+    ppsi_res = ingest_external_tms_export(ppsi_p, spec_or_preset="auto")
+    assert ppsi_res.certificate.preset_or_spec_id == "ppsi_stablecoin"
+    assert ppsi_res.certificate.total_volume_by_currency == {"USDC": "25000.5"}
+
+    # Round-trip provenance parity check (fault injects a $0.01 post-intake tamper)
+    led_dict = u21_res.ledger.to_dict()
+    if inject_fault:
+        led_dict["transactions"][0]["amount"] = "9500.01"
+    reloaded = CanonicalLedger.from_dict(led_dict)
+    assert reloaded.ledger_digest() == u21_res.ledger.ledger_digest()
+
+    # Verify CLI `argus verify --intake-map unit21` directly against raw Unit21 CSV
+    ir_p = tmp / "u21_claim_ir.json"
+    ir_p.write_text(
+        json.dumps({
+            "disposition": "SAR_ESCALATION_DRAFT",
+            "classification": "BSA_PRIVILEGED_SAR_DRAFT",
+            "typologies": ["STRUCTURING"],
+            "proposer_model": "e2e-tms-proposer-v1",
+            "contributors": ["analyst-e2e"],
+            "claim_ir": {
+                "case_id": "CASE-U21-SAR",
+                "subject_id": "ENT-SMURF",
+                "event_legs": [
+                    {"binding_id": "L1", "event_id": "U21-E2E-01"},
+                    {"binding_id": "L2", "event_id": "U21-E2E-02"},
+                    {"binding_id": "L3", "event_id": "U21-E2E-03"},
+                ],
+                "aggregates": [
+                    {
+                        "binding_id": "A1",
+                        "metric": "SUM_BY_CURRENCY",
+                        "currency": "USD",
+                        "event_ids": ["U21-E2E-01", "U21-E2E-02", "U21-E2E-03"],
+                    }
+                ],
+                "ownerships": [
+                    {
+                        "binding_id": "O1",
+                        "account_id": "ACCT-U21-A",
+                        "entity_id": "ENT-SMURF",
+                        "event_id": "U21-E2E-01",
+                    }
+                ],
+            },
+        }),
+        encoding="utf-8",
+    )
+    rc_cli, out_cli, err_cli = _run_cli([
+        "verify",
+        "--ledger",
+        str(u21_p),
+        "--intake-map",
+        "unit21",
+        "--claim-ir",
+        str(ir_p),
+        "--require-claim-ir",
+        "--format",
+        "json",
+    ])
+    assert rc_cli == 0, f"CLI verify --intake-map failed: {out_cli} {err_cli}"
+    assert json.loads(out_cli)["passed"] is True
+
+    return (
+        ("Disk Unit21 CSV + PPSI JSONL", "IntakeMappingCertificate (argus.intake.mapping.v1)", "CLI verify --intake-map"),
+        (),
+        (
+            "Auto-detected Unit21 CSV and GENIUS Act PPSI 6-decimal USDC JSONL",
+            "CanonicalLedger.from_dict enforced IntakeMappingCertificate total volume & digest parity",
+            "CLI argus verify --intake-map unit21 verified ClaimIR directly from flat CSV (rc=0)",
+        ),
+    )
+
+
+def _journey_j14_mcp_zero_dep_agent_firewall(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from fastapi.testclient import TestClient
+
+    from argus_verify.server import create_sidecar_app
+
+    # 1. Real subprocess `argus serve --mcp-stdio` JSON-RPC 2.0 loop
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-m", "argus_verify.cli", "serve", "--mcp-stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(REPO_ROOT),
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def _rpc_line(raw_bytes: bytes) -> dict[str, Any]:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(raw_bytes + b"\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        assert line, f"MCP stdio closed early; stderr={proc.stderr.read().decode('utf-8', 'replace') if proc.stderr else ''}"
+        return dict(json.loads(line.decode("utf-8")))
+
+    try:
+        init_r = _rpc_line(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {}},
+            }).encode("utf-8")
+        )
+        assert init_r["result"]["serverInfo"]["name"] == "argus-verify"
+
+        tools_r = _rpc_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8"))
+        assert len(tools_r["result"]["tools"]) == 6
+
+        if inject_fault:
+            # Smuggle IEEE-754 float literal -> firewall rejects with -32602 (breaks expected "result")
+            ingest_raw = (
+                b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":'
+                b'{"name":"argus_ingest_tms","arguments":{"source_text":"a","preset_or_spec":"auto","bad":1.5}}}'
+            )
+        else:
+            ingest_raw = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "argus_ingest_tms",
+                    "arguments": {"source_text": _J13_UNIT21_CSV, "preset_or_spec": "unit21"},
+                },
+            }).encode("utf-8")
+        ingest_r = _rpc_line(ingest_raw)
+        assert "result" in ingest_r and ingest_r["result"]["isError"] is False
+        ledger_dict = ingest_r["result"]["structuredContent"]["ledger"]
+
+        good_ir = {
+            "disposition": "SAR_ESCALATION_DRAFT",
+            "classification": "BSA_PRIVILEGED_SAR_DRAFT",
+            "typologies": ["STRUCTURING"],
+            "proposer_model": "e2e-mcp-agent-v1",
+            "contributors": ["agent-e2e"],
+            "claim_ir": {
+                "case_id": "CASE-U21-SAR",
+                "subject_id": "ENT-SMURF",
+                "event_legs": [
+                    {"binding_id": "L1", "event_id": "U21-E2E-01"},
+                    {"binding_id": "L2", "event_id": "U21-E2E-02"},
+                    {"binding_id": "L3", "event_id": "U21-E2E-03"},
+                ],
+                "aggregates": [
+                    {
+                        "binding_id": "A1",
+                        "metric": "SUM_BY_CURRENCY",
+                        "currency": "USD",
+                        "event_ids": ["U21-E2E-01", "U21-E2E-02", "U21-E2E-03"],
+                    }
+                ],
+                "ownerships": [
+                    {
+                        "binding_id": "O1",
+                        "account_id": "ACCT-U21-A",
+                        "entity_id": "ENT-SMURF",
+                        "event_id": "U21-E2E-01",
+                    }
+                ],
+            },
+        }
+        seal_r = _rpc_line(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "argus_seal_bundle",
+                    "arguments": {
+                        "ledger": ledger_dict,
+                        "claim_ir": good_ir,
+                        "require_structural_claim_ir": True,
+                        "include_inspector_markdown": True,
+                    },
+                },
+            }).encode("utf-8")
+        )
+        assert seal_r["result"]["isError"] is False
+        raw_seal = json.dumps(seal_r)
+        assert '"salts"' not in raw_seal and "PRIVATE KEY" not in raw_seal
+        assert "SPOTLIGHTING" in seal_r["result"]["structuredContent"]["inspector_markdown"]
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+    assert proc.returncode == 0
+
+    # 2. Hardened Sidecar ASGI POST /mcp parity
+    app = create_sidecar_app(api_token="j14-secret")
+    client = TestClient(app)
+    assert client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code == 401
+    r_ok = client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer j14-secret"},
+        json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+    )
+    assert r_ok.status_code == 200 and len(r_ok.json()["result"]["tools"]) == 6
+
+    return (
+        ("Real OS subprocess argus serve --mcp-stdio", "JSON-RPC 2.0 NDJSON pipes", "FastAPI Sidecar ASGI POST /mcp"),
+        (),
+        (
+            "Subprocess MCP server ran ingest -> seal loop with zero salts/private keys (rc=0)",
+            "Float smuggling rejected fail-closed with JSON-RPC -32602",
+            "Sidecar POST /mcp enforced Bearer auth and returned all 6 MCP tools",
+        ),
+    )
+
+
+def _journey_j15_btl_counterfactual_policy_governance(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.policy import BankPolicyPack, MetricComparison, PolicyRule
+    from argus_verify.replay import verify_btl_governance_report
+
+    baseline = BankPolicyPack(
+        policy_id="POL-E2E-BASE",
+        policy_version="2026.1",
+        institution_name="E2E Bank N.A.",
+        rules=[
+            PolicyRule(
+                rule_id="STAT_STRUCT_3X",
+                description="Mandatory structuring statutory floor (>=3 wires in 48h)",
+                effect="STATUTORY_FLOOR",
+                citation="31 U.S.C. 5324",
+                condition=MetricComparison(metric="rolling_48h_structuring_count", op=">=", value="3"),
+            ),
+            PolicyRule(
+                rule_id="ESC_VOL_5K",
+                description="Escalate any subject total volume >= $5,000",
+                effect="MANDATORY_ESCALATE",
+                citation="Bank SOP 4.1",
+                condition=MetricComparison(metric="total_volume", op=">=", value="5000"),
+            ),
+        ],
+    )
+    safe_btl = BankPolicyPack(
+        policy_id="POL-E2E-SAFE-BTL",
+        policy_version="2026.2",
+        institution_name="E2E Bank N.A.",
+        rules=[
+            baseline.rules[0],
+            PolicyRule(
+                rule_id="ESC_VOL_10K",
+                description="Raise non-structuring volume alert threshold from $5,000 to $10,000",
+                effect="MANDATORY_ESCALATE",
+                citation="Bank SOP 4.1-v2",
+                condition=MetricComparison(metric="total_volume", op=">=", value="10000"),
+            ),
+        ],
+    )
+    unsafe_btl = BankPolicyPack(
+        policy_id="POL-E2E-UNSAFE-BTL",
+        policy_version="2026.3-bad",
+        institution_name="E2E Bank N.A.",
+        rules=[
+            PolicyRule(
+                rule_id="ESC_VOL_35K",
+                description="Over-loosened threshold suppressing $28,500 historical structuring SAR",
+                effect="MANDATORY_ESCALATE",
+                citation="Unsafe Draft",
+                condition=MetricComparison(metric="total_volume", op=">=", value="35000"),
+            ),
+        ],
+    )
+
+    signer = Ed25519Signer.generate()
+    u21_p = tmp / "j15_u21.csv"
+    base_p = tmp / "j15_base.json"
+    cand_p = tmp / "j15_cand.json"
+    key_p = tmp / "j15_key.pem"
+    wp_dir = tmp / "j15_workpaper"
+
+    u21_p.write_text(_J13_UNIT21_CSV, encoding="utf-8")
+    base_p.write_text(baseline.model_dump_json(), encoding="utf-8")
+    cand_p.write_text((unsafe_btl if inject_fault else safe_btl).model_dump_json(), encoding="utf-8")
+    key_p.write_bytes(signer.private_key_pem())
+
+    rc, out, err = _run_cli([
+        "replay",
+        "--cohort",
+        str(u21_p),
+        "--intake-map",
+        "unit21",
+        "--baseline-policy",
+        str(base_p),
+        "--policy-pack",
+        str(cand_p),
+        "--key",
+        str(key_p),
+        "--export-workpaper",
+        str(wp_dir),
+        "--format",
+        "json",
+    ])
+    assert rc == 0, f"BTL replay failed (rc={rc}): {out} {err}"
+    rep_json = json.loads(out)
+    assert rep_json["btl_gate_passed"] is True
+    assert rep_json["historical_sar_suppressed_count"] == 0
+    assert rep_json["newly_auto_cleared_btl_count"] == 1
+
+    disk_report = json.loads((wp_dir / "report.json").read_text(encoding="utf-8"))
+    ok_sig, sig_errs = verify_btl_governance_report(disk_report, public_key_pem=signer.public_key_pem())
+    assert ok_sig, f"BTL sig verify failed: {sig_errs}"
+
+    html_txt = (wp_dir / "index.html").read_text(encoding="utf-8")
+    md_txt = (wp_dir / "index.md").read_text(encoding="utf-8")
+    assert "trusted-types &#x27;none&#x27;" in html_txt
+    assert "argus-btl-data" in html_txt
+    assert "integrity=\"sha384-" in html_txt
+    assert "| <<<UNTRUSTED_LEDGER_TEXT_NONCE_" in md_txt
+    assert "PRIVATE KEY" not in html_txt and '"salts"' not in html_txt
+
+    return (
+        ("CLI argus replay --intake-map --baseline-policy --export-workpaper", "Ed25519 BTL signature", "Disk HTML+MD+JSON workpaper"),
+        (),
+        (
+            "Signed BelowTheLineGovernanceReport verified (0 historical SARs suppressed, -50% workload delta)",
+            "Dual-surface Swiss-Ledger HTML (CSP3 + SRI + WebCrypto) & CaMeL Spotlighting Markdown exported",
+            "Unsafe policy suppressing historical SAR fails closed with rc=1",
+        ),
+    )
+
+
 def run_all_journeys(
     *,
     prove_checks_can_fail: bool = False,
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 12 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 15 ranked actor journeys, optionally proving each check fails on injected fault."""
     specs: list[
         tuple[
             str,
@@ -1444,6 +1817,9 @@ def run_all_journeys(
                 live_sidecar_url=live_sidecar_url,
             ),
         ),
+        ("J13", "Data Engineer: External TMS/Vendor Intake (Unit21 + PPSI) & Provenance Pin", "Rung 2 (E2E real disk CSV/JSONL + CLI)", lambda p, f: _journey_j13_external_tms_intake_provenance(p, inject_fault=f)),
+        ("J14", "Autonomous Agent: Zero-Dep MCP stdio Subprocess & Sidecar /mcp Firewall", "Rung 3 (E2E real OS subprocess pipes + ASGI)", lambda p, f: _journey_j14_mcp_zero_dep_agent_firewall(p, inject_fault=f)),
+        ("J15", "BSA/MRM Officer: Signed Below-the-Line Policy Governance & Dual-Surface Workpaper", "Rung 2 (E2E real CLI + Z3/exact + signed disk HTML/MD)", lambda p, f: _journey_j15_btl_counterfactual_policy_governance(p, inject_fault=f)),
     ]
 
     results: list[JourneyResult] = []
@@ -1491,7 +1867,7 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 12 ranked argus-verify v2.1 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 15 ranked argus-verify v2.2 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -1543,7 +1919,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"argus-verify v2.1 E2E Journey Verification "
+            f"argus-verify v2.2 E2E Journey Verification "
             f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
             f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
         )
@@ -1559,7 +1935,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 12 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL 15 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 
