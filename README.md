@@ -1,9 +1,9 @@
-# `argus-verify` v2.2 — Proof-Carrying Financial Compliance Verification Protocol
+# `argus-verify` v2.3 — Proof-Carrying Financial Compliance Verification Protocol
 
-**Air-gapped, zero-LLM-runtime formal AML verification kernel (`TMS Intake -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface WebCrypto + CaMeL`), provenance-pinned flat vendor/TMS intake (`unit21`, `sardine`, `hummingbird`, `actimize`, `ppsi_stablecoin`, `auto`, custom JSON/YAML under `argus.intake.mapping.v1`), zero-dep air-gapped Model Context Protocol (`MCP` JSON-RPC 2.0) verification firewall (`argus serve --mcp-stdio` & Sidecar `POST /mcp`), signed Below-the-Line (`BTL`) counterfactual policy governance workpapers (`argus.replay.btl.sig.v1`), structural `ClaimIR`-first production ingestion, external 4-way multi-rail settlement anchoring (`ISO 20022`, Fedwire `IMAD`, Ethereum `EIP-2718` MPT), 64-case zero-false-rejection Canary CI Gate (`FP == 0 & FN == 0`), anti-Goodhart `FinBench-AML-Verify` RLVR, FinCEN SAR XML 2.0, native NIST `FIPS 204` Hybrid `Ed25519 + ML-DSA-65` (`Q=3`), AST-locked CycloneDX `1.6` `SBOM + CBOM` (`29` domains), self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `15/15` E2E journeys, `220/220` compliance mutants).**
+**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_INTAKE -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> Dual-Surface WebCrypto + CaMeL`), zero-extra-dep sovereign Cloud KMS/HSM & Split-Custody `FIPS 204` Hybrid signing (`AWSKMSSigner` SigV4 `ML_DSA_65`, `AzureKeyVaultSigner` v7.4, `HttpEnclaveSigner`, `SplitCustodyHybridSigner`), audience-scoped `31 U.S.C. § 5318(g)(2)` tipping-off firewall, post-quantum (`Q=2` HMAC + `Q=3` FIPS 204) FinCEN Section `314(b)` collaborative risk exchange, `31 CFR § 1010.410(f)` / `FATF Rec. 16` `IVMS101` + `GENIUS Act` Travel Rule prover, signed Below-the-Line (`BTL`) counterfactual policy governance with Z3 Symbolic-to-Concrete Witness Synthesis & `[80%, 100%)` Near-Miss Margin Bands, zero-dep air-gapped `MCP 2025-06-18` verification firewall (`8` annotated tools + `Origin`/`Host` DNS-rebinding `403` guard), 64-case zero-false-rejection Canary CI Gate (`FP == 0 & FN == 0`), anti-Goodhart `FinBench-AML-Verify` RLVR, FinCEN SAR XML 2.0, AST-locked CycloneDX `1.6` `SBOM + CBOM` (`6` locked primitives, `37` AST domains), self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `18/18` E2E journeys, `232/232` compliance mutants).**
 
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](#installation)
-[![Release Architecture](https://img.shields.io/badge/architecture-v2.2%20(TMS%20%2B%20MCP%20%2B%20BTL)-indigo.svg)](CHANGELOG.md)
+[![Release Architecture](https://img.shields.io/badge/architecture-v2.3%20(6--Morphism%20%2B%20KMS%20%2B%20314b%20%2B%20Travel%20Rule)-indigo.svg)](CHANGELOG.md)
 [![Wire Protocol](https://img.shields.io/badge/wire%20semver-1.1.0%20(argus--pc--sar--v1.1)-emerald.svg)](SPEC.md)
 [![SBOM + CBOM](https://img.shields.io/badge/CycloneDX-1.6%20SBOM%2BCBOM-0f766e.svg)](sbom.cdx.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
@@ -61,7 +61,7 @@ pip install -e ".[smt]"   # or `pip install -e .` for strict 4-dependency pure-P
 argus demo                # runs live pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE + tamper rejection in <= 2.0s
 argus demo --format json  # machine-verifiable JSON output for agents and CI
 
-# One-command 15-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
+# One-command 18-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
 python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail
 ```
 
@@ -95,13 +95,15 @@ argus demo                                                                      
 argus --schema                                                                   # machine-readable JSON CLI, MCP tools, TMS presets & ClaimIR schema
 argus verify --canary --format json                                              # 64-case Benign Messy KYC + Adversarial CI gate (FP=0, FN=0)
 argus verify --ledger ./unit21.csv --intake-map auto --claim-ir ./ir.json --require-claim-ir
-argus verify ./case_sealed.zip --compiler-pub ./compiler.pub.pem --settlement-pub ./settle.pub.pem --require-scitt
-argus verify --ledger ./ledger.json --proposal - --seal ./out.zip --key ./k.pem  # bounded stdin pipe ('-') for agents
+argus verify ./case_sealed.zip --compiler-pub ./compiler.pub.pem --intake-pub ./intake.pub.pem --require-scitt
+argus verify --ledger ./ledger.json --proposal - --seal ./out.zip --kms-uri "split://?ed25519=...&mldsa65=..."
+argus verify --travel-rule ./ivms101.json --travel-rule-profile US_FINCEN_31_CFR_1010_410F_3000 --key ./k.pem
+argus verify --314b-exchange ./exchange_314b.json
 argus verify --policy-pack ./bank_sop.yaml --diff-against ./baseline_sop.json    # Z3 static audit & regression diff
 argus audit-sql --sql "SELECT * FROM transactions" --warehouse ./warehouse.db    # anti-LIMIT / fan-out / float proof
 argus replay --cohort ./unit21.csv --intake-map unit21 --baseline-policy ./base.json --policy-pack ./cand.json --key ./k.pem --export-workpaper ./btl_wp
-argus serve --mcp-stdio                                                          # air-gapped 0-extra-dep JSON-RPC 2.0 MCP verification firewall
-argus serve --host 127.0.0.1 --port 8080                                         # hardened FastAPI sidecar (+ POST /mcp, /v1/intake/tms, /inspector/replay/{id})
+argus serve --mcp-stdio                                                          # air-gapped 0-extra-dep 8-tool MCP 2025-06-18 verification firewall
+argus serve --host 127.0.0.1 --port 8080 --kms-uri "awskms://..."                # hardened FastAPI sidecar (+ POST /mcp, /v1/travel-rule/verify, /v1/interbank/314b/verify)
 ```
 
 *(All 14 legacy `argus-verify` subcommands — `keygen`, `policy-check`, `verify-proposal`, `compile`, `approve`, `verify-bundle`, `validate-fincen`, `log-append`, `log-verify-consistency`, `disclose`, `verify-disclosure`, `ingest-iso20022`, `reconcile-fbo`, `benchmark` — remain supported as hidden 400-day backward-compatible aliases.)*
