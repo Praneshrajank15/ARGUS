@@ -41,6 +41,13 @@ from .claim_ir import (
     compile_claim_ir_to_proposal,
 )
 from .crypto import AnySigner, Ed25519Signer, Signer
+from .federation import (
+    WitnessQuorumPolicy,
+    verify_equivocation_proof,
+    verify_federated_314b_exchange,
+    verify_federated_directory_proof,
+    verify_federated_statutory_floors,
+)
 from .interbank import (
     audit_travel_rule_ivms101,
     verify_314b_exchange,
@@ -453,11 +460,35 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "argus_verify_federated_proof",
+            "annotations": read_only_ann,
+            "description": (
+                "Offline-verify a witness-quorum-cosigned FederatedDirectoryProof, federated Section 314(b) "
+                "exchange with head-leaf revocation enforcement, quorum-anchored STATUTORY_FLOOR drift check, "
+                "or cryptographic SCITT log EquivocationProof (zero network calls, zero salts)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "directory_proof": {"type": "object"},
+                    "federated_314b": {"type": "object"},
+                    "statutory_floor_check": {"type": "object"},
+                    "equivocation_proof": {"type": "object"},
+                    "expected_quorum_policy": {"type": "object"},
+                    "expected_log_public_key_pem": {"type": "string"},
+                    "witness_public_key_pem": {"type": "string"},
+                    "min_tree_size": {"type": "integer", "default": 0},
+                    "max_checkpoint_age_seconds": {"type": "integer"},
+                },
+            },
+        },
     ]
 
 
 def export_agent_tool_schemas(provider: ToolProvider = "mcp") -> list[dict[str, Any]]:
-    """Export all 8 deterministic argus-verify tool definitions for MCP, OpenAI, Anthropic, or Gemini."""
+    """Export all 9 deterministic argus-verify tool definitions for MCP, OpenAI, Anthropic, or Gemini."""
     base = _mcp_tool_definitions()
     if provider == "mcp":
         return base
@@ -679,6 +710,8 @@ class ArgusMCPServer:
                 result = self._tool_verify_travel_rule(args)
             elif name == "argus_disclose_314b_safe":
                 result = self._tool_disclose_314b_safe(args)
+            elif name == "argus_verify_federated_proof":
+                result = self._tool_verify_federated_proof(args)
             else:
                 raise MCPProtocolError(-32601, f"Unknown MCP tool: {name!r}")
             _assert_zero_salts_and_keys(result, f"tool_result.{name}")
@@ -1100,6 +1133,84 @@ class ArgusMCPServer:
             "disclosed_values": {d.field_name: d.value for d in proof_obj.disclosed_fields},
             "errors": errs_sd,
         }
+
+    def _tool_verify_federated_proof(self, args: dict[str, Any]) -> dict[str, Any]:
+        dir_raw = args.get("directory_proof")
+        f314_raw = args.get("federated_314b")
+        sf_raw = args.get("statutory_floor_check")
+        eq_raw = args.get("equivocation_proof")
+        mode_count = sum(int(x is not None) for x in (dir_raw, f314_raw, sf_raw, eq_raw))
+        if mode_count != 1:
+            raise ValueError(
+                "Provide exactly one of 'directory_proof', 'federated_314b', "
+                "'statutory_floor_check', or 'equivocation_proof'"
+            )
+
+        qpol_raw = args.get("expected_quorum_policy")
+        exp_pol = WitnessQuorumPolicy.from_dict(dict(qpol_raw)) if isinstance(qpol_raw, Mapping) else None
+        log_pub_raw = args.get("expected_log_public_key_pem")
+        exp_log_pub = str(log_pub_raw).encode("utf-8") if log_pub_raw else None
+        wit_pub_raw = args.get("witness_public_key_pem")
+        wit_pub = str(wit_pub_raw).encode("utf-8") if wit_pub_raw else None
+        min_sz = int(args.get("min_tree_size", 0))
+        max_age = int(args["max_checkpoint_age_seconds"]) if args.get("max_checkpoint_age_seconds") is not None else None
+
+        if eq_raw is not None:
+            if exp_log_pub is None:
+                raise ValueError("expected_log_public_key_pem is required to verify equivocation_proof")
+            ok_eq, errs_eq = verify_equivocation_proof(
+                dict(eq_raw),
+                log_public_key_pem=exp_log_pub,
+                witness_public_key_pem=wit_pub,
+            )
+            return {"mode": "EQUIVOCATION_PROOF", "verified": ok_eq, "errors": errs_eq}
+
+        if f314_raw is not None:
+            if exp_pol is None or exp_log_pub is None:
+                raise ValueError(
+                    "expected_quorum_policy and expected_log_public_key_pem are required for federated_314b"
+                )
+            f314 = dict(f314_raw)
+            ok_f, errs_f = verify_federated_314b_exchange(
+                inquiry=f314["inquiry"],
+                response=f314.get("response"),
+                requester_cert=f314["requester_cert"],
+                responder_cert=f314["responder_cert"],
+                requester_directory_proof=f314["requester_directory_proof"],
+                responder_directory_proof=f314["responder_directory_proof"],
+                expected_quorum_policy=exp_pol,
+                expected_log_public_key_pem=exp_log_pub,
+                min_tree_size=min_sz,
+                max_checkpoint_age_seconds=max_age,
+            )
+            return {"mode": "FEDERATED_314B_EXCHANGE", "verified": ok_f, "errors": errs_f}
+
+        if sf_raw is not None:
+            if exp_pol is None or exp_log_pub is None:
+                raise ValueError(
+                    "expected_quorum_policy and expected_log_public_key_pem are required for statutory_floor_check"
+                )
+            sfc = dict(sf_raw)
+            cand_pack = BankPolicyPack.model_validate(dict(sfc["candidate_policy_pack"]))
+            ok_sf, errs_sf = verify_federated_statutory_floors(
+                cand_pack,
+                institution_id=str(sfc["institution_id"]),
+                floor_directory_proof=sfc["floor_directory_proof"],
+                expected_quorum_policy=exp_pol,
+                expected_log_public_key_pem=exp_log_pub,
+                min_tree_size=min_sz,
+            )
+            return {"mode": "FEDERATED_STATUTORY_FLOORS", "verified": ok_sf, "errors": errs_sf}
+
+        assert dir_raw is not None
+        ok_dp, errs_dp = verify_federated_directory_proof(
+            dict(dir_raw),
+            expected_quorum_policy=exp_pol,
+            expected_log_public_key_pem=exp_log_pub,
+            min_tree_size=min_sz,
+            max_checkpoint_age_seconds=max_age,
+        )
+        return {"mode": "FEDERATED_DIRECTORY_PROOF", "verified": ok_dp, "errors": errs_dp}
 
     def handle_jsonrpc_message(self, raw_message: str | bytes | Mapping[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 MCP message. Returns response dict, or `None` for notifications."""

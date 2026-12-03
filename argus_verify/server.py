@@ -31,7 +31,7 @@ import tempfile
 import threading
 import zipfile
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -75,6 +75,15 @@ from .crypto import (
     load_any_signer_from_private_pem,
     parse_public_key_pem_bundle,
     verify_any_signature_envelope,
+)
+from .federation import (
+    SCITTWitness,
+    WitnessQuorumPolicy,
+    dispatch_witness_http_add_checkpoint,
+    verify_equivocation_proof,
+    verify_federated_314b_exchange,
+    verify_federated_directory_proof,
+    verify_federated_statutory_floors,
 )
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .interbank import (
@@ -648,6 +657,29 @@ class ReplayCohortRequest(BaseModel):
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
 
+class FederationVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    directory_proof: dict[str, Any] | None = None
+    federated_314b: dict[str, Any] | None = None
+    statutory_floor_check: dict[str, Any] | None = None
+    equivocation_proof: dict[str, Any] | None = None
+    expected_quorum_policy: dict[str, Any] | None = None
+    expected_log_public_key_pem: str | None = Field(default=None, max_length=16_384)
+    witness_public_key_pem: str | None = Field(default=None, max_length=16_384)
+    min_tree_size: int = Field(default=0, ge=0)
+    max_checkpoint_age_seconds: int | None = Field(default=None, ge=0)
+
+
+class WitnessCosignRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    old_size: int = Field(default=0, ge=0)
+    sth: dict[str, Any]
+    consistency_proof: dict[str, Any] | None = None
+    cosigned_at_unix: int | None = Field(default=None, ge=0)
+
+
 _SAFE_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _MAX_SQL_AUDIT_TABLES = 16
 _MAX_SQL_AUDIT_ROWS = 25_000
@@ -881,6 +913,8 @@ def create_sidecar_app(
     bundle_store_dir: Path | None = None,
     allowed_origins: Sequence[str] | None = None,
     allowed_mcp_hosts: Sequence[str] | None = None,
+    witness: SCITTWitness | None = None,
+    trusted_witness_log_keys: Mapping[str, bytes] | None = None,
 ) -> FastAPI:
     """Create the hardened argus-verify HTTP sidecar with Dual-Surface Inspector & zero-salt boundary."""
     signer: AnySigner = (
@@ -961,6 +995,14 @@ def create_sidecar_app(
     app.state.transparency_log = tlog
     app.state.inspector_store = inspector_store
 
+    active_witness = witness if witness is not None else SCITTWitness(f"sidecar-witness-{signer.key_id}", signer)
+    witness_log_keys: dict[str, bytes] = {tlog.log_id: tlog.signer.public_key_pem()}
+    if trusted_witness_log_keys is not None:
+        for lid, lpub in trusted_witness_log_keys.items():
+            witness_log_keys[str(lid)] = bytes(lpub)
+    app.state.witness = active_witness
+    app.state.trusted_witness_log_keys = witness_log_keys
+
     mcp_firewall = ArgusMCPServer(signer=signer, transparency_log=tlog, allow_filesystem_paths=False)
     replay_workpapers: OrderedDict[str, tuple[Any, bytes | None]] = OrderedDict()
     replay_lock = threading.RLock()
@@ -1037,6 +1079,8 @@ def create_sidecar_app(
                 "POST /v1/disclose",
                 "POST /v1/travel-rule/verify",
                 "POST /v1/interbank/314b/verify",
+                "POST /v1/federation/verify",
+                "POST /v1/witness/cosign",
             ],
         }
 
@@ -2194,6 +2238,102 @@ def create_sidecar_app(
             }
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Section 314(b) verification failed: {exc}") from None
+
+    @app.post("/v1/federation/verify")
+    def federation_verify_endpoint(req: FederationVerifyRequest) -> dict[str, Any]:
+        """Verify federated witness-quorum directory proofs, 314(b) revocations, statutory floors, or equivocation proofs."""
+        modes = sum(
+            int(x is not None)
+            for x in (
+                req.directory_proof,
+                req.federated_314b,
+                req.statutory_floor_check,
+                req.equivocation_proof,
+            )
+        )
+        if modes != 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide exactly one of 'directory_proof', 'federated_314b', 'statutory_floor_check', or 'equivocation_proof'",
+            )
+        try:
+            exp_pol = (
+                WitnessQuorumPolicy.from_dict(req.expected_quorum_policy)
+                if req.expected_quorum_policy is not None
+                else None
+            )
+            exp_log_pub = req.expected_log_public_key_pem.encode("utf-8") if req.expected_log_public_key_pem else None
+            wit_pub = req.witness_public_key_pem.encode("utf-8") if req.witness_public_key_pem else None
+
+            if req.equivocation_proof is not None:
+                if exp_log_pub is None:
+                    raise ValueError("expected_log_public_key_pem is required to verify equivocation_proof")
+                ok_eq, errs_eq = verify_equivocation_proof(
+                    req.equivocation_proof,
+                    log_public_key_pem=exp_log_pub,
+                    witness_public_key_pem=wit_pub,
+                )
+                return {"mode": "EQUIVOCATION_PROOF", "verified": ok_eq, "errors": errs_eq}
+
+            if req.federated_314b is not None:
+                if exp_pol is None or exp_log_pub is None:
+                    raise ValueError(
+                        "expected_quorum_policy and expected_log_public_key_pem are required for federated_314b"
+                    )
+                f314 = req.federated_314b
+                ok_f, errs_f = verify_federated_314b_exchange(
+                    inquiry=f314["inquiry"],
+                    response=f314.get("response"),
+                    requester_cert=f314["requester_cert"],
+                    responder_cert=f314["responder_cert"],
+                    requester_directory_proof=f314["requester_directory_proof"],
+                    responder_directory_proof=f314["responder_directory_proof"],
+                    expected_quorum_policy=exp_pol,
+                    expected_log_public_key_pem=exp_log_pub,
+                    min_tree_size=req.min_tree_size,
+                    max_checkpoint_age_seconds=req.max_checkpoint_age_seconds,
+                )
+                return {"mode": "FEDERATED_314B_EXCHANGE", "verified": ok_f, "errors": errs_f}
+
+            if req.statutory_floor_check is not None:
+                if exp_pol is None or exp_log_pub is None:
+                    raise ValueError(
+                        "expected_quorum_policy and expected_log_public_key_pem are required for statutory_floor_check"
+                    )
+                sfc = req.statutory_floor_check
+                cand_pack = BankPolicyPack.model_validate(sfc["candidate_policy_pack"])
+                ok_sf, errs_sf = verify_federated_statutory_floors(
+                    cand_pack,
+                    institution_id=str(sfc["institution_id"]),
+                    floor_directory_proof=sfc["floor_directory_proof"],
+                    expected_quorum_policy=exp_pol,
+                    expected_log_public_key_pem=exp_log_pub,
+                    min_tree_size=req.min_tree_size,
+                )
+                return {"mode": "FEDERATED_STATUTORY_FLOORS", "verified": ok_sf, "errors": errs_sf}
+
+            assert req.directory_proof is not None
+            ok_dp, errs_dp = verify_federated_directory_proof(
+                req.directory_proof,
+                expected_quorum_policy=exp_pol,
+                expected_log_public_key_pem=exp_log_pub,
+                min_tree_size=req.min_tree_size,
+                max_checkpoint_age_seconds=req.max_checkpoint_age_seconds,
+            )
+            return {"mode": "FEDERATED_DIRECTORY_PROOF", "verified": ok_dp, "errors": errs_dp}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Federation verification failed: {exc}") from None
+
+    @app.post("/v1/witness/cosign", response_model=None)
+    def witness_cosign_endpoint(req: WitnessCosignRequest) -> Response:
+        """C2SP `tlog-witness` HTTP checkpoint counter-signing (200 / 409 / 403 EquivocationProof / 400)."""
+        status_code, resp_headers, resp_body = dispatch_witness_http_add_checkpoint(
+            active_witness,
+            req.model_dump(exclude_none=True),
+            trusted_log_keys=witness_log_keys,
+            cosigned_at_unix=req.cosigned_at_unix,
+        )
+        return JSONResponse(status_code=status_code, content=resp_body, headers=resp_headers)
 
     @app.post("/v1/sql/audit")
     def sql_audit_endpoint(req: SQLAuditRequest) -> dict[str, Any]:

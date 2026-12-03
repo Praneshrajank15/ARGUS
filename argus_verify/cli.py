@@ -265,13 +265,14 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
             "override_fixture",
             "travel_rule",
             "exchange_314b",
+            "federated_proof",
         )
     )
     if explicit_conflict:
         raise ValueError(
             "Do not combine a positional target with explicit --ledger/--proposal/--claim-ir/--canary/--bundle/"
             "--fincen-xml/--disclosure-proof/--camt053/--sql-cert/--settlement-anchor/--fbo-attestation/"
-            "--override-fixture/--travel-rule/--314b-exchange flags"
+            "--override-fixture/--travel-rule/--314b-exchange/--federated-proof flags"
         )
 
     tp = Path(target)
@@ -335,13 +336,21 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
         ):
             args.travel_rule = target
             return
+        if (
+            ("violation_kind" in raw_obj and "prior_sth" in raw_obj and "conflicting_sth" in raw_obj)
+            or ("requester_directory_proof" in raw_obj and "responder_directory_proof" in raw_obj)
+            or ("candidate_policy_pack" in raw_obj and "floor_directory_proof" in raw_obj)
+            or ("entry_leaf" in raw_obj and "latest_state_leaf" in raw_obj and "witness_cosignatures" in raw_obj)
+        ):
+            args.federated_proof = target
+            return
         if "inquiry" in raw_obj and "requester_cert" in raw_obj and "responder_cert" in raw_obj:
             args.exchange_314b = target
             return
         raise ValueError(
             f"Could not auto-detect JSON target {tp.name}; use explicit --ledger/--proposal, --policy-pack, "
             "--disclosure-proof, --sql-cert, --settlement-anchor, --fbo-attestation, --override-fixture, "
-            "--travel-rule, or --314b-exchange"
+            "--travel-rule, --314b-exchange, or --federated-proof"
         )
     raise ValueError(f"Unsupported positional target extension {sfx!r}; specify an explicit verification flag")
 
@@ -367,6 +376,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     override_fixture_mode = bool(getattr(args, "override_fixture", None))
     travel_rule_mode = bool(getattr(args, "travel_rule", None))
     exchange_314b_mode = bool(getattr(args, "exchange_314b", None))
+    federated_proof_mode = bool(getattr(args, "federated_proof", None))
 
     active_count = sum(
         int(x)
@@ -386,6 +396,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             override_fixture_mode,
             travel_rule_mode,
             exchange_314b_mode,
+            federated_proof_mode,
         )
     )
     if active_count != 1:
@@ -394,7 +405,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             "(--ledger & --prove-settlement), (--bundle & --approve-out), "
             "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, --sql-cert, "
             "--settlement-anchor, --fbo-attestation, --override-fixture, --travel-rule, --314b-exchange, "
-            "or (--camt053 & --owners)"
+            "--federated-proof, or (--camt053 & --owners)"
         )
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
@@ -865,6 +876,109 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             text_summary=f"SECTION 314(B) EXCHANGE {'VERIFIED' if ok_314b else 'FAILED'}",
         )
         return 0 if ok_314b else 1
+
+    if federated_proof_mode:
+        from .federation import (
+            WitnessQuorumPolicy,
+            verify_equivocation_proof,
+            verify_federated_314b_exchange,
+            verify_federated_directory_proof,
+            verify_federated_statutory_floors,
+        )
+        from .policy import BankPolicyPack
+
+        raw_fp = json.loads(_read_text_arg_or_stdin(str(args.federated_proof)))
+        if not isinstance(raw_fp, dict):
+            raise ValueError("--federated-proof JSON must be an object")
+
+        qpol_path = getattr(args, "quorum_policy", None)
+        exp_qpol = (
+            WitnessQuorumPolicy.from_dict(json.loads(Path(qpol_path).read_text(encoding="utf-8")))
+            if qpol_path
+            else (
+                WitnessQuorumPolicy.from_dict(raw_fp["expected_quorum_policy"])
+                if isinstance(raw_fp.get("expected_quorum_policy"), dict)
+                else None
+            )
+        )
+        exp_log_pub = (
+            Path(args.log_pub).read_bytes()
+            if args.log_pub
+            else (
+                str(raw_fp["expected_log_public_key_pem"]).encode("utf-8")
+                if raw_fp.get("expected_log_public_key_pem")
+                else (
+                    str(raw_fp["log_public_key_pem"]).encode("utf-8")
+                    if raw_fp.get("log_public_key_pem")
+                    else None
+                )
+            )
+        )
+        wit_pub = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
+        min_sz = int(getattr(args, "min_tree_size", 0) or 0)
+
+        if "violation_kind" in raw_fp and "prior_sth" in raw_fp and "conflicting_sth" in raw_fp:
+            if exp_log_pub is None:
+                raise ValueError("Verifying EquivocationProof requires --log-pub (or embedded log_public_key_pem)")
+            ok_fp, errs_fp = verify_equivocation_proof(
+                raw_fp,
+                log_public_key_pem=exp_log_pub,
+                witness_public_key_pem=wit_pub,
+            )
+            kind_label = "EQUIVOCATION_PROOF"
+        elif "requester_directory_proof" in raw_fp and "responder_directory_proof" in raw_fp:
+            if exp_qpol is None or exp_log_pub is None:
+                raise ValueError(
+                    "Federated Section 314(b) verification requires pinned --quorum-policy and --log-pub "
+                    "(or embedded expected_quorum_policy + expected_log_public_key_pem)"
+                )
+            ok_fp, errs_fp = verify_federated_314b_exchange(
+                inquiry=raw_fp["inquiry"],
+                response=raw_fp.get("response"),
+                requester_cert=raw_fp["requester_cert"],
+                responder_cert=raw_fp["responder_cert"],
+                requester_directory_proof=raw_fp["requester_directory_proof"],
+                responder_directory_proof=raw_fp["responder_directory_proof"],
+                expected_quorum_policy=exp_qpol,
+                expected_log_public_key_pem=exp_log_pub,
+                min_tree_size=min_sz,
+            )
+            kind_label = "FEDERATED_314B_EXCHANGE"
+        elif "candidate_policy_pack" in raw_fp and "floor_directory_proof" in raw_fp:
+            if exp_qpol is None or exp_log_pub is None:
+                raise ValueError(
+                    "Federated STATUTORY_FLOOR verification requires pinned --quorum-policy and --log-pub "
+                    "(or embedded expected_quorum_policy + expected_log_public_key_pem)"
+                )
+            cand_pack = BankPolicyPack.model_validate(raw_fp["candidate_policy_pack"])
+            ok_fp, errs_fp = verify_federated_statutory_floors(
+                cand_pack,
+                institution_id=str(raw_fp["institution_id"]),
+                floor_directory_proof=raw_fp["floor_directory_proof"],
+                expected_quorum_policy=exp_qpol,
+                expected_log_public_key_pem=exp_log_pub,
+                min_tree_size=min_sz,
+            )
+            kind_label = "FEDERATED_STATUTORY_FLOORS"
+        else:
+            ok_fp, errs_fp = verify_federated_directory_proof(
+                raw_fp,
+                expected_quorum_policy=exp_qpol,
+                expected_log_public_key_pem=exp_log_pub,
+                min_tree_size=min_sz,
+            )
+            kind_label = "FEDERATED_DIRECTORY_PROOF"
+
+        _emit(
+            {
+                "verified": ok_fp,
+                "protocol": kind_label,
+                "errors": errs_fp,
+            },
+            fmt=fmt,
+            text_summary=f"{kind_label} {'VERIFIED' if ok_fp else 'FAILED'}",
+        )
+        return 0 if ok_fp else 1
 
     # FBO / GENIUS Act 1:1 Reserve reconciliation mode
     if not (args.camt053 and args.owners):
@@ -2011,12 +2125,14 @@ def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
         schema_doc["claim_ir_submission_json_schema"] = build_claim_ir_json_schema()
     if verb in (None, "serve", "verify", "replay"):
         from .adapters.tms_intake import TMS_PRESET_NAMES
+        from .federation import FEDERATION_PROTOCOL_VERSION
         from .mcp_server import export_agent_tool_schemas
         from .replay import BTL_REPORT_VERSION
         from .selective_disclosure import AUDIENCE_ALLOWED_FIELDS
 
         schema_doc["intake_presets"] = list(TMS_PRESET_NAMES)
         schema_doc["btl_report_version"] = BTL_REPORT_VERSION
+        schema_doc["federation_protocol_version"] = FEDERATION_PROTOCOL_VERSION
         schema_doc["kms_uri_schemes"] = ["awskms://", "azkv://", "enclave+https://", "split://", "file://"]
         schema_doc["disclosure_audiences"] = sorted(AUDIENCE_ALLOWED_FIELDS.keys())
         schema_doc["travel_rule_profiles"] = ["US_FINCEN_31_CFR_1010_410F_3000", "FATF_REC16_1000"]
@@ -2106,6 +2222,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Travel Rule statutory profile (31 CFR 1010.410(f) $3k or FATF Rec. 16 $1k)",
     )
     p_ver.add_argument("--314b-exchange", dest="exchange_314b", default=None, help="Signed Section 314(b) interbank exchange JSON")
+    p_ver.add_argument(
+        "--federated-proof",
+        default=None,
+        help="FederatedDirectoryProof, federated 314(b) bundle, statutory-floor bundle, or EquivocationProof JSON (or '-' for stdin)",
+    )
+    p_ver.add_argument(
+        "--quorum-policy",
+        default=None,
+        help="Pinned WitnessQuorumPolicy JSON for offline federated verification",
+    )
+    p_ver.add_argument(
+        "--min-tree-size",
+        type=int,
+        default=0,
+        help="Minimum persisted transparency-log tree_size watermark for anti-rollback federated verification",
+    )
     p_ver.add_argument(
         "--audience",
         default=None,

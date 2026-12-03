@@ -498,6 +498,114 @@ if TYPE_CHECKING:
     from .demo import (
         run_demo as run_demo,
     )
+    from .federation import (
+        FEDERATION_DIRECTORY_ENTRY_DOMAIN as FEDERATION_DIRECTORY_ENTRY_DOMAIN,
+    )
+    from .federation import (
+        FEDERATION_EQUIVOCATION_DOMAIN as FEDERATION_EQUIVOCATION_DOMAIN,
+    )
+    from .federation import (
+        FEDERATION_PROTOCOL_VERSION as FEDERATION_PROTOCOL_VERSION,
+    )
+    from .federation import (
+        FEDERATION_WITNESS_COSIG_DOMAIN as FEDERATION_WITNESS_COSIG_DOMAIN,
+    )
+    from .federation import (
+        FEDERATION_WITNESS_SIG_DOMAIN as FEDERATION_WITNESS_SIG_DOMAIN,
+    )
+    from .federation import (
+        DirectoryEntryType as DirectoryEntryType,
+    )
+    from .federation import (
+        EquivocationKind as EquivocationKind,
+    )
+    from .federation import (
+        EquivocationProof as EquivocationProof,
+    )
+    from .federation import (
+        FederatedComplianceDirectory as FederatedComplianceDirectory,
+    )
+    from .federation import (
+        FederatedDirectoryProof as FederatedDirectoryProof,
+    )
+    from .federation import (
+        FederationEquivocationError as FederationEquivocationError,
+    )
+    from .federation import (
+        FederationError as FederationError,
+    )
+    from .federation import (
+        RemoteHTTPWitnessClient as RemoteHTTPWitnessClient,
+    )
+    from .federation import (
+        SCITTWitness as SCITTWitness,
+    )
+    from .federation import (
+        WitnessCheckpointState as WitnessCheckpointState,
+    )
+    from .federation import (
+        WitnessConflictError as WitnessConflictError,
+    )
+    from .federation import (
+        WitnessCosignature as WitnessCosignature,
+    )
+    from .federation import (
+        WitnessDescriptor as WitnessDescriptor,
+    )
+    from .federation import (
+        WitnessQuorumPolicy as WitnessQuorumPolicy,
+    )
+    from .federation import (
+        collect_quorum_cosignatures as collect_quorum_cosignatures,
+    )
+    from .federation import (
+        compute_c2sp_witness_key_hash4 as compute_c2sp_witness_key_hash4,
+    )
+    from .federation import (
+        dispatch_witness_http_add_checkpoint as dispatch_witness_http_add_checkpoint,
+    )
+    from .federation import (
+        extract_public_key_spki_hashes as extract_public_key_spki_hashes,
+    )
+    from .federation import (
+        extract_statutory_floor_fingerprints as extract_statutory_floor_fingerprints,
+    )
+    from .federation import (
+        format_c2sp_checkpoint as format_c2sp_checkpoint,
+    )
+    from .federation import (
+        format_c2sp_cosignature_note_line as format_c2sp_cosignature_note_line,
+    )
+    from .federation import (
+        format_c2sp_cosignature_v1_input as format_c2sp_cosignature_v1_input,
+    )
+    from .federation import (
+        has_pqc_hybrid_public_key as has_pqc_hybrid_public_key,
+    )
+    from .federation import (
+        parse_c2sp_checkpoint as parse_c2sp_checkpoint,
+    )
+    from .federation import (
+        verify_c2sp_cosignature_note_line as verify_c2sp_cosignature_note_line,
+    )
+    from .federation import (
+        verify_equivocation_proof as verify_equivocation_proof,
+    )
+    from .federation import (
+        verify_federated_314b_exchange as verify_federated_314b_exchange,
+    )
+    from .federation import (
+        verify_federated_directory_proof as verify_federated_directory_proof,
+    )
+    from .federation import (
+        verify_federated_statutory_floors as verify_federated_statutory_floors,
+    )
+    from .federation import (
+        verify_witness_cosignature as verify_witness_cosignature,
+    )
+    from .federation import (
+        verify_witness_quorum as verify_witness_quorum,
+    )
     from .fincen_xml import (
         FilingInstitutionConfig as FilingInstitutionConfig,
     )
@@ -1947,6 +2055,44 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "DemoIntegrityError",
         "DemoReport",
         "run_demo",
+    ),
+    ".federation": (
+        "FEDERATION_DIRECTORY_ENTRY_DOMAIN",
+        "FEDERATION_EQUIVOCATION_DOMAIN",
+        "FEDERATION_PROTOCOL_VERSION",
+        "FEDERATION_WITNESS_COSIG_DOMAIN",
+        "FEDERATION_WITNESS_SIG_DOMAIN",
+        "DirectoryEntryType",
+        "EquivocationKind",
+        "EquivocationProof",
+        "FederatedComplianceDirectory",
+        "FederatedDirectoryProof",
+        "FederationEquivocationError",
+        "FederationError",
+        "RemoteHTTPWitnessClient",
+        "SCITTWitness",
+        "WitnessCheckpointState",
+        "WitnessConflictError",
+        "WitnessCosignature",
+        "WitnessDescriptor",
+        "WitnessQuorumPolicy",
+        "collect_quorum_cosignatures",
+        "compute_c2sp_witness_key_hash4",
+        "dispatch_witness_http_add_checkpoint",
+        "extract_public_key_spki_hashes",
+        "extract_statutory_floor_fingerprints",
+        "format_c2sp_checkpoint",
+        "format_c2sp_cosignature_note_line",
+        "format_c2sp_cosignature_v1_input",
+        "has_pqc_hybrid_public_key",
+        "parse_c2sp_checkpoint",
+        "verify_c2sp_cosignature_note_line",
+        "verify_equivocation_proof",
+        "verify_federated_314b_exchange",
+        "verify_federated_directory_proof",
+        "verify_federated_statutory_floors",
+        "verify_witness_cosignature",
+        "verify_witness_quorum",
     ),
     ".fincen_xml": (
         "FilingInstitutionConfig",
