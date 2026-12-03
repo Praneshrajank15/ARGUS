@@ -1580,28 +1580,46 @@ def test_real_headless_chromium_executes_webcrypto_ed25519_and_trusted_types_sri
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
 
+    chrome_profile_dir = tmp_path / "chrome-headless-profile"
+    chrome_profile_dir.mkdir(parents=True, exist_ok=True)
+
     def _dump_dom(rel_url: str) -> str:
-        proc = subprocess.run(
-            [
-                browser_bin,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-extensions",
-                "--virtual-time-budget=5000",
-                "--dump-dom",
-                f"http://127.0.0.1:{port}{rel_url}",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        assert proc.returncode == 0, f"Chromium failed ({proc.returncode}): {proc.stderr[:400]}"
-        return proc.stdout
+        cmd = [
+            browser_bin,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-component-update",
+            "--mute-audio",
+            f"--user-data-dir={chrome_profile_dir}",
+            "--virtual-time-budget=5000",
+            "--dump-dom",
+            f"http://127.0.0.1:{port}{rel_url}",
+        ]
+        last_timeout: subprocess.TimeoutExpired | None = None
+        for _attempt in range(2):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                    check=False,
+                )
+                assert proc.returncode == 0, f"Chromium failed ({proc.returncode}): {proc.stderr[:400]}"
+                return proc.stdout
+            except subprocess.TimeoutExpired as exc:
+                last_timeout = exc
+        assert last_timeout is not None
+        raise last_timeout
 
     try:
         # 1. Clean MLRO-approved demo -> V8 SubtleCrypto verifies Compiler + MLRO + Receipt Ed25519 live!

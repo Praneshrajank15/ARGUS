@@ -2337,6 +2337,460 @@ def test_stage4_sidecar_approve_external_cert_keys_and_visible_cli_flags(tmp_pat
     assert audit_cli.fincen_xml_status == "VERIFIED"
 
 
+def test_stage4_approval_cli_crypto_and_settlement_edge_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-mock branch coverage for Stage 1-4 server, CLI, crypto, view-model, and pi_SETTLE error paths."""
+    import base64
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+
+    from argus_verify import (
+        APPROVAL_SIG_DOMAIN,
+        BUNDLE_SIG_DOMAIN,
+        HYBRID_PQC_ALGORITHM,
+        TypedHole,
+        canonical_json,
+        domain_sha256,
+        load_csv_tables_to_readonly_sqlite,
+        serialize_signature_envelope,
+        validate_signature_envelope_structure,
+        write_bundle_zip,
+    )
+    from argus_verify.bundle import APPROVAL_DIGEST_DOMAIN
+    from argus_verify.cli import main as cli_main
+    from argus_verify.server import _load_public_key_pem_from_env, create_sidecar_app
+    from argus_verify.ui.view_model import InspectorBundleStore, build_inspector_view_model
+
+    comp_signer = Ed25519Signer.generate()
+    rev_signer = Ed25519Signer.generate()
+    ext_pub_file = tmp_path / "ext_pub.pem"
+    ext_pub_file.write_bytes(rev_signer.public_key_pem())
+
+    # 1. server._load_public_key_pem_from_env inline, file, missing path, and private-key rejection
+    monkeypatch.setenv("ARGUS_TEST_PUB_ENV", rev_signer.public_key_pem().decode("utf-8"))
+    assert _load_public_key_pem_from_env("ARGUS_TEST_PUB_ENV") is not None
+    monkeypatch.setenv("ARGUS_TEST_PUB_ENV", str(ext_pub_file))
+    assert _load_public_key_pem_from_env("ARGUS_TEST_PUB_ENV") == rev_signer.public_key_pem()
+    monkeypatch.setenv("ARGUS_TEST_PUB_ENV", str(tmp_path / "does_not_exist.pem"))
+    with pytest.raises(ValueError, match="existing file path"):
+        _load_public_key_pem_from_env("ARGUS_TEST_PUB_ENV")
+    monkeypatch.setenv("ARGUS_TEST_PUB_ENV", rev_signer.private_key_pem().decode("utf-8"))
+    with pytest.raises(ValueError, match="malformed or forbidden"):
+        _load_public_key_pem_from_env("ARGUS_TEST_PUB_ENV")
+    monkeypatch.delenv("ARGUS_TEST_PUB_ENV", raising=False)
+
+    # 2. Sidecar /v1/approve raw-bundle mode, plain enclave mode, CHANGES_REQUESTED, & all 400/403/404 paths
+    led = _structuring_ledger()
+    app_no_rev = create_sidecar_app(compiler_signer=comp_signer)
+    c_nr = TestClient(app_no_rev)
+
+    plain_sub = ClaimIRSubmission(
+        claim_ir=_clean_claim_ir(case_id="CASE-EDGE-PLAIN"),
+        disposition="SAR_ESCALATION_DRAFT",
+        typologies=("STRUCTURING",),
+        contributors=("analyst_edge",),
+        proposer_model="claim-ir-edge",
+    )
+    # Explicit sql_public_key_pem / settlement_public_key_pem without cert -> 400; require_verified_sql_proof -> 400
+    assert c_nr.post(
+        "/v1/verify",
+        json={
+            "ledger": led.to_dict(),
+            "claim_ir": plain_sub.model_dump(mode="json"),
+            "sql_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    assert c_nr.post(
+        "/v1/verify",
+        json={
+            "ledger": led.to_dict(),
+            "claim_ir": plain_sub.model_dump(mode="json"),
+            "settlement_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    assert c_nr.post(
+        "/v1/verify",
+        json={
+            "ledger": led.to_dict(),
+            "claim_ir": plain_sub.model_dump(mode="json"),
+            "require_verified_sql_proof": True,
+        },
+    ).status_code == 400
+
+    comp_doc = c_nr.post(
+        "/v1/compile",
+        json={"ledger": led.to_dict(), "claim_ir": plain_sub.model_dump(mode="json")},
+    ).json()
+    bid = comp_doc["bundle_id"]
+
+    # Validation edges on /v1/approve
+    assert c_nr.post("/v1/approve", json={"reviewer_id": "mlro_e"}).status_code == 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={"bundle_id": bid, "narrative_b64": comp_doc["narrative_b64"], "reviewer_id": "mlro_e"},
+    ).status_code == 400
+    assert c_nr.post("/v1/approve", json={"bundle_id": "nonexistent-bundle-id", "reviewer_id": "mlro_e"}).status_code == 404
+    assert c_nr.post("/v1/approve", json={"bundle_id": "../escape", "reviewer_id": "mlro_e"}).status_code == 400
+    assert c_nr.post("/v1/approve", json={"narrative_b64": comp_doc["narrative_b64"], "reviewer_id": "mlro_e"}).status_code == 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "narrative_b64": "!!!bad-b64!!!",
+            "manifest_b64": comp_doc["manifest_b64"],
+            "signatures_b64": comp_doc["signatures_b64"],
+            "reviewer_id": "mlro_e",
+        },
+    ).status_code == 400
+    # No signer configured & no pre-signed envelope -> 400
+    assert c_nr.post("/v1/approve", json={"bundle_id": bid, "reviewer_id": "mlro_e"}).status_code == 400
+    # Partial pre-signed -> 400; both pre-signed & private key -> 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={"bundle_id": bid, "reviewer_id": "mlro_e", "approval_envelope": {}},
+    ).status_code == 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid,
+            "reviewer_id": "mlro_e",
+            "approval_envelope": {},
+            "reviewer_private_key_pem": rev_signer.private_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+
+    # Detached pre-signed error branches + valid CHANGES_REQUESTED
+    env_cr = {
+        "envelope_version": "argus-approval-v1",
+        "filing_status": "REVIEWED_PACKAGE_NOT_FILED",
+        "bundle_id": bid,
+        "case_id": "CASE-EDGE-PLAIN",
+        "revision_number": 1,
+        "payload_digest": comp_doc["payload_digest"],
+        "ledger_digest": comp_doc["ledger_digest"],
+        "policy_digest": comp_doc["policy_digest"],
+        "field_merkle_root": comp_doc["field_merkle_root"],
+        "decision": "CHANGES_REQUESTED",
+        "reviewer_id": "mlro_detached_edge",
+        "reviewed_at_utc": "2026-06-15T16:15:00+00:00",
+        "material_contributors": ["analyst_edge"],
+        "review_note": "Clarify counterparty beneficiary",
+    }
+    env_cr_dig = domain_sha256(APPROVAL_DIGEST_DOMAIN, canonical_json(env_cr))
+    env_cr_sig = serialize_signature_envelope(rev_signer, APPROVAL_SIG_DOMAIN, env_cr_dig)
+    # hole_resolutions with pre-signed -> 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid,
+            "reviewer_id": "mlro_detached_edge",
+            "decision": "CHANGES_REQUESTED",
+            "hole_resolutions": {"H1": "x"},
+            "approval_envelope": env_cr,
+            "approval_signature": env_cr_sig,
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    # mismatched reviewer_id / decision / payload_digest / signature -> 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid,
+            "reviewer_id": "other_mlro",
+            "decision": "CHANGES_REQUESTED",
+            "approval_envelope": env_cr,
+            "approval_signature": env_cr_sig,
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid,
+            "reviewer_id": "mlro_detached_edge",
+            "decision": "APPROVED",
+            "approval_envelope": env_cr,
+            "approval_signature": env_cr_sig,
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid,
+            "reviewer_id": "mlro_detached_edge",
+            "decision": "CHANGES_REQUESTED",
+            "approval_envelope": dict(env_cr, payload_digest="0" * 64),
+            "approval_signature": env_cr_sig,
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid,
+            "reviewer_id": "mlro_detached_edge",
+            "decision": "CHANGES_REQUESTED",
+            "approval_envelope": env_cr,
+            "approval_signature": dict(env_cr_sig, signature_b64="A" * 86 + "=="),
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    # Valid detached CHANGES_REQUESTED -> 200
+    r_cr = c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": bid,
+            "reviewer_id": "mlro_detached_edge",
+            "decision": "CHANGES_REQUESTED",
+            "approval_envelope": env_cr,
+            "approval_signature": env_cr_sig,
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    )
+    assert r_cr.status_code == 200 and r_cr.json()["decision"] == "CHANGES_REQUESTED"
+
+    # Raw-bundle Mode 2 plain approval with request reviewer_private_key_pem -> 200 + compiler reuse -> 403
+    r_raw_reuse = c_nr.post(
+        "/v1/approve",
+        json={
+            "narrative_b64": comp_doc["narrative_b64"],
+            "manifest_b64": comp_doc["manifest_b64"],
+            "signatures_b64": comp_doc["signatures_b64"],
+            "audit_receipt_b64": comp_doc["audit_receipt_b64"],
+            "fincen_xml_b64": comp_doc["fincen_xml_b64"],
+            "scitt_cose_receipt_b64": comp_doc["scitt_cose_receipt_b64"],
+            "scitt_statement_b64": comp_doc["scitt_statement_b64"],
+            "reviewer_id": "mlro_raw_plain",
+            "reviewer_private_key_pem": comp_signer.private_key_pem().decode("utf-8"),
+        },
+    )
+    assert r_raw_reuse.status_code == 403
+    r_raw_ok = c_nr.post(
+        "/v1/approve",
+        json={
+            "narrative_b64": comp_doc["narrative_b64"],
+            "manifest_b64": comp_doc["manifest_b64"],
+            "signatures_b64": comp_doc["signatures_b64"],
+            "audit_receipt_b64": comp_doc["audit_receipt_b64"],
+            "fincen_xml_b64": comp_doc["fincen_xml_b64"],
+            "scitt_cose_receipt_b64": comp_doc["scitt_cose_receipt_b64"],
+            "scitt_statement_b64": comp_doc["scitt_statement_b64"],
+            "reviewer_id": "mlro_raw_plain",
+            "review_note": "Raw bundle plain sign-off",
+            "reviewer_private_key_pem": rev_signer.private_key_pem().decode("utf-8"),
+        },
+    )
+    assert r_raw_ok.status_code == 200, r_raw_ok.text
+    assert r_raw_ok.json()["status"] == "APPROVED_AND_SIGNED"
+
+    # Hole-open rejection branches on /v1/approve (detached APPROVED -> 400, hole_resolutions + CHANGES_REQUESTED -> 400, plain enclave -> 400)
+    hole = TypedHole(
+        hole_id="HOLE-EDGE-01",
+        hole_kind="OFF_LEDGER_EVIDENCE",
+        section="WHY",
+        summary="Off-ledger review required.",
+        required_approver_role="MLRO",
+    )
+    hole_sub = ClaimIRSubmission(
+        claim_ir=_clean_claim_ir(case_id="CASE-EDGE-HOLE").model_copy(update={"typed_holes": (hole,)}),
+        disposition="SAR_ESCALATION_DRAFT",
+        typologies=("STRUCTURING",),
+        contributors=("analyst_edge",),
+        proposer_model="claim-ir-edge",
+    )
+    h_doc = c_nr.post("/v1/compile", json={"ledger": led.to_dict(), "claim_ir": hole_sub.model_dump(mode="json")}).json()
+    h_bid = h_doc["bundle_id"]
+    h_env = dict(
+        env_cr,
+        bundle_id=h_bid,
+        case_id="CASE-EDGE-HOLE",
+        payload_digest=h_doc["payload_digest"],
+        field_merkle_root=h_doc["field_merkle_root"],
+        decision="APPROVED",
+    )
+    h_dig = domain_sha256(APPROVAL_DIGEST_DOMAIN, canonical_json(h_env))
+    h_sig = serialize_signature_envelope(rev_signer, APPROVAL_SIG_DOMAIN, h_dig)
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": h_bid,
+            "reviewer_id": "mlro_detached_edge",
+            "decision": "APPROVED",
+            "approval_envelope": h_env,
+            "approval_signature": h_sig,
+            "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": h_bid,
+            "reviewer_id": "mlro_enclave_edge",
+            "decision": "CHANGES_REQUESTED",
+            "hole_resolutions": {"HOLE-EDGE-01": "nope"},
+            "reviewer_private_key_pem": rev_signer.private_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+    assert c_nr.post(
+        "/v1/approve",
+        json={
+            "bundle_id": h_bid,
+            "reviewer_id": "mlro_enclave_edge",
+            "decision": "APPROVED",
+            "reviewer_private_key_pem": rev_signer.private_key_pem().decode("utf-8"),
+        },
+    ).status_code == 400
+
+    # 3. Visible CLI --prove-settlement & --approve-out error + multi-rail + warehouse branches
+    led_p = tmp_path / "edge_led.json"
+    led_p.write_text(json.dumps(led.to_dict()), encoding="utf-8")
+    comp_pem = tmp_path / "c.pem"
+    rev_pem = tmp_path / "r.pem"
+    comp_pem.write_bytes(comp_signer.private_key_pem())
+    rev_pem.write_bytes(rev_signer.private_key_pem())
+
+    assert cli_main(["verify", "--prove-settlement", "-"]) == 2
+    assert cli_main(["verify", "--ledger", str(led_p), "--prove-settlement", "-"]) == 2
+    assert cli_main(["verify", "--approve-out", str(tmp_path / "x.zip")]) == 2
+
+    # Multi-rail --prove-settlement with camt053 + pacs008 + fedwire window dict + evm_anchors + SQLite warehouse
+    camt_p = tmp_path / "camt.xml"
+    camt_p.write_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"><BkToCstmrStmt>'
+        b"<GrpHdr><MsgId>ST-E</MsgId><CreDtTm>2026-06-15T18:00:00Z</CreDtTm></GrpHdr>"
+        b"<Stmt><Id>S-E</Id><CreDtTm>2026-06-15T18:00:00Z</CreDtTm>"
+        b"<Acct><Id><Othr><Id>ACCT-SRC-01</Id></Othr></Id><Ccy>USD</Ccy></Acct>"
+        b'<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">50000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        b'<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">40500.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        b'<Ntry><Amt Ccy="USD">9500.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-06-15</Dt></BookgDt>'
+        b"<NtryDtls><TxDtls><Refs><TxId>TX-V21-01</TxId><ClrSysRef>20260615B1Q8011C000001</ClrSysRef></Refs></TxDtls></NtryDtls></Ntry>"
+        b"</Stmt></BkToCstmrStmt></Document>"
+    )
+    fw_obj_p = tmp_path / "fw_obj.json"
+    fw_obj_p.write_text(
+        json.dumps({
+            "imads": ["20260615B1Q8011C000001"],
+            "expected_windows": [{"cycle_date_yyyymmdd": "20260615", "endpoint_id": "B1Q8011C", "start_seq": 1, "end_seq": 1}],
+        }),
+        encoding="utf-8",
+    )
+    wh_db = tmp_path / "wh.sqlite"
+    wconn = sqlite3.connect(wh_db)
+    wconn.execute("CREATE TABLE transactions (id TEXT, source_account_id TEXT, target_account_id TEXT, amount TEXT, currency TEXT)")
+    wconn.execute("INSERT INTO transactions VALUES ('TX-V21-01', 'ACCT-SRC-01', 'ACCT-DST-01', '9500.00', 'USD')")
+    wconn.commit()
+    wconn.close()
+    assert cli_main([
+        "verify",
+        "--ledger", str(led_p),
+        "--camt053", str(camt_p),
+        "--fedwire-imads", str(fw_obj_p),
+        "--warehouse", str(wh_db),
+        "--prove-settlement", "-",
+    ]) == 0
+
+    # Plain --approve-out + validation rc=2 branches
+    plain_prop, _ = compile_claim_ir_submission_to_proposal(plain_sub, led)
+    plain_zip = tmp_path / "plain.zip"
+    plain_app = tmp_path / "plain_app.zip"
+    write_bundle_zip(compile_signed_bundle(plain_prop, led, comp_signer), plain_zip)
+    assert cli_main(["verify", "--bundle", str(plain_zip), "--approve-out", str(plain_app)]) == 2
+    assert cli_main([
+        "verify", "--bundle", str(plain_zip), "--reviewer-id", "mlro_p", "--key", str(rev_pem),
+        "--decision", "CHANGES_REQUESTED", "--resolve-hole", "H1=r", "--approve-out", str(plain_app),
+    ]) == 2
+    assert cli_main([
+        "verify", "--bundle", str(plain_zip), "--reviewer-id", "mlro_p", "--key", str(rev_pem),
+        "--resolve-hole", "H1=r", "--approve-out", str(plain_app),
+    ]) == 2
+    assert cli_main([
+        "verify", "--bundle", str(plain_zip), "--reviewer-id", "mlro_p", "--key", str(rev_pem),
+        "--compiler-key", str(comp_pem), "--resolve-hole", "BAD_NO_EQ", "--approve-out", str(plain_app),
+    ]) == 2
+    assert cli_main([
+        "verify", "--bundle", str(plain_zip), "--reviewer-id", "mlro_p", "--key", str(rev_pem),
+        "--compiler-key", str(comp_pem), "--resolve-hole", "H1=r", "--log-file", str(tmp_path / "l.jsonl"),
+        "--approve-out", str(plain_app),
+    ]) == 2
+    assert cli_main([
+        "verify", "--bundle", str(plain_zip), "--reviewer-id", "mlro_p", "--key", str(rev_pem),
+        "--approve-out", str(plain_app),
+    ]) == 0 and plain_app.is_file()
+
+    # 4. crypto.validate_signature_envelope_structure hybrid & non-mapping edges
+    from typing import cast
+
+    d64 = "a" * 64
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, d64, cast(Any, "not-a-dict"))[0] is False
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, "short", {})[0] is False
+    bad_hyb_base = {
+        "algorithm": HYBRID_PQC_ALGORITHM,
+        "key_id": "hybrid-ed25519-mldsa65:1234567890abcdef",
+        "domain": BUNDLE_SIG_DOMAIN.decode("ascii"),
+        "signed_digest": d64,
+        "ed25519_key_id": "ed25519:1234567890abcdef",
+        "ed25519_signature_b64": base64.urlsafe_b64encode(b"\x01" * 64).decode("ascii"),
+        "mldsa65_signature_b64": base64.urlsafe_b64encode(b"\x02" * 3309).decode("ascii"),
+    }
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, d64, bad_hyb_base) == (True, None)
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, d64, {"algorithm": HYBRID_PQC_ALGORITHM})[0] is False
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, d64, dict(bad_hyb_base, domain="wrong"))[0] is False
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, d64, dict(bad_hyb_base, signed_digest="0" * 64))[0] is False
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, d64, dict(bad_hyb_base, ed25519_signature_b64="AAAA"))[0] is False
+    assert validate_signature_envelope_structure(BUNDLE_SIG_DOMAIN, d64, dict(bad_hyb_base, mldsa65_signature_b64="AAAA"))[0] is False
+
+    # 5. settlement_anchor CRDT polarity, warehouse target_account_id, EVM log_index/from_address, & IMAD budget edges
+    camt_crdt = parse_iso20022_camt053(
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"><BkToCstmrStmt>'
+        b"<GrpHdr><MsgId>ST-CR</MsgId><CreDtTm>2026-06-15T18:00:00Z</CreDtTm></GrpHdr>"
+        b"<Stmt><Id>S-CR</Id><CreDtTm>2026-06-15T18:00:00Z</CreDtTm>"
+        b"<Acct><Id><Othr><Id>ACCT-SRC-01</Id></Othr></Id><Ccy>USD</Ccy></Acct>"
+        b'<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">50000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        b'<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">59500.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>'
+        b'<Ntry><Amt Ccy="USD">9500.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-06-15</Dt></BookgDt>'
+        b"<NtryDtls><TxDtls><Refs><TxId>TX-V21-01</TxId></Refs></TxDtls></NtryDtls></Ntry>"
+        b"</Stmt></BkToCstmrStmt></Document>"
+    )
+    wh_dst_bad = load_csv_tables_to_readonly_sqlite({
+        "transactions": b"id,source_account_id,target_account_id,amount,currency\nTX-V21-01,ACCT-SRC-01,ACCT-WRONG,9500.00,USD\n"
+    })
+    try:
+        sa_crdt = prove_upstream_settlement_completeness(led, camt053_statements=(camt_crdt,), warehouse_conn=wh_dst_bad)
+    finally:
+        wh_dst_bad.close()
+    assert sa_crdt.status == "FAILED"
+    assert sum(1 for v in sa_crdt.violations if v.code == "UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED") >= 2
+    with pytest.raises(SettlementAnchorError, match="max_materialized_gaps"):
+        audit_fedwire_imad_continuity(["20260615B1Q8011C000001"], max_materialized_gaps=0)
+
+    # 6. InspectorBundleStore.get_artifact by case_id & view_model camt053 fallback keys
+    store = InspectorBundleStore(compiler_public_key_pem=comp_signer.public_key_pem())
+    b_compiled = compile_signed_bundle(plain_prop, led, comp_signer)
+    store.put_compiled_bundle(b_compiled, compiler_public_key_pem=comp_signer.public_key_pem())
+    assert store.get_artifact("CASE-EDGE-PLAIN") is not None
+    assert store.get_artifact("missing-case-id") is None
+    art = store.get_artifact(b_compiled.bundle_id)
+    assert art is not None
+    from dataclasses import replace as dc_replace
+    m_fb = json.loads(art.manifest_bytes.decode("utf-8"))
+    m_fb["ledger"]["reconciliation"]["settlement_anchor"] = {
+        "camt053_conservation": [
+            {"currency": "USD", "opening": "100", "credits": "0", "debits": "0", "closing": "100", "conserved": True},
+            {"currency": "USD", "opening": "100", "credits": "0", "debits": "0", "closing": "100", "internal_balance_delta": "0"},
+            {"currency": "USD", "opening": "100", "credits": "0", "debits": "0", "closing": "100"},
+        ]
+    }
+    vm_fb = build_inspector_view_model(dc_replace(art, manifest_bytes=json.dumps(m_fb).encode("utf-8")))
+    assert "(CONSERVED)" in (vm_fb.panel_sql_ledger.camt053_conservation or "")
+    assert "(BREAK)" in (vm_fb.panel_sql_ledger.camt053_conservation or "")
+
+
+
 
 
 
