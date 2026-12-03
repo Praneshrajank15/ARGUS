@@ -28,7 +28,9 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import threading
 import zipfile
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -40,6 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs004, parse_iso20022_pacs008
+from .adapters.tms_intake import ingest_external_tms_export
 from .bundle import (
     APPROVAL_DIGEST_DOMAIN,
     BundleError,
@@ -73,6 +76,7 @@ from .crypto import (
 )
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .ledger import CanonicalLedger
+from .mcp_server import ArgusMCPServer, MCPProtocolError, parse_mcp_json_strict
 from .policy import BankPolicyPack
 from .policy_compiler import compile_sop_policy
 from .proposer import ClaimIRSubmission, ProposedInvestigation
@@ -80,6 +84,7 @@ from .reconciliation import reconcile_custodial_fbo
 from .repair import build_repair_feedback
 from .replay import (
     HistoricalCohortCase,
+    compare_cohort_policies_btl,
     load_historical_cohort_csv,
     normalize_legacy_disposition,
     replay_historical_cohort,
@@ -116,6 +121,9 @@ from .ui import (
     render_inspector_overview_markdown,
     render_llms_txt,
     render_openapi_docs_html,
+    render_replay_workpaper_html,
+    render_replay_workpaper_markdown,
+    validate_inspector_id,
 )
 from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
 
@@ -512,13 +520,32 @@ class SQLAuditRequest(BaseModel):
     sign: bool = True
 
 
+class TMSIntakeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_text: str | None = Field(default=None, max_length=5_000_000)
+    records: list[dict[str, Any]] | None = Field(default=None, max_length=25_000)
+    preset_or_spec: str | dict[str, Any] = "auto"
+    source_format: Literal["AUTO", "CSV", "JSONL", "JSON"] = "AUTO"
+    namespace: str | None = Field(default=None, max_length=128)
+    include_ledger: bool = True
+
+
 class ReplayCohortRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cases: list[dict[str, Any]] | None = None
     cohort_csv: str | None = Field(default=None, max_length=2_000_000)
+    tms_source_text: str | None = Field(default=None, max_length=5_000_000)
+    tms_preset_or_spec: str | dict[str, Any] = "auto"
     default_ledger: dict[str, Any] | None = None
     policy_pack: dict[str, Any] | None = None
+    sop_source: str | None = Field(default=None, max_length=1_048_576)
+    sop_format: Literal["JSON", "CSV", "YAML"] | None = None
+    baseline_policy_pack: dict[str, Any] | None = None
+    baseline_sop_source: str | None = Field(default=None, max_length=1_048_576)
+    baseline_sop_format: Literal["JSON", "CSV", "YAML"] | None = None
+    sign_btl: bool = True
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -811,6 +838,23 @@ def create_sidecar_app(
     app.state.transparency_log = tlog
     app.state.inspector_store = inspector_store
 
+    mcp_firewall = ArgusMCPServer(signer=signer, transparency_log=tlog, allow_filesystem_paths=False)
+    replay_workpapers: OrderedDict[str, tuple[Any, bytes | None]] = OrderedDict()
+    replay_lock = threading.RLock()
+    max_replay_workpapers = 64
+
+    def _put_replay_workpaper(rep_id: str, rep_obj: Any, pub_pem: bytes | None) -> None:
+        with replay_lock:
+            replay_workpapers[rep_id] = (rep_obj, pub_pem)
+            replay_workpapers.move_to_end(rep_id)
+            while len(replay_workpapers) > max_replay_workpapers:
+                replay_workpapers.popitem(last=False)
+
+    def _get_replay_workpaper(rep_id: str) -> tuple[Any, bytes | None] | None:
+        validate_inspector_id(rep_id)
+        with replay_lock:
+            return replay_workpapers.get(rep_id)
+
     def _health_payload() -> dict[str, Any]:
         return {
             "status": "ok",
@@ -842,11 +886,15 @@ def create_sidecar_app(
                 "GET /inspector",
                 "GET /inspector/canary",
                 "GET /inspector/canary/md",
+                "GET /inspector/replay/{report_id}",
+                "GET /inspector/replay/{report_id}/md",
                 "GET /inspector/{bundle_id}",
                 "GET /inspector/{bundle_id}/md",
                 "GET /inspector/assets/inspector.css",
                 "GET /inspector/assets/inspector.js",
+                "POST /mcp",
                 "GET /v1/public-key",
+                "POST /v1/intake/tms",
                 "POST /v1/claim-ir/compile",
                 "POST /v1/settlement/prove",
                 "GET /v1/telemetry/canary",
@@ -938,6 +986,42 @@ def create_sidecar_app(
             content=render_canary_workpaper_html(rep, md_href="/inspector/canary/md"),
             headers={"Vary": "Accept"},
         )
+
+    @app.get("/inspector/replay/{report_id}/md", response_model=None)
+    def inspector_replay_markdown_endpoint(report_id: str) -> Response:
+        try:
+            entry = _get_replay_workpaper(report_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Replay/BTL workpaper not found: {report_id}")
+        rep_obj, _ = entry
+        return _markdown_response(render_replay_workpaper_markdown(rep_obj))
+
+    @app.get("/inspector/replay/{report_id}", response_model=None)
+    def inspector_replay_html_endpoint(report_id: str, request: Request) -> Response:
+        try:
+            entry = _get_replay_workpaper(report_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Replay/BTL workpaper not found: {report_id}")
+        rep_obj, pub_pem = entry
+        chosen = negotiate_representation(
+            request.headers.get("accept"),
+            supported=("text/html", "text/markdown", "application/json"),
+            default="text/html",
+        )
+        if chosen == "text/markdown":
+            return _markdown_response(render_replay_workpaper_markdown(rep_obj))
+        if chosen == "application/json":
+            return JSONResponse(content=rep_obj.to_dict(), headers={"Vary": "Accept"})
+        html_doc = render_replay_workpaper_html(
+            rep_obj,
+            signer_public_key_pem=pub_pem,
+            md_href=f"/inspector/replay/{report_id}/md",
+        )
+        return HTMLResponse(content=html_doc, headers={"Vary": "Accept"})
 
     @app.get("/inspector/{target_id}/md", response_model=None)
     def inspector_markdown_endpoint(target_id: str) -> Response:
@@ -1959,16 +2043,106 @@ def create_sidecar_app(
         finally:
             conn.close()
 
+    @app.post("/mcp", response_model=None)
+    async def mcp_jsonrpc_endpoint(request: Request) -> Response:
+        """Stateless JSON-RPC 2.0 Model Context Protocol (MCP) verification firewall endpoint."""
+        raw_body = await request.body()
+        try:
+            parsed = parse_mcp_json_strict(raw_body)
+        except MCPProtocolError as exc:
+            return JSONResponse(
+                status_code=200,
+                content={"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": exc.message}},
+            )
+        resp = mcp_firewall.handle_jsonrpc_message(parsed)
+        if resp is None:
+            return Response(status_code=204)
+        return JSONResponse(status_code=200, content=resp)
+
+    @app.post("/v1/intake/tms")
+    def intake_tms_endpoint(req: TMSIntakeRequest) -> dict[str, Any]:
+        """Deterministically ingest flat external TMS/vendor exports into a provenance-pinned CanonicalLedger."""
+        if (req.source_text is None) == (req.records is None):
+            raise HTTPException(status_code=400, detail="Provide either 'source_text' or 'records', not both")
+        try:
+            if req.records is not None:
+                raw_bytes = json.dumps(req.records, separators=(",", ":")).encode("utf-8")
+                fmt_eff: Literal["AUTO", "CSV", "JSONL", "JSON"] = "JSON"
+                fname = "sidecar_tms_records.json"
+            else:
+                raw_bytes = str(req.source_text).encode("utf-8")
+                fmt_eff = req.source_format
+                fname = "sidecar_tms_export.csv" if fmt_eff == "CSV" else "sidecar_tms_export.txt"
+            res = ingest_external_tms_export(
+                raw_bytes,
+                spec_or_preset=req.preset_or_spec,
+                namespace=req.namespace,
+                source_format=fmt_eff,
+                source_filename=fname,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"TMS intake failed: {exc}") from None
+        out: dict[str, Any] = {
+            "ledger_digest": res.ledger.ledger_digest(),
+            "namespace": res.ledger.namespace,
+            "certificate": res.certificate.to_dict(),
+            "cohort_case_count": len(res.cohort_cases),
+            "cohort_cases": [
+                {
+                    "case_id": c.case_id,
+                    "subject_id": c.subject_id,
+                    "legacy_disposition": c.legacy_disposition,
+                    "cited_event_ids": list(c.cited_event_ids),
+                    "legacy_analyst_id": c.legacy_analyst_id,
+                }
+                for c in res.cohort_cases
+            ],
+        }
+        if req.include_ledger:
+            out["ledger"] = res.ledger.to_dict()
+        return out
+
     @app.post("/v1/replay")
     def replay_endpoint(req: ReplayCohortRequest) -> dict[str, Any]:
-        """Execute read-only historical bank disposition cohort shadow-audit ($0 LLM tokens)."""
+        """Execute read-only historical cohort shadow-audit or signed Below-the-Line (BTL) policy diff."""
         try:
             default_ledger = (
                 CanonicalLedger.from_dict(req.default_ledger) if req.default_ledger is not None else None
             )
-            pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
-            smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
+            if req.policy_pack is not None:
+                pack: BankPolicyPack | None = BankPolicyPack.model_validate(req.policy_pack)
+            elif req.sop_source is not None:
+                pack = compile_sop_policy(req.sop_source, fmt=req.sop_format, require_smt_audit=False).pack
+            else:
+                pack = None
+
+            if req.baseline_policy_pack is not None:
+                baseline_pack: BankPolicyPack | None = BankPolicyPack.model_validate(req.baseline_policy_pack)
+            elif req.baseline_sop_source is not None:
+                baseline_pack = compile_sop_policy(
+                    req.baseline_sop_source, fmt=req.baseline_sop_format, require_smt_audit=False
+                ).pack
+            else:
+                baseline_pack = None
+
+            smt_cfg = (
+                SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms)
+                if (pack is not None or baseline_pack is not None)
+                else None
+            )
             cohort_cases: list[HistoricalCohortCase] = []
+            intake_cert_dict: dict[str, Any] | None = None
+            if req.tms_source_text is not None:
+                ingested = ingest_external_tms_export(
+                    req.tms_source_text.encode("utf-8"),
+                    spec_or_preset=req.tms_preset_or_spec,
+                )
+                if default_ledger is None:
+                    default_ledger = ingested.ledger
+                cohort_cases.extend(ingested.cohort_cases)
+                intake_cert_dict = ingested.certificate.to_dict()
+                if len(cohort_cases) > _MAX_REPLAY_CASES:
+                    raise ValueError(f"Cohort case count exceeds maximum ({_MAX_REPLAY_CASES})")
             if req.cohort_csv is not None:
                 cohort_cases.extend(load_historical_cohort_csv(req.cohort_csv))
                 if len(cohort_cases) > _MAX_REPLAY_CASES:
@@ -2002,9 +2176,40 @@ def create_sidecar_app(
                         )
                     )
             if not cohort_cases:
-                raise ValueError("Provide non-empty 'cases' list or 'cohort_csv'")
+                raise ValueError("Provide non-empty 'cases', 'cohort_csv', or 'tms_source_text'")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid cohort replay payload: {exc}") from None
+
+        if baseline_pack is not None:
+            if pack is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Below-the-Line diff requires both baseline policy and candidate policy_pack/sop_source",
+                )
+            try:
+                btl = compare_cohort_policies_btl(
+                    cohort_cases,
+                    baseline_policy_pack=baseline_pack,
+                    candidate_policy_pack=pack,
+                    default_ledger=default_ledger,
+                    smt_config=smt_cfg,
+                    signer=signer if req.sign_btl else None,
+                )
+            except SMTUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from None
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"BTL policy comparison failed: {exc}") from None
+            pub_pem = signer.public_key_pem() if btl.signature is not None else None
+            _put_replay_workpaper(btl.report_id, btl, pub_pem)
+            out_btl = btl.to_dict()
+            out_btl["workpaper_url"] = f"/inspector/replay/{btl.report_id}"
+            out_btl["workpaper_md_url"] = f"/inspector/replay/{btl.report_id}/md"
+            if pub_pem is not None:
+                out_btl["signer_public_key_pem"] = pub_pem.decode("utf-8")
+            if intake_cert_dict is not None:
+                out_btl["intake_certificate"] = intake_cert_dict
+            return out_btl
+
         try:
             report = replay_historical_cohort(
                 cohort_cases,
@@ -2012,7 +2217,13 @@ def create_sidecar_app(
                 policy_pack=pack,
                 smt_config=smt_cfg,
             )
-            return report.to_dict()
+            _put_replay_workpaper(report.cohort_id, report, None)
+            out_rep = report.to_dict()
+            out_rep["workpaper_url"] = f"/inspector/replay/{report.cohort_id}"
+            out_rep["workpaper_md_url"] = f"/inspector/replay/{report.cohort_id}/md"
+            if intake_cert_dict is not None:
+                out_rep["intake_certificate"] = intake_cert_dict
+            return out_rep
         except SMTUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
         except Exception as exc:

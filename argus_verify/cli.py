@@ -83,6 +83,7 @@ def _load_ledger(
     sql_pub_path: str | None = None,
     settlement_anchor_path: str | None = None,
     settlement_pub_path: str | None = None,
+    intake_map: str | None = None,
 ) -> Any:
     import json
     from pathlib import Path
@@ -94,7 +95,13 @@ def _load_ledger(
     settle_pub = Path(settlement_pub_path).read_bytes() if settlement_pub_path else None
 
     ledger_path = Path(ledger_path_str)
-    if ledger_path.is_dir():
+    if intake_map:
+        from .adapters.tms_intake import ingest_external_tms_export
+
+        ledger = ingest_external_tms_export(
+            ledger_path, spec_or_preset=intake_map, namespace=namespace
+        ).ledger
+    elif ledger_path.is_dir():
         ledger = load_canonical_csv_dir(ledger_path, namespace)
     else:
         data = json.loads(ledger_path.read_text(encoding="utf-8"))
@@ -409,6 +416,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             sql_pub_path=getattr(args, "sql_pub", None),
             settlement_anchor_path=getattr(args, "settlement_anchor", None),
             settlement_pub_path=getattr(args, "settlement_pub", None),
+            intake_map=getattr(args, "intake_map", None),
         )
         try:
             if claim_ir_arg:
@@ -915,13 +923,81 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         )
         return 0 if reg.passed else 1
 
-    if not args.ledger:
-        msg = "--ledger is required with --cohort"
-        _emit({"error": msg, "passed": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
-        return 2
+    intake_map = getattr(args, "intake_map", None)
+    cohort_path = Path(args.cohort)
+    if intake_map and not args.ledger:
+        from .adapters.tms_intake import ingest_external_tms_export
 
-    default_ledger = _load_ledger(args.ledger, namespace=args.namespace)
-    cohort_cases = load_historical_cohort_csv(Path(args.cohort))
+        ingested = ingest_external_tms_export(
+            cohort_path, spec_or_preset=intake_map, namespace=args.namespace
+        )
+        default_ledger = ingested.ledger
+        cohort_cases = ingested.cohort_cases
+        if not cohort_cases:
+            msg = (
+                f"TMS export '{cohort_path.name}' yielded 0 cohort cases; ensure case_id and "
+                f"legacy_disposition columns are populated or pass --ledger + --cohort separately"
+            )
+            _emit({"error": msg, "passed": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+    else:
+        if not args.ledger:
+            msg = "--ledger is required with --cohort (unless using --intake-map on a TMS export with alert columns)"
+            _emit({"error": msg, "passed": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        default_ledger = _load_ledger(args.ledger, namespace=args.namespace, intake_map=intake_map)
+        cohort_cases = load_historical_cohort_csv(cohort_path)
+
+    baseline_policy_path = getattr(args, "baseline_policy", None)
+    export_workpaper_dir = getattr(args, "export_workpaper", None)
+    key_path = getattr(args, "key", None)
+
+    if baseline_policy_path:
+        if pack is None:
+            msg = "--baseline-policy requires --policy-pack (the candidate policy to compare against baseline)"
+            _emit({"error": msg, "passed": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        from .replay import compare_cohort_policies_btl
+
+        baseline_pack = _load_policy_pack(baseline_policy_path)
+        btl_signer = _load_signing_key(key_path) if key_path else None
+        try:
+            btl_report = compare_cohort_policies_btl(
+                cohort_cases,
+                baseline_policy_pack=baseline_pack,
+                candidate_policy_pack=pack,
+                default_ledger=default_ledger,
+                signer=btl_signer,
+            )
+        except SMTUnavailableError as exc:
+            _emit({"error": str(exc), "passed": False}, fmt=fmt, text_summary=str(exc), err=True)
+            return 2
+
+        btl_dict = btl_report.to_dict()
+        if btl_signer is not None:
+            btl_dict["signer_public_key_pem"] = btl_signer.public_key_pem().decode("utf-8")
+        if export_workpaper_dir:
+            from .ui import export_replay_workpaper_bundle
+
+            wp_summary = export_replay_workpaper_bundle(
+                btl_report,
+                Path(export_workpaper_dir),
+                signer_public_key_pem=btl_signer.public_key_pem() if btl_signer is not None else None,
+            )
+            btl_dict["workpaper_export"] = wp_summary
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(btl_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        summary = (
+            f"BTL POLICY DIFF {'PASSED' if btl_report.btl_gate_passed else 'FAILED'}: "
+            f"cases={btl_report.total_cases}, alerts={btl_report.alert_volume_baseline}->{btl_report.alert_volume_candidate} "
+            f"({btl_report.workload_delta_pct}%), newly_cleared_btl={btl_report.newly_auto_cleared_btl_count}, "
+            f"historical_sar_suppressed={btl_report.historical_sar_suppressed_count}/{btl_report.historical_sar_total}, "
+            f"z3_diff={btl_report.smt_regression_status}"
+        )
+        _emit(btl_dict, fmt=fmt, text_summary=summary)
+        return 0 if (btl_report.btl_gate_passed or args.allow_divergences) else 1
+
     try:
         report = replay_historical_cohort(
             cohort_cases,
@@ -933,6 +1009,10 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         return 2
 
     rep_dict = report.to_dict()
+    if export_workpaper_dir:
+        from .ui import export_replay_workpaper_bundle
+
+        rep_dict["workpaper_export"] = export_replay_workpaper_bundle(report, Path(export_workpaper_dir))
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(rep_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -948,10 +1028,26 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     from pathlib import Path
 
+    if getattr(args, "mcp_stdio", False):
+        from .mcp_server import ArgusMCPServer, run_mcp_stdio_server
+        from .transparency import JsonlFileLogStore, TransparencyLog
+
+        signer = _load_signing_key(args.key) if args.key else None
+        tlog = None
+        if args.log_file and args.log_key:
+            log_signer = _load_log_signing_key(args.log_key)
+            tlog = TransparencyLog("argus-mcp-scitt-log", log_signer, store=JsonlFileLogStore(Path(args.log_file)))
+        srv = ArgusMCPServer(
+            signer=signer,
+            transparency_log=tlog,
+            allow_filesystem_paths=bool(getattr(args, "allow_fs_paths", False)),
+        )
+        return run_mcp_stdio_server(srv)
+
     try:
         import uvicorn
     except ImportError:
-        msg = "FastAPI/uvicorn sidecar dependencies not installed. Run: pip install 'argus-verify[sidecar]'"
+        msg = "FastAPI/uvicorn sidecar dependencies not installed. Run: pip install 'argus-verify[sidecar]' (or use `argus serve --mcp-stdio` in 4-dep mode)"
         _emit({"error": msg}, fmt=args.format, text_summary=msg, err=True)
         return 2
     from .server import create_sidecar_app
@@ -1754,6 +1850,14 @@ def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
 
         schema_doc["proposed_investigation_json_schema"] = ProposedInvestigation.model_json_schema()
         schema_doc["claim_ir_submission_json_schema"] = build_claim_ir_json_schema()
+    if verb in (None, "serve", "verify", "replay"):
+        from .adapters.tms_intake import TMS_PRESET_NAMES
+        from .mcp_server import export_agent_tool_schemas
+        from .replay import BTL_REPORT_VERSION
+
+        schema_doc["intake_presets"] = list(TMS_PRESET_NAMES)
+        schema_doc["btl_report_version"] = BTL_REPORT_VERSION
+        schema_doc["mcp_tools"] = export_agent_tool_schemas("mcp")
     return schema_doc
 
 
@@ -1795,7 +1899,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional file to auto-detect (.zip bundle, .xml FinCEN SAR, .yaml/.yml/.csv policy SOP, or .json cert/disclosure/policy)",
     )
     p_ver.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
-    p_ver.add_argument("--ledger", default=None, help="Canonical ledger JSON or CSV directory")
+    p_ver.add_argument("--ledger", default=None, help="Canonical ledger JSON, CSV directory, or external TMS export (with --intake-map)")
+    p_ver.add_argument(
+        "--intake-map",
+        default=None,
+        help="External TMS/vendor intake preset ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', 'ppsi_stablecoin') or custom JSON/YAML mapping spec",
+    )
     p_ver.add_argument("--proposal", default=None, help="Untrusted proposal or ClaimIRSubmission JSON path (or '-' for stdin)")
     p_ver.add_argument("--claim-ir", default=None, help="Structural ClaimIRSubmission or ClaimIR JSON path (or '-' for stdin)")
     p_ver.add_argument(
@@ -1934,10 +2043,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shadow-audit historical bank disposition cohorts or run signed MLRO override regression fixtures",
     )
     p_rep.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
-    p_rep.add_argument("--cohort", default=None, help="Historical cohort disposition CSV file")
-    p_rep.add_argument("--ledger", default=None, help="Canonical ledger JSON or CSV directory for cohort cases")
+    p_rep.add_argument("--cohort", default=None, help="Historical cohort disposition CSV or flat vendor TMS export (with --intake-map)")
+    p_rep.add_argument("--ledger", default=None, help="Canonical ledger JSON, CSV directory, or external TMS export")
+    p_rep.add_argument(
+        "--intake-map",
+        default=None,
+        help="External TMS/vendor intake preset ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', 'ppsi_stablecoin') or custom JSON/YAML mapping spec",
+    )
     p_rep.add_argument("--namespace", default="cli_replay")
-    p_rep.add_argument("--policy-pack", default=None, help="Optional BankPolicyPack JSON/YAML/CSV SOP")
+    p_rep.add_argument("--policy-pack", default=None, help="Candidate BankPolicyPack JSON/YAML/CSV SOP")
+    p_rep.add_argument(
+        "--baseline-policy",
+        default=None,
+        help="Baseline BankPolicyPack JSON/YAML/CSV SOP for Below-the-Line (BTL) counterfactual policy diff against --policy-pack",
+    )
+    p_rep.add_argument("--key", default=None, help="Optional Ed25519 or Hybrid private key PEM to sign BTL governance report")
+    p_rep.add_argument(
+        "--export-workpaper",
+        default=None,
+        help="Optional output directory to export air-gapped Swiss-Ledger HTML + Spotlighting /md + JSON replay/BTL workpaper",
+    )
     p_rep.add_argument("--out", default=None, help="Optional output path for CohortReplayReport JSON")
     p_rep.add_argument(
         "--allow-divergences",
@@ -1956,12 +2081,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_srv = sub.add_parser(
         "serve",
-        help="Start the hardened FastAPI verification sidecar",
+        help="Start the hardened FastAPI verification sidecar or zero-dep MCP stdio server (--mcp-stdio)",
     )
     p_srv.add_argument("--format", choices=("json", "text"), default="json")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8080)
-    p_srv.add_argument("--key", default=None, help="Optional persistent Ed25519 private key PEM")
+    p_srv.add_argument("--mcp-stdio", action="store_true", help="Run zero-extra-dep JSON-RPC 2.0 MCP verification firewall over stdin/stdout")
+    p_srv.add_argument(
+        "--allow-fs-paths",
+        action="store_true",
+        help="Allow local SQLite file paths inside argus_audit_sql over --mcp-stdio (disabled by default)",
+    )
+    p_srv.add_argument("--key", default=None, help="Optional persistent Ed25519 or Hybrid private key PEM")
     p_srv.add_argument("--log-file", default=None, help="Optional persistent SCITT JSONL log path")
     p_srv.add_argument("--log-key", default=None, help="Optional persistent SCITT Ed25519 private key PEM")
     p_srv.set_defaults(func=_cmd_serve)
