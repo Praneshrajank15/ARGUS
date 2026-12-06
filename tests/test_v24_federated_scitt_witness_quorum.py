@@ -912,7 +912,7 @@ def test_v24_sdk_lazy_purity_cli_sidecar_and_mcp_federated_surfaces(tmp_path: Pa
     assert argus_verify.FEDERATION_PROTOCOL_VERSION == FEDERATION_PROTOCOL_VERSION
     schema_doc = _build_cli_schema("verify")
     assert schema_doc["federation_protocol_version"] == FEDERATION_PROTOCOL_VERSION
-    assert len(export_agent_tool_schemas("mcp")) == 9
+    assert len(export_agent_tool_schemas("mcp")) == 10
 
     # 2. Build federated directory + proofs
     log_signer = Ed25519Signer.generate()
@@ -1078,7 +1078,7 @@ def test_v24_sdk_lazy_purity_cli_sidecar_and_mcp_federated_surfaces(tmp_path: Pa
     # 5. MCP 9th read-only tool `argus_verify_federated_proof`
     mcp_srv = ArgusMCPServer()
     tool_defs = {t["name"]: t for t in mcp_srv.list_tools()}
-    assert len(tool_defs) == 9
+    assert len(tool_defs) == 10
     assert tool_defs["argus_verify_federated_proof"]["annotations"]["readOnlyHint"] is True
 
     mcp_res_dp, mcp_err_dp = mcp_srv.call_tool(

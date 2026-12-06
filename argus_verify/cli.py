@@ -266,13 +266,16 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
             "travel_rule",
             "exchange_314b",
             "federated_proof",
+            "agent_mandate",
+            "drift_check",
+            "verify_tiles",
         )
     )
     if explicit_conflict:
         raise ValueError(
             "Do not combine a positional target with explicit --ledger/--proposal/--claim-ir/--canary/--bundle/"
             "--fincen-xml/--disclosure-proof/--camt053/--sql-cert/--settlement-anchor/--fbo-attestation/"
-            "--override-fixture/--travel-rule/--314b-exchange/--federated-proof flags"
+            "--override-fixture/--travel-rule/--314b-exchange/--federated-proof/--agent-mandate/--drift-check/--verify-tiles flags"
         )
 
     tp = Path(target)
@@ -347,10 +350,16 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
         if "inquiry" in raw_obj and "requester_cert" in raw_obj and "responder_cert" in raw_obj:
             args.exchange_314b = target
             return
+        if (
+            raw_obj.get("mandate_version") == "argus-kya-mandate-v1"
+            or raw_obj.get("certificate_version") == "argus-kya-mandate-v1"
+        ):
+            args.agent_mandate = target
+            return
         raise ValueError(
             f"Could not auto-detect JSON target {tp.name}; use explicit --ledger/--proposal, --policy-pack, "
             "--disclosure-proof, --sql-cert, --settlement-anchor, --fbo-attestation, --override-fixture, "
-            "--travel-rule, --314b-exchange, or --federated-proof"
+            "--travel-rule, --314b-exchange, --federated-proof, or --agent-mandate"
         )
     raise ValueError(f"Unsupported positional target extension {sfx!r}; specify an explicit verification flag")
 
@@ -363,13 +372,27 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     _resolve_positional_verify_target(args)
     prove_settlement_mode = bool(getattr(args, "prove_settlement", None))
     approve_bundle_mode = bool(getattr(args, "approve_out", None))
-    proposal_mode = bool(args.ledger or args.proposal or getattr(args, "claim_ir", None)) and not prove_settlement_mode
+    agent_mandate_mode = bool(getattr(args, "agent_mandate", None))
+    drift_check_mode = bool(getattr(args, "drift_check", False))
+    verify_tiles_mode = bool(getattr(args, "verify_tiles", None))
+    proposal_mode = (
+        bool(args.ledger or args.proposal or getattr(args, "claim_ir", None))
+        and not prove_settlement_mode
+        and not agent_mandate_mode
+        and not drift_check_mode
+    )
     canary_mode = bool(getattr(args, "canary", False))
     bundle_mode = bool(args.bundle) and not approve_bundle_mode
     fincen_mode = bool(args.fincen_xml)
     disclosure_mode = bool(args.disclosure_proof)
     fbo_mode = bool(args.camt053 or args.owners) and not prove_settlement_mode
-    policy_mode = bool(args.policy_pack) and not proposal_mode and not bundle_mode and not approve_bundle_mode
+    policy_mode = (
+        bool(args.policy_pack)
+        and not proposal_mode
+        and not bundle_mode
+        and not approve_bundle_mode
+        and not drift_check_mode
+    )
     sql_cert_mode = bool(getattr(args, "sql_cert", None)) and not proposal_mode
     settlement_cert_mode = bool(getattr(args, "settlement_anchor", None)) and not proposal_mode
     fbo_attestation_mode = bool(getattr(args, "fbo_attestation", None))
@@ -383,6 +406,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         for x in (
             prove_settlement_mode,
             approve_bundle_mode,
+            agent_mandate_mode,
+            drift_check_mode,
+            verify_tiles_mode,
             proposal_mode,
             canary_mode,
             bundle_mode,
@@ -405,7 +431,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             "(--ledger & --prove-settlement), (--bundle & --approve-out), "
             "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, --sql-cert, "
             "--settlement-anchor, --fbo-attestation, --override-fixture, --travel-rule, --314b-exchange, "
-            "--federated-proof, or (--camt053 & --owners)"
+            "--federated-proof, --agent-mandate, --drift-check, --verify-tiles, or (--camt053 & --owners)"
         )
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
@@ -595,6 +621,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         intake_pub = Path(args.intake_pub).read_bytes() if getattr(args, "intake_pub", None) else None
         src_dir = Path(args.source_dir) if args.source_dir else None
         pack = _load_policy_pack(args.policy_pack)
+        qpol_path = getattr(args, "quorum_policy", None)
+        qpol_obj = None
+        if qpol_path:
+            from .federation import WitnessQuorumPolicy
+
+            qpol_obj = WitnessQuorumPolicy.from_dict(json.loads(Path(qpol_path).read_text(encoding="utf-8")))
         try:
             report = verify_bundle_zip(
                 Path(args.bundle),
@@ -604,10 +636,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 sql_public_key_pem=sql_pub,
                 settlement_public_key_pem=settle_pub,
                 intake_public_key_pem=intake_pub,
+                witness_quorum_policy=qpol_obj,
                 source_dir=src_dir,
                 policy_pack=pack,
                 require_approval=args.require_approval,
                 require_scitt=args.require_scitt,
+                require_witness_quorum=bool(getattr(args, "require_witness_quorum", False)),
             )
         except SMTUnavailableError as exc:
             _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=str(exc), err=True)
@@ -979,6 +1013,155 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             text_summary=f"{kind_label} {'VERIFIED' if ok_fp else 'FAILED'}",
         )
         return 0 if ok_fp else 1
+
+    if agent_mandate_mode:
+        from .interbank import audit_agent_payment_mandate, verify_agent_mandate_certificate
+
+        raw_am = json.loads(_read_text_arg_or_stdin(str(args.agent_mandate)))
+        if not isinstance(raw_am, dict):
+            raise ValueError("--agent-mandate JSON must be an object")
+        if "certificate_digest" in raw_am and "violations" in raw_am:
+            pub_pem = Path(args.compiler_pub).read_bytes() if args.compiler_pub else None
+            ok_am, errs_am = verify_agent_mandate_certificate(raw_am, public_key_pem=pub_pem)
+            _emit(
+                {
+                    "mode": "VERIFY_CERTIFICATE",
+                    "verified": ok_am,
+                    "status": raw_am.get("status", "UNKNOWN"),
+                    "certificate_digest": raw_am.get("certificate_digest"),
+                    "errors": errs_am,
+                },
+                fmt=fmt,
+                text_summary=f"AGENT MANDATE CERTIFICATE {'VERIFIED' if ok_am else 'FAILED'}",
+            )
+            return 0 if ok_am else 1
+        if not args.ledger or not getattr(args, "delegator_pub", None):
+            msg = "Auditing --agent-mandate requires both --ledger and --delegator-pub"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        am_ledger = _load_ledger(
+            args.ledger,
+            namespace=args.namespace,
+            intake_map=getattr(args, "intake_map", None),
+        )
+        del_pub = Path(args.delegator_pub).read_bytes()
+        am_signer = _load_signing_key_or_kms(
+            args.key,
+            getattr(args, "kms_uri", None),
+            allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+        )
+        am_cert = audit_agent_payment_mandate(
+            raw_am,
+            am_ledger,
+            delegator_public_key_pem=del_pub,
+            auditor_signer=am_signer,
+            audited_at_utc=getattr(args, "reference_utc", None),
+        )
+        am_dict = am_cert.to_dict()
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(am_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _emit(
+            am_dict,
+            fmt=fmt,
+            text_summary=f"AGENT MANDATE {am_cert.status} (txs={am_cert.audited_outbound_tx_count}, violations={len(am_cert.violations)})",
+        )
+        return 0 if am_cert.status == "VERIFIED" else 1
+
+    if drift_check_mode:
+        from decimal import Decimal
+
+        from .drift import audit_forecast_registry, evaluate_operational_drift
+
+        fc_path_arg = getattr(args, "forecast_registry", None)
+        ref_utc = getattr(args, "reference_utc", None)
+        if not args.ledger:
+            if not fc_path_arg:
+                msg = "--drift-check requires --ledger and/or --forecast-registry"
+                _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+                return 2
+            fc_audit = audit_forecast_registry(Path(fc_path_arg), as_of_utc=ref_utc)
+            fc_ok = fc_audit.valid and len(fc_audit.due_forecast_ids) == 0
+            _emit(
+                fc_audit.to_dict(),
+                fmt=fmt,
+                text_summary=f"FORECAST REGISTRY {'NOMINAL' if fc_ok else 'ACTION_REQUIRED'} (due={len(fc_audit.due_forecast_ids)}, errors={len(fc_audit.errors)})",
+            )
+            return 0 if fc_ok else 1
+        d_ledger = _load_ledger(
+            args.ledger,
+            namespace=args.namespace,
+            intake_map=getattr(args, "intake_map", None),
+        )
+        base_led = (
+            _load_ledger(args.baseline_ledger, namespace=f"{args.namespace}_baseline")
+            if getattr(args, "baseline_ledger", None)
+            else None
+        )
+        pack = _load_policy_pack(args.policy_pack)
+        d_signer = _load_signing_key_or_kms(
+            args.key,
+            getattr(args, "kms_uri", None),
+            allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+        )
+        d_rep = evaluate_operational_drift(
+            d_ledger,
+            policy_pack=pack,
+            baseline_ledger=base_led,
+            threshold_usd=Decimal(str(getattr(args, "drift_threshold_usd", "10000") or "10000")),
+            forecasts_source=Path(fc_path_arg) if fc_path_arg else None,
+            evaluated_at_utc=ref_utc,
+            signer=d_signer,
+        )
+        d_dict = d_rep.to_dict()
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(d_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _emit(
+            d_dict,
+            fmt=fmt,
+            text_summary=f"OPERATIONAL DRIFT {d_rep.status} (signals={len(d_rep.signals)}, near_miss={d_rep.near_miss_share})",
+        )
+        return 0 if d_rep.status == "NOMINAL" else 1
+
+    if verify_tiles_mode:
+        from .canonical import canonical_json
+        from .federation import WitnessQuorumPolicy, verify_c2sp_tile_inclusion
+
+        if not args.log_pub or getattr(args, "tile_leaf", None) is None or getattr(args, "tile_leaf_index", None) is None:
+            msg = "--verify-tiles requires --log-pub, --tile-leaf, and --tile-leaf-index"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        raw_leaf_bytes = Path(args.tile_leaf).read_bytes()
+        try:
+            leaf_obj = json.loads(raw_leaf_bytes.decode("utf-8"))
+            leaf_bytes = canonical_json(leaf_obj)
+        except Exception:
+            leaf_bytes = raw_leaf_bytes.strip()
+        qpol_path = getattr(args, "quorum_policy", None)
+        qpol_obj = (
+            WitnessQuorumPolicy.from_dict(json.loads(Path(qpol_path).read_text(encoding="utf-8")))
+            if qpol_path
+            else None
+        )
+        ok_t, errs_t = verify_c2sp_tile_inclusion(
+            Path(args.verify_tiles),
+            leaf_bytes,
+            leaf_index=int(args.tile_leaf_index),
+            log_public_key_pem=Path(args.log_pub).read_bytes(),
+            quorum_policy=qpol_obj,
+        )
+        _emit(
+            {
+                "verified": ok_t,
+                "protocol": "C2SP_TLOG_TILES_V1",
+                "leaf_index": int(args.tile_leaf_index),
+                "errors": errs_t,
+            },
+            fmt=fmt,
+            text_summary=f"C2SP TLOG-TILES {'VERIFIED' if ok_t else 'FAILED'} (leaf={args.tile_leaf_index})",
+        )
+        return 0 if ok_t else 1
 
     # FBO / GENIUS Act 1:1 Reserve reconciliation mode
     if not (args.camt053 and args.owners):
@@ -2125,7 +2308,9 @@ def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
         schema_doc["claim_ir_submission_json_schema"] = build_claim_ir_json_schema()
     if verb in (None, "serve", "verify", "replay"):
         from .adapters.tms_intake import TMS_PRESET_NAMES
+        from .drift import DRIFT_REPORT_VERSION
         from .federation import FEDERATION_PROTOCOL_VERSION
+        from .interbank import AGENT_MANDATE_VERSION
         from .mcp_server import export_agent_tool_schemas
         from .replay import BTL_REPORT_VERSION
         from .selective_disclosure import AUDIENCE_ALLOWED_FIELDS
@@ -2133,6 +2318,8 @@ def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
         schema_doc["intake_presets"] = list(TMS_PRESET_NAMES)
         schema_doc["btl_report_version"] = BTL_REPORT_VERSION
         schema_doc["federation_protocol_version"] = FEDERATION_PROTOCOL_VERSION
+        schema_doc["agent_mandate_version"] = AGENT_MANDATE_VERSION
+        schema_doc["drift_report_version"] = DRIFT_REPORT_VERSION
         schema_doc["kms_uri_schemes"] = ["awskms://", "azkv://", "enclave+https://", "split://", "file://"]
         schema_doc["disclosure_audiences"] = sorted(AUDIENCE_ALLOWED_FIELDS.keys())
         schema_doc["travel_rule_profiles"] = ["US_FINCEN_31_CFR_1010_410F_3000", "FATF_REC16_1000"]
@@ -2253,6 +2440,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--source-dir", default=None, help="Optional original CSV source directory")
     p_ver.add_argument("--require-approval", action="store_true")
     p_ver.add_argument("--require-scitt", action="store_true")
+    p_ver.add_argument(
+        "--require-witness-quorum",
+        action="store_true",
+        help="Require sealed scitt_quorum.json k-of-n witness cosignatures when verifying a .zip bundle",
+    )
+    p_ver.add_argument(
+        "--agent-mandate",
+        default=None,
+        help="Signed KYA AgentPaymentMandate JSON (with --ledger & --delegator-pub) or AgentMandateAuditCertificate JSON",
+    )
+    p_ver.add_argument("--delegator-pub", default=None, help="Human/institutional delegator public key PEM for --agent-mandate")
+    p_ver.add_argument(
+        "--drift-check",
+        action="store_true",
+        help="Evaluate deterministic FX de-peg, adversarial near-miss PSI clustering, and FORECASTS.md horizon audit",
+    )
+    p_ver.add_argument("--baseline-ledger", default=None, help="Baseline CanonicalLedger JSON for PSI/JSD drift comparison")
+    p_ver.add_argument("--drift-threshold-usd", default="10000", help="Exact USD statutory threshold for near-miss drift binning")
+    p_ver.add_argument("--forecast-registry", default=None, help="Path to FORECASTS.md horizon registry to audit")
+    p_ver.add_argument("--reference-utc", default=None, help="Explicit ISO-8601 UTC timestamp for deterministic audit")
+    p_ver.add_argument("--verify-tiles", default=None, help="Static C2SP tlog-tiles directory to audit offline in O(log N) reads")
+    p_ver.add_argument("--tile-leaf", default=None, help="JSON leaf file to verify against --verify-tiles")
+    p_ver.add_argument("--tile-leaf-index", type=int, default=None, help="Zero-based leaf index for --verify-tiles")
     p_ver.add_argument("--policy-pack", default=None, help="BankPolicyPack JSON/YAML/CSV SOP file")
     p_ver.add_argument("--diff-against", default=None, help="Baseline BankPolicyPack for Z3 regression diff")
     p_ver.add_argument("--rlimit", type=int, default=2_000_000, help="Deterministic Z3 resource limit")

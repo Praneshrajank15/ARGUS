@@ -260,6 +260,7 @@ def render_inspector_markdown(
         f"- `reviewer_signature_status`: `{_c(p5.reviewer_signature_status)}`"
         + (f" (reviewer={_u(p5.reviewer_id)}, note={_u(p5.reviewer_note)})" if p5.reviewer_id else ""),
         f"- `scitt_log_status`: `{_c(p5.scitt_log_status)}` (`cose_receipt={str(p5.has_cose_receipt).lower()}`, `rfc9943_statement={str(p5.has_scitt_statement).lower()}`)",
+        f"- `witness_quorum_status`: `{_c(p5.witness_quorum_status)}` (`cosignatures={p5.witness_cosignature_count}`)",
         f"- `fincen_xml_status`: `{_c(p5.fincen_xml_status)}`",
         f"- `proposer_model`: {_u(p5.proposer_model)}",
     ])

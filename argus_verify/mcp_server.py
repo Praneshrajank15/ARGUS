@@ -41,6 +41,11 @@ from .claim_ir import (
     compile_claim_ir_to_proposal,
 )
 from .crypto import AnySigner, Ed25519Signer, Signer
+from .drift import (
+    audit_forecast_registry,
+    evaluate_operational_drift,
+    verify_operational_drift_report,
+)
 from .federation import (
     WitnessQuorumPolicy,
     verify_equivocation_proof,
@@ -49,8 +54,10 @@ from .federation import (
     verify_federated_statutory_floors,
 )
 from .interbank import (
+    audit_agent_payment_mandate,
     audit_travel_rule_ivms101,
     verify_314b_exchange,
+    verify_agent_mandate_certificate,
     verify_travel_rule_certificate,
 )
 from .ledger import CanonicalLedger
@@ -484,11 +491,43 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "argus_audit_agent_mandate_and_drift",
+            "annotations": read_only_ann,
+            "description": (
+                "Deterministically audit a Know-Your-Agent (KYA) signed AgentPaymentMandate against ledger flows "
+                "(catching x402/AP2 micro-smurfing, unauthorized rails/counterparties, or window breaches), verify a "
+                "signed AgentMandateAuditCertificate, evaluate operational FX de-peg / near-miss PSI drift, or "
+                "audit a FORECASTS.md horizon registry (zero LLM calls, zero salts)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "agent_mandate": {"type": "object"},
+                    "mandate_certificate": {"type": "object"},
+                    "drift_check": {"type": "object"},
+                    "drift_report": {"type": "object"},
+                    "forecast_registry_markdown": {"type": "string"},
+                    "ledger": {"type": "object"},
+                    "baseline_ledger": {"type": "object"},
+                    "policy_pack": {"type": "object"},
+                    "delegator_public_key_pem": {"type": "string"},
+                    "public_key_pem": {"type": "string"},
+                    "fx_rates_to_usd": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "reference_utc": {"type": "string"},
+                    "sign": {"type": "boolean", "default": True},
+                },
+            },
+        },
     ]
 
 
 def export_agent_tool_schemas(provider: ToolProvider = "mcp") -> list[dict[str, Any]]:
-    """Export all 9 deterministic argus-verify tool definitions for MCP, OpenAI, Anthropic, or Gemini."""
+    """Export all 10 deterministic argus-verify tool definitions for MCP, OpenAI, Anthropic, or Gemini."""
     base = _mcp_tool_definitions()
     if provider == "mcp":
         return base
@@ -712,6 +751,8 @@ class ArgusMCPServer:
                 result = self._tool_disclose_314b_safe(args)
             elif name == "argus_verify_federated_proof":
                 result = self._tool_verify_federated_proof(args)
+            elif name == "argus_audit_agent_mandate_and_drift":
+                result = self._tool_audit_agent_mandate_and_drift(args)
             else:
                 raise MCPProtocolError(-32601, f"Unknown MCP tool: {name!r}")
             _assert_zero_salts_and_keys(result, f"tool_result.{name}")
@@ -1211,6 +1252,120 @@ class ArgusMCPServer:
             max_checkpoint_age_seconds=max_age,
         )
         return {"mode": "FEDERATED_DIRECTORY_PROOF", "verified": ok_dp, "errors": errs_dp}
+
+    def _tool_audit_agent_mandate_and_drift(self, args: dict[str, Any]) -> dict[str, Any]:
+        mandate_raw = args.get("agent_mandate")
+        cert_raw = args.get("mandate_certificate")
+        drift_raw = args.get("drift_check")
+        drift_rep_raw = args.get("drift_report")
+        fc_md = args.get("forecast_registry_markdown")
+        mode_count = sum(int(x is not None) for x in (mandate_raw, cert_raw, drift_raw, drift_rep_raw))
+        if mode_count == 0 and fc_md is not None:
+            fc_audit = audit_forecast_registry(
+                str(fc_md),
+                as_of_utc=str(args["reference_utc"]) if args.get("reference_utc") else None,
+            )
+            return {
+                "mode": "FORECAST_REGISTRY_AUDIT",
+                "verified": fc_audit.valid and len(fc_audit.due_forecast_ids) == 0,
+                "forecast_audit": fc_audit.to_dict(),
+            }
+        if mode_count != 1:
+            raise ValueError(
+                "Provide exactly one of 'agent_mandate', 'mandate_certificate', 'drift_check', "
+                "'drift_report', or standalone 'forecast_registry_markdown'"
+            )
+
+        want_sign = bool(args.get("sign", True))
+        ref_utc = str(args["reference_utc"]) if args.get("reference_utc") else None
+
+        if cert_raw is not None:
+            pub_raw = args.get("public_key_pem")
+            pub_pem = str(pub_raw).encode("utf-8") if pub_raw else None
+            ok_c, errs_c = verify_agent_mandate_certificate(dict(cert_raw), public_key_pem=pub_pem)
+            return {
+                "mode": "VERIFY_AGENT_MANDATE_CERTIFICATE",
+                "verified": ok_c,
+                "status": str(cert_raw.get("status", "UNKNOWN")),
+                "certificate_digest": cert_raw.get("certificate_digest"),
+                "errors": errs_c,
+            }
+
+        if drift_rep_raw is not None:
+            pub_raw = args.get("public_key_pem")
+            pub_pem = str(pub_raw).encode("utf-8") if pub_raw else None
+            ok_dr, errs_dr = verify_operational_drift_report(dict(drift_rep_raw), public_key_pem=pub_pem)
+            return {
+                "mode": "VERIFY_OPERATIONAL_DRIFT_REPORT",
+                "verified": ok_dr,
+                "status": str(drift_rep_raw.get("status", "UNKNOWN")),
+                "report_digest": drift_rep_raw.get("report_digest"),
+                "errors": errs_dr,
+            }
+
+        if mandate_raw is not None:
+            if args.get("ledger") is None:
+                raise ValueError("'ledger' is required when auditing 'agent_mandate'")
+            del_pub_raw = args.get("delegator_public_key_pem") or args.get("public_key_pem")
+            if not del_pub_raw:
+                raise ValueError("'delegator_public_key_pem' is required when auditing 'agent_mandate'")
+            led = CanonicalLedger.from_dict(dict(args["ledger"]))
+            fx_raw = args.get("fx_rates_to_usd")
+            fx_map = {str(k): str(v) for k, v in dict(fx_raw).items()} if isinstance(fx_raw, Mapping) else None
+            cert = audit_agent_payment_mandate(
+                dict(mandate_raw),
+                led,
+                delegator_public_key_pem=str(del_pub_raw).encode("utf-8"),
+                fx_rates_to_usd=fx_map,
+                auditor_signer=self._signer if want_sign else None,
+                audited_at_utc=ref_utc,
+            )
+            out: dict[str, Any] = {
+                "mode": "AUDIT_AGENT_MANDATE",
+                "verified": cert.status == "VERIFIED",
+                "certificate": cert.to_dict(),
+            }
+            if want_sign:
+                out["signer_public_key_pem"] = self._signer.public_key_pem().decode("utf-8")
+            return out
+
+        assert drift_raw is not None
+        dc = dict(drift_raw)
+        led_raw = dc.get("ledger") if dc.get("ledger") is not None else args.get("ledger")
+        if not isinstance(led_raw, Mapping):
+            raise ValueError("'drift_check' requires 'ledger' CanonicalLedger object")
+        led = CanonicalLedger.from_dict(dict(led_raw))
+        base_raw = dc.get("baseline_ledger") if dc.get("baseline_ledger") is not None else args.get("baseline_ledger")
+        base_led = CanonicalLedger.from_dict(dict(base_raw)) if isinstance(base_raw, Mapping) else None
+        pack_raw = dc.get("policy_pack") if dc.get("policy_pack") is not None else args.get("policy_pack")
+        pack = BankPolicyPack.model_validate(dict(pack_raw)) if isinstance(pack_raw, Mapping) else None
+        from decimal import Decimal
+
+        rep = evaluate_operational_drift(
+            led,
+            policy_pack=pack,
+            baseline_ledger=base_led,
+            threshold_usd=Decimal(str(dc.get("threshold_usd", "10000"))),
+            min_sample_size=int(dc.get("min_sample_size", 10)),
+            max_near_miss_share=Decimal(str(dc.get("max_near_miss_share", "0.35"))),
+            psi_alert_threshold=Decimal(str(dc.get("psi_alert_threshold", "0.25"))),
+            max_fx_divergence_ratio=Decimal(str(dc.get("max_fx_divergence_ratio", "0.05"))),
+            max_stablecoin_depeg_ratio=Decimal(str(dc.get("max_stablecoin_depeg_ratio", "0.02"))),
+            mlro_override_count=int(dc["mlro_override_count"]) if dc.get("mlro_override_count") is not None else None,
+            total_reviewed_cases=int(dc["total_reviewed_cases"]) if dc.get("total_reviewed_cases") is not None else None,
+            max_override_rate=Decimal(str(dc.get("max_override_rate", "0.15"))),
+            forecasts_source=str(dc["forecast_registry_markdown"]) if dc.get("forecast_registry_markdown") is not None else (str(fc_md) if fc_md is not None else None),
+            evaluated_at_utc=str(dc["evaluated_at_utc"]) if dc.get("evaluated_at_utc") else ref_utc,
+            signer=self._signer if want_sign else None,
+        )
+        out_dr: dict[str, Any] = {
+            "mode": "OPERATIONAL_DRIFT_CHECK",
+            "verified": rep.status == "NOMINAL",
+            "drift_report": rep.to_dict(),
+        }
+        if want_sign:
+            out_dr["signer_public_key_pem"] = self._signer.public_key_pem().decode("utf-8")
+        return out_dr
 
     def handle_jsonrpc_message(self, raw_message: str | bytes | Mapping[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 MCP message. Returns response dict, or `None` for notifications."""

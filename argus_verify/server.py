@@ -76,6 +76,11 @@ from .crypto import (
     parse_public_key_pem_bundle,
     verify_any_signature_envelope,
 )
+from .drift import (
+    audit_forecast_registry,
+    evaluate_operational_drift,
+    verify_operational_drift_report,
+)
 from .federation import (
     SCITTWitness,
     WitnessQuorumPolicy,
@@ -88,8 +93,10 @@ from .federation import (
 from .fincen_xml import FilingInstitutionConfig, validate_fincen_sar_xml
 from .interbank import (
     TravelRuleProfile,
+    audit_agent_payment_mandate,
     audit_travel_rule_ivms101,
     verify_314b_exchange,
+    verify_agent_mandate_certificate,
     verify_travel_rule_certificate,
 )
 from .kms import SplitCustodyHybridSigner, resolve_signer_from_uri
@@ -596,9 +603,45 @@ class TravelRuleVerifyRequest(BaseModel):
     ledger: dict[str, Any] | None = None
     regulatory_profile: TravelRuleProfile = "US_FINCEN_31_CFR_1010_410F_3000"
     fx_rates_to_usd: dict[str, str] | None = None
+    enforce_fedwire_iso20022_cutover: bool = True
     sign: bool = True
     certificate: dict[str, Any] | None = None
     public_key_pem: str | None = None
+
+
+class AgentMandateVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mandate: dict[str, Any] | None = None
+    ledger: dict[str, Any] | None = None
+    delegator_public_key_pem: str | None = Field(default=None, max_length=16_384)
+    fx_rates_to_usd: dict[str, str] | None = None
+    audited_at_utc: str | None = Field(default=None, max_length=64)
+    sign: bool = True
+    certificate: dict[str, Any] | None = None
+    public_key_pem: str | None = Field(default=None, max_length=16_384)
+
+
+class OperationalDriftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ledger: dict[str, Any] | None = None
+    baseline_ledger: dict[str, Any] | None = None
+    policy_pack: dict[str, Any] | None = None
+    threshold_usd: str = Field(default="10000", max_length=64)
+    min_sample_size: int = Field(default=10, ge=1, le=100_000)
+    max_near_miss_share: str = Field(default="0.35", max_length=32)
+    psi_alert_threshold: str = Field(default="0.25", max_length=32)
+    max_fx_divergence_ratio: str = Field(default="0.05", max_length=32)
+    max_stablecoin_depeg_ratio: str = Field(default="0.02", max_length=32)
+    mlro_override_count: int | None = Field(default=None, ge=0)
+    total_reviewed_cases: int | None = Field(default=None, ge=0)
+    max_override_rate: str = Field(default="0.15", max_length=32)
+    forecast_registry_markdown: str | None = Field(default=None, max_length=262_144)
+    evaluated_at_utc: str | None = Field(default=None, max_length=64)
+    sign: bool = True
+    report: dict[str, Any] | None = None
+    public_key_pem: str | None = Field(default=None, max_length=16_384)
 
 
 class Interbank314bVerifyRequest(BaseModel):
@@ -2211,6 +2254,7 @@ def create_sidecar_app(
                 ledger=led,
                 regulatory_profile=req.regulatory_profile,
                 fx_rates_to_usd=req.fx_rates_to_usd,
+                enforce_fedwire_iso20022_cutover=req.enforce_fedwire_iso20022_cutover,
                 signer=signer if req.sign else None,
             )
             out_tr: dict[str, Any] = cert.to_dict()
@@ -2334,6 +2378,110 @@ def create_sidecar_app(
             cosigned_at_unix=req.cosigned_at_unix,
         )
         return JSONResponse(status_code=status_code, content=resp_body, headers=resp_headers)
+
+    @app.post("/v1/agent-mandate/verify")
+    def agent_mandate_verify_endpoint(req: AgentMandateVerifyRequest) -> dict[str, Any]:
+        """Audit a signed KYA `AgentPaymentMandate` against ledger flows or verify a signed audit certificate."""
+        if (req.mandate is None) == (req.certificate is None):
+            raise HTTPException(status_code=400, detail="Provide exactly one of 'mandate' or 'certificate'")
+        if req.certificate is not None:
+            pub_pem = req.public_key_pem.encode("utf-8") if req.public_key_pem else None
+            ok, errs = verify_agent_mandate_certificate(req.certificate, public_key_pem=pub_pem)
+            return {
+                "mode": "VERIFY_CERTIFICATE",
+                "verified": ok,
+                "status": str(req.certificate.get("status", "UNKNOWN")),
+                "certificate_digest": req.certificate.get("certificate_digest"),
+                "errors": errs,
+            }
+        if req.ledger is None or not req.delegator_public_key_pem:
+            raise HTTPException(
+                status_code=400,
+                detail="Auditing an AgentPaymentMandate requires both 'ledger' and 'delegator_public_key_pem'",
+            )
+        assert req.mandate is not None
+        try:
+            led = CanonicalLedger.from_dict(req.ledger)
+            cert = audit_agent_payment_mandate(
+                req.mandate,
+                led,
+                delegator_public_key_pem=req.delegator_public_key_pem.encode("utf-8"),
+                fx_rates_to_usd=req.fx_rates_to_usd,
+                auditor_signer=signer if req.sign else None,
+                audited_at_utc=req.audited_at_utc,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"AgentPaymentMandate audit failed: {exc}") from None
+        out: dict[str, Any] = {
+            "mode": "AUDIT_AGENT_MANDATE",
+            "verified": cert.status == "VERIFIED",
+            "certificate": cert.to_dict(),
+        }
+        if req.sign:
+            out["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
+        return out
+
+    @app.post("/v1/telemetry/drift")
+    def operational_drift_endpoint(req: OperationalDriftRequest) -> dict[str, Any]:
+        """Evaluate deterministic FX de-peg / near-miss PSI / forecast-horizon drift or verify a signed report."""
+        if req.report is not None:
+            pub_pem = req.public_key_pem.encode("utf-8") if req.public_key_pem else None
+            ok_r, errs_r = verify_operational_drift_report(req.report, public_key_pem=pub_pem)
+            return {
+                "mode": "VERIFY_DRIFT_REPORT",
+                "verified": ok_r,
+                "status": str(req.report.get("status", "UNKNOWN")),
+                "report_digest": req.report.get("report_digest"),
+                "errors": errs_r,
+            }
+        if req.ledger is None:
+            if req.forecast_registry_markdown is not None:
+                fc = audit_forecast_registry(
+                    req.forecast_registry_markdown,
+                    as_of_utc=req.evaluated_at_utc,
+                )
+                return {
+                    "mode": "FORECAST_REGISTRY_AUDIT",
+                    "verified": fc.valid and len(fc.due_forecast_ids) == 0,
+                    "forecast_audit": fc.to_dict(),
+                }
+            raise HTTPException(
+                status_code=400,
+                detail="Provide 'ledger' (for drift check), 'report' (to verify), or 'forecast_registry_markdown'",
+            )
+        try:
+            from decimal import Decimal
+
+            led = CanonicalLedger.from_dict(req.ledger)
+            base_led = CanonicalLedger.from_dict(req.baseline_ledger) if req.baseline_ledger is not None else None
+            pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
+            rep = evaluate_operational_drift(
+                led,
+                policy_pack=pack,
+                baseline_ledger=base_led,
+                threshold_usd=Decimal(req.threshold_usd),
+                min_sample_size=req.min_sample_size,
+                max_near_miss_share=Decimal(req.max_near_miss_share),
+                psi_alert_threshold=Decimal(req.psi_alert_threshold),
+                max_fx_divergence_ratio=Decimal(req.max_fx_divergence_ratio),
+                max_stablecoin_depeg_ratio=Decimal(req.max_stablecoin_depeg_ratio),
+                mlro_override_count=req.mlro_override_count,
+                total_reviewed_cases=req.total_reviewed_cases,
+                max_override_rate=Decimal(req.max_override_rate),
+                forecasts_source=req.forecast_registry_markdown,
+                evaluated_at_utc=req.evaluated_at_utc,
+                signer=signer if req.sign else None,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Operational drift evaluation failed: {exc}") from None
+        out_dr: dict[str, Any] = {
+            "mode": "EVALUATE_DRIFT",
+            "verified": rep.status == "NOMINAL",
+            "report": rep.to_dict(),
+        }
+        if req.sign:
+            out_dr["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
+        return out_dr
 
     @app.post("/v1/sql/audit")
     def sql_audit_endpoint(req: SQLAuditRequest) -> dict[str, Any]:

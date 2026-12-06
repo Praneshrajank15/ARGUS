@@ -283,6 +283,7 @@
     var receiptState = "NOT_ATTACHED";
     var sqlState = "NOT_ATTACHED";
     var settleState = "NOT_ATTACHED";
+    var witnessState = "NOT_ATTACHED";
 
     try {
       if (wc.archive_security_error) {
@@ -419,6 +420,44 @@
         }
       }
 
+      // 3d. Federated C2SP Witness Quorum cosignatures (Domain 6: argus.scitt.witness.sig.v1)
+      if (Array.isArray(wc.witness_cosignatures) && wc.witness_cosignatures.length > 0) {
+        var verifiedWitnesses = 0;
+        var unkeyedWitnesses = 0;
+        for (var wi = 0; wi < wc.witness_cosignatures.length; wi++) {
+          var wEntry = wc.witness_cosignatures[wi];
+          if (!wEntry || !wEntry.signature) {
+            failures.push("WITNESS_SIG_MISSING");
+            continue;
+          }
+          if (!wEntry.witness_public_key_pem) {
+            unkeyedWitnesses += 1;
+            continue;
+          }
+          if (!wEntry.cosig_digest || wEntry.cosig_digest !== wEntry.signature.signed_digest) {
+            failures.push("WITNESS_DIGEST_MISMATCH");
+            continue;
+          }
+          var wRes = await verifyArgusEd25519Signature(
+            wEntry.witness_public_key_pem,
+            wEntry.signature,
+            "argus.scitt.witness.sig.v1"
+          );
+          if (!wRes.ok) {
+            failures.push("WITNESS_" + wRes.reason);
+          } else {
+            verifiedWitnesses += 1;
+          }
+        }
+        if (verifiedWitnesses > 0) {
+          witnessState = String(verifiedWitnesses) + "/" + String(wc.witness_cosignatures.length) + "_VERIFIED";
+        } else if (unkeyedWitnesses > 0) {
+          witnessState = "KEY_NOT_SUPPLIED";
+        } else {
+          witnessState = "FAILED";
+        }
+      }
+
       // 4. Anti-forgery DOM banner consistency check (EU AI Act Art. 14):
       // A DOM banner claiming VERIFIED_MLRO_APPROVED MUST have verified compiler + verified MLRO
       // signatures, 0 unresolved TypedHoles, and OfflineAuditReport.verified === true.
@@ -477,7 +516,9 @@
       " | SQL_ED25519=" +
       sqlState +
       " | SETTLE_ED25519=" +
-      settleState;
+      settleState +
+      " | WITNESS_QUORUM=" +
+      witnessState;
   }
 
   function initDeclarativeFilters() {

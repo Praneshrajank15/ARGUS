@@ -33,6 +33,7 @@ from ..bundle import (
     verify_bundle_files,
 )
 from ..canonical import canonical_digest, decimal_string, parse_utc_timestamp, sha256_hex
+from ..federation import WitnessQuorumPolicy
 from ..ledger import CanonicalLedger, SourceFileMeta
 from ..policy import BankPolicyPack, evaluate_policy_pack_exact, extract_subject_policy_metrics
 from ..proposer import ProposedInvestigation
@@ -174,6 +175,7 @@ def derive_verdict_lattice(
         or audit.claim_ir_status == "FAILED"
         or audit.intake_mapping_status == "FAILED"
         or audit.scitt_log_status in ("FAILED", "MISSING")
+        or audit.witness_quorum_status in ("FAILED", "MISSING")
         or audit.fincen_xml_status in ("FAILED", "INVALID")
         or audit.provenance_status == "FAILED"
         or audit.reviewer_signature_status in ("FAILED", "NOT_VERIFIED_PUBLIC_KEY_NOT_SUPPLIED")
@@ -221,6 +223,7 @@ class SealedInspectorArtifact:
     scitt_receipt_bytes: bytes | None = None
     scitt_cose_bytes: bytes | None = None
     scitt_statement_bytes: bytes | None = None
+    scitt_quorum_bytes: bytes | None = None
     policy_pack_bytes: bytes | None = None
     compiler_public_key_pem: bytes | None = None
     reviewer_public_key_pem: bytes | None = None
@@ -228,8 +231,10 @@ class SealedInspectorArtifact:
     sql_public_key_pem: bytes | None = None
     settlement_public_key_pem: bytes | None = None
     intake_public_key_pem: bytes | None = None
+    witness_quorum_policy: WitnessQuorumPolicy | None = None
     require_approval: bool = False
     require_scitt: bool = False
+    require_witness_quorum: bool = False
     archive_security_error: str | None = None
     showcase_slug: str | None = None
     showcase_label: str | None = None
@@ -246,8 +251,10 @@ class SealedInspectorArtifact:
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
         intake_public_key_pem: bytes | None = None,
+        witness_quorum_policy: WitnessQuorumPolicy | None = None,
         require_approval: bool = False,
         require_scitt: bool = False,
+        require_witness_quorum: bool = False,
         showcase_slug: str | None = None,
         showcase_label: str | None = None,
     ) -> SealedInspectorArtifact:
@@ -274,6 +281,7 @@ class SealedInspectorArtifact:
             scitt_receipt_bytes=scitt_json_bytes,
             scitt_cose_bytes=bundle.scitt_cose_bytes,
             scitt_statement_bytes=bundle.scitt_statement_bytes,
+            scitt_quorum_bytes=bundle.scitt_quorum_bytes,
             policy_pack_bytes=bundle.policy_pack_bytes,
             compiler_public_key_pem=compiler_public_key_pem,
             reviewer_public_key_pem=reviewer_public_key_pem,
@@ -281,8 +289,10 @@ class SealedInspectorArtifact:
             sql_public_key_pem=sql_public_key_pem,
             settlement_public_key_pem=settlement_public_key_pem,
             intake_public_key_pem=intake_public_key_pem,
+            witness_quorum_policy=witness_quorum_policy,
             require_approval=require_approval,
             require_scitt=require_scitt,
+            require_witness_quorum=require_witness_quorum,
             showcase_slug=showcase_slug,
             showcase_label=showcase_label,
         )
@@ -502,6 +512,8 @@ class CryptoCosePanelVM:
     bsa_tipping_off_redacted: bool
     audit_errors: tuple[str, ...]
     verification_limits: str
+    witness_quorum_status: str = "NOT_ATTACHED"
+    witness_cosignature_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -532,7 +544,7 @@ class MorphismStepVM:
 
 @dataclass(frozen=True)
 class WebCryptoEnvelopeVM:
-    """Strictly PUBLIC detached Ed25519 verification envelope enabling zero-trust 5-domain browser `SubtleCrypto` re-audit."""
+    """Strictly PUBLIC detached Ed25519 verification envelope enabling zero-trust 6-domain browser `SubtleCrypto` re-audit."""
 
     expected_payload_digest: str
     compiler_public_key_pem: str | None
@@ -551,6 +563,7 @@ class WebCryptoEnvelopeVM:
     settlement_public_key_pem: str | None = None
     settlement_anchor_digest: str | None = None
     settlement_anchor_signature: dict[str, str] | None = None
+    witness_cosignatures: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -574,6 +587,7 @@ class WebCryptoEnvelopeVM:
             "settlement_anchor_signature": (
                 dict(self.settlement_anchor_signature) if self.settlement_anchor_signature else None
             ),
+            "witness_cosignatures": [dict(item) for item in self.witness_cosignatures],
             "archive_security_error": self.archive_security_error,
         }
 
@@ -629,6 +643,8 @@ class InspectorViewModel:
             "claim_ir_digest": self.panel_governance.claim_ir_digest,
             "settlement_anchor_status": self.panel_sql_ledger.settlement_anchor_status,
             "settlement_anchor_digest": self.panel_sql_ledger.settlement_anchor_digest,
+            "witness_quorum_status": self.panel_crypto_cose.witness_quorum_status,
+            "witness_cosignature_count": self.panel_crypto_cose.witness_cosignature_count,
             "bsa_tipping_off_redacted": self.panel_crypto_cose.bsa_tipping_off_redacted,
             "unresolved_typed_hole_count": self.panel_governance.unresolved_typed_hole_count,
             "audit_report": self.audit_report.to_dict(),
@@ -796,6 +812,7 @@ def _derive_morphism_chain(
     if (
         audit.compiler_signature_status != "VERIFIED"
         or audit.scitt_log_status in ("FAILED", "MISSING")
+        or audit.witness_quorum_status in ("FAILED", "MISSING")
         or audit.reviewer_signature_status in ("FAILED", "NOT_VERIFIED_PUBLIC_KEY_NOT_SUPPLIED")
         or verdict == "TAMPERED_OR_FAILED"
     ):
@@ -863,7 +880,10 @@ def _derive_morphism_chain(
             border_geometry=cose_geom,
             css_class=cose_cls,
             target_panel_id="panel-5-cose",
-            detail=f"sig={audit.compiler_signature_status} | mlro={audit.reviewer_signature_status} | scitt={audit.scitt_log_status}",
+            detail=(
+                f"sig={audit.compiler_signature_status} | mlro={audit.reviewer_signature_status} | "
+                f"scitt={audit.scitt_log_status} | quorum={audit.witness_quorum_status}({audit.witness_cosignature_count})"
+            ),
         ),
     )
 
@@ -889,6 +909,8 @@ def _compute_trusted_verdict_commitment(
             "compiler_signature_status": audit.compiler_signature_status,
             "reviewer_signature_status": audit.reviewer_signature_status,
             "scitt_log_status": audit.scitt_log_status,
+            "witness_quorum_status": audit.witness_quorum_status,
+            "witness_cosignature_count": int(audit.witness_cosignature_count),
             "sql_proof_status": audit.sql_proof_status,
             "settlement_anchor_status": audit.settlement_anchor_status,
             "settlement_anchor_digest": audit.settlement_anchor_digest,
@@ -1004,6 +1026,7 @@ def build_inspector_view_model(
         audit_receipt: dict[str, Any] = {}
         approval_doc: dict[str, Any] = {}
         scitt_json_doc: dict[str, Any] = {}
+        scitt_quorum_doc: dict[str, Any] = {}
         policy_pack_obj: BankPolicyPack | None = None
     else:
         audit = verify_bundle_files(
@@ -1016,6 +1039,7 @@ def build_inspector_view_model(
             scitt_receipt_bytes=artifact.scitt_receipt_bytes,
             scitt_cose_bytes=artifact.scitt_cose_bytes,
             scitt_statement_bytes=artifact.scitt_statement_bytes,
+            scitt_quorum_bytes=artifact.scitt_quorum_bytes,
             policy_pack_bytes=artifact.policy_pack_bytes,
             salts_bytes=salts_bytes_for_audit_only,
             compiler_public_key_pem=artifact.compiler_public_key_pem,
@@ -1024,8 +1048,10 @@ def build_inspector_view_model(
             sql_public_key_pem=artifact.sql_public_key_pem,
             settlement_public_key_pem=artifact.settlement_public_key_pem,
             intake_public_key_pem=artifact.intake_public_key_pem,
+            witness_quorum_policy=artifact.witness_quorum_policy,
             require_approval=artifact.require_approval,
             require_scitt=artifact.require_scitt,
+            require_witness_quorum=artifact.require_witness_quorum,
             require_embedded_policy_file=artifact.policy_pack_bytes is not None,
         )
         # Immediately discard salts_bytes_for_audit_only after cryptographic check; never inspect or retain it.
@@ -1034,6 +1060,7 @@ def build_inspector_view_model(
         audit_receipt = _safe_json_loads_dict(artifact.audit_receipt_bytes)
         approval_doc = _safe_json_loads_dict(artifact.approval_bytes)
         scitt_json_doc = _safe_json_loads_dict(artifact.scitt_receipt_bytes)
+        scitt_quorum_doc = _safe_json_loads_dict(artifact.scitt_quorum_bytes)
         policy_pack_obj = None
         if artifact.policy_pack_bytes:
             try:
@@ -1569,6 +1596,8 @@ def build_inspector_view_model(
         bsa_tipping_off_redacted=bool(audit_receipt.get("bsa_tipping_off_redacted") is True),
         audit_errors=tuple(audit.errors),
         verification_limits=audit.verification_limits,
+        witness_quorum_status=audit.witness_quorum_status,
+        witness_cosignature_count=audit.witness_cosignature_count,
     )
 
     # Live-recomputed payload digest + strictly PUBLIC Ed25519 verification envelope for browser SubtleCrypto
@@ -1599,6 +1628,27 @@ def build_inspector_view_model(
     settle_digest_raw = (
         str(settlement_meta["anchor_digest"]) if settlement_meta.get("anchor_digest") else None
     )
+    witness_policy_pems: dict[str, str | None] = (
+        {
+            w.witness_id: _safe_public_pem_str(w.public_key_pem.encode("utf-8"))
+            for w in artifact.witness_quorum_policy.witnesses
+        }
+        if artifact.witness_quorum_policy is not None
+        else {}
+    )
+    witness_wc_entries: list[dict[str, Any]] = []
+    for raw_wc in _as_list(scitt_quorum_doc.get("witness_cosignatures")):
+        if not isinstance(raw_wc, Mapping):
+            continue
+        wid_str = str(raw_wc.get("witness_id") or "")
+        wsig_dict = _extract_public_sig_dict(raw_wc.get("signature"))
+        if wid_str and wsig_dict is not None:
+            witness_wc_entries.append({
+                "witness_id": wid_str,
+                "witness_public_key_pem": witness_policy_pems.get(wid_str),
+                "cosig_digest": str(raw_wc["cosig_digest"]) if raw_wc.get("cosig_digest") else None,
+                "signature": wsig_dict,
+            })
 
     webcrypto_envelope = WebCryptoEnvelopeVM(
         expected_payload_digest=expected_payload_digest,
@@ -1624,6 +1674,7 @@ def build_inspector_view_model(
         settlement_public_key_pem=_safe_public_pem_str(artifact.settlement_public_key_pem),
         settlement_anchor_digest=settle_digest_raw,
         settlement_anchor_signature=settle_sig_raw,
+        witness_cosignatures=tuple(witness_wc_entries),
     )
     morphism_chain = _derive_morphism_chain(
         audit,
@@ -1669,8 +1720,10 @@ def build_inspector_view_model_from_zip(
     log_public_key_pem: bytes | None = None,
     sql_public_key_pem: bytes | None = None,
     settlement_public_key_pem: bytes | None = None,
+    witness_quorum_policy: WitnessQuorumPolicy | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
+    require_witness_quorum: bool = False,
     showcase_slug: str | None = None,
     showcase_label: str | None = None,
 ) -> InspectorViewModel:
@@ -1709,14 +1762,17 @@ def build_inspector_view_model_from_zip(
         scitt_receipt_bytes=members.get("scitt_receipt.json"),
         scitt_cose_bytes=members.get("scitt_receipt.cose"),
         scitt_statement_bytes=members.get("scitt_statement.cose"),
+        scitt_quorum_bytes=members.get("scitt_quorum.json"),
         policy_pack_bytes=members.get("policy_pack.json"),
         compiler_public_key_pem=compiler_public_key_pem,
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
         sql_public_key_pem=sql_public_key_pem,
         settlement_public_key_pem=settlement_public_key_pem,
+        witness_quorum_policy=witness_quorum_policy,
         require_approval=require_approval,
         require_scitt=require_scitt,
+        require_witness_quorum=require_witness_quorum,
         showcase_slug=showcase_slug,
         showcase_label=showcase_label,
     )

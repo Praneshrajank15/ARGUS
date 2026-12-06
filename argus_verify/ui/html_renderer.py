@@ -342,7 +342,8 @@ def render_inspector_html(
     )
     scitt_detail = (
         f"log={p5.scitt_log_id or 'embedded'} | leaf={p5.scitt_leaf_index} | tree={p5.scitt_tree_size} | "
-        f"COSE_Sign1={'YES' if p5.has_cose_receipt else 'NO'} | RFC9943_Stmt={'YES' if p5.has_scitt_statement else 'NO'}"
+        f"COSE_Sign1={'YES' if p5.has_cose_receipt else 'NO'} | RFC9943_Stmt={'YES' if p5.has_scitt_statement else 'NO'} | "
+        f"WitnessQuorum={p5.witness_quorum_status} ({p5.witness_cosignature_count})"
     )
     reviewer_detail = (
         f"{p5.reviewer_id} ({p5.reviewer_decision}, key={p5.reviewer_key_id or 'N/A'}, at={p5.reviewer_reviewed_at_utc or 'N/A'})"
@@ -542,7 +543,7 @@ def render_inspector_html(
         '    <section id="panel-5-cose" class="panel panel-span-12" aria-labelledby="h-panel-5">\n'
         '      <div class="panel-head">\n'
         '        <h2 id="h-panel-5">Panel 5 — pi_COSE Sovereign Non-Repudiation, FinCEN XML 2.0 &amp; 31 U.S.C. § 5318(g)(2) Confidentiality</h2>\n'
-        f'        <span>{_render_state_badge(p5.compiler_signature_status, prefix="COMPILER:")} {_render_state_badge(p5.reviewer_signature_status, prefix="MLRO:")} {_render_state_badge(p5.scitt_log_status, prefix="SCITT:")} {_render_state_badge(p5.fincen_xml_status, prefix="FINCEN_XML:")}</span>\n'
+        f'        <span>{_render_state_badge(p5.compiler_signature_status, prefix="COMPILER:")} {_render_state_badge(p5.reviewer_signature_status, prefix="MLRO:")} {_render_state_badge(p5.scitt_log_status, prefix="SCITT:")} {_render_state_badge(p5.witness_quorum_status, prefix="QUORUM:")} {_render_state_badge(p5.fincen_xml_status, prefix="FINCEN_XML:")}</span>\n'
         "      </div>\n"
         '      <dl class="kv-grid">\n'
         f'        <div class="kv-item"><dt>Bundle ID (RFC 9562 UUID v7)</dt><dd>{esc(p5.bundle_id)}</dd></div>\n'
@@ -555,7 +556,7 @@ def render_inspector_html(
         f'        <div class="kv-item"><dt>AgentDelegation (AI-Agent-ID)</dt><dd>{esc(deleg_summary)}</dd></div>\n'
         f'        <div class="kv-item"><dt>31 U.S.C. § 5318(g)(2) Tipping-Off Isolation</dt><dd>bsa_tipping_off_redacted={str(p5.bsa_tipping_off_redacted)} | salts_in_view=0 | committed_fields={p5.total_committed_fields if p5.total_committed_fields is not None else "N/A"} | merkle_root={esc(_short_digest(p5.field_merkle_root))}</dd></div>\n'
         f'        <div class="kv-item"><dt>CaMeL Verdict Commitment (argus.inspector.verdict.v1)</dt><dd title="{esc(vm.trusted_verdict_commitment_sha256)}">{esc(_short_digest(vm.trusted_verdict_commitment_sha256))}</dd></div>\n'
-        '        <div class="kv-item"><dt>Browser Zero-Trust 5-Domain WebCrypto Ed25519 Re-Audit</dt><dd><span id="webcrypto-audit-status" class="state-token state-neutral" data-webcrypto-state="SERVER_VERIFIED_NO_JS">WEBCRYPTO_CLIENT_AUDIT: SERVER_VERIFIED_NO_JS</span></dd></div>\n'
+        '        <div class="kv-item"><dt>Browser Zero-Trust 6-Domain WebCrypto Ed25519 Re-Audit</dt><dd><span id="webcrypto-audit-status" class="state-token state-neutral" data-webcrypto-state="SERVER_VERIFIED_NO_JS">WEBCRYPTO_CLIENT_AUDIT: SERVER_VERIFIED_NO_JS</span></dd></div>\n'
         "      </dl>\n"
         "    </section>\n"
         "  </main>\n"
