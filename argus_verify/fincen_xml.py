@@ -43,6 +43,9 @@ _EVM_WALLET_RE = re.compile(r"^0[xX][0-9a-fA-F]{40}$")
 _TRUNCATED_EVM_WALLET_RE = re.compile(r"^0[xX][0-9a-fA-F]{38}$")
 _BECH32_WALLET_RE = re.compile(r"^(?:bc1|tb1)[a-zA-Z0-9]{25,87}$")
 _CVC_PREFIX_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]{40}|(?:bc1|tb1)[a-zA-Z0-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|T[1-9A-HJ-NP-Za-km-z]{33})$")
+_PRIOR_DOC_NUM_RE = re.compile(r"^[0-9]{14}$")
+_CUMULATIVE_WHOLE_USD_RE = re.compile(r"^[1-9][0-9]{0,14}$")
+UNKNOWN_PRIOR_DOCUMENT_NUMBER = "00000000000000"
 
 
 def is_digital_wallet_address(identifier: str) -> bool:
@@ -119,6 +122,10 @@ class FilingInstitutionConfig:
     activity_institution_rssd: str | None = None
     filing_date_yyyymmdd: str | None = None
     is_continuing_activity: bool = False
+    is_corrects_amends: bool = False
+    is_joint_report: bool = False
+    prior_document_number: str | None = None
+    prior_cumulative_usd: str | Decimal | None = None
     activity_ip_addresses: tuple[FinCENIPAddressIndicator, ...] = ()
     cyber_event_indicators: tuple[FinCENCyberEventIndicator, ...] = ()
 
@@ -136,6 +143,8 @@ class FinCENCompilationResult:
     digital_wallet_addresses: list[str] = field(default_factory=list)
     ip_indicator_count: int = 0
     cyber_indicator_count: int = 0
+    prior_document_number: str | None = None
+    cumulative_whole_dollar_usd: str | None = None
 
     def reconciliation_metadata(self) -> dict[str, Any]:
         meta: dict[str, Any] = {
@@ -156,6 +165,10 @@ class FinCENCompilationResult:
             meta["ip_indicator_count"] = self.ip_indicator_count
         if self.cyber_indicator_count:
             meta["cyber_indicator_count"] = self.cyber_indicator_count
+        if self.prior_document_number is not None:
+            meta["prior_document_number"] = self.prior_document_number
+        if self.cumulative_whole_dollar_usd is not None:
+            meta["cumulative_whole_dollar_usd"] = self.cumulative_whole_dollar_usd
         return meta
 
 
@@ -335,15 +348,72 @@ def compile_fincen_sar_xml(
     form_code = ET.SubElement(root, _q("FormTypeCode"))
     form_code.text = "SARX"
 
+    needs_prior_doc = inst.is_continuing_activity or inst.is_corrects_amends
+    resolved_prior_doc: str | None = None
+    if needs_prior_doc:
+        if inst.prior_document_number is None:
+            resolved_prior_doc = UNKNOWN_PRIOR_DOCUMENT_NUMBER
+        else:
+            cand_prior = inst.prior_document_number.strip()
+            if not _PRIOR_DOC_NUM_RE.fullmatch(cand_prior):
+                raise ValueError(
+                    f"FinCEN SAR XML 2.0 EFilingPriorDocumentNumber must be 14 numeric digits, got {inst.prior_document_number!r}"
+                )
+            resolved_prior_doc = cand_prior
+    elif inst.prior_document_number is not None:
+        raise ValueError(
+            "prior_document_number is only permitted on Continuing Activity or Corrected/Amended SAR filings"
+        )
+
+    cumulative_whole_usd: Decimal | None = None
+    if inst.is_continuing_activity:
+        if inst.prior_cumulative_usd is not None:
+            raw_prior_cum = (
+                decimal_string(inst.prior_cumulative_usd)
+                if isinstance(inst.prior_cumulative_usd, Decimal)
+                else str(inst.prior_cumulative_usd).strip()
+            )
+            try:
+                prior_cum_dec = Decimal(raw_prior_cum)
+            except Exception as exc:
+                raise ValueError(f"Invalid prior_cumulative_usd value: {inst.prior_cumulative_usd!r}") from exc
+            if not prior_cum_dec.is_finite() or prior_cum_dec < 0:
+                raise ValueError(
+                    f"prior_cumulative_usd must be a non-negative finite decimal, got {inst.prior_cumulative_usd!r}"
+                )
+            cumulative_whole_usd = fincen_whole_dollar_ceiling(prior_cum_dec) + rounded_usd
+        elif rounded_usd > 0:
+            cumulative_whole_usd = rounded_usd
+        if cumulative_whole_usd is not None and cumulative_whole_usd > 0:
+            cum_str_check = decimal_string(cumulative_whole_usd)
+            if not _CUMULATIVE_WHOLE_USD_RE.fullmatch(cum_str_check):
+                raise ValueError(
+                    f"CumulativeTotalViolationAmountText ({cum_str_check!r}) exceeds FinCEN 15-digit whole-dollar limit"
+                )
+    elif inst.prior_cumulative_usd is not None:
+        raise ValueError("prior_cumulative_usd is only valid when is_continuing_activity=True")
+
     activity = ET.SubElement(root, _q("Activity"), {"SeqNum": "2"})
+    if resolved_prior_doc is not None:
+        prior_el = ET.SubElement(activity, _q("EFilingPriorDocumentNumber"))
+        prior_el.text = resolved_prior_doc
     filing_date = ET.SubElement(activity, _q("FilingDateText"))
     filing_date.text = today_yyyymmdd
 
+    # Strict FinCEN SAR XML 2.0 <ActivityAssociation> XSD alphabetical sequence (active "Y" indicators only)
     assoc = ET.SubElement(activity, _q("ActivityAssociation"), {"SeqNum": "3"})
-    init_ind = ET.SubElement(assoc, _q("InitialReportIndicator"))
-    init_ind.text = "N" if inst.is_continuing_activity else "Y"
-    cont_ind = ET.SubElement(assoc, _q("ContinuingActivityReportIndicator"))
-    cont_ind.text = "Y" if inst.is_continuing_activity else "N"
+    if inst.is_continuing_activity:
+        cont_ind = ET.SubElement(assoc, _q("ContinuingActivityReportIndicator"))
+        cont_ind.text = "Y"
+    if inst.is_corrects_amends:
+        corr_ind = ET.SubElement(assoc, _q("CorrectsAmendsPriorReportIndicator"))
+        corr_ind.text = "Y"
+    if not inst.is_continuing_activity and not inst.is_corrects_amends:
+        init_ind = ET.SubElement(assoc, _q("InitialReportIndicator"))
+        init_ind.text = "Y"
+    if inst.is_joint_report:
+        joint_ind = ET.SubElement(assoc, _q("JointReportIndicator"))
+        joint_ind.text = "Y"
 
     seq = 4
 
@@ -443,12 +513,15 @@ def compile_fincen_sar_xml(
         )
 
     # SuspiciousActivity sibling container in strict FinCEN SAR XML 2.0 XSD child sequence:
-    # AmountUnknownIndicator -> SuspiciousActivityFromDateText -> SuspiciousActivityToDateText -> TotalSuspiciousAmountText -> SuspiciousActivityClassification
+    # AmountUnknownIndicator -> CumulativeTotalViolationAmountText -> SuspiciousActivityFromDateText -> SuspiciousActivityToDateText -> TotalSuspiciousAmountText -> SuspiciousActivityClassification
     susp = ET.SubElement(activity, _q("SuspiciousActivity"), {"SeqNum": str(seq)})
     seq += 1
     if rounded_usd <= 0:
         no_amt = ET.SubElement(susp, _q("AmountUnknownIndicator"))
         no_amt.text = "Y"
+    if inst.is_continuing_activity and cumulative_whole_usd is not None and cumulative_whole_usd > 0:
+        cum_el = ET.SubElement(susp, _q("CumulativeTotalViolationAmountText"))
+        cum_el.text = decimal_string(cumulative_whole_usd)
     from_el = ET.SubElement(susp, _q("SuspiciousActivityFromDateText"))
     from_el.text = from_yyyymmdd
     to_el = ET.SubElement(susp, _q("SuspiciousActivityToDateText"))
@@ -526,17 +599,30 @@ def compile_fincen_sar_xml(
         digital_wallet_addresses=emitted_wallets,
         ip_indicator_count=len(inst.activity_ip_addresses),
         cyber_indicator_count=len(inst.cyber_event_indicators),
+        prior_document_number=resolved_prior_doc,
+        cumulative_whole_dollar_usd=(
+            decimal_string(cumulative_whole_usd)
+            if cumulative_whole_usd is not None and cumulative_whole_usd > 0
+            else None
+        ),
     )
 
 
 _ACTIVITY_CHILD_RANKS: dict[str, int] = {
-    _q("FilingDateText"): 0,
-    _q("ActivityAssociation"): 1,
-    _q("Party"): 2,
-    _q("SuspiciousActivity"): 3,
-    _q("ActivityIPAddress"): 4,
-    _q("CyberEventIndicators"): 5,
-    _q("ActivityNarrativeInformation"): 6,
+    _q("EFilingPriorDocumentNumber"): 0,
+    _q("FilingDateText"): 1,
+    _q("ActivityAssociation"): 2,
+    _q("Party"): 3,
+    _q("SuspiciousActivity"): 4,
+    _q("ActivityIPAddress"): 5,
+    _q("CyberEventIndicators"): 6,
+    _q("ActivityNarrativeInformation"): 7,
+}
+_ASSOC_CHILD_RANKS: dict[str, int] = {
+    _q("ContinuingActivityReportIndicator"): 0,
+    _q("CorrectsAmendsPriorReportIndicator"): 1,
+    _q("InitialReportIndicator"): 2,
+    _q("JointReportIndicator"): 3,
 }
 _REPEATABLE_ACTIVITY_TAGS: frozenset[str] = frozenset({
     _q("Party"),
@@ -573,6 +659,7 @@ def validate_fincen_sar_xml(
     xml_bytes: bytes,
     *,
     expected_exact_usd_total: Decimal | None = None,
+    expected_cumulative_usd_total: Decimal | None = None,
 ) -> FinCENXMLValidationResult:
     """Strictly validate FinCEN SAR XML Schema 2.0 structure, XSD sequence, cardinality, and business rules."""
     errors: list[str] = []
@@ -642,6 +729,58 @@ def validate_fincen_sar_xml(
         fdate = act.findtext(_q("FilingDateText"), default="").strip()
         if len(fdate) != 8 or not fdate.isdigit():
             errors.append(f"Activity {a_idx}: FilingDateText must be YYYYMMDD, got {fdate!r}")
+
+        # Validate <ActivityAssociation> XSD alphabetical order & <EFilingPriorDocumentNumber> rules
+        assoc_el = act.find(_q("ActivityAssociation"))
+        is_continuing = False
+        is_corrects_amends = False
+        is_initial = False
+        if assoc_el is None:
+            errors.append(f"Activity {a_idx}: missing mandatory ActivityAssociation element")
+        else:
+            prev_assoc_rank = -1
+            for achild in assoc_el:
+                arank = _ASSOC_CHILD_RANKS.get(achild.tag)
+                if arank is None:
+                    errors.append(f"Activity {a_idx}: unsupported ActivityAssociation child element {achild.tag}")
+                    continue
+                if arank <= prev_assoc_rank:
+                    errors.append(
+                        f"Activity {a_idx}: element {achild.tag} violates FinCEN SAR XML 2.0 <ActivityAssociation> XSD sequence"
+                    )
+                prev_assoc_rank = max(prev_assoc_rank, arank)
+                ind_val = (achild.text or "").strip()
+                if ind_val != "Y":
+                    errors.append(
+                        f"Activity {a_idx}: ActivityAssociation indicator {achild.tag} must be 'Y' (omit inactive indicators), got {ind_val!r}"
+                    )
+            is_continuing = (assoc_el.findtext(_q("ContinuingActivityReportIndicator"), default="").strip() == "Y")
+            is_corrects_amends = (assoc_el.findtext(_q("CorrectsAmendsPriorReportIndicator"), default="").strip() == "Y")
+            is_initial = (assoc_el.findtext(_q("InitialReportIndicator"), default="").strip() == "Y")
+            if not (is_initial or is_continuing or is_corrects_amends):
+                errors.append(
+                    f"Activity {a_idx}: ActivityAssociation requires at least one of Initial/Continuing/CorrectsAmends='Y'"
+                )
+            if is_initial and (is_continuing or is_corrects_amends):
+                errors.append(
+                    f"Activity {a_idx}: InitialReportIndicator='Y' is mutually exclusive with Continuing/CorrectsAmends indicators"
+                )
+
+        prior_doc_el = act.find(_q("EFilingPriorDocumentNumber"))
+        prior_doc_txt = (prior_doc_el.text or "").strip() if prior_doc_el is not None else None
+        if prior_doc_txt is not None:
+            if not _PRIOR_DOC_NUM_RE.fullmatch(prior_doc_txt):
+                errors.append(
+                    f"Activity {a_idx}: EFilingPriorDocumentNumber must be 14 numeric digits, got {prior_doc_txt!r}"
+                )
+            if is_initial and not (is_continuing or is_corrects_amends):
+                errors.append(
+                    f"Activity {a_idx}: EFilingPriorDocumentNumber is forbidden on pure Initial SAR filings"
+                )
+        elif is_continuing or is_corrects_amends:
+            errors.append(
+                f"Activity {a_idx}: Continuing or Corrected/Amended SAR requires EFilingPriorDocumentNumber (14-digit BSA ID)"
+            )
 
         act_party_codes: set[str] = set()
         act_parties = act.findall(_q("Party"))
@@ -734,7 +873,36 @@ def validate_fincen_sar_xml(
 
             amt_unknown = susp.findtext(_q("AmountUnknownIndicator"))
             no_amt_inv = susp.findtext(_q("NoAmountInvolvedIndicator"))
+            cum_txt_raw = susp.findtext(_q("CumulativeTotalViolationAmountText"))
+            cum_txt = cum_txt_raw.strip() if cum_txt_raw is not None else None
             amt_txt = susp.findtext(_q("TotalSuspiciousAmountText"))
+            if is_continuing:
+                if cum_txt is None and amt_txt is not None:
+                    errors.append(
+                        f"Activity {a_idx}: ContinuingActivityReportIndicator='Y' requires CumulativeTotalViolationAmountText"
+                    )
+                elif cum_txt is not None:
+                    if not _CUMULATIVE_WHOLE_USD_RE.fullmatch(cum_txt):
+                        errors.append(
+                            f"Activity {a_idx}: CumulativeTotalViolationAmountText must be 1-15 whole-dollar digits with no leading zeros, got {cum_txt!r}"
+                        )
+                    else:
+                        cum_dec = Decimal(cum_txt)
+                        if amt_txt is not None and amt_txt.strip().isdigit():
+                            if cum_dec < Decimal(amt_txt.strip()):
+                                errors.append(
+                                    f"Activity {a_idx}: CumulativeTotalViolationAmountText ({cum_txt}) cannot be less than TotalSuspiciousAmountText ({amt_txt.strip()})"
+                                )
+                        if expected_cumulative_usd_total is not None:
+                            exp_cum_whole = decimal_string(fincen_whole_dollar_ceiling(expected_cumulative_usd_total))
+                            if cum_txt != exp_cum_whole:
+                                errors.append(
+                                    f"Activity {a_idx}: CumulativeTotalViolationAmountText ({cum_txt}) does not match expected cumulative USD total ({exp_cum_whole})"
+                                )
+            elif cum_txt is not None:
+                errors.append(
+                    f"Activity {a_idx}: CumulativeTotalViolationAmountText is forbidden when ContinuingActivityReportIndicator is not 'Y'"
+                )
             if amt_txt is not None and (amt_unknown is not None or no_amt_inv is not None):
                 errors.append(
                     f"Activity {a_idx}: TotalSuspiciousAmountText is mutually exclusive with AmountUnknownIndicator/NoAmountInvolvedIndicator"
