@@ -1,10 +1,11 @@
-"""Repeatable 15-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
+"""Repeatable 26-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
 
-Exercises every promised actor journey across `argus-verify` v2.2 from realistic entry point
+Exercises every promised actor journey across `argus-verify` v2.6 from realistic entry point
 to far-end observed effect (disk artifacts, signatures, zero-salt isolation, HTTP/TCP sockets,
-stdio MCP JSON-RPC subprocess, TMS intake certificates, signed BTL workpapers, JSONL persistence,
-and IaC/SBOM invariants), names every boundary real vs. simulated, and optionally proves each
-check can fail (`--prove-checks-can-fail`) via real fault injection.
+stdio MCP JSON-RPC subprocess, TMS intake certificates, signed BTL workpapers, longitudinal/CTR
+proofs, FedNow instant-rail finality, federated drift consensus, audience-safe MRM dossiers,
+JSONL persistence, and IaC/SBOM invariants), names every boundary real vs. simulated, and
+optionally proves each check can fail (`--prove-checks-can-fail`) via real fault injection.
 
 Usage:
     python -B scripts/verify_e2e_journeys.py
@@ -967,7 +968,7 @@ def _journey_j7_policy_and_canary(tmp: Path, *, inject_fault: bool = False) -> t
     assert rc == 0, stderr
     canary = json.loads(stdout)
     assert canary["gate_passed"] is True
-    assert canary["total_cases"] == 64 and canary["false_rejections"] == 0 and canary["false_acceptances"] == 0
+    assert canary["total_cases"] == 72 and canary["false_rejections"] == 0 and canary["false_acceptances"] == 0
 
     pack = us_bsa_institutional_policy_pack()
     base_dict = pack.model_dump()
@@ -2976,13 +2977,649 @@ def _journey_j23_operational_drift_depeg_and_forecasts_horizon(
     )
 
 
+def _journey_j24_continuing_sar_longitudinal_and_dst_ctr(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from fastapi.testclient import TestClient
+
+    from argus_verify.bundle import compile_signed_bundle, write_bundle_zip
+    from argus_verify.claim_ir import (
+        AggregateMetricBinding,
+        ClaimIR,
+        EventLegBinding,
+        TemporalOwnershipBinding,
+        compile_claim_ir_to_proposal,
+    )
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.fincen_xml import FilingInstitutionConfig, compile_fincen_sar_xml
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.longitudinal import extract_prior_case_anchor_from_bundle_zip
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.server import create_sidecar_app
+
+    signer = Ed25519Signer.generate()
+    pub_pem = signer.public_key_pem()
+
+    # 1. Build & seal real prior verified episode .zip on disk
+    prior_tx = {
+        "id": "TX-J24-P1",
+        "event_type": "CASH_DEPOSIT",
+        "source_account_id": None,
+        "target_account_id": "ACCT-J24-SUBJ",
+        "amount": "6000.00",
+        "currency": "USD",
+        "event_at": "2026-07-01T14:00:00Z",
+        "posted_at": "2026-07-01T14:00:05Z",
+    }
+    base_ents = [
+        {"id": "ENT-J24-SUBJ", "entity_type": "PERSON", "name": "Jordan Vance", "country": "US"},
+        {"id": "ENT-J24-BANK", "entity_type": "BUSINESS", "name": "Vault Cash Ops", "country": "US"},
+    ]
+    base_accts = [
+        {"id": "ACCT-J24-SUBJ", "account_type": "CASH", "currency": "USD"},
+        {"id": "ACCT-J24-BANK", "account_type": "CHECKING", "currency": "USD"},
+    ]
+    base_rels = [
+        {"id": "REL-J24-1", "entity_id": "ENT-J24-SUBJ", "account_id": "ACCT-J24-SUBJ", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        {"id": "REL-J24-2", "entity_id": "ENT-J24-BANK", "account_id": "ACCT-J24-BANK", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+    ]
+    prior_led = CanonicalLedger.build(
+        namespace="j24_prior",
+        entities=base_ents,
+        accounts=base_accts,
+        relationships=base_rels,
+        transactions=[prior_tx],
+    )
+    prior_ir = ClaimIR(
+        case_id="CASE-J24-PRIOR",
+        subject_id="ENT-J24-SUBJ",
+        event_legs=(EventLegBinding(binding_id="L1", event_id="TX-J24-P1"),),
+        aggregates=(AggregateMetricBinding(binding_id="A1", metric="SUM_BY_CURRENCY", currency="USD", event_ids=("TX-J24-P1",)),),
+        ownerships=(TemporalOwnershipBinding(binding_id="O1", account_id="ACCT-J24-SUBJ", entity_id="ENT-J24-SUBJ", event_id="TX-J24-P1"),),
+    )
+    prior_prop, _ = compile_claim_ir_to_proposal(
+        prior_ir,
+        prior_led,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        proposer_model="j24-proposer",
+        contributors=["j24-agent"],
+    )
+    prior_zip = write_bundle_zip(compile_signed_bundle(prior_prop, prior_led, signer), tmp / "j24_prior.zip")
+    prior_anchor = extract_prior_case_anchor_from_bundle_zip(
+        prior_zip,
+        compiler_public_key_pem=pub_pem,
+        bsa_document_number="31000260701001",
+    )
+
+    # 2. Current episode ledger (across EDT midnight: 22:00Z = Jul 2 18:00 EDT, 04:30Z = Jul 3 00:30 EDT -> $5.5k + $5.2k split across 2 business days)
+    curr_txs = [
+        {
+            "id": "TX-J24-C1",
+            "event_type": "CASH_DEPOSIT",
+            "source_account_id": None,
+            "target_account_id": "ACCT-J24-SUBJ",
+            "amount": "5500.00",
+            "currency": "USD",
+            "event_at": "2026-07-02T22:00:00Z",
+            "posted_at": "2026-07-02T22:00:05Z",
+        },
+        {
+            "id": "TX-J24-C2",
+            "event_type": "CASH_DEPOSIT",
+            "source_account_id": None,
+            "target_account_id": "ACCT-J24-SUBJ",
+            "amount": "5200.00",
+            "currency": "USD",
+            "event_at": "2026-07-03T04:30:00Z",
+            "posted_at": "2026-07-03T04:30:05Z",
+        },
+    ]
+    if inject_fault:
+        # Genuine fault injection: double-count prior SAR event TX-J24-P1 into the continuing SAR episode
+        curr_txs.insert(0, prior_tx)
+    curr_led = CanonicalLedger.build(
+        namespace="j24_curr",
+        entities=base_ents,
+        accounts=base_accts,
+        relationships=base_rels,
+        transactions=curr_txs,
+    )
+    cited_ids = tuple(str(t["id"]) for t in curr_txs)
+    curr_ir = ClaimIR(
+        case_id="CASE-J24-CURR",
+        subject_id="ENT-J24-SUBJ",
+        event_legs=tuple(EventLegBinding(binding_id=f"L{i+1}", event_id=tid) for i, tid in enumerate(cited_ids)),
+        aggregates=(AggregateMetricBinding(binding_id="A1", metric="SUM_BY_CURRENCY", currency="USD", event_ids=cited_ids),),
+        ownerships=(TemporalOwnershipBinding(binding_id="O1", account_id="ACCT-J24-SUBJ", entity_id="ENT-J24-SUBJ", event_id="TX-J24-C1"),),
+    )
+    curr_prop, _ = compile_claim_ir_to_proposal(
+        curr_ir,
+        curr_led,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        proposer_model="j24-proposer",
+        contributors=["j24-agent"],
+    )
+
+    # 3. FinCEN Continuing-SAR XML 2.0 validation via CLI
+    xml_comp = compile_fincen_sar_xml(
+        curr_prop,
+        curr_led,
+        "Continuing SAR narrative documenting subsequent $10,700 cash deposits.",
+        {"USD": "10700.00"},
+        institution=FilingInstitutionConfig(
+            is_continuing_activity=True,
+            prior_document_number="31000260701001",
+            prior_cumulative_usd="6000.00",
+        ),
+    )
+    xml_p = tmp / "j24_continuing_sar.xml"
+    xml_p.write_bytes(xml_comp.xml_bytes)
+    rc_x, out_x, err_x = _run_cli(["verify", "--fincen-xml", str(xml_p), "--format", "json"])
+    assert rc_x == 0 and json.loads(out_x)["valid"] is True, f"Continuing SAR XML failed: {out_x} {err_x}"
+    assert b"CumulativeTotalViolationAmountText>16700<" in xml_comp.xml_bytes
+
+    # 4. CLI verify --prior-cases --ctr-check --ctr-tz America/New_York (fails closed on injected double-count!)
+    led_p = tmp / "j24_curr_ledger.json"
+    prop_p = tmp / "j24_curr_proposal.json"
+    priors_p = tmp / "j24_priors.json"
+    led_p.write_text(json.dumps(curr_led.to_dict()), encoding="utf-8")
+    prop_p.write_text(json.dumps(curr_prop.model_dump(mode="json")), encoding="utf-8")
+    priors_p.write_text(json.dumps([prior_anchor.to_dict()]), encoding="utf-8")
+
+    rc_v, out_v, err_v = _run_cli([
+        "verify",
+        "--ledger",
+        str(led_p),
+        "--proposal",
+        str(prop_p),
+        "--prior-cases",
+        str(priors_p),
+        "--ctr-check",
+        "--ctr-tz",
+        "America/New_York",
+        "--format",
+        "json",
+    ])
+    assert rc_v == 0, f"CLI longitudinal/CTR verify failed: {out_v} {err_v}"
+    v_res = json.loads(out_v)
+    assert v_res["passed"] is True
+    assert v_res["longitudinal_certificate"]["status"] == "VERIFIED"
+    assert v_res["longitudinal_certificate"]["expected_cumulative_whole_dollar_usd"] == "16700"
+    assert v_res["ctr_certificate"]["status"] == "VERIFIED"
+    assert v_res["ctr_certificate"]["required_ctr_days"] == []
+
+    # 5. Sidecar POST /v1/longitudinal/verify (including same-EDT-day >$10k CTR check) + MCP argus_verify_investigation
+    client = TestClient(create_sidecar_app(compiler_signer=signer))
+    same_day_led = CanonicalLedger.build(
+        namespace="j24_ctr_same_day",
+        entities=base_ents,
+        accounts=base_accts,
+        relationships=base_rels,
+        transactions=[
+            {
+                "id": "TX-J24-SD1",
+                "event_type": "CASH_DEPOSIT",
+                "source_account_id": None,
+                "target_account_id": "ACCT-J24-SUBJ",
+                "amount": "5500.00",
+                "currency": "USD",
+                "event_at": "2026-07-02T22:00:00Z",
+                "posted_at": "2026-07-02T22:00:05Z",
+            },
+            {
+                "id": "TX-J24-SD2",
+                "event_type": "CASH_DEPOSIT",
+                "source_account_id": None,
+                "target_account_id": "ACCT-J24-SUBJ",
+                "amount": "5200.00",
+                "currency": "USD",
+                "event_at": "2026-07-03T02:30:00Z",
+                "posted_at": "2026-07-03T02:30:05Z",
+            },
+        ],
+    )
+    r_ctr_undecl = client.post(
+        "/v1/longitudinal/verify",
+        json={
+            "ledger": same_day_led.to_dict(),
+            "subject_id": "ENT-J24-SUBJ",
+            "check_ctr_aggregation": True,
+            "business_day_tz": "America/New_York",
+        },
+    )
+    assert r_ctr_undecl.status_code == 200 and r_ctr_undecl.json()["verified"] is False
+    assert r_ctr_undecl.json()["ctr_certificate"]["required_ctr_days"] == ["2026-07-02:CASH_IN"]
+
+    r_l = client.post(
+        "/v1/longitudinal/verify",
+        json={
+            "ledger": same_day_led.to_dict(),
+            "subject_id": "ENT-J24-SUBJ",
+            "check_ctr_aggregation": True,
+            "business_day_tz": "America/New_York",
+            "declared_ctr_days": ["2026-07-02:CASH_IN"],
+        },
+    )
+    assert r_l.status_code == 200 and r_l.json()["verified"] is True
+
+    mcp = ArgusMCPServer(signer=signer)
+    m_res, m_err = mcp.call_tool(
+        "argus_verify_investigation",
+        {
+            "ledger": curr_led.to_dict(),
+            "proposal": curr_prop.model_dump(mode="json"),
+            "prior_case_anchors": [prior_anchor.to_dict()],
+            "check_ctr_aggregation": True,
+            "business_day_tz": "America/New_York",
+        },
+    )
+    assert not m_err and m_res["passed"] is True and m_res["longitudinal_certificate"]["status"] == "VERIFIED"
+
+    return (
+        ("Real prior .zip bundle", "CLI argus verify --fincen-xml + --prior-cases + --ctr-check", "Sidecar /v1/longitudinal/verify", "MCP tool"),
+        (),
+        (
+            "Continuing-SAR XML 2.0 emitted valid <EFilingPriorDocumentNumber> and <CumulativeTotalViolationAmountText>16700",
+            "America/New_York DST business-day CTR prover flagged 2026-07-02 ($10,700 > $10,000) across CLI/Sidecar/MCP",
+            "Injected cross-episode prior event double-count rejected fail-closed (rc=1)",
+        ),
+    )
+
+
+def _journey_j25_instant_rail_recalls_and_chainalysis_stripe_intake(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from decimal import Decimal
+
+    from argus_verify.adapters.tms_intake import ingest_external_tms_export
+    from argus_verify.ledger import CanonicalLedger
+
+    # 1. Prove zero-code auto-detection for new Chainalysis KYT & Stripe Treasury presets
+    ch_csv = (
+        b"transfer_reference,sending_address,receiving_address,asset_amount,asset_symbol,block_time_utc,sending_cluster_name\n"
+        b"TX-CH-01,0x111122223333444455556666777788889999aaaa,0xaaaa999988887777666655554444333322221111,4500.00,USDC,2026-06-15T10:00:00Z,AlphaDesk\n"
+    )
+    st_csv = (
+        b"treasury_entry_id,financial_account_from,financial_account_to,gross_amount_decimal,iso_currency,transacted_at_utc\n"
+        b"TX-ST-01,fa_1001,cp_2002,9500.00,USD,2026-06-15T10:00:00Z\n"
+    )
+    ing_ch = ingest_external_tms_export(ch_csv, spec_or_preset="auto", namespace="j25_ch")
+    ing_st = ingest_external_tms_export(st_csv, spec_or_preset="auto", namespace="j25_st")
+    assert ing_ch.certificate.preset_or_spec_id == "chainalysis" and len(ing_ch.ledger.transactions) == 1
+    assert ing_st.certificate.preset_or_spec_id == "stripe_treasury" and Decimal(ing_st.ledger.transactions["TX-ST-01"].amount) == Decimal("9500.00")
+
+    # 2. Prove FedNow ISO 20022 camt.053 + camt.056 + camt.029 (RJCR) + pacs.002 (ACSC/RJCT) via CLI
+    txs: list[dict[str, Any]] = [
+        {
+            "id": "TX-FN-01",
+            "event_type": "TRANSFER",
+            "source_account_id": "ACCT-FN-SRC",
+            "target_account_id": "ACCT-FN-DST",
+            "amount": "9000.00",
+            "currency": "USD",
+            "event_at": "2026-07-15T10:00:00Z",
+            "posted_at": "2026-07-15T10:00:02Z",
+            "status": "POSTED",
+        },
+        {
+            "id": "TX-FN-02",
+            "event_type": "TRANSFER",
+            "source_account_id": "ACCT-FN-SRC",
+            "target_account_id": "ACCT-FN-DST",
+            "amount": "4000.00",
+            "currency": "USD",
+            "event_at": "2026-07-15T10:05:00Z",
+            "posted_at": "2026-07-15T10:05:02Z",
+            "status": "CANCELLED",
+        },
+    ]
+    if inject_fault:
+        # Genuine fault injection: book rejected camt.056 recall as a settled ledger REVERSAL
+        txs.append({
+            "id": "TX-FN-REV-BOGUS",
+            "event_type": "REVERSAL",
+            "source_account_id": "ACCT-FN-DST",
+            "target_account_id": "ACCT-FN-SRC",
+            "amount": "9000.00",
+            "currency": "USD",
+            "event_at": "2026-07-15T10:30:00Z",
+            "posted_at": "2026-07-15T10:30:02Z",
+            "status": "POSTED",
+            "related_event_id": "TX-FN-01",
+        })
+    fn_led = CanonicalLedger.build(
+        namespace="j25_fednow",
+        entities=[
+            {"id": "ENT-FN-1", "entity_type": "BUSINESS", "name": "FedNow Sender", "country": "US"},
+            {"id": "ENT-FN-2", "entity_type": "BUSINESS", "name": "FedNow Receiver", "country": "US"},
+        ],
+        accounts=[
+            {"id": "ACCT-FN-SRC", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "ACCT-FN-DST", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "R1", "entity_id": "ENT-FN-1", "account_id": "ACCT-FN-SRC", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            {"id": "R2", "entity_id": "ENT-FN-2", "account_id": "ACCT-FN-DST", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        ],
+        transactions=txs,
+    )
+    camt053_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08"><BkToCstmrStmt><Stmt>
+  <Id>STMT-J25</Id><CreDtTm>2026-07-15T23:59:00Z</CreDtTm><Acct><Id><Othr><Id>ACCT-FN-SRC</Id></Othr></Id><Ccy>USD</Ccy></Acct>
+  <Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">10000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>
+  <Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">1000.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal>
+  <Ntry><NtryRef>TX-FN-01</NtryRef><Amt Ccy="USD">9000.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts>
+    <BookgDt><DtTm>2026-07-15T10:00:02Z</DtTm></BookgDt><ValDt><DtTm>2026-07-15T10:00:00Z</DtTm></ValDt>
+    <NtryDtls><TxDtls><Refs><EndToEndId>TX-FN-01</EndToEndId></Refs></TxDtls></NtryDtls></Ntry>
+</Stmt></BkToCstmrStmt></Document>"""
+    camt056_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.056.001.08"><FIToFIPmtCxlReq>
+  <Assgnmt><Id>CXL-J25-01</Id><CreDtTm>2026-07-15T10:20:00Z</CreDtTm></Assgnmt>
+  <Undrlyg><TxInf><CxlId>CXL-TX-01</CxlId><OrgnlEndToEndId>E2E-FN-01</OrgnlEndToEndId><OrgnlTxId>TX-FN-01</OrgnlTxId>
+    <OrgnlIntrBkSttlmAmt Ccy="USD">9000.00</OrgnlIntrBkSttlmAmt>
+    <CxlRsnInf><Rsn><Cd>FRAD</Cd></Rsn></CxlRsnInf></TxInf></Undrlyg>
+</FIToFIPmtCxlReq></Document>"""
+    camt029_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.029.001.09"><RsltnOfInvstgtn>
+  <Assgnmt><Id>RES-J25-01</Id><CreDtTm>2026-07-15T10:25:00Z</CreDtTm></Assgnmt>
+  <Sts><Conf>RJCR</Conf></Sts>
+  <CxlDtls><TxInfAndSts><CxlStsId>CXL-TX-01</CxlStsId><OrgnlEndToEndId>E2E-FN-01</OrgnlEndToEndId><OrgnlTxId>TX-FN-01</OrgnlTxId>
+    <TxCxlSts>RJCR</TxCxlSts><CxlStsRsnInf><Rsn><Cd>NOAS</Cd></Rsn></CxlStsRsnInf></TxInfAndSts></CxlDtls>
+</RsltnOfInvstgtn></Document>"""
+    pacs002_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.002.001.10"><FIToFIPmtStsRpt>
+  <GrpHdr><MsgId>PSR-J25-01</MsgId><CreDtTm>2026-07-15T10:06:00Z</CreDtTm></GrpHdr>
+  <TxInfAndSts><OrgnlEndToEndId>E2E-FN-01</OrgnlEndToEndId><OrgnlTxId>TX-FN-01</OrgnlTxId><TxSts>ACSC</TxSts></TxInfAndSts>
+  <TxInfAndSts><OrgnlEndToEndId>E2E-FN-02</OrgnlEndToEndId><OrgnlTxId>TX-FN-02</OrgnlTxId><TxSts>RJCT</TxSts></TxInfAndSts>
+</FIToFIPmtStsRpt></Document>"""
+
+    led_p = tmp / "j25_ledger.json"
+    c53_p = tmp / "j25_camt053.xml"
+    c56_p = tmp / "j25_camt056.xml"
+    c29_p = tmp / "j25_camt029.xml"
+    p02_p = tmp / "j25_pacs002.xml"
+    led_p.write_text(json.dumps(fn_led.to_dict()), encoding="utf-8")
+    c53_p.write_text(camt053_xml, encoding="utf-8")
+    c56_p.write_text(camt056_xml, encoding="utf-8")
+    c29_p.write_text(camt029_xml, encoding="utf-8")
+    p02_p.write_text(pacs002_xml, encoding="utf-8")
+
+    rc, out, err = _run_cli([
+        "verify",
+        "--ledger",
+        str(led_p),
+        "--prove-settlement",
+        str(tmp / "j25_settle_cert.json"),
+        "--camt053",
+        str(c53_p),
+        "--camt056",
+        str(c56_p),
+        "--camt029",
+        str(c29_p),
+        "--pacs002",
+        str(p02_p),
+        "--format",
+        "json",
+    ])
+    assert rc == 0, f"FedNow instant-rail settlement proof failed: {out} {err}"
+    cert = json.loads(out)
+    assert cert["status"] == "VERIFIED" and cert["instant_rail_recalls"]
+
+    return (
+        ("Chainalysis & Stripe Treasury CSV intake", "Disk ISO 20022 camt.053/056/029 & pacs.002 XMLs", "CLI argus verify --prove-settlement"),
+        (),
+        (
+            "Zero-code auto-detection resolved both 'chainalysis' and 'stripe_treasury' presets with exact integer timestamps",
+            "FedNow pacs.002 ACSC/RJCT + camt.056 FRAD / camt.029 RJCR reconciliation verified via CLI",
+            "Injected bogus REVERSAL for rejected camt.056 recall blocked fail-closed (rc=1)",
+        ),
+    )
+
+
+def _journey_j26_federated_drift_consensus_and_mrm_dossier(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from decimal import Decimal
+
+    from fastapi.testclient import TestClient
+
+    from argus_verify.bundle import compile_signed_bundle, write_bundle_zip
+    from argus_verify.canary import run_canary_evaluation
+    from argus_verify.claim_ir import (
+        AggregateMetricBinding,
+        ClaimIR,
+        EventLegBinding,
+        TemporalOwnershipBinding,
+        compile_claim_ir_to_proposal,
+    )
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.dossier import compile_mrm_examination_dossier, export_mrm_examination_dossier
+    from argus_verify.drift import (
+        evaluate_federated_drift_consensus,
+        evaluate_operational_drift,
+    )
+    from argus_verify.federation import (
+        FederatedComplianceDirectory,
+        SCITTWitness,
+        WitnessQuorumPolicy,
+        build_zero_pii_drift_telemetry,
+    )
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.policy import us_bsa_institutional_policy_pack
+    from argus_verify.replay import HistoricalCohortCase, compare_cohort_policies_btl
+    from argus_verify.server import create_sidecar_app
+    from argus_verify.transparency import TransparencyLog
+
+    signer = Ed25519Signer.generate()
+    pub_p = tmp / "j26_pub.pem"
+    pub_p.write_bytes(signer.public_key_pem())
+
+    # 1. Post-TMNL zero-PII k-anonymous (>=25) 3-peer Federated Drift Consensus via SCITT witness quorum
+    log_signer = Ed25519Signer.generate()
+    directory = FederatedComplianceDirectory(TransparencyLog("j26-fed-drift-log", log_signer))
+    w1 = SCITTWitness("j26-w1", Ed25519Signer.generate())
+    w2 = SCITTWitness("j26-w2", Ed25519Signer.generate())
+    w3 = SCITTWitness("j26-w3", Ed25519Signer.generate())
+    qpol = WitnessQuorumPolicy(policy_id="j26-2of3", threshold=2, witnesses=(w1.descriptor(), w2.descriptor(), w3.descriptor()))
+
+    proofs = []
+    for idx in range(3):
+        tel = build_zero_pii_drift_telemetry(
+            institution_id=f"J26-PEER-{idx+1}",
+            window_start_utc="2026-07-01T00:00:00Z",
+            window_end_utc="2026-07-31T23:59:59Z",
+            cohort_subject_count=35 + idx,
+            cohort_tx_count=100,
+            threshold_usd="10000",
+            bucket_counts={
+                "under_50pct": 20,
+                "band_50_to_80pct": 20,
+                "near_miss_80_to_95pct": 30,
+                "near_miss_95_to_100pct": 25,
+                "at_or_above_100pct": 5,
+            },
+            max_fx_divergence_ratio="0.0010",
+            signer=Ed25519Signer.generate(),
+        )
+        seq, _, _ = directory.publish_zero_pii_drift_telemetry(tel)
+        proofs.append(directory.export_directory_proof(seq, witnesses=(w1, w2), quorum_policy=qpol))
+
+    local_txs = [
+        {
+            "id": f"TX-J26-L-{i:02d}",
+            "event_type": "TRANSFER",
+            "source_account_id": "ACCT-J26-1",
+            "target_account_id": "ACCT-J26-2",
+            "amount": "9400.00" if i <= 7 else "2000.00",
+            "currency": "USD",
+            "event_at": f"2026-07-15T{10 + (i % 10):02d}:00:00Z",
+            "posted_at": f"2026-07-15T{10 + (i % 10):02d}:00:05Z",
+        }
+        for i in range(1, 13)
+    ]
+    local_led = CanonicalLedger.build(
+        namespace="j26_local",
+        entities=[
+            {"id": "ENT-J26-1", "entity_type": "BUSINESS", "name": "Local One", "country": "US"},
+            {"id": "ENT-J26-2", "entity_type": "BUSINESS", "name": "Local Two", "country": "US"},
+        ],
+        accounts=[
+            {"id": "ACCT-J26-1", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "ACCT-J26-2", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "R1", "entity_id": "ENT-J26-1", "account_id": "ACCT-J26-1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            {"id": "R2", "entity_id": "ENT-J26-2", "account_id": "ACCT-J26-2", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        ],
+        transactions=local_txs,
+    )
+    local_drift = evaluate_operational_drift(local_led, threshold_usd=Decimal("10000"), min_sample_size=10, signer=signer)
+    fed_cons = evaluate_federated_drift_consensus(
+        local_drift,
+        proofs,
+        local_institution_id="J26-LOCAL-BANK",
+        expected_quorum_policy=qpol,
+        expected_log_public_key_pem=log_signer.public_key_pem(),
+        signer=signer,
+    )
+    assert fed_cons.regime == "SYSTEMIC_SMURFING_WAVE" and fed_cons.peer_institution_count == 3
+
+    # Verify MCP 10th tool federated_drift_consensus enrichment
+    mcp = ArgusMCPServer(signer=signer)
+    m_res, m_err = mcp.call_tool(
+        "argus_audit_agent_mandate_and_drift",
+        {
+            "drift_check": {
+                "ledger": local_led.to_dict(),
+                "threshold_usd": "10000",
+                "min_sample_size": 10,
+            },
+            "peer_directory_proofs": [p.to_dict() for p in proofs],
+            "local_institution_id": "J26-LOCAL-BANK",
+            "expected_quorum_policy": qpol.to_dict(),
+            "expected_log_public_key_pem": log_signer.public_key_pem().decode("utf-8"),
+        },
+    )
+    assert not m_err and m_res["federated_drift_consensus"]["regime"] == "SYSTEMIC_SMURFING_WAVE"
+
+    # 2. Compile & export Sovereign and Public-SCITT MRM Examination Dossiers
+    pack = us_bsa_institutional_policy_pack()
+    all_j26_ids = tuple(t["id"] for t in local_txs)
+    ir = ClaimIR(
+        case_id="CASE-J26-01",
+        subject_id="ENT-J26-1",
+        event_legs=tuple(EventLegBinding(binding_id=f"L{i+1}", event_id=tid) for i, tid in enumerate(all_j26_ids)),
+        aggregates=(AggregateMetricBinding(binding_id="A1", metric="SUM_BY_CURRENCY", currency="USD", event_ids=all_j26_ids),),
+        ownerships=(TemporalOwnershipBinding(binding_id="O1", account_id="ACCT-J26-1", entity_id="ENT-J26-1", event_id=all_j26_ids[0]),),
+    )
+    prop, _ = compile_claim_ir_to_proposal(
+        ir,
+        local_led,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        proposer_model="j26-proposer",
+        contributors=["j26-agent"],
+    )
+    zpath = write_bundle_zip(compile_signed_bundle(prop, local_led, signer), tmp / "j26_case.zip")
+    btl = compare_cohort_policies_btl(
+        [HistoricalCohortCase(case_id="CASE-J26-01", subject_id="ENT-J26-1", legacy_disposition="FILE_SAR")],
+        baseline_policy_pack=pack,
+        candidate_policy_pack=pack,
+        default_ledger=local_led,
+        signer=signer,
+    )
+    canary = run_canary_evaluation()
+
+    sov_dossier = compile_mrm_examination_dossier(
+        institution_id="J26-LOCAL-BANK",
+        policy_pack=pack,
+        audience="SOVEREIGN_EXAMINER",
+        btl_report=btl,
+        drift_report=local_drift,
+        federated_consensus=fed_cons,
+        canary_report=canary,
+        forecasts_source=REPO_ROOT / "FORECASTS.md",
+        bundle_zip_paths=(zpath,),
+        compiler_public_key_pem=signer.public_key_pem(),
+        signer=signer,
+    )
+    sov_dir = tmp / "j26_sov_dossier"
+    export_mrm_examination_dossier(sov_dossier, sov_dir)
+
+    pub_dossier = compile_mrm_examination_dossier(
+        institution_id="J26-LOCAL-BANK",
+        policy_pack=pack,
+        audience="PUBLIC_SCITT_VERIFIER",
+        btl_report=btl,
+        drift_report=local_drift,
+        federated_consensus=fed_cons,
+        canary_report=canary,
+        forecasts_source=REPO_ROOT / "FORECASTS.md",
+        compiler_public_key_pem=signer.public_key_pem(),
+        signer=signer,
+    )
+    pub_dir = tmp / "j26_pub_dossier"
+    export_mrm_examination_dossier(pub_dossier, pub_dir)
+
+    if inject_fault:
+        # Genuine fault injection: smuggle VERIFIED_BUNDLE_ZIP into restricted PUBLIC_SCITT_VERIFIER manifest
+        mf_p = pub_dir / "dossier_manifest.json"
+        mf_obj = json.loads(mf_p.read_text(encoding="utf-8"))
+        mf_obj["artifacts"][1]["kind"] = "VERIFIED_BUNDLE_ZIP"
+        mf_p.write_text(json.dumps(mf_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # CLI positional auto-detection on both Sovereign & Public dossiers
+    rc_s, out_s, err_s = _run_cli(["verify", str(sov_dir), "--compiler-pub", str(pub_p), "--format", "json"])
+    assert rc_s == 0 and json.loads(out_s)["verified"] is True, f"Sovereign dossier CLI failed: {out_s} {err_s}"
+
+    rc_p, out_p, err_p = _run_cli([
+        "verify",
+        str(pub_dir),
+        "--compiler-pub",
+        str(pub_p),
+        "--audience",
+        "PUBLIC_SCITT_VERIFIER",
+        "--format",
+        "json",
+    ])
+    assert rc_p == 0 and json.loads(out_p)["verified"] is True, f"Public dossier CLI failed: {out_p} {err_p}"
+
+    # Sidecar POST /v1/dossier/verify
+    client = TestClient(create_sidecar_app(compiler_signer=signer))
+    r_d = client.post(
+        "/v1/dossier/verify",
+        json={
+            "dossier_manifest": json.loads((pub_dir / "dossier_manifest.json").read_text(encoding="utf-8")),
+            "public_key_pem": signer.public_key_pem().decode("utf-8"),
+            "expected_audience": "PUBLIC_SCITT_VERIFIER",
+        },
+    )
+    assert r_d.status_code == 200 and r_d.json()["verified"] is True
+
+    return (
+        ("3-peer SCITT witness quorum", "Disk Sovereign & Public MRM Dossiers", "CLI positional argus verify", "Sidecar /v1/dossier/verify", "MCP 10th tool"),
+        (),
+        (
+            "Post-TMNL zero-PII k-anonymous (>=25) 3-peer consensus classified SYSTEMIC_SMURFING_WAVE via CLI/MCP",
+            "Sovereign & Public-SCITT SR 11-7/SR 26-2 MRM Dossiers verified via positional CLI & Sidecar",
+            "Injected VERIFIED_BUNDLE_ZIP smuggling into PUBLIC_SCITT_VERIFIER blocked fail-closed (31 U.S.C. 5318(g)(2))",
+        ),
+    )
+
+
 def run_all_journeys(
     *,
     prove_checks_can_fail: bool = False,
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 23 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 26 ranked actor journeys, optionally proving each check fails on injected fault."""
     specs: list[
         tuple[
             str,
@@ -2997,7 +3634,7 @@ def run_all_journeys(
         ("J4", "PQC Officer: Native FIPS 204 Hybrid ML-DSA-65 lifecycle & anti-downgrade", "Rung 2 (E2E real OpenSSL ML-DSA-65 + CLI/ASGI)", lambda p, f: _journey_j4_hybrid_pqc_lifecycle(p, inject_fault=f)),
         ("J5", "External Auditor: Standalone JSON cert & offline verification", "Rung 2 (E2E real CLI + disk certificates)", lambda p, f: _journey_j5_standalone_certs_and_auditor(p, inject_fault=f)),
         ("J6", "Compliance Engineer: 5-Line SDK & loopback LLM repair + SSRF guard", "Rung 3 (E2E real loopback TCP HTTP + SDK)", lambda p, f: _journey_j6_sdk_and_loopback_llm_repair(p, inject_fault=f)),
-        ("J7", "BSA Policy Author: SOP policy diff & 64-case zero-FP Canary Gate", "Rung 2 (E2E real Z3/lattice + 64-case Canary)", lambda p, f: _journey_j7_policy_and_canary(p, inject_fault=f)),
+        ("J7", "BSA Policy Author: SOP policy diff & 72-case zero-FP Canary Gate", "Rung 2 (E2E real Z3/lattice + 72-case Canary)", lambda p, f: _journey_j7_policy_and_canary(p, inject_fault=f)),
         ("J8", "314(b) Sharing Officer: Zero-tipping-off selective disclosure + COSE", "Rung 2 (E2E real CLI + Merkle/COSE)", lambda p, f: _journey_j8_selective_disclosure(p, inject_fault=f)),
         ("J9", "Treasury/Stablecoin Issuer: GENIUS Act 1:1 & FDIC Part 375 FBO", "Rung 2 (E2E real ISO 20022 XML + CLI + SCITT)", lambda p, f: _journey_j9_genius_and_fbo_reconciliation(p, inject_fault=f)),
         ("J10", "Model Risk Validator: Historical cohort replay & signed MLRO overrides", "Rung 2 (E2E real CLI + CSV/JSON)", lambda p, f: _journey_j10_replay_and_override_regression(p, inject_fault=f)),
@@ -3024,6 +3661,9 @@ def run_all_journeys(
         ("J21", "PQC & Consortium Auditor: RFC 9964 COSE ML-DSA-65 (-49), Bundle Quorum, 6th WebCrypto & Static C2SP Tiles", "Rung 3 (E2E real OpenSSL ML-DSA-65 + CLI + disk ZIP/tiles)", lambda p, f: _journey_j21_rfc9964_pqc_cose_quorum_bundle_and_c2sp_tiles(p, inject_fault=f)),
         ("J22", "Agentic Commerce & FinCEN Officer: KYA AgentPaymentMandate (x402), Fedwire Cutover & Lossless EVM SAR XML 2.0", "Rung 3 (E2E real CLI + ASGI Sidecar + 10th MCP + FinCEN XML)", lambda p, f: _journey_j22_kya_agent_mandate_fedwire_cutover_and_lossless_fincen(p, inject_fault=f)),
         ("J23", "Operational Risk Officer: USDC De-Peg Detection, Near-Miss PSI Drift & FORECASTS.md Horizon Audit", "Rung 3 (E2E real CLI + ASGI Sidecar + 10th MCP + FORECASTS.md)", lambda p, f: _journey_j23_operational_drift_depeg_and_forecasts_horizon(p, inject_fault=f)),
+        ("J24", "BSA Investigator: Continuing-SAR XML 2.0, Anti-Alert-Splitting Continuity & DST Business-Day CTR Proof", "Rung 3 (E2E real prior .zip + CLI + ASGI Sidecar + MCP)", lambda p, f: _journey_j24_continuing_sar_longitudinal_and_dst_ctr(p, inject_fault=f)),
+        ("J25", "Treasury & Crypto Compliance Officer: FedNow camt.056/029/pacs.002 Finality & Chainalysis/Stripe Intake", "Rung 2 (E2E real ISO 20022 XMLs + CSV presets + CLI)", lambda p, f: _journey_j25_instant_rail_recalls_and_chainalysis_stripe_intake(p, inject_fault=f)),
+        ("J26", "Model Risk & Federal Examiner: Post-TMNL k-Anonymous Federated Drift Consensus & Audience-Safe MRM Dossier", "Rung 3 (E2E real 3-peer quorum + disk dossiers + CLI/Sidecar/MCP)", lambda p, f: _journey_j26_federated_drift_consensus_and_mrm_dossier(p, inject_fault=f)),
     ]
 
     results: list[JourneyResult] = []
@@ -3071,7 +3711,7 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 23 ranked argus-verify v2.5 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 26 ranked argus-verify v2.6 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -3123,7 +3763,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"argus-verify v2.5 E2E Journey Verification "
+            f"argus-verify v2.6 E2E Journey Verification "
             f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
             f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
         )
@@ -3139,7 +3779,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 23 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL 26 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 

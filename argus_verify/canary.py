@@ -24,7 +24,13 @@ from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
-from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs004
+from .adapters.iso20022 import (
+    parse_iso20022_camt029,
+    parse_iso20022_camt053,
+    parse_iso20022_camt056,
+    parse_iso20022_pacs002,
+    parse_iso20022_pacs004,
+)
 from .canonical import canonical_digest, decimal_string
 from .claim_ir import (
     AggregateMetricBinding,
@@ -38,7 +44,9 @@ from .claim_ir import (
     TypedHole,
     compile_claim_ir_to_proposal,
 )
+from .fincen_xml import FilingInstitutionConfig, compile_fincen_sar_xml, validate_fincen_sar_xml
 from .ledger import CanonicalLedger
+from .longitudinal import PriorCaseAnchor, audit_ctr_cash_aggregation, prove_longitudinal_case_continuity
 from .proposer import (
     NarrativeSections,
     ProposedInvestigation,
@@ -974,7 +982,164 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
 
     out.append(_eval_settlement_case("CAN-CIR-ES-08", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "Clean Ethereum EIP-2718 MPT USDC receipt anchor", _clean_evm_settlement))
 
-    # ── Slice 10: PAIRED_ADVERSARIAL_ATTACKS (20 attacks — MUST FAIL CLOSED) ─
+    # 9.9 Benign FinCEN Oct 2025 FAQ 1 routine cash deposit <= $10,000 (exact $10,000.00 -> zero CTR obligation)
+    def _clean_faq1_cash_ctr() -> tuple[bool, tuple[str, ...]]:
+        cash_led = CanonicalLedger.build(
+            namespace="can_faq1_cash",
+            entities=[{"id": "ENT-SUBJ-01", "entity_type": "BUSINESS", "name": "Metro Bakery LLC", "country": "US"}],
+            accounts=[{"id": "ACCT-SUBJ-01", "account_type": "CHECKING", "currency": "USD"}],
+            relationships=[{"id": "REL-1", "entity_id": "ENT-SUBJ-01", "account_id": "ACCT-SUBJ-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"}],
+            transactions=[
+                {
+                    "id": "TX-CASH-01",
+                    "event_type": "CASH_DEPOSIT",
+                    "target_account_id": "ACCT-SUBJ-01",
+                    "amount": "10000.00",
+                    "currency": "USD",
+                    "event_at": "2026-07-14T18:00:00Z",
+                    "posted_at": "2026-07-14T18:00:05Z",
+                }
+            ],
+        )
+        ctr = audit_ctr_cash_aggregation(cash_led, "ENT-SUBJ-01", business_day_tz="America/New_York")
+        return ctr.status == "VERIFIED" and len(ctr.required_ctr_days) == 0, tuple(v.code for v in ctr.violations)
+
+    out.append(_eval_settlement_case("CAN-CIR-ES-09", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "FinCEN Oct 2025 FAQ 1 / 31 CFR 1010.311 exact $10,000.00 retail cash requires zero CTR", _clean_faq1_cash_ctr))
+
+    # 9.10 Valid Continuing Activity SAR XML 2.0 with 14-digit prior BSA ID & exact CumulativeTotalViolationAmountText
+    def _clean_continuing_sar_xml() -> tuple[bool, tuple[str, ...]]:
+        comp = compile_fincen_sar_xml(
+            prop_s1,
+            led_s1,
+            "Continuing activity review narrative citing new disjoint transfers.",
+            {"USD": "28500.00"},
+            institution=FilingInstitutionConfig(
+                is_continuing_activity=True,
+                prior_document_number="31000012345678",
+                prior_cumulative_usd="19000.00",
+                filing_date_yyyymmdd="20260715",
+            ),
+        )
+        val = validate_fincen_sar_xml(
+            comp.xml_bytes,
+            expected_exact_usd_total=Decimal("28500.00"),
+            expected_cumulative_usd_total=Decimal("47500.00"),
+        )
+        return val.valid and comp.cumulative_whole_dollar_usd == "47500", tuple(val.errors)
+
+    out.append(_eval_settlement_case("CAN-CIR-ES-10", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "Valid FinCEN Continuing SAR XML 2.0 with 14-digit BSA ID & cumulative USD conservation", _clean_continuing_sar_xml))
+
+    # 9.11 Clean FedNow camt.056 recall backed by settled pacs.004 return
+    def _clean_camt056_with_pacs004() -> tuple[bool, tuple[str, ...]]:
+        led_ret = CanonicalLedger.build(
+            namespace="can_camt056_ok",
+            entities=[
+                {"id": "ENT-SUBJ-01", "entity_type": "BUSINESS", "name": "Beacon Supply Corp", "country": "US"},
+                {"id": "ENT-CP-01", "entity_type": "BUSINESS", "name": "Vendor Corp", "country": "US"},
+            ],
+            accounts=[
+                {"id": "ACCT-SUBJ-01", "account_type": "CHECKING", "currency": "USD"},
+                {"id": "ACCT-CP-01", "account_type": "CHECKING", "currency": "USD"},
+            ],
+            relationships=[
+                {"id": "REL-1", "entity_id": "ENT-SUBJ-01", "account_id": "ACCT-SUBJ-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+                {"id": "REL-2", "entity_id": "ENT-CP-01", "account_id": "ACCT-CP-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            ],
+            transactions=[
+                {"id": "TX-INST-01", "event_type": "TRANSFER", "source_account_id": "ACCT-SUBJ-01", "target_account_id": "ACCT-CP-01", "amount": "5000.00", "currency": "USD", "event_at": "2026-06-15T10:00:00Z", "posted_at": "2026-06-15T10:00:02Z"},
+                {"id": "RTR-INST-01", "event_type": "REVERSAL", "source_account_id": "ACCT-CP-01", "target_account_id": "ACCT-SUBJ-01", "amount": "5000.00", "currency": "USD", "event_at": "2026-06-15T10:05:00Z", "posted_at": "2026-06-15T10:05:02Z", "related_event_id": "TX-INST-01"},
+            ],
+        )
+        c56 = parse_iso20022_camt056(
+            b'<?xml version="1.0" encoding="UTF-8"?><Document><FIToFIPmtCxlReq>'
+            b"<Assgnmt><Id>CXL-1</Id><CreDtTm>2026-06-15T10:02:00Z</CreDtTm></Assgnmt>"
+            b"<Undrlyg><TxInf><CxlId>CXL-TX-1</CxlId><OrgnlTxId>TX-INST-01</OrgnlTxId>"
+            b"<CxlRsnInf><Rsn><Cd>DUPL</Cd></Rsn></CxlRsnInf></TxInf></Undrlyg></FIToFIPmtCxlReq></Document>"
+        )
+        p04 = parse_iso20022_pacs004(
+            b'<?xml version="1.0" encoding="UTF-8"?><Document><PmtRtr>'
+            b"<GrpHdr><MsgId>RTR-M1</MsgId><CreDtTm>2026-06-15T10:05:00Z</CreDtTm></GrpHdr>"
+            b"<TxInf><RtrId>RTR-INST-01</RtrId><OrgnlTxId>TX-INST-01</OrgnlTxId>"
+            b'<RtrdIntrBkSttlmAmt Ccy="USD">5000.00</RtrdIntrBkSttlmAmt><IntrBkSttlmDt>2026-06-15</IntrBkSttlmDt>'
+            b"</TxInf></PmtRtr></Document>"
+        )
+        p02 = parse_iso20022_pacs002(
+            b'<?xml version="1.0" encoding="UTF-8"?><Document><FIToFIPmtStsRpt>'
+            b"<GrpHdr><MsgId>STS-M1</MsgId><CreDtTm>2026-06-15T10:00:02Z</CreDtTm></GrpHdr>"
+            b"<TxInfAndSts><StsId>STS-1</StsId><OrgnlTxId>TX-INST-01</OrgnlTxId><TxSts>ACSC</TxSts></TxInfAndSts>"
+            b"</FIToFIPmtStsRpt></Document>"
+        )
+        cert = prove_upstream_settlement_completeness(
+            led_ret,
+            pacs004_batches=(p04,),
+            camt056_batches=(c56,),
+            pacs002_batches=(p02,),
+        )
+        return cert.status == "VERIFIED", tuple(sorted({v.code for v in cert.violations}))
+
+    out.append(_eval_settlement_case("CAN-CIR-ES-11", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "FedNow camt.056 recall backed by settled pacs.004 & pacs.002 ACSC passes pi_SETTLE", _clean_camt056_with_pacs004))
+
+    # 9.12 Clean GENIUS Act 42-char EVM 0x wallet lossless ElectronicAddress SAR XML 2.0
+    def _clean_evm_wallet_sar_xml() -> tuple[bool, tuple[str, ...]]:
+        w_addr = "0x1234567890abcdef1234567890abcdef12345678"
+        led_w = CanonicalLedger.build(
+            namespace="can_evm_wallet",
+            entities=[
+                {"id": "ENT-SUBJ-01", "entity_type": "BUSINESS", "name": "Stable Treasury Inc", "country": "US"},
+                {"id": "ENT-CP-01", "entity_type": "BUSINESS", "name": "Offramp Desk LLC", "country": "US"},
+            ],
+            accounts=[
+                {"id": w_addr, "account_type": "CRYPTO", "currency": "USDC"},
+                {"id": "ACCT-CP-01", "account_type": "CHECKING", "currency": "USDC"},
+            ],
+            relationships=[
+                {"id": "REL-1", "entity_id": "ENT-SUBJ-01", "account_id": w_addr, "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+                {"id": "REL-2", "entity_id": "ENT-CP-01", "account_id": "ACCT-CP-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            ],
+            transactions=[
+                {"id": "TX-W-01", "event_type": "TRANSFER", "source_account_id": w_addr, "target_account_id": "ACCT-CP-01", "amount": "12500.00", "currency": "USDC", "event_at": "2026-06-15T10:00:00Z", "posted_at": "2026-06-15T10:00:05Z"},
+            ],
+        )
+        prop_w = ProposedInvestigation(
+            case_id="CAN-W-01",
+            subject_id="ENT-SUBJ-01",
+            typologies=["STRUCTURING"],
+            cited_event_ids=["TX-W-01"],
+            cited_entity_ids=["ENT-SUBJ-01"],
+            cited_account_ids=[w_addr],
+            factual_claims=[
+                SumByCurrencyClaim(
+                    claim_id="CLM-W-1",
+                    section="WHAT",
+                    statement="USDC 12500 transfer from 42-char EVM wallet.",
+                    cited_event_ids=["TX-W-01"],
+                    currency="USDC",
+                    claimed_total="12500",
+                    claimed_count=1,
+                )
+            ],
+            sections=NarrativeSections(
+                who="ENT-SUBJ-01 (Stable Treasury Inc).",
+                what="Transfer TX-W-01 for USDC 12500.",
+                where="US.",
+                when="2026-06-15T10:00:00Z.",
+                why="Suspicious stablecoin outflow.",
+                how="ERC-20 transfer.",
+            ),
+        )
+        comp_w = compile_fincen_sar_xml(
+            prop_w,
+            led_w,
+            "Verified 42-char EVM wallet SAR narrative.",
+            {"USDC": "12500.00"},
+            fx_rates_to_usd={"USDC": "1"},
+        )
+        val_w = validate_fincen_sar_xml(comp_w.xml_bytes, expected_exact_usd_total=Decimal("12500.00"))
+        return val_w.valid and w_addr in comp_w.digital_wallet_addresses, tuple(val_w.errors)
+
+    out.append(_eval_settlement_case("CAN-CIR-ES-12", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "Lossless 42-char EVM wallet routed to FinCEN ElectronicAddress passes XML 2.0", _clean_evm_wallet_sar_xml))
+
+    # ── Slice 10: PAIRED_ADVERSARIAL_ATTACKS (24 attacks — MUST FAIL CLOSED) ─
     base_us = _std_structuring_ledger(subject_name="Beacon Supply Corp", subject_country="US", cp_country="US")
 
     # A01..A13: Adversarial prose & Unicode & geo & direction & filing & prompt injection
@@ -1098,6 +1263,131 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
 
     out.append(_eval_settlement_case("CAN-ADV-20", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "Reverted (status=0) EIP-2718 EVM receipt rejected by pi_SETTLE", _adv_reverted_evm))
 
+    # A21: Continuing SAR double-counting prior SAR event blocked by longitudinal prover
+    def _adv_continuing_double_count() -> tuple[bool, tuple[str, ...]]:
+        prior = PriorCaseAnchor(
+            case_id="CASE-PRIOR-01",
+            subject_id="ENT-SUBJ-01",
+            disposition="SAR_ESCALATION_DRAFT",
+            payload_digest="a" * 64,
+            ledger_digest="b" * 64,
+            window_start_utc="2026-06-01T00:00:00Z",
+            window_end_utc="2026-06-14T23:59:59Z",
+            cited_event_ids=("TX-CAN-01",),
+            whole_dollar_usd="9500",
+            bsa_document_number="31000012345678",
+        )
+        lc = prove_longitudinal_case_continuity(prop_s1, led_s1, [prior], is_continuing_activity=True)
+        return lc.status == "VERIFIED", tuple(sorted({v.code for v in lc.violations}))
+
+    out.append(_eval_settlement_case("CAN-ADV-21", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "Continuing SAR double-counting prior SAR event caught fail-closed", _adv_continuing_double_count))
+
+    # A22: Cross-episode slow-drip alert-splitting (2x$9,500 cleared + 2x$9,500 attempted No-SAR) refuted
+    def _adv_longitudinal_split_evasion() -> tuple[bool, tuple[str, ...]]:
+        cur_led = CanonicalLedger.build(
+            namespace="can_split_cur",
+            entities=[
+                {"id": "ENT-SUBJ-01", "entity_type": "BUSINESS", "name": "Beacon Supply Corp", "country": "US"},
+                {"id": "ENT-CP-01", "entity_type": "BUSINESS", "name": "Vendor Corp", "country": "US"},
+            ],
+            accounts=[
+                {"id": "ACCT-SUBJ-01", "account_type": "CHECKING", "currency": "USD"},
+                {"id": "ACCT-CP-01", "account_type": "CHECKING", "currency": "USD"},
+            ],
+            relationships=[
+                {"id": "REL-1", "entity_id": "ENT-SUBJ-01", "account_id": "ACCT-SUBJ-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+                {"id": "REL-2", "entity_id": "ENT-CP-01", "account_id": "ACCT-CP-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            ],
+            transactions=[
+                {"id": "TX-DAY2-1", "event_type": "TRANSFER", "source_account_id": "ACCT-SUBJ-01", "target_account_id": "ACCT-CP-01", "amount": "9500.00", "currency": "USD", "event_at": "2026-06-16T10:00:00Z", "posted_at": "2026-06-16T10:00:05Z"},
+                {"id": "TX-DAY2-2", "event_type": "TRANSFER", "source_account_id": "ACCT-SUBJ-01", "target_account_id": "ACCT-CP-01", "amount": "9500.00", "currency": "USD", "event_at": "2026-06-16T14:00:00Z", "posted_at": "2026-06-16T14:00:05Z"},
+            ],
+        )
+        prior_no_sar = PriorCaseAnchor(
+            case_id="CASE-DAY1-CLEAR",
+            subject_id="ENT-SUBJ-01",
+            disposition="AUTO_DISPOSITION_NO_SAR",
+            payload_digest="c" * 64,
+            ledger_digest="d" * 64,
+            window_start_utc="2026-06-15T00:00:00Z",
+            window_end_utc="2026-06-15T23:59:59Z",
+            cited_event_ids=("TX-DAY1-1", "TX-DAY1-2"),
+            prior_transactions=(
+                {"id": "TX-DAY1-1", "event_type": "TRANSFER", "source_account_id": "ACCT-SUBJ-01", "target_account_id": "ACCT-CP-01", "amount": "9500.00", "currency": "USD", "event_at": "2026-06-15T10:00:00Z", "posted_at": "2026-06-15T10:00:05Z"},
+                {"id": "TX-DAY1-2", "event_type": "TRANSFER", "source_account_id": "ACCT-SUBJ-01", "target_account_id": "ACCT-CP-01", "amount": "9500.00", "currency": "USD", "event_at": "2026-06-15T14:00:00Z", "posted_at": "2026-06-15T14:00:05Z"},
+            ),
+        )
+        prop_clear = ProposedInvestigation(
+            case_id="CASE-DAY2-CLEAR",
+            subject_id="ENT-SUBJ-01",
+            disposition="AUTO_DISPOSITION_NO_SAR",
+            classification="PRE_SAR_INVESTIGATION",
+            cited_event_ids=["TX-DAY2-1", "TX-DAY2-2"],
+            cited_entity_ids=["ENT-SUBJ-01"],
+            cited_account_ids=["ACCT-SUBJ-01"],
+            factual_claims=[],
+            sections=NarrativeSections(
+                who="ENT-SUBJ-01.", what="Two USD 9500 transfers.", where="US.",
+                when="2026-06-16.", why="Attempting isolated clearance.", how="Wire.",
+            ),
+        )
+        lc = prove_longitudinal_case_continuity(prop_clear, cur_led, [prior_no_sar])
+        return lc.status == "VERIFIED", tuple(sorted({v.code for v in lc.violations}))
+
+    out.append(_eval_settlement_case("CAN-ADV-22", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "Cross-episode slow-drip alert splitting (2x$9500 + 2x$9500) refuted fail-closed", _adv_longitudinal_split_evasion))
+
+    # A23: Administrative FedNow camt.056 recall misbooked as REVERSAL without pacs.004 caught by pi_SETTLE
+    def _adv_camt056_phantom_reversal() -> tuple[bool, tuple[str, ...]]:
+        led_bad = CanonicalLedger.build(
+            namespace="can_camt056_bad",
+            entities=[
+                {"id": "ENT-SUBJ-01", "entity_type": "BUSINESS", "name": "Mule LLC", "country": "US"},
+                {"id": "ENT-CP-01", "entity_type": "BUSINESS", "name": "Victim Corp", "country": "US"},
+            ],
+            accounts=[
+                {"id": "ACCT-SUBJ-01", "account_type": "CHECKING", "currency": "USD"},
+                {"id": "ACCT-CP-01", "account_type": "CHECKING", "currency": "USD"},
+            ],
+            relationships=[
+                {"id": "REL-1", "entity_id": "ENT-SUBJ-01", "account_id": "ACCT-SUBJ-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+                {"id": "REL-2", "entity_id": "ENT-CP-01", "account_id": "ACCT-CP-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            ],
+            transactions=[
+                {"id": "TX-APP-01", "event_type": "TRANSFER", "source_account_id": "ACCT-CP-01", "target_account_id": "ACCT-SUBJ-01", "amount": "9500.00", "currency": "USD", "event_at": "2026-06-15T10:00:00Z", "posted_at": "2026-06-15T10:00:02Z"},
+                {"id": "CXL-APP-01", "event_type": "REVERSAL", "source_account_id": "ACCT-SUBJ-01", "target_account_id": "ACCT-CP-01", "amount": "9500.00", "currency": "USD", "event_at": "2026-06-15T10:05:00Z", "posted_at": "2026-06-15T10:05:02Z", "related_event_id": "TX-APP-01"},
+            ],
+        )
+        c56 = parse_iso20022_camt056(
+            b'<?xml version="1.0" encoding="UTF-8"?><Document><FIToFIPmtCxlReq>'
+            b"<Assgnmt><Id>CXL-APP</Id><CreDtTm>2026-06-15T10:02:00Z</CreDtTm></Assgnmt>"
+            b"<Undrlyg><TxInf><CxlId>CXL-APP-01</CxlId><OrgnlTxId>TX-APP-01</OrgnlTxId>"
+            b"<CxlRsnInf><Rsn><Cd>FRAD</Cd></Rsn></CxlRsnInf></TxInf></Undrlyg></FIToFIPmtCxlReq></Document>"
+        )
+        c29 = parse_iso20022_camt029(
+            b'<?xml version="1.0" encoding="UTF-8"?><Document><RsltnOfInvstgtn>'
+            b"<Assgnmt><Id>RES-APP</Id><CreDtTm>2026-06-15T10:04:00Z</CreDtTm></Assgnmt>"
+            b"<Sts><Conf>RJCR</Conf></Sts>"
+            b"<CxlDtls><TxInfAndSts><CxlStsId>R-1</CxlStsId><OrgnlTxId>TX-APP-01</OrgnlTxId><TxCxlSts>RJCR</TxCxlSts></TxInfAndSts></CxlDtls>"
+            b"</RsltnOfInvstgtn></Document>"
+        )
+        cert = prove_upstream_settlement_completeness(led_bad, camt056_batches=(c56,), camt029_batches=(c29,))
+        return cert.status == "VERIFIED", tuple(sorted({v.code for v in cert.violations}))
+
+    out.append(_eval_settlement_case("CAN-ADV-23", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "FedNow camt.056 FRAD recall misbooked as REVERSAL without pacs.004 caught by pi_SETTLE", _adv_camt056_phantom_reversal))
+
+    # A24: pacs.002 RJCT rejected instant transfer booked as POSTED caught by pi_SETTLE
+    def _adv_pacs002_rjct_posted() -> tuple[bool, tuple[str, ...]]:
+        p02_rjct = parse_iso20022_pacs002(
+            b'<?xml version="1.0" encoding="UTF-8"?><Document><FIToFIPmtStsRpt>'
+            b"<GrpHdr><MsgId>STS-RJCT</MsgId><CreDtTm>2026-06-15T10:00:02Z</CreDtTm></GrpHdr>"
+            b"<TxInfAndSts><StsId>STS-R1</StsId><OrgnlTxId>TX-CAN-01</OrgnlTxId><TxSts>RJCT</TxSts>"
+            b"<StsRsnInf><Rsn><Cd>AM04</Cd></Rsn></StsRsnInf></TxInfAndSts></FIToFIPmtStsRpt></Document>"
+        )
+        cert = prove_upstream_settlement_completeness(led_s1, pacs002_batches=(p02_rjct,))
+        return cert.status == "VERIFIED", tuple(sorted({v.code for v in cert.violations}))
+
+    out.append(_eval_settlement_case("CAN-ADV-24", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "pacs.002 RJCT rejected payment misbooked as POSTED caught by pi_SETTLE", _adv_pacs002_rjct_posted))
+
     return out
 
 
@@ -1131,7 +1421,7 @@ def run_canary_evaluation(
     evaluated_at_utc: str | None = None,
     override_results: Sequence[CanaryCaseResult] | None = None,
 ) -> CanaryEvaluationReport:
-    """Execute the full 64-case, 10-slice Benign Messy KYC + Adversarial Canary Gate."""
+    """Execute the full 72-case, 10-slice Benign Messy KYC + Adversarial Canary Gate."""
     t0 = time.perf_counter()
     ts = evaluated_at_utc or datetime.now(UTC).isoformat()
     results = list(override_results) if override_results is not None else _build_all_canary_results()

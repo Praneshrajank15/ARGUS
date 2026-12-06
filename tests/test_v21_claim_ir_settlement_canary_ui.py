@@ -884,16 +884,16 @@ def test_pillar3_canary_64_case_gate_wilson_ci_replay_and_cli(
     """Verify 64-case 10-slice Canary Gate (FP==0 & FN==0), Wilson score CIs, replay telemetry, and CLI/API gates (kills M202)."""
     rep = run_canary_evaluation()
     assert rep.gate_passed is True
-    assert rep.total_cases == 64
-    assert rep.benign_total == 44 and rep.adversarial_total == 20
-    assert rep.true_negatives == 44 and rep.true_positives == 20
+    assert rep.total_cases == 72
+    assert rep.benign_total == 48 and rep.adversarial_total == 24
+    assert rep.true_negatives == 48 and rep.true_positives == 24
     assert rep.false_rejections == 0 and rep.false_acceptances == 0
     assert rep.matthews_corrcoef == "1.0000"
     assert len(rep.slice_summaries) == 10
     assert len(rep.report_digest) == 64
 
     # Exact closed-form Wilson interval check + boundary validation
-    lo, hi = wilson_score_interval(0, 44)
+    lo, hi = wilson_score_interval(0, 48)
     assert lo == "0.0000" and float(hi) < 0.09
     assert rep.frr_wilson_95 == (lo, hi)
     assert wilson_score_interval(0, 0) == ("0.0000", "1.0000")
@@ -951,7 +951,7 @@ def test_pillar3_canary_64_case_gate_wilson_ci_replay_and_cli(
     out_file = tmp_path / "canary.json"
     assert cli_main(["verify", "--canary", "--out", str(out_file), "--format", "json"]) == 0
     out_j = json.loads(capsys.readouterr().out)
-    assert out_j["gate_passed"] is True and out_j["total_cases"] == 64
+    assert out_j["gate_passed"] is True and out_j["total_cases"] == 72
     assert out_file.is_file()
 
     assert cli_main(["replay", "--canary", "--format", "text"]) == 0

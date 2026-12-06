@@ -1,10 +1,10 @@
 """In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–7).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 252 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 264 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`252 / 252` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`264 / 264` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
@@ -921,7 +921,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M88",
         module="argus_verify.cli",
         description="Layer-4 regression: return exit code 0 instead of fail-closed 1 on failed argus verify proposal",
-        target="        return 0 if res.passed else 1",
+        target="        return 0 if passed_all else 1",
         replacement="        return 0",
         fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_cli_5_mece_verbs_json_and_fail_closed_exit_codes",),
     ),
@@ -2730,6 +2730,103 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         target="        errors.extend(_validate_security_md_parity(repo_root))",
         replacement="        pass",
         fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_drift_depeg_near_miss_psi_forecasts_and_security_md_parity",),
+    ),
+    # ── v2.6 Continuing-SAR, Longitudinal/CTR, Instant Rails, Fed Drift & MRM Dossier Mutants (M253–M264) ──
+    ComplianceMutant(
+        mutant_id="M253",
+        module="argus_verify.fincen_xml",
+        description="v2.6 FinCEN XML 2.0 continuing-SAR regression: allow missing <CumulativeTotalViolationAmountText> when ContinuingActivityReportIndicator=Y",
+        target="if cum_txt is None and amt_txt is not None:",
+        replacement="if False and cum_txt is None and amt_txt is not None:",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_fincen_continuing_sar_xml_and_longitudinal_ctr_prover",),
+    ),
+    ComplianceMutant(
+        mutant_id="M254",
+        module="argus_verify.fincen_xml",
+        description="v2.6 FinCEN XML 2.0 continuing-SAR regression: allow CumulativeTotalViolationAmountText < TotalSuspiciousAmountText",
+        target="if cum_dec < Decimal(amt_txt.strip()):",
+        replacement="if False and cum_dec < Decimal(amt_txt.strip()):",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_fincen_continuing_sar_xml_and_longitudinal_ctr_prover",),
+    ),
+    ComplianceMutant(
+        mutant_id="M255",
+        module="argus_verify.longitudinal",
+        description="v2.6 Longitudinal continuity regression: bypass CONTINUING_SAR_EVENT_DOUBLE_COUNTED detection across prior SAR episodes",
+        target="if is_current_sar and double_counted:",
+        replacement="if False and is_current_sar and double_counted:",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_fincen_continuing_sar_xml_and_longitudinal_ctr_prover",),
+    ),
+    ComplianceMutant(
+        mutant_id="M256",
+        module="argus_verify.longitudinal",
+        description="v2.6 Longitudinal anti-alert-splitting regression: bypass LONGITUDINAL_SPLIT_EVASION_DETECTED on cross-episode slow-drip dismissal",
+        target="if cross_triggered:",
+        replacement="if False and cross_triggered:",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_fincen_continuing_sar_xml_and_longitudinal_ctr_prover",),
+    ),
+    ComplianceMutant(
+        mutant_id="M257",
+        module="argus_verify.longitudinal",
+        description="v2.6 31 CFR 1010.311 CTR boundary regression: flip strict > $10,000.00 currency threshold to >= $10,000.00",
+        target="ctr_req = day_total > threshold_dec",
+        replacement="ctr_req = day_total >= threshold_dec",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_fincen_continuing_sar_xml_and_longitudinal_ctr_prover",),
+    ),
+    ComplianceMutant(
+        mutant_id="M258",
+        module="argus_verify.settlement_anchor",
+        description="v2.6 Instant-rail finality regression: allow unexecuted/rejected ISO 20022 camt.056 recall to be booked as a ledger REVERSAL",
+        target="if matches_recall and (not has_settled_return or recall_rejected_or_pending):",
+        replacement="if False and matches_recall:",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_instant_rail_camt056_camt029_pacs002_and_new_tms_presets",),
+    ),
+    ComplianceMutant(
+        mutant_id="M259",
+        module="argus_verify.settlement_anchor",
+        description="v2.6 Instant-rail finality regression: allow pacs.002 RJCT payment to remain booked as POSTED in ledger",
+        target='if l_tx is not None and l_tx.status == "POSTED":',
+        replacement='if False and l_tx is not None and l_tx.status == "POSTED":',
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_instant_rail_camt056_camt029_pacs002_and_new_tms_presets",),
+    ),
+    ComplianceMutant(
+        mutant_id="M260",
+        module="argus_verify.federation",
+        description="v2.6 Post-TMNL privacy regression: bypass k-anonymity cohort floor (<25 subjects or txs) in ZeroPiiDriftTelemetryPayload",
+        target="if subj_cnt < min_k_anonymity or tx_cnt < min_k_anonymity:",
+        replacement="if False and subj_cnt < min_k_anonymity:",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_post_tmnl_zero_pii_federated_drift_consensus",),
+    ),
+    ComplianceMutant(
+        mutant_id="M261",
+        module="argus_verify.federation",
+        description="v2.6 Post-TMNL zero-PII regression: bypass forbidden PII/SAR key rejection in validate_zero_pii_drift_payload",
+        target="if forbidden_hits:",
+        replacement="if False and forbidden_hits:",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_post_tmnl_zero_pii_federated_drift_consensus",),
+    ),
+    ComplianceMutant(
+        mutant_id="M262",
+        module="argus_verify.drift",
+        description="v2.6 Federated drift consensus regression: bypass offline witness-quorum verification on peer directory proofs",
+        target="if not ok_dp:",
+        replacement="if False and not ok_dp:",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_post_tmnl_zero_pii_federated_drift_consensus",),
+    ),
+    ComplianceMutant(
+        mutant_id="M263",
+        module="argus_verify.dossier",
+        description="v2.6 31 U.S.C. 5318(g)(2) tipping-off regression: permit VERIFIED_BUNDLE_ZIP/LONGITUDINAL_CONTINUITY_CERT inside restricted dossier audience",
+        target='if is_restricted and art.kind in ("VERIFIED_BUNDLE_ZIP", "LONGITUDINAL_CONTINUITY_CERT"):',
+        replacement="if False and is_restricted:",
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_mrm_examination_dossier_audience_redaction_cli_sidecar_mcp_and_canary72",),
+    ),
+    ComplianceMutant(
+        mutant_id="M264",
+        module="argus_verify.dossier",
+        description="v2.6 SR 11-7 MRM cross-binding regression: bypass BTL candidate_policy_digest == dossier policy_digest check",
+        target='if btl_data.get("candidate_policy_digest") != pinned_policy_digest:',
+        replacement='if False and btl_data.get("candidate_policy_digest") != pinned_policy_digest:',
+        fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_mrm_examination_dossier_audience_redaction_cli_sidecar_mcp_and_canary72",),
     ),
 )
 

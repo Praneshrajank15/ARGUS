@@ -338,9 +338,13 @@ def compile_mrm_examination_dossier(
             )
 
     # 3. Optional Below-the-Line Governance Report (SR 26-2)
+    sub_pub_pem: bytes | None = compiler_public_key_pem or (signer.public_key_pem() if signer is not None else None)
     btl_passed: bool | None = None
     if btl_report is not None:
-        ok_btl, btl_errs = verify_btl_governance_report(btl_report)
+        ok_btl, btl_errs = verify_btl_governance_report(
+            btl_report,
+            public_key_pem=sub_pub_pem if btl_report.signature is not None else None,
+        )
         if not ok_btl:
             raise DossierError(f"Invalid BelowTheLineGovernanceReport: {'; '.join(btl_errs)}")
         if btl_report.candidate_policy_digest != policy_digest:
@@ -362,7 +366,10 @@ def compile_mrm_examination_dossier(
     # 4. Optional Operational Drift Report
     drift_status: str | None = None
     if drift_report is not None:
-        ok_dr, dr_errs = verify_operational_drift_report(drift_report)
+        ok_dr, dr_errs = verify_operational_drift_report(
+            drift_report,
+            public_key_pem=sub_pub_pem if drift_report.signature is not None else None,
+        )
         if not ok_dr:
             raise DossierError(f"Invalid OperationalDriftReport: {'; '.join(dr_errs)}")
         if drift_report.policy_digest is not None and drift_report.policy_digest != policy_digest:
@@ -381,7 +388,10 @@ def compile_mrm_examination_dossier(
     # 5. Optional Federated Drift Consensus Report
     fed_regime: str | None = None
     if federated_consensus is not None:
-        ok_fc, fc_errs = verify_federated_drift_consensus_report(federated_consensus)
+        ok_fc, fc_errs = verify_federated_drift_consensus_report(
+            federated_consensus,
+            public_key_pem=sub_pub_pem if federated_consensus.signature is not None else None,
+        )
         if not ok_fc:
             raise DossierError(f"Invalid FederatedDriftConsensusReport: {'; '.join(fc_errs)}")
         if drift_report is not None and federated_consensus.local_report_digest != drift_report.report_digest:
@@ -419,7 +429,10 @@ def compile_mrm_examination_dossier(
                 "LongitudinalContinuityCertificate contains SAR disposition metadata and cannot be embedded "
                 f"in restricted audience {eff_audience!r} dossier"
             )
-        ok_lc, lc_errs = verify_longitudinal_continuity_certificate(longitudinal_cert)
+        ok_lc, lc_errs = verify_longitudinal_continuity_certificate(
+            longitudinal_cert,
+            public_key_pem=sub_pub_pem if longitudinal_cert.signature is not None else None,
+        )
         if not ok_lc or longitudinal_cert.status != "VERIFIED":
             raise DossierError(f"Invalid or failed LongitudinalContinuityCertificate: {'; '.join(lc_errs)}")
         long_status = longitudinal_cert.status
@@ -434,7 +447,10 @@ def compile_mrm_examination_dossier(
     # 8. Optional Statutory CTR Cash Aggregation Certificate
     ctr_status: str | None = None
     if ctr_cert is not None:
-        ok_ctr, ctr_errs = verify_ctr_aggregation_certificate(ctr_cert)
+        ok_ctr, ctr_errs = verify_ctr_aggregation_certificate(
+            ctr_cert,
+            public_key_pem=sub_pub_pem if ctr_cert.signature is not None else None,
+        )
         if not ok_ctr:
             raise DossierError(f"Invalid CTRAggregationCertificate: {'; '.join(ctr_errs)}")
         ctr_status = ctr_cert.status
@@ -782,6 +798,9 @@ def verify_mrm_examination_dossier(
                 continue
             raw_bytes = resolved.read_bytes()
 
+        if art.kind == "BANK_POLICY_PACK":
+            saw_policy = True
+
         if raw_bytes is None:
             continue
 
@@ -798,7 +817,6 @@ def verify_mrm_examination_dossier(
 
         # Deep semantic cross-binding verification of constituent artifacts
         if art.kind == "BANK_POLICY_PACK":
-            saw_policy = True
             try:
                 pol = BankPolicyPack.model_validate(json.loads(raw_bytes.decode("utf-8")))
                 if pol.policy_digest() != pinned_policy_digest:
@@ -810,7 +828,8 @@ def verify_mrm_examination_dossier(
         elif art.kind == "BTL_GOVERNANCE_REPORT":
             try:
                 btl_data = json.loads(raw_bytes.decode("utf-8"))
-                ok_b, b_errs = verify_btl_governance_report(btl_data)
+                sub_pub = public_key_pem if btl_data.get("signature") is not None else None
+                ok_b, b_errs = verify_btl_governance_report(btl_data, public_key_pem=sub_pub)
                 if not ok_b:
                     errors.extend(f"BTL artifact: {e}" for e in b_errs)
                 # Enforce exact policy_digest cross-binding between BTL candidate and dossier policy_pack (M264 target)
@@ -826,7 +845,8 @@ def verify_mrm_examination_dossier(
         elif art.kind == "OPERATIONAL_DRIFT_REPORT":
             try:
                 dr_data = json.loads(raw_bytes.decode("utf-8"))
-                ok_d, d_errs = verify_operational_drift_report(dr_data)
+                sub_pub = public_key_pem if dr_data.get("signature") is not None else None
+                ok_d, d_errs = verify_operational_drift_report(dr_data, public_key_pem=sub_pub)
                 if not ok_d:
                     errors.extend(f"Drift artifact: {e}" for e in d_errs)
                 if dr_data.get("policy_digest") not in (None, pinned_policy_digest):
@@ -836,7 +856,8 @@ def verify_mrm_examination_dossier(
         elif art.kind == "FEDERATED_DRIFT_CONSENSUS":
             try:
                 fc_data = json.loads(raw_bytes.decode("utf-8"))
-                ok_fc, fc_errs = verify_federated_drift_consensus_report(fc_data)
+                sub_pub = public_key_pem if fc_data.get("signature") is not None else None
+                ok_fc, fc_errs = verify_federated_drift_consensus_report(fc_data, public_key_pem=sub_pub)
                 if not ok_fc:
                     errors.extend(f"Federated drift consensus artifact: {e}" for e in fc_errs)
             except Exception as exc:
@@ -851,7 +872,8 @@ def verify_mrm_examination_dossier(
         elif art.kind == "LONGITUDINAL_CONTINUITY_CERT":
             try:
                 lc_data = json.loads(raw_bytes.decode("utf-8"))
-                ok_lc, lc_errs = verify_longitudinal_continuity_certificate(lc_data)
+                sub_pub = public_key_pem if lc_data.get("signature") is not None else None
+                ok_lc, lc_errs = verify_longitudinal_continuity_certificate(lc_data, public_key_pem=sub_pub)
                 if not ok_lc or lc_data.get("status") != "VERIFIED":
                     errors.extend(f"Longitudinal cert artifact: {e}" for e in lc_errs)
                     if lc_data.get("status") != "VERIFIED":
@@ -861,7 +883,8 @@ def verify_mrm_examination_dossier(
         elif art.kind == "CTR_AGGREGATION_CERT":
             try:
                 ctr_data = json.loads(raw_bytes.decode("utf-8"))
-                ok_c, c_errs = verify_ctr_aggregation_certificate(ctr_data)
+                sub_pub = public_key_pem if ctr_data.get("signature") is not None else None
+                ok_c, c_errs = verify_ctr_aggregation_certificate(ctr_data, public_key_pem=sub_pub)
                 if not ok_c:
                     errors.extend(f"CTR cert artifact: {e}" for e in c_errs)
             except Exception as exc:

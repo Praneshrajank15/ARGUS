@@ -247,28 +247,29 @@ def extract_prior_case_anchor_from_bundle_zip(
     with zipfile.ZipFile(p, "r") as zf:
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
 
-    prop_raw = manifest.get("proposal")
-    if not isinstance(prop_raw, Mapping):
-        raise LongitudinalError(f"Bundle {p} manifest missing proposal block")
+    case_raw = manifest.get("case")
+    if not isinstance(case_raw, Mapping):
+        raise LongitudinalError(f"Bundle {p} manifest missing 'case' block")
 
-    case_id = str(prop_raw.get("case_id") or "").strip()
-    subject_id = str(prop_raw.get("subject_id") or "").strip()
+    case_id = str(case_raw.get("case_id") or "").strip()
+    subject_id = str(case_raw.get("subject_id") or "").strip()
     disp_lit = _normalize_longitudinal_disposition(str(report.disposition))
 
     cited_ids = tuple(
-        sorted({str(x).strip() for x in (prop_raw.get("cited_event_ids") or ()) if str(x).strip()})
+        sorted({str(x).strip() for x in (manifest.get("cited_event_ids") or ()) if str(x).strip()})
     )
-    comp_rep = manifest.get("completeness_report")
+    ver_raw = manifest.get("verification")
+    comp_rep = ver_raw.get("completeness") if isinstance(ver_raw, Mapping) else None
     ws = (
         str(comp_rep.get("window_start_utc") or "").strip()
         if isinstance(comp_rep, Mapping)
         else ""
-    ) or str(prop_raw.get("declared_window_start_utc") or manifest.get("compiled_at_utc") or "")
+    ) or str(case_raw.get("declared_window_start_utc") or manifest.get("compiled_at_utc") or "")
     we = (
         str(comp_rep.get("window_end_utc") or "").strip()
         if isinstance(comp_rep, Mapping)
         else ""
-    ) or str(prop_raw.get("declared_window_end_utc") or manifest.get("compiled_at_utc") or "")
+    ) or str(case_raw.get("declared_window_end_utc") or manifest.get("compiled_at_utc") or "")
 
     fincen_meta = manifest.get("fincen_reconciliation")
     whole_usd = "0"
@@ -287,6 +288,12 @@ def extract_prior_case_anchor_from_bundle_zip(
             prior_ledger.transactions[tid].model_dump(mode="json")
             for tid in sorted(prior_ledger.transactions)
         )
+    else:
+        led_raw = manifest.get("ledger")
+        snap_raw = led_raw.get("snapshot") if isinstance(led_raw, Mapping) else None
+        raw_snap_txs = snap_raw.get("transactions") if isinstance(snap_raw, Mapping) else None
+        if isinstance(raw_snap_txs, list):
+            prior_txs = tuple(dict(t) for t in raw_snap_txs if isinstance(t, Mapping))
 
     return PriorCaseAnchor(
         case_id=case_id,
@@ -670,9 +677,7 @@ def prove_longitudinal_case_continuity(
             cf_viols = verify_disposition_claims_and_counterfactuals(probe_prop, merged_ledger, cf_pol)
             for cfv in cf_viols:
                 if cfv.code in {
-                    "COUNTERFACTUAL_STRUCTURING_REFUTATION",
-                    "COUNTERFACTUAL_LAYERING_REFUTATION",
-                    "COUNTERFACTUAL_SCATTER_GATHER_REFUTATION",
+                    "COUNTERFACTUAL_FALSE_DISMISSAL",
                     "COUNTERFACTUAL_SEARCH_BUDGET_EXCEEDED",
                 }:
                     cross_triggered.add(cfv.code)
