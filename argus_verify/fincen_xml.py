@@ -15,6 +15,8 @@ Implements FinCEN BSA E-Filing XML Schema 2.0 conventions:
 """
 from __future__ import annotations
 
+import ipaddress
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -34,6 +36,53 @@ FINCEN_SCHEMA_LOCATION = "www.fincen.gov/base EFL_FinCEN_SARXBatchSchema.xsd"
 MAX_NARRATIVE_BLOCK_CHARS = 4000
 MAX_NARRATIVE_BLOCKS = 5
 MAX_NARRATIVE_TOTAL_CHARS = MAX_NARRATIVE_BLOCK_CHARS * MAX_NARRATIVE_BLOCKS
+MAX_FINCEN_ACCOUNT_NUMBER_CHARS = 40
+MAX_FINCEN_ELECTRONIC_ADDRESS_CHARS = 517
+
+_EVM_WALLET_RE = re.compile(r"^0[xX][0-9a-fA-F]{40}$")
+_TRUNCATED_EVM_WALLET_RE = re.compile(r"^0[xX][0-9a-fA-F]{38}$")
+_BECH32_WALLET_RE = re.compile(r"^(?:bc1|tb1)[a-zA-Z0-9]{25,87}$")
+_CVC_PREFIX_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]{40}|(?:bc1|tb1)[a-zA-Z0-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|T[1-9A-HJ-NP-Za-km-z]{33})$")
+
+
+def is_digital_wallet_address(identifier: str) -> bool:
+    """Return True when an account identifier is an on-chain CVC/stablecoin wallet address."""
+    clean = identifier.strip()
+    return bool(_EVM_WALLET_RE.fullmatch(clean) or _BECH32_WALLET_RE.fullmatch(clean) or _CVC_PREFIX_RE.fullmatch(clean))
+
+
+def validate_fincen_ip_address(raw_ip: str) -> str:
+    """Validate IPv4 (first octet 1..255 per FinCEN XML 2.0) or IPv6 address strictly via stdlib `ipaddress`."""
+    clean = raw_ip.strip()
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\t", " ")):
+        raise ValueError(f"Invalid FinCEN ActivityIPAddress value: {raw_ip!r}")
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError as exc:
+        raise ValueError(f"Invalid IPv4/IPv6 address for FinCEN ActivityIPAddress: {raw_ip!r}") from exc
+    if isinstance(addr, ipaddress.IPv4Address) and int(addr.packed[0]) == 0:
+        raise ValueError(
+            f"FinCEN SAR XML 2.0 requires IPv4 first octet in 1..255, got {clean!r}"
+        )
+    return str(addr)
+
+
+@dataclass(frozen=True)
+class FinCENIPAddressIndicator:
+    """Structured FinCEN SAR XML 2.0 `<fc2:ActivityIPAddress>` indicator."""
+
+    ip_address: str
+    timestamp_utc: str | None = None
+
+
+@dataclass(frozen=True)
+class FinCENCyberEventIndicator:
+    """Structured FinCEN SAR XML 2.0 `<fc2:CyberEventIndicators>` indicator."""
+
+    event_type_code: str  # e.g., "1" (Command & Control), "5" (Suspicious IP/Wallet), "999" (Other)
+    event_value_text: str
+    event_timestamp_utc: str | None = None
+    other_type_text: str | None = None
 
 # Official FinCEN SAR XML 2.0 SuspiciousActivityTypeID / SubtypeID mappings
 TYPOLOGY_TO_FINCEN_CLASSIFICATION: dict[str, tuple[str, str]] = {
@@ -70,6 +119,8 @@ class FilingInstitutionConfig:
     activity_institution_rssd: str | None = None
     filing_date_yyyymmdd: str | None = None
     is_continuing_activity: bool = False
+    activity_ip_addresses: tuple[FinCENIPAddressIndicator, ...] = ()
+    cyber_event_indicators: tuple[FinCENCyberEventIndicator, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,6 +133,9 @@ class FinCENCompilationResult:
     classifications: list[dict[str, str]]
     fx_conversions: dict[str, dict[str, str]] = field(default_factory=dict)
     unconverted_currencies: list[str] = field(default_factory=list)
+    digital_wallet_addresses: list[str] = field(default_factory=list)
+    ip_indicator_count: int = 0
+    cyber_indicator_count: int = 0
 
     def reconciliation_metadata(self) -> dict[str, Any]:
         meta: dict[str, Any] = {
@@ -96,6 +150,12 @@ class FinCENCompilationResult:
             meta["fx_conversions"] = {k: dict(v) for k, v in sorted(self.fx_conversions.items())}
         if self.unconverted_currencies:
             meta["unconverted_currencies"] = list(self.unconverted_currencies)
+        if self.digital_wallet_addresses:
+            meta["digital_wallet_addresses"] = list(self.digital_wallet_addresses)
+        if self.ip_indicator_count:
+            meta["ip_indicator_count"] = self.ip_indicator_count
+        if self.cyber_indicator_count:
+            meta["cyber_indicator_count"] = self.cyber_indicator_count
         return meta
 
 
@@ -287,6 +347,8 @@ def compile_fincen_sar_xml(
 
     seq = 4
 
+    emitted_wallets: list[str] = []
+
     def _add_party(party_type: str, legal_name: str, *, entity_ind: bool = True, tin: str | None = None, accounts: list[str] | None = None) -> None:
         nonlocal seq
         party = ET.SubElement(activity, _q("Party"), {"SeqNum": str(seq)})
@@ -310,11 +372,38 @@ def compile_fincen_sar_xml(
             pid_num = ET.SubElement(pid, _q("PartyIdentificationNumberText"))
             pid_num.text = tin
         if accounts:
+            wallet_ids: list[str] = []
+            bank_acct_ids: list[str] = []
             for aid in accounts:
+                clean_aid = aid.strip()
+                if is_digital_wallet_address(clean_aid):
+                    if len(clean_aid) > MAX_FINCEN_ELECTRONIC_ADDRESS_CHARS:
+                        raise ValueError(
+                            f"Digital wallet address exceeds FinCEN ElectronicAddress limit ({MAX_FINCEN_ELECTRONIC_ADDRESS_CHARS} chars)"
+                        )
+                    wallet_ids.append(clean_aid)
+                else:
+                    if len(clean_aid) > MAX_FINCEN_ACCOUNT_NUMBER_CHARS:
+                        raise ValueError(
+                            f"Account identifier {clean_aid!r} ({len(clean_aid)} chars) exceeds FinCEN SAR XML 2.0 "
+                            f"40-char AccountNumberText limit; silent truncation is forbidden"
+                        )
+                    bank_acct_ids.append(clean_aid)
+            # Emit lossless ElectronicAddress (type 'U') for 42-char EVM / CVC wallets before Account elements
+            for wid in wallet_ids:
+                eaddr = ET.SubElement(party, _q("ElectronicAddress"), {"SeqNum": str(seq)})
+                seq += 1
+                etype = ET.SubElement(eaddr, _q("ElectronicAddressTypeCode"))
+                etype.text = "U"
+                etext = ET.SubElement(eaddr, _q("ElectronicAddressText"))
+                etext.text = wid
+                if wid not in emitted_wallets:
+                    emitted_wallets.append(wid)
+            for aid in bank_acct_ids:
                 acct_el = ET.SubElement(party, _q("Account"), {"SeqNum": str(seq)})
                 seq += 1
                 acct_num = ET.SubElement(acct_el, _q("AccountNumberText"))
-                acct_num.text = aid[:40]
+                acct_num.text = aid
                 if party_type == "33":
                     paa = ET.SubElement(acct_el, _q("PartyAccountAssociation"), {"SeqNum": str(seq)})
                     seq += 1
@@ -378,6 +467,41 @@ def compile_fincen_sar_xml(
         st_el.text = subtype_id
         class_meta.append({"type_id": type_id, "subtype_id": subtype_id})
 
+    # Optional structured ActivityIPAddress & CyberEventIndicators (strict FinCEN SAR XML 2.0 XSD sequence)
+    for ip_ind in inst.activity_ip_addresses:
+        canon_ip = validate_fincen_ip_address(ip_ind.ip_address)
+        ip_el = ET.SubElement(activity, _q("ActivityIPAddress"), {"SeqNum": str(seq)})
+        seq += 1
+        ip_txt = ET.SubElement(ip_el, _q("IPAddressText"))
+        ip_txt.text = canon_ip
+        if ip_ind.timestamp_utc:
+            ip_dt = parse_utc_timestamp(ip_ind.timestamp_utc)
+            d_el = ET.SubElement(ip_el, _q("ActivityIPAddressDateText"))
+            d_el.text = ip_dt.strftime("%Y%m%d")
+            t_el = ET.SubElement(ip_el, _q("ActivityIPAddressTimeStampText"))
+            t_el.text = ip_dt.strftime("%H:%M:%S")
+
+    for cyb_ind in inst.cyber_event_indicators:
+        code_clean = cyb_ind.event_type_code.strip()
+        val_clean = cyb_ind.event_value_text.strip()
+        if not code_clean or not val_clean:
+            raise ValueError("FinCENCyberEventIndicator requires non-empty event_type_code and event_value_text")
+        cyb_el = ET.SubElement(activity, _q("CyberEventIndicators"), {"SeqNum": str(seq)})
+        seq += 1
+        c_code = ET.SubElement(cyb_el, _q("CyberEventIndicatorsTypeCode"))
+        c_code.text = code_clean
+        c_val = ET.SubElement(cyb_el, _q("EventValueText"))
+        c_val.text = val_clean[:4000]
+        if cyb_ind.event_timestamp_utc:
+            cdt = parse_utc_timestamp(cyb_ind.event_timestamp_utc)
+            cd_el = ET.SubElement(cyb_el, _q("CyberEventDateText"))
+            cd_el.text = cdt.strftime("%Y%m%d")
+            ct_el = ET.SubElement(cyb_el, _q("CyberEventTimeStampText"))
+            ct_el.text = cdt.strftime("%H:%M:%S")
+        if cyb_ind.other_type_text:
+            co_el = ET.SubElement(cyb_el, _q("CyberEventTypeOtherText"))
+            co_el.text = cyb_ind.other_type_text.strip()[:50]
+
     # ActivityNarrativeInformation sibling blocks (strictly <= 4000 chars each, <= 5 blocks)
     for block_idx, chunk in enumerate(narrative_chunks, 1):
         narr_el = ET.SubElement(activity, _q("ActivityNarrativeInformation"), {"SeqNum": str(seq)})
@@ -399,6 +523,9 @@ def compile_fincen_sar_xml(
         classifications=class_meta,
         fx_conversions=fx_conversions,
         unconverted_currencies=unconverted_currencies,
+        digital_wallet_addresses=emitted_wallets,
+        ip_indicator_count=len(inst.activity_ip_addresses),
+        cyber_indicator_count=len(inst.cyber_event_indicators),
     )
 
 
@@ -407,10 +534,14 @@ _ACTIVITY_CHILD_RANKS: dict[str, int] = {
     _q("ActivityAssociation"): 1,
     _q("Party"): 2,
     _q("SuspiciousActivity"): 3,
-    _q("ActivityNarrativeInformation"): 4,
+    _q("ActivityIPAddress"): 4,
+    _q("CyberEventIndicators"): 5,
+    _q("ActivityNarrativeInformation"): 6,
 }
 _REPEATABLE_ACTIVITY_TAGS: frozenset[str] = frozenset({
     _q("Party"),
+    _q("ActivityIPAddress"),
+    _q("CyberEventIndicators"),
     _q("ActivityNarrativeInformation"),
 })
 _PARTY_CHILD_RANKS: dict[str, int] = {
@@ -418,11 +549,13 @@ _PARTY_CHILD_RANKS: dict[str, int] = {
     _q("IndividualEntityIndicator"): 1,
     _q("PartyName"): 2,
     _q("PartyIdentification"): 3,
-    _q("Account"): 4,
+    _q("ElectronicAddress"): 4,
+    _q("Account"): 5,
 }
 _REPEATABLE_PARTY_TAGS: frozenset[str] = frozenset({
     _q("PartyName"),
     _q("PartyIdentification"),
+    _q("ElectronicAddress"),
     _q("Account"),
 })
 _SUSP_CHILD_RANKS: dict[str, int] = {
@@ -541,10 +674,26 @@ def validate_fincen_sar_xml(
                 errors.append(
                     f"Activity {a_idx} Party {p_idx} (type {code}): must have exactly 1 legal PartyName ('L'), found {len(legal_names)}"
                 )
+            for ea_idx, ea_node in enumerate(party.findall(_q("ElectronicAddress")), 1):
+                ea_type = ea_node.findtext(_q("ElectronicAddressTypeCode"), default="").strip()
+                ea_txt = ea_node.findtext(_q("ElectronicAddressText"), default="").strip()
+                if ea_type not in ("E", "U") or not ea_txt or len(ea_txt) > MAX_FINCEN_ELECTRONIC_ADDRESS_CHARS:
+                    errors.append(
+                        f"Activity {a_idx} Party {p_idx} ElectronicAddress {ea_idx}: invalid type ({ea_type!r}) or text length"
+                    )
             for acct_idx, acct_node in enumerate(party.findall(_q("Account")), 1):
                 acct_num_txt = acct_node.findtext(_q("AccountNumberText"), default="").strip()
                 if not acct_num_txt:
                     errors.append(f"Activity {a_idx} Party {p_idx} Account {acct_idx}: missing AccountNumberText")
+                elif len(acct_num_txt) > MAX_FINCEN_ACCOUNT_NUMBER_CHARS:
+                    errors.append(
+                        f"Activity {a_idx} Party {p_idx} Account {acct_idx}: AccountNumberText length ({len(acct_num_txt)}) exceeds 40-char limit"
+                    )
+                elif _TRUNCATED_EVM_WALLET_RE.fullmatch(acct_num_txt):
+                    errors.append(
+                        f"Activity {a_idx} Party {p_idx} Account {acct_idx}: TRUNCATED_EVM_WALLET_ADDRESS ({acct_num_txt!r}); "
+                        "42-char EVM/CVC wallets must be emitted losslessly in <ElectronicAddress>"
+                    )
                 if code == "33":
                     paa_node = acct_node.find(_q("PartyAccountAssociation"))
                     paa_type = paa_node.findtext(_q("PartyAccountAssociationTypeCode"), default="").strip() if paa_node is not None else ""
@@ -628,6 +777,21 @@ def validate_fincen_sar_xml(
                     errors.append(f"Activity {a_idx}: duplicate SuspiciousActivityClassification ({tid}, {stid})")
                 else:
                     seen_subtypes.add((tid, stid))
+
+        for ip_idx, ip_node in enumerate(act.findall(_q("ActivityIPAddress")), 1):
+            ip_val = ip_node.findtext(_q("IPAddressText"), default="").strip()
+            try:
+                validate_fincen_ip_address(ip_val)
+            except ValueError as exc:
+                errors.append(f"Activity {a_idx} ActivityIPAddress {ip_idx}: {exc}")
+
+        for cyb_idx, cyb_node in enumerate(act.findall(_q("CyberEventIndicators")), 1):
+            c_code = cyb_node.findtext(_q("CyberEventIndicatorsTypeCode"), default="").strip()
+            c_val = cyb_node.findtext(_q("EventValueText"), default="").strip()
+            if not c_code or not c_val:
+                errors.append(
+                    f"Activity {a_idx} CyberEventIndicators {cyb_idx}: missing CyberEventIndicatorsTypeCode or EventValueText"
+                )
 
         narr_nodes = act.findall(_q("ActivityNarrativeInformation"))
         if not narr_nodes:

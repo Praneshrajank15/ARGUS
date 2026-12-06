@@ -301,6 +301,9 @@ class VerificationPolicy:
     allow_exact_policy_fallback: bool = False
     knowledge_cutoff_utc: str | None = None
     run_legacy_counterfactual_with_pack: bool = False
+    delegator_public_key_pem: bytes | None = None
+    require_signed_agent_delegation: bool = False
+    verification_reference_utc: str | None = None
     allowed_reference_amounts: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {
             "USD": ("10000",),
@@ -770,6 +773,74 @@ def verify_investigation(
 
     eligible_cited_ids = {eid for eid in seen_cited_events if ledger.eligibility(eid)[0]}
     eligible_cited_txs = [ledger.transactions[eid] for eid in sorted(eligible_cited_ids)]
+
+    # ── 1c. Synthetic Principal / AgentDelegation Expiry, Scope & Cryptographic Signature Gate ──
+    if pol.require_signed_agent_delegation and proposal.agent_delegation is None:
+        violations.append(Violation(
+            code="AGENT_DELEGATION_REQUIRED",
+            field="agent_delegation",
+            message="VerificationPolicy requires a cryptographically signed AgentDelegation envelope",
+        ))
+    elif proposal.agent_delegation is not None:
+        deleg = proposal.agent_delegation
+        if deleg.expires_at_utc is not None:
+            exp_dt = parse_utc_timestamp(deleg.expires_at_utc)
+            ref_dt_candidate = (
+                parse_utc_timestamp(pol.verification_reference_utc)
+                if pol.verification_reference_utc is not None
+                else (
+                    parse_utc_timestamp(pol.knowledge_cutoff_utc)
+                    if pol.knowledge_cutoff_utc is not None
+                    else (max(parse_utc_timestamp(tx.event_at) for tx in eligible_cited_txs) if eligible_cited_txs else None)
+                )
+            )
+            if ref_dt_candidate is not None and ref_dt_candidate > exp_dt:
+                violations.append(Violation(
+                    code="AGENT_DELEGATION_EXPIRED",
+                    field="agent_delegation.expires_at_utc",
+                    message=(
+                        f"AgentDelegation for '{deleg.agent_id}' expired at {deleg.expires_at_utc} "
+                        f"before reference time {ref_dt_candidate.isoformat()}"
+                    ),
+                    expected=f">= {ref_dt_candidate.isoformat()}",
+                    observed=deleg.expires_at_utc,
+                ))
+        if deleg.allowed_case_ids is not None and proposal.case_id not in {c.strip() for c in deleg.allowed_case_ids}:
+            violations.append(Violation(
+                code="AGENT_DELEGATION_SCOPE_VIOLATION",
+                field="agent_delegation.allowed_case_ids",
+                message=f"Agent '{deleg.agent_id}' is not delegated for case_id '{proposal.case_id}'",
+                expected=", ".join(sorted(deleg.allowed_case_ids)),
+                observed=proposal.case_id,
+            ))
+        if deleg.max_cited_events is not None and len(proposal.cited_event_ids) > deleg.max_cited_events:
+            violations.append(Violation(
+                code="AGENT_DELEGATION_SCOPE_VIOLATION",
+                field="agent_delegation.max_cited_events",
+                message=(
+                    f"Agent '{deleg.agent_id}' cited {len(proposal.cited_event_ids)} event(s), "
+                    f"exceeding delegated cap ({deleg.max_cited_events})"
+                ),
+                expected=f"<= {deleg.max_cited_events}",
+                observed=str(len(proposal.cited_event_ids)),
+            ))
+        if pol.delegator_public_key_pem is not None or pol.require_signed_agent_delegation:
+            if pol.delegator_public_key_pem is None:
+                violations.append(Violation(
+                    code="AGENT_DELEGATION_SIGNATURE_INVALID",
+                    field="agent_delegation.delegation_signature",
+                    message="VerificationPolicy requires delegator_public_key_pem when require_signed_agent_delegation=True",
+                ))
+            else:
+                from .proposer import verify_agent_delegation_signature
+
+                ok_del, del_err = verify_agent_delegation_signature(deleg, pol.delegator_public_key_pem)
+                if not ok_del:
+                    violations.append(Violation(
+                        code="AGENT_DELEGATION_SIGNATURE_INVALID",
+                        field="agent_delegation.delegation_signature",
+                        message=f"AgentDelegation cryptographic verification failed: {del_err}",
+                    ))
 
     amounts_by_currency: dict[str, list[Decimal]] = {}
     individual_amounts_by_currency: dict[str, set[Decimal]] = {}

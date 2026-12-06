@@ -7,12 +7,17 @@ Supports BOTH high-value compliance workflows:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .canonical import parse_utc_timestamp
+from .canonical import canonical_digest, parse_utc_timestamp
 from .claim_ir import ClaimIR, ClaimIRCompilationProof, StructuredExclusion, TypedHole
+from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
+
+AGENT_DELEGATION_DIGEST_DOMAIN = b"argus.agent.delegation.v1"
+AGENT_DELEGATION_SIG_DOMAIN = b"argus.agent.delegation.sig.v1"
 
 FORBIDDEN_AGENT_DELEGATION_SCOPES: frozenset[str] = frozenset({
     "SIGN_FILING",
@@ -33,6 +38,9 @@ class AgentDelegation(BaseModel):
     allowed_scopes: list[str] = Field(min_length=1)
     session_id: str | None = Field(default=None, max_length=128)
     expires_at_utc: str | None = Field(default=None, max_length=64)
+    allowed_case_ids: list[str] | None = Field(default=None)
+    max_cited_events: int | None = Field(default=None, ge=1)
+    delegation_signature: dict[str, str] | None = Field(default=None)
 
     @model_validator(mode="after")
     def _validate_delegation(self) -> AgentDelegation:
@@ -46,7 +54,60 @@ class AgentDelegation(BaseModel):
                 raise ValueError(f"Forbidden un-attenuated synthetic principal scope: {norm}")
         if self.expires_at_utc is not None:
             parse_utc_timestamp(self.expires_at_utc)
+        if self.allowed_case_ids is not None:
+            if not self.allowed_case_ids or any(not c.strip() for c in self.allowed_case_ids):
+                raise ValueError("AgentDelegation allowed_case_ids must contain non-empty case IDs")
         return self
+
+    def body_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "agent_id": self.agent_id.strip(),
+            "delegator_principal_id": self.delegator_principal_id.strip(),
+            "allowed_scopes": sorted({s.strip().upper() for s in self.allowed_scopes}),
+            "session_id": self.session_id,
+            "expires_at_utc": (
+                parse_utc_timestamp(self.expires_at_utc).isoformat().replace("+00:00", "Z")
+                if self.expires_at_utc is not None
+                else None
+            ),
+        }
+        if self.allowed_case_ids is not None:
+            out["allowed_case_ids"] = sorted({c.strip() for c in self.allowed_case_ids})
+        if self.max_cited_events is not None:
+            out["max_cited_events"] = self.max_cited_events
+        return out
+
+    def delegation_digest(self) -> str:
+        return canonical_digest(self.body_dict(), domain=AGENT_DELEGATION_DIGEST_DOMAIN)
+
+
+def sign_agent_delegation(delegation: AgentDelegation, delegator_signer: AnySigner) -> AgentDelegation:
+    """Cryptographically bind an `AgentDelegation` with an Ed25519 or FIPS 204 Hybrid delegator signature."""
+    sig = serialize_signature_envelope(delegator_signer, AGENT_DELEGATION_SIG_DOMAIN, delegation.delegation_digest())
+    return delegation.model_copy(update={"delegation_signature": sig})
+
+
+def verify_agent_delegation_signature(
+    delegation: AgentDelegation | Mapping[str, Any],
+    delegator_public_key_pem: bytes,
+) -> tuple[bool, str | None]:
+    """Independently verify a signed `AgentDelegation` against the delegator's public key PEM."""
+    try:
+        obj = delegation if isinstance(delegation, AgentDelegation) else AgentDelegation.model_validate(delegation)
+    except Exception as exc:
+        return False, f"Malformed AgentDelegation: {exc}"
+    if obj.delegation_signature is None:
+        return False, "AgentDelegation missing required cryptographic delegation_signature"
+    digest = obj.delegation_digest()
+    ok, err = verify_any_signature_envelope(
+        delegator_public_key_pem,
+        AGENT_DELEGATION_SIG_DOMAIN,
+        digest,
+        obj.delegation_signature,
+    )
+    if not ok or obj.delegation_signature.get("signed_digest") != digest:
+        return False, err or "AgentDelegation signed_digest mismatch"
+    return True, None
 
 
 class SumByCurrencyClaim(BaseModel):

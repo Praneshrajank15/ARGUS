@@ -1207,7 +1207,7 @@ def test_d3_travel_rule_31_cfr_1010_410f_ivms101_genius_freeze_cli_and_sidecar(t
             rail="FEDWIRE_LEGACY",
             amount="5000.00",
             currency="USD",
-            execution_date_utc="2026-06-15T10:05:00Z",
+            execution_date_utc="2025-06-15T10:05:00Z",  # Pre-2025-07-14 Fedwire ISO 20022 cutover historical replay
             originator_name="Acme Manufacturing Corp",
             originator_account_or_wallet="021000021-998877",
             originator_address="",  # Permitted ONLY on legacy Fedwire under 31 CFR 1010.410(f)
