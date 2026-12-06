@@ -240,8 +240,10 @@ def _journey_j1_first_use_demo(tmp: Path, *, inject_fault: bool = False) -> tupl
     assert rc == 0, f"argus demo failed rc={rc}: {stderr}"
     payload = json.loads(stdout)
     assert payload["all_morphisms_passed"] is True
+    assert payload["stages"]["pi_intake"]["signed"] is True
     assert payload["stages"]["pi_settle"]["clean_status"] == "VERIFIED"
     assert payload["stages"]["pi_sql"]["omitted_rows"] == 3
+    assert payload["stages"]["pi_cose"]["intake_mapping_status"] == "VERIFIED"
     assert payload["stages"]["pi_cose"]["settlement_anchor_status"] == "VERIFIED"
     assert payload["stages"]["pi_cose"]["smuggled_payload_rejected"] is True
     assert out_zip.is_file()
@@ -269,7 +271,7 @@ def _journey_j1_first_use_demo(tmp: Path, *, inject_fault: bool = False) -> tupl
         ("CLI argus demo", "SQLite read-only", "Z3/Exact-Lattice", "Ed25519+COSE_Sign1", "Disk .zip + Static UI"),
         (),
         (
-            "5-Morphism demo rc=0 (pi_SETTLE+pi_SQL+pi_Z3/IR+pi_COSE)",
+            "6-Morphism demo rc=0 (pi_INTAKE+pi_SETTLE+pi_SQL+pi_Z3/IR+pi_COSE)",
             "Hardened .zip on disk verified with FinCEN XML & COSE_Sign1",
             "Zero-salt static SWA export verified on disk",
         ),
@@ -3613,13 +3615,133 @@ def _journey_j26_federated_drift_consensus_and_mrm_dossier(
     )
 
 
+def _journey_j27_newcomer_to_mlro_last_mile_product_loop(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.crypto import Ed25519Signer
+
+    ws_dir = tmp / "pilot"
+    rc_ws, out_ws, err_ws = _run_cli(["demo", "--workspace", str(ws_dir), "--format", "json"])
+    assert rc_ws == 0, f"demo --workspace failed: {err_ws}"
+    ws_doc = json.loads(out_ws)["workspace"]
+    assert ws_doc["verified"] is True and ws_doc["zero_private_keys_written"] is True
+    assert len(ws_doc["files"]) == 9
+
+    # 1. Standalone TMS CSV conservation audit (`argus verify --ledger <csv> --intake-map auto`)
+    rc_lo, out_lo, err_lo = _run_cli([
+        "verify", "--ledger", str(ws_dir / "unit21_alert.csv"), "--intake-map", "auto", "--format", "json",
+    ])
+    assert rc_lo == 0, f"standalone TMS intake failed: {err_lo}"
+    assert json.loads(out_lo)["volume_by_currency"] == {"USD": "29500"}
+
+    # 2. Generate real compiler & independent MLRO keys, customize FilingInstitutionConfig, and seal with auto-signed pi_INTAKE
+    comp = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
+    comp_k = tmp / "comp.pem"
+    comp_p = tmp / "comp.pub.pem"
+    mlro_k = tmp / "mlro.pem"
+    mlro_p = tmp / "mlro.pub.pem"
+    comp_k.write_bytes(comp.private_key_pem())
+    comp_p.write_bytes(comp.public_key_pem())
+    mlro_k.write_bytes(mlro.private_key_pem())
+    mlro_p.write_bytes(mlro.public_key_pem())
+
+    filing_cfg_path = tmp / "filing_cfg.json"
+    cfg_data = json.loads((ws_dir / "filing_institution.json").read_text(encoding="utf-8"))
+    if inject_fault:
+        # Fault injection: revert TIN back to draft placeholder 000000000 -> fail-closed extraction MUST reject (rc=1)
+        cfg_data["filing_institution_tin"] = "000000000"
+    filing_cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+
+    custom_zip = tmp / "custom_sealed.zip"
+    rc_s, out_s, err_s = _run_cli([
+        "verify",
+        "--ledger", str(ws_dir / "unit21_alert.csv"),
+        "--intake-map", "auto",
+        "--claim-ir", str(ws_dir / "claim_ir.json"),
+        "--policy-pack", str(ws_dir / "bank_sop.yaml"),
+        "--filing-config", str(filing_cfg_path),
+        "--seal", str(custom_zip),
+        "--key", str(comp_k),
+        "--format", "json",
+    ])
+    assert rc_s == 0, f"custom --seal failed: {err_s}"
+    assert custom_zip.is_file()
+
+    # 3. Export air-gapped HTML + CaMeL /md workpaper for MLRO review
+    wp_dir = tmp / "mlro_workpaper"
+    rc_wp, out_wp, err_wp = _run_cli([
+        "verify", str(custom_zip),
+        "--compiler-pub", str(comp_p),
+        "--intake-pub", str(comp_p),
+        "--export-workpaper", str(wp_dir),
+        "--format", "json",
+    ])
+    assert rc_wp == 0, f"workpaper export failed: {err_wp}"
+    wp_json = json.loads(out_wp)
+    assert wp_json["intake_mapping_status"] == "VERIFIED"
+    assert wp_json["workpaper_export"]["zero_salts_verified"] is True
+    assert (wp_dir / "index.html").is_file() and (wp_dir / "index.md").is_file()
+
+    # 4. Independent MLRO approval sign-off
+    approved_zip = tmp / "custom_approved.zip"
+    rc_ap, _, err_ap = _run_cli([
+        "verify", str(custom_zip),
+        "--approve-out", str(approved_zip),
+        "--reviewer-id", "mlro-j27-independent",
+        "--key", str(mlro_k),
+        "--format", "json",
+    ])
+    assert rc_ap == 0, f"MLRO approval failed: {err_ap}"
+
+    # 5. Fail-closed FinCEN SAR XML 2.0 extraction (MUST go red under inject_fault placeholder TIN!)
+    out_xml = tmp / "fincen_submission.xml"
+    rc_ex, out_ex, err_ex = _run_cli([
+        "verify", str(approved_zip),
+        "--compiler-pub", str(comp_p),
+        "--reviewer-pub", str(mlro_p),
+        "--intake-pub", str(comp_p),
+        "--extract-fincen-xml", str(out_xml),
+        "--format", "json",
+    ])
+    assert rc_ex == 0, f"fail-closed FinCEN XML extract failed rc={rc_ex}: {err_ex}"
+    assert json.loads(out_ex)["filing_readiness"] == "EFILING_SUBMISSION_READY"
+    assert out_xml.is_file()
+
+    # 6. 31 U.S.C. 5318(g)(2) salt-redacted archive export & offline re-verification
+    redacted_zip = tmp / "custom_redacted.zip"
+    rc_rd, out_rd, err_rd = _run_cli([
+        "verify", str(approved_zip),
+        "--compiler-pub", str(comp_p),
+        "--reviewer-pub", str(mlro_p),
+        "--intake-pub", str(comp_p),
+        "--require-approval",
+        "--export-redacted-bundle", str(redacted_zip),
+        "--format", "json",
+    ])
+    assert rc_rd == 0, f"salt-redacted export failed: {err_rd}"
+    assert json.loads(out_rd)["salts_stripped"] is True
+    with zipfile.ZipFile(redacted_zip, "r") as zf:
+        assert "salts.json" not in zf.namelist()
+
+    return (
+        ("CLI demo --workspace", "Signed pi_INTAKE --seal", "Air-gapped HTML/md workpaper", "MLRO --approve-out", "Fail-closed FinCEN XML extract", "Salt-redacted .zip"),
+        (),
+        (
+            "9 zero-key editable starter files materialized & verified live",
+            "Custom CSV + ClaimIR + SOP + FilingInstitutionConfig sealed with auto-signed pi_INTAKE",
+            "Air-gapped HTML/md workpaper exported (0 salts), MLRO approved, FinCEN XML extracted (EFILING_SUBMISSION_READY), and salt-redacted archive verified",
+        ),
+    )
+
+
 def run_all_journeys(
     *,
     prove_checks_can_fail: bool = False,
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 26 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 27 ranked actor journeys, optionally proving each check fails on injected fault."""
     specs: list[
         tuple[
             str,
@@ -3628,7 +3750,7 @@ def run_all_journeys(
             Callable[[Path, bool], tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]],
         ]
     ] = [
-        ("J1", "Newcomer: Zero-key 5-Morphism demo & static UI export", "Rung 2 (E2E real local boundaries)", lambda p, f: _journey_j1_first_use_demo(p, inject_fault=f)),
+        ("J1", "Newcomer: Zero-key 6-Morphism demo & static UI export", "Rung 2 (E2E real local boundaries)", lambda p, f: _journey_j1_first_use_demo(p, inject_fault=f)),
         ("J2", "AML Platform: 5-Morphism Sidecar SQL->Settle->Compile->Verify->Inspector", "Rung 3 (E2E ASGI + real SQL/crypto/disk)", lambda p, f: _journey_j2_sidecar_5morphism(p, inject_fault=f)),
         ("J3", "Independent MLRO: TypedHole gate, anti-bypass & reseal with SCITT", "Rung 2 (E2E real CLI + disk zip/JSONL)", lambda p, f: _journey_j3_mlro_typedhole_reseal(p, inject_fault=f)),
         ("J4", "PQC Officer: Native FIPS 204 Hybrid ML-DSA-65 lifecycle & anti-downgrade", "Rung 2 (E2E real OpenSSL ML-DSA-65 + CLI/ASGI)", lambda p, f: _journey_j4_hybrid_pqc_lifecycle(p, inject_fault=f)),
@@ -3664,6 +3786,7 @@ def run_all_journeys(
         ("J24", "BSA Investigator: Continuing-SAR XML 2.0, Anti-Alert-Splitting Continuity & DST Business-Day CTR Proof", "Rung 3 (E2E real prior .zip + CLI + ASGI Sidecar + MCP)", lambda p, f: _journey_j24_continuing_sar_longitudinal_and_dst_ctr(p, inject_fault=f)),
         ("J25", "Treasury & Crypto Compliance Officer: FedNow camt.056/029/pacs.002 Finality & Chainalysis/Stripe Intake", "Rung 2 (E2E real ISO 20022 XMLs + CSV presets + CLI)", lambda p, f: _journey_j25_instant_rail_recalls_and_chainalysis_stripe_intake(p, inject_fault=f)),
         ("J26", "Model Risk & Federal Examiner: Post-TMNL k-Anonymous Federated Drift Consensus & Audience-Safe MRM Dossier", "Rung 3 (E2E real 3-peer quorum + disk dossiers + CLI/Sidecar/MCP)", lambda p, f: _journey_j26_federated_drift_consensus_and_mrm_dossier(p, inject_fault=f)),
+        ("J27", "Newcomer-to-MLRO Product Loop: --workspace -> Signed pi_INTAKE Seal -> Workpaper -> Fail-Closed FinCEN & Redacted Export", "Rung 2 (E2E real CLI + disk ZIP/XML/HTML/MD)", lambda p, f: _journey_j27_newcomer_to_mlro_last_mile_product_loop(p, inject_fault=f)),
     ]
 
     results: list[JourneyResult] = []
@@ -3711,7 +3834,7 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 26 ranked argus-verify v2.6 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 27 ranked argus-verify v2.7 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -3763,7 +3886,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"argus-verify v2.6 E2E Journey Verification "
+            f"argus-verify v2.7 E2E Journey Verification "
             f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
             f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
         )
@@ -3779,7 +3902,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 26 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL 27 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 

@@ -2828,6 +2828,55 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement='if False and btl_data.get("candidate_policy_digest") != pinned_policy_digest:',
         fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_mrm_examination_dossier_audience_redaction_cli_sidecar_mcp_and_canary72",),
     ),
+    # ── v2.7 Last-Mile Product Closure Mutants (M265–M270) ───────────────────
+    ComplianceMutant(
+        mutant_id="M265",
+        module="argus_verify.bundle",
+        description="v2.7 FinCEN BSA E-Filing safety regression: disable default require_approval=True gate in extract_verified_fincen_xml",
+        target="    require_approval: bool = True,\n    require_scitt: bool = False,\n    require_witness_quorum: bool = False,\n    require_submission_ready_tin: bool = True,",
+        replacement="    require_approval: bool = False,\n    require_scitt: bool = False,\n    require_witness_quorum: bool = False,\n    require_submission_ready_tin: bool = True,",
+        fast_tests=("tests/test_v27_last_mile_product_closure.py::test_v27_stage2_fincen_readiness_fail_closed_extract_redacted_and_workpaper",),
+    ),
+    ComplianceMutant(
+        mutant_id="M266",
+        module="argus_verify.bundle",
+        description="v2.7 FinCEN BSA E-Filing safety regression: bypass EFILING_SUBMISSION_READY placeholder-TIN gate in extract_verified_fincen_xml",
+        target='    if require_submission_ready_tin and xml_res.filing_readiness != "EFILING_SUBMISSION_READY":',
+        replacement='    if False and require_submission_ready_tin and xml_res.filing_readiness != "EFILING_SUBMISSION_READY":',
+        fast_tests=("tests/test_v27_last_mile_product_closure.py::test_v27_stage2_fincen_readiness_fail_closed_extract_redacted_and_workpaper",),
+    ),
+    ComplianceMutant(
+        mutant_id="M267",
+        module="argus_verify.bundle",
+        description="v2.7 31 U.S.C. 5318(g)(2) redaction regression: fail to strip salts.json inside export_salt_redacted_bundle_zip",
+        target='    redacted_members = {k: v for k, v in members.items() if k != "salts.json"}',
+        replacement="    redacted_members = dict(members)",
+        fast_tests=("tests/test_v27_last_mile_product_closure.py::test_v27_stage2_fincen_readiness_fail_closed_extract_redacted_and_workpaper",),
+    ),
+    ComplianceMutant(
+        mutant_id="M268",
+        module="argus_verify.ui.showcase",
+        description="v2.7 31 U.S.C. 5318(g)(2) workpaper regression: bypass salt/private-key marker guard in export_bundle_workpaper",
+        target='        for forbidden in ("salts_bytes", "salt_hex", "PRIVATE KEY-----"):\n            if forbidden in content:',
+        replacement='        for forbidden in ("salts_bytes", "salt_hex", "PRIVATE KEY-----"):\n            if False and forbidden in content:',
+        fast_tests=("tests/test_v27_last_mile_product_closure.py::test_v27_stage2_fincen_readiness_fail_closed_extract_redacted_and_workpaper",),
+    ),
+    ComplianceMutant(
+        mutant_id="M269",
+        module="argus_verify.server",
+        description="v2.7 Sidecar instant-rail parity regression: drop camt056_batches wiring in POST /v1/settlement/prove",
+        target="                camt056_batches=camt056_list,",
+        replacement="                camt056_batches=[],",
+        fast_tests=("tests/test_v27_last_mile_product_closure.py::test_v27_stage1_sidecar_instant_rail_settlement_and_intake_sig_parity",),
+    ),
+    ComplianceMutant(
+        mutant_id="M270",
+        module="argus_verify.cli",
+        description="v2.7 pi_INTAKE provenance regression: drop automatic IntakeMappingCertificate signing on CLI --seal --intake-map",
+        target='            else (seal_signer if (args.seal and getattr(args, "intake_map", None)) else None)',
+        replacement="            else None",
+        fast_tests=("tests/test_v27_last_mile_product_closure.py::test_v27_stage1_signed_intake_cli_sdk_mcp_webcrypto_and_standalone_audit",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""

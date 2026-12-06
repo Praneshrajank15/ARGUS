@@ -5,6 +5,26 @@ The package and wire protocol maintain backward-compatible SemVer **`1.1.0`** (`
 
 ---
 
+## [v2.7 — Last-Mile Product Closure: End-to-End Signed `pi_INTAKE`, Safe FinCEN E-Filing Extraction, Salt-Redacted Export, Offline Bundle Workpapers & 60-Second BYO-Data Onboarding] — 2026-12-06
+
+### Added & Hardened
+- **Stage 1 — End-to-End Signed `pi_INTAKE`, Standalone TMS Audit, Sidecar Instant-Rail Parity & 7th-Domain WebCrypto (`argus_verify/__init__.py`, `cli.py`, `mcp_server.py`, `server.py`, `ui/view_model.py`, `ui/assets/inspector.js`):**
+  - Closed the `pi_INTAKE` signing seam across every public surface: CLI `--seal` with `--intake-map` now automatically signs `IntakeMappingCertificate` (`argus.intake.mapping.sig.v1`) via `--intake-key` or `--key`/`--kms-uri` (`M270`), SDK `argus_verify.seal(...)` auto-signs `pi_INTAKE`, and MCP `argus_ingest_tms` + Sidecar `POST /v1/intake/tms` sign by default (`sign=True`) and return `signer_public_key_pem` across all `7` built-in presets.
+  - Added standalone CLI TMS intake conservation auditing (`argus verify --ledger <csv> --intake-map auto` with optional `--intake-key`, `--intake-pub`, and `--out`) while preserving `rc=2` on bare `--ledger` without `--proposal`/`--claim-ir`/`--intake-map`.
+  - Closed Sidecar `POST /v1/settlement/prove` instant-rail parity (`camt056_xml`, `camt029_xml`, `pacs002_xml` wired into `prove_upstream_settlement_completeness`, `M269`) and propagated `intake_public_key_pem` + `require_verified_intake_mapping` through `/v1/verify` and `/v1/compile`.
+  - Wired the **7th browser `SubtleCrypto` verification domain** (`argus.intake.mapping.sig.v1`, emitting `| INTAKE_ED25519=<state>`) into `WebCryptoEnvelopeVM` and `inspector.js` under strict `trusted-types 'none'` + `sha384` SRI.
+- **Stage 2 — FinCEN Filing Readiness, Fail-Closed XML Extraction, Salt-Redacted Archival & Air-Gapped Bundle Workpapers (`argus_verify/fincen_xml.py`, `bundle.py`, `ui/showcase.py`, `cli.py`, `__init__.py`, `mcp_server.py`):**
+  - Added `FilingInstitutionConfig.from_dict`, `load_filing_institution_config`, `efiling_readiness_issues()`, and `FinCENFilingReadiness` (`EFILING_SUBMISSION_READY` vs `DRAFT_PLACEHOLDER_TIN`) to `fincen_xml.py`, plus CLI `--filing-config <json>`, SDK `seal(..., filing_config=...)`, and MCP `argus_seal_bundle(filing_config=...)`.
+  - Built fail-closed `extract_verified_fincen_xml` (`argus verify <bundle.zip> --extract-fincen-xml <out.xml>`) blocking unapproved bundles (`M265`) and `000000000` placeholder TINs (`M266`) by default (explicit `--allow-draft-tin` / `--allow-unapproved-draft` overrides for non-filing review only).
+  - Built `export_salt_redacted_bundle_zip` (`argus verify <bundle.zip> --export-redacted-bundle <out.zip>`) stripping `salts.json` (`31 U.S.C. § 5318(g)(2)`, `M267`) and re-verifying the exported archive offline.
+  - Built `export_bundle_workpaper` (`argus verify <bundle.zip> --export-workpaper <dir>`) rendering an air-gapped 4-dep Swiss-Ledger HTML + `CaMeL` `/md` Proof Inspector directory for any verified `.zip` bundle with defense-in-depth `5318(g)(2)` salt/private-key marker guards (`M268`).
+- **Stage 3 — Live 6-Morphism `argus demo` + `--workspace`, Grouped `verify --help`, `--schema [topic]` & Air-Gapped Diagnostics (`argus_verify/demo.py`, `cli.py`, `adapters/tms_intake.py`, `ui/markdown_renderer.py`, `ui/view_model.py`, `server.py`):**
+  - Upgraded `argus demo` from 5-Morphism to live **6-Morphism** (adding auto-detected signed Unit21 `pi_INTAKE` conservation & offline bundle audit) and added `argus demo --workspace <dir>` (`materialize_starter_workspace`) writing 9 `LF`-only editable starter files with `0` private keys on disk.
+  - Organized `argus verify --help` into 6 scannable workflow groups + `common workflows:` epilog while preserving all `5` MECE top-level verbs (`< 150 ms` `--help`), added focused `--schema [presets|claim-ir|policy|mcp|<verb>]` topics, added smart positional transaction-CSV hints, added top-3 closest-preset column diffs on `detect_tms_preset` failure, stripped external `https://errors.pydantic.dev/...` URLs from CLI errors for air-gapped terminals, and synced cross-surface `7`-preset / `72`-case / `6`-morphism / `7`-domain telemetry.
+- **Stage 4 — Zero-Mock Verification, Mutants, E2E Journey `J27` & Governance Sync:** Added zero-mock `tests/test_v27_last_mile_product_closure.py`, `6` compliance mutants (`M265`–`M270` -> **`270 / 270`**), E2E actor journey `J27` (`27 / 27` with `27/27 red=YES`), `FC-10` in [FORECASTS.md](FORECASTS.md), and preserved `4` core deps, `0` new PyPI packages, `len(__all__) == 18`, `5` CLI verbs, `10` MCP tools, and `61` AST-locked CBOM domains (`0` breaking changes).
+
+---
+
 ## [v2.6 — Longitudinal Continuing-SAR & DST CTR Prover, ISO 20022 Instant-Rail Finality, Post-TMNL Zero-PII Federated Drift Consensus & Audience-Safe MRM Examination Dossier] — 2026-12-06
 
 ### Added & Hardened

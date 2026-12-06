@@ -221,8 +221,8 @@ def test_rc5_demo_executes_all_6_morphisms_including_pi_intake_and_pi_settle() -
     """RC5: `run_demo()` executes live pi_INTAKE + pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE and catches ETL drop fault."""
     rep = run_demo()
     assert rep.all_morphisms_passed is True
-    assert rep.intake_stage["status"] == "VERIFIED"
-    assert rep.intake_stage["preset"] == "unit21"
+    assert rep.intake_stage["vendor"] == "Unit21"
+    assert rep.intake_stage["emitted_transactions"] == 5
     assert rep.intake_stage["signed"] is True
     assert rep.settlement_stage["etl_drop_status"] == "FAILED"
     assert "UPSTREAM_ETL_ROW_DROPPED" in rep.settlement_stage["etl_drop_violation_codes"]
@@ -331,10 +331,10 @@ def test_rc7_deployment_verifier_resilient_and_accepts_hybrid_sidecar() -> None:
         th.join(timeout=5.0)
 
 
-def test_all_26_e2e_journeys_pass_with_red_to_green_fault_injection() -> None:
-    """Master E2E proof: all 26 ranked journeys pass AND every single check is proven to go red on fault."""
+def test_all_27_e2e_journeys_pass_with_red_to_green_fault_injection() -> None:
+    """Master E2E proof: all 27 ranked journeys pass AND every single check is proven to go red on fault."""
     results = run_all_journeys(prove_checks_can_fail=True)
-    assert len(results) == 26
+    assert len(results) == 27
     for item in results:
         assert item.passed is True, f"{item.journey_id} failed: {item.failure_reason}"
         assert item.check_seen_to_fail is True, f"{item.journey_id} check did not go red under injected fault"

@@ -16,6 +16,7 @@
 | **`FC-07`** | `TREND_WITH_EVIDENCE` | `2027-09-30` | `ACTIVE` | FedNow / RTP instant-payment fraud recalls (`camt.056` / `camt.029`) and `pacs.002` status mismatches cause zero AML/ETL reconciliation defects or supervisory findings through `2027-09-30`. | Added XXE-safe `camt.056` / `camt.029` / `pacs.002` parsers in `iso20022.py` + `CAMT056_UNEXECUTED_RECALL_MISLABELED_AS_REVERSAL` & `PACS002_REJECTED_PAYMENT_BOOKED_AS_POSTED` gates in `settlement_anchor.py`. |
 | **`FC-08`** | `REASONED_BET` | `2028-03-31` | `ACTIVE` | Multi-bank/PPSI consortiums neither adopt zero-PII aggregate drift sharing nor face supervisory questions distinguishing local policy drift from systemic smurfing/de-peg waves by `2028-03-31`. | Added $k$-anonymous (`k >= 25`), zero-SAR-count `PUBLISH_ZERO_PII_DRIFT_TELEMETRY` in `federation.py` + offline witness-quorum `evaluate_federated_drift_consensus` in `drift.py`. |
 | **`FC-09`** | `TREND_WITH_EVIDENCE` | `2027-09-30` | `ACTIVE` | Bank MRM teams (`SR 11-7` / `SR 26-2`) and PPSI/BaaS engineering teams prefer stitching separate CLI outputs and custom YAML over single-command `MRMExaminationDossier` archives and built-in `chainalysis` / `stripe_treasury` presets through `2027-09-30`. | Built audience-redacted `MRMExaminationDossier` (`dossier.py`) with offline CLI auto-detect + `chainalysis` & `stripe_treasury` presets (`tms_intake.py`) + 72-case Canary gate. |
+| **`FC-10`** | `ALREADY_TRUE` | `2027-09-30` | `ACTIVE` | Zero compliance engineering or BSA/MLRO pilot teams encounter silent `000000000` placeholder TIN E-Filing rejections, unsigned `pi_INTAKE` gaps, or `salts.json` archival leakage when adopting CLI/SDK compliance verifiers through `2027-09-30`. | Closed last-mile product seams in `v2.7`: auto-signed `pi_INTAKE` across CLI/SDK/MCP/Sidecar + 7th WebCrypto domain, `--filing-config` & fail-closed `--extract-fincen-xml`, `--export-redacted-bundle`, `--export-workpaper`, and `argus demo --workspace` 60s onboarding. |
 | **`FC-HYPE-01`** | `HYPE_REJECTED` | `2028-06-30` | `RETIRED` | Re-evaluate ONLY if regulators mandate zero-knowledge SNARK/STARK circuits inside core AML verifiers AND prover latency drops `<50 ms` in pure Python without breaking 4-dep core purity. | Explicitly rejected ZK-SNARKs in core; retained `Q=2` `HMAC-SHA256` `SaltedClaimTree` + `DisclosureAudience` tipping-off firewall. |
 | **`FC-HYPE-02`** | `HYPE_REJECTED` | `2028-06-30` | `RETIRED` | Re-evaluate ONLY if federated GNN gradient sharing or Homomorphic Encryption achieves `<50 ms` CPU verification within 4 core deps AND passes `SR 11-7` / `SR 26-2` explainability audits without gradient-inversion PII leaks by `2028-06-30`. | Explicitly rejected federated GNNs / FHE in core; adopted `<5 ms` $k$-anonymous witness-quorum bucket consensus (`FC-08`). |
 
@@ -112,6 +113,16 @@
     "failure_condition": "Bank MRM teams and PPSI/BaaS engineering teams prefer stitching separate CLI outputs and custom mapping YAML over single-command MRMExaminationDossier archives and built-in chainalysis/stripe_treasury presets through 2027-09-30.",
     "review_by_utc": "2027-09-30T00:00:00Z",
     "justified_change": "Built argus_verify/dossier.py (audience-safe offline MRMExaminationDossier + Dual-Surface HTML/Markdown index), added chainalysis and stripe_treasury presets to tms_intake.py, and expanded canary.py to 72 cases.",
+    "status": "ACTIVE"
+  },
+  {
+    "forecast_id": "FC-10",
+    "epistemic_label": "ALREADY_TRUE",
+    "statement": "Real-world BSA/MLRO adoption of proof-carrying AML verifiers fails at the last mile if CLI sealing defaults to 000000000 placeholder FinCEN TINs without a fail-closed extraction gate, leaves pi_INTAKE unsigned on CLI/SDK/MCP paths, omits single-bundle offline workpaper & salt-redacted archival exports, or lacks a zero-key editable starter workspace.",
+    "evidence": "Direct live walkthrough of v2.6 CLI/SDK/Sidecar/MCP uncovered unsigned pi_INTAKE on --seal, 000000000 default FinCEN TINs with no --filing-config flag or extraction gate, missing --export-workpaper and --export-redacted-bundle commands, missing camt.056/029/pacs.002 on Sidecar /v1/settlement/prove, and 70-flag flat verify --help.",
+    "failure_condition": "Zero compliance engineering or BSA/MLRO pilot teams encounter placeholder-TIN E-Filing rejections, unsigned pi_INTAKE gaps, or salts.json archival leakage when adopting CLI/SDK compliance verifiers through 2027-09-30.",
+    "review_by_utc": "2027-09-30T00:00:00Z",
+    "justified_change": "Closed all last-mile product seams in v2.7: auto-signed pi_INTAKE across CLI/SDK/MCP/Sidecar + 7th WebCrypto domain, --filing-config & fail-closed --extract-fincen-xml, --export-redacted-bundle, --export-workpaper, argus demo --workspace, grouped verify --help, and --schema topics.",
     "status": "ACTIVE"
   },
   {
