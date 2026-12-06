@@ -205,6 +205,12 @@ if TYPE_CHECKING:
         compute_bundle_payload_digest as compute_bundle_payload_digest,
     )
     from .bundle import (
+        export_salt_redacted_bundle_zip as export_salt_redacted_bundle_zip,
+    )
+    from .bundle import (
+        extract_verified_fincen_xml as extract_verified_fincen_xml,
+    )
+    from .bundle import (
         read_hardened_bundle_zip as read_hardened_bundle_zip,
     )
     from .bundle import (
@@ -799,6 +805,9 @@ if TYPE_CHECKING:
         FinCENCyberEventIndicator as FinCENCyberEventIndicator,
     )
     from .fincen_xml import (
+        FinCENFilingReadiness as FinCENFilingReadiness,
+    )
+    from .fincen_xml import (
         FinCENIPAddressIndicator as FinCENIPAddressIndicator,
     )
     from .fincen_xml import (
@@ -812,6 +821,9 @@ if TYPE_CHECKING:
     )
     from .fincen_xml import (
         is_digital_wallet_address as is_digital_wallet_address,
+    )
+    from .fincen_xml import (
+        load_filing_institution_config as load_filing_institution_config,
     )
     from .fincen_xml import (
         validate_fincen_ip_address as validate_fincen_ip_address,
@@ -1747,6 +1759,9 @@ if TYPE_CHECKING:
         compute_sri_sha384 as compute_sri_sha384,
     )
     from .ui import (
+        export_bundle_workpaper as export_bundle_workpaper,
+    )
+    from .ui import (
         export_replay_workpaper_bundle as export_replay_workpaper_bundle,
     )
     from .ui import (
@@ -2073,6 +2088,7 @@ def seal(
     out_path: Path | str | None = None,
     transparency_log: TransparencyLog | None = None,
     include_fincen_xml: bool = True,
+    filing_config: FilingInstitutionConfig | Mapping[str, Any] | Path | str | None = None,
     compiled_at_utc: str | None = None,
     namespace: str = "sdk_ledger",
     intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
@@ -2093,12 +2109,18 @@ def seal(
     )
     prop = _coerce_proposal(proposal, ledger=led)
     ver_pol = _coerce_verification_policy(policy)
+    inst_cfg: FilingInstitutionConfig | None = None
+    if filing_config is not None:
+        from .fincen_xml import load_filing_institution_config
+
+        inst_cfg = load_filing_institution_config(filing_config)
     bundle = compile_signed_bundle(
         prop,
         led,
         eff_signer,
         policy=ver_pol,
         include_fincen_xml=include_fincen_xml,
+        institution=inst_cfg,
         transparency_log=transparency_log,
         compiled_at_utc=compiled_at_utc,
     )
@@ -2252,6 +2274,8 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "build_bundle_quorum_bytes",
         "compile_signed_bundle",
         "compute_bundle_payload_digest",
+        "export_salt_redacted_bundle_zip",
+        "extract_verified_fincen_xml",
         "read_hardened_bundle_zip",
         "resolve_typed_holes_and_reseal",
         "sign_approval_envelope",
@@ -2492,11 +2516,13 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "FilingInstitutionConfig",
         "FinCENCompilationResult",
         "FinCENCyberEventIndicator",
+        "FinCENFilingReadiness",
         "FinCENIPAddressIndicator",
         "FinCENXMLValidationResult",
         "compile_fincen_sar_xml",
         "fincen_whole_dollar_ceiling",
         "is_digital_wallet_address",
+        "load_filing_institution_config",
         "validate_fincen_ip_address",
         "validate_fincen_sar_xml",
     ),
@@ -2828,6 +2854,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "build_inspector_view_model",
         "build_inspector_view_model_from_zip",
         "compute_sri_sha384",
+        "export_bundle_workpaper",
         "export_replay_workpaper_bundle",
         "export_static_inspector_bundle",
         "render_canary_workpaper_html",

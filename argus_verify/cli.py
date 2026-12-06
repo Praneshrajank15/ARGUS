@@ -715,6 +715,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 log_signer = _load_log_signing_key(args.log_key)
                 tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
 
+            inst_cfg = None
+            if getattr(args, "filing_config", None):
+                from .fincen_xml import load_filing_institution_config
+
+                inst_cfg = load_filing_institution_config(Path(args.filing_config))
             try:
                 bundle = compile_signed_bundle(
                     proposal,
@@ -722,6 +727,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                     signer,
                     policy=pol,
                     include_fincen_xml=not args.no_fincen_xml,
+                    institution=inst_cfg,
                     transparency_log=tlog,
                 )
             except SMTUnavailableError as exc:
@@ -750,6 +756,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 "field_merkle_root": bundle.field_merkle_root,
                 "compiler_key_id": signer.key_id,
                 "scitt_leaf_index": bundle.scitt_inclusion_proof.leaf_index if bundle.scitt_inclusion_proof else None,
+                "fincen_filing_readiness": (
+                    (bundle.manifest.get("fincen_reconciliation") or {}).get("filing_readiness")
+                    if isinstance(bundle.manifest.get("fincen_reconciliation"), dict)
+                    else None
+                ),
             }
             _emit(payload, fmt=fmt, text_summary=f"SEALED {out_path} (bundle_id={bundle.bundle_id})")
             return 0
@@ -801,7 +812,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return 0 if passed_all else 1
 
     if bundle_mode:
-        from .bundle import verify_bundle_zip
+        from .bundle import (
+            BundleError,
+            export_salt_redacted_bundle_zip,
+            extract_verified_fincen_xml,
+            verify_bundle_zip,
+        )
         from .smt_policy import SMTUnavailableError
 
         comp_pub = Path(args.compiler_pub).read_bytes() if args.compiler_pub else None
@@ -818,6 +834,86 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             from .federation import WitnessQuorumPolicy
 
             qpol_obj = WitnessQuorumPolicy.from_dict(json.loads(Path(qpol_path).read_text(encoding="utf-8")))
+
+        extract_xml_out = getattr(args, "extract_fincen_xml", None)
+        if extract_xml_out:
+            try:
+                ext_res = extract_verified_fincen_xml(
+                    Path(args.bundle),
+                    out_xml_path=Path(extract_xml_out),
+                    compiler_public_key_pem=comp_pub,
+                    reviewer_public_key_pem=rev_pub,
+                    log_public_key_pem=log_pub,
+                    sql_public_key_pem=sql_pub,
+                    settlement_public_key_pem=settle_pub,
+                    intake_public_key_pem=intake_pub,
+                    witness_quorum_policy=qpol_obj,
+                    policy_pack=pack,
+                    require_approval=not bool(getattr(args, "allow_unapproved_draft", False)),
+                    require_scitt=args.require_scitt,
+                    require_witness_quorum=bool(getattr(args, "require_witness_quorum", False)),
+                    require_submission_ready_tin=not bool(getattr(args, "allow_draft_tin", False)),
+                )
+            except BundleError as exc:
+                _emit(
+                    {"error": str(exc), "verified": False, "status": "FINCEN_XML_EXTRACTION_BLOCKED"},
+                    fmt=fmt,
+                    text_summary=f"FINCEN XML EXTRACTION BLOCKED: {exc}",
+                    err=True,
+                )
+                return 1
+            except SMTUnavailableError as exc:
+                _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=str(exc), err=True)
+                return 2
+            _emit(
+                ext_res,
+                fmt=fmt,
+                text_summary=(
+                    f"FINCEN XML EXTRACTED: {ext_res['out_xml_path']} "
+                    f"(readiness={ext_res['filing_readiness']}, amount=${ext_res['total_suspicious_amount']})"
+                ),
+            )
+            return 0
+
+        redacted_zip_out = getattr(args, "export_redacted_bundle", None)
+        if redacted_zip_out:
+            try:
+                red_res = export_salt_redacted_bundle_zip(
+                    Path(args.bundle),
+                    Path(redacted_zip_out),
+                    compiler_public_key_pem=comp_pub,
+                    reviewer_public_key_pem=rev_pub,
+                    log_public_key_pem=log_pub,
+                    sql_public_key_pem=sql_pub,
+                    settlement_public_key_pem=settle_pub,
+                    intake_public_key_pem=intake_pub,
+                    witness_quorum_policy=qpol_obj,
+                    policy_pack=pack,
+                    require_approval=args.require_approval,
+                    require_scitt=args.require_scitt,
+                    require_witness_quorum=bool(getattr(args, "require_witness_quorum", False)),
+                )
+            except BundleError as exc:
+                _emit(
+                    {"error": str(exc), "verified": False, "status": "REDACTED_EXPORT_BLOCKED"},
+                    fmt=fmt,
+                    text_summary=f"REDACTED BUNDLE EXPORT BLOCKED: {exc}",
+                    err=True,
+                )
+                return 1
+            except SMTUnavailableError as exc:
+                _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=str(exc), err=True)
+                return 2
+            _emit(
+                red_res,
+                fmt=fmt,
+                text_summary=(
+                    f"SALT-REDACTED BUNDLE EXPORTED: {red_res['out_zip']} "
+                    f"(salts_stripped=True, members={len(red_res['members'])})"
+                ),
+            )
+            return 0
+
         try:
             report = verify_bundle_zip(
                 Path(args.bundle),
@@ -837,13 +933,35 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         except SMTUnavailableError as exc:
             _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=str(exc), err=True)
             return 2
+        rep_out = report.to_dict()
+        workpaper_dir = getattr(args, "export_workpaper", None)
+        wp_note = ""
+        if workpaper_dir:
+            from .ui import export_bundle_workpaper
+
+            wp_summary = export_bundle_workpaper(
+                Path(args.bundle),
+                Path(workpaper_dir),
+                compiler_public_key_pem=comp_pub,
+                reviewer_public_key_pem=rev_pub,
+                log_public_key_pem=log_pub,
+                sql_public_key_pem=sql_pub,
+                settlement_public_key_pem=settle_pub,
+                intake_public_key_pem=intake_pub,
+                witness_quorum_policy=qpol_obj,
+                require_approval=args.require_approval,
+                require_scitt=args.require_scitt,
+                require_witness_quorum=bool(getattr(args, "require_witness_quorum", False)),
+            )
+            rep_out["workpaper_export"] = wp_summary
+            wp_note = f" | workpaper={wp_summary['out_dir']}"
         _emit(
-            report.to_dict(),
+            rep_out,
             fmt=fmt,
             text_summary=(
-                f"BUNDLE VERIFIED (policy={report.policy_status}, scitt={report.scitt_log_status})"
+                f"BUNDLE VERIFIED (policy={report.policy_status}, scitt={report.scitt_log_status}){wp_note}"
                 if report.verified
-                else f"BUNDLE FAILED ({len(report.errors)} error(s): {report.errors[:3]})"
+                else f"BUNDLE FAILED ({len(report.errors)} error(s): {report.errors[:3]}){wp_note}"
             ),
         )
         return 0 if report.verified else 1
@@ -2079,6 +2197,11 @@ def _run_bundle_approval(args: argparse.Namespace, *, out_path: str, fmt: str) -
             log_pub = _load_log_signing_key(args.log_key).public_key_pem()
         sql_pub = Path(args.sql_pub).read_bytes() if getattr(args, "sql_pub", None) else None
         settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
+        inst_cfg_res = None
+        if getattr(args, "filing_config", None):
+            from .fincen_xml import load_filing_institution_config
+
+            inst_cfg_res = load_filing_institution_config(Path(args.filing_config))
         try:
             resealed, approval = resolve_typed_holes_and_reseal(
                 Path(args.bundle),
@@ -2090,6 +2213,7 @@ def _run_bundle_approval(args: argparse.Namespace, *, out_path: str, fmt: str) -
                 compiler_public_key_pem=comp_pub,
                 log_public_key_pem=log_pub,
                 review_note=args.note or "",
+                institution=inst_cfg_res,
                 transparency_log=tlog,
                 sql_public_key_pem=sql_pub,
                 settlement_public_key_pem=settle_pub,
@@ -2620,6 +2744,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--ephemeral-key", action="store_true", help="Generate ephemeral key when using --seal")
     p_ver.add_argument("--hybrid", action="store_true", help="Use Hybrid Ed25519 + ML-DSA-65 with --ephemeral-key")
     p_ver.add_argument("--no-fincen-xml", action="store_true", help="Omit FinCEN SAR XML 2.0 when using --seal")
+    p_ver.add_argument(
+        "--filing-config",
+        default=None,
+        help="Optional FilingInstitutionConfig JSON (Party 35/37/30/34 names, 9-digit TINs, continuing-SAR & IP/cyber metadata) for --seal / --resolve-hole",
+    )
+    p_ver.add_argument(
+        "--export-workpaper",
+        default=None,
+        help="Export air-gapped 4-dep Swiss-Ledger HTML + CaMeL /md Proof Inspector workpaper directory for a verified .zip bundle",
+    )
+    p_ver.add_argument(
+        "--extract-fincen-xml",
+        default=None,
+        help="Fail-closed extraction of verified FinCEN SAR XML 2.0 from a .zip bundle (requires MLRO approval & non-placeholder TINs by default)",
+    )
+    p_ver.add_argument(
+        "--allow-draft-tin",
+        action="store_true",
+        help="Allow --extract-fincen-xml on draft bundles carrying 000000000 placeholder TINs (non-filing review only)",
+    )
+    p_ver.add_argument(
+        "--allow-unapproved-draft",
+        action="store_true",
+        help="Allow --extract-fincen-xml without an independent MLRO approval envelope (non-filing review only)",
+    )
+    p_ver.add_argument(
+        "--export-redacted-bundle",
+        default=None,
+        help="Export a verified 31 U.S.C. 5318(g)(2) salt-redacted .zip archive (strips salts.json) for external audit or archival",
+    )
     p_ver.add_argument("--bundle", default=None, help="Hardened .zip Evidence Bundle for offline verification")
     p_ver.add_argument("--compiler-pub", default=None, help="Compiler Ed25519 or Hybrid public key PEM")
     p_ver.add_argument("--reviewer-pub", default=None, help="Independent reviewer Ed25519 or Hybrid public key PEM")

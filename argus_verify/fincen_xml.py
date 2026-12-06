@@ -16,13 +16,15 @@ Implements FinCEN BSA E-Filing XML Schema 2.0 conventions:
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 from .canonical import decimal_string, exact_sum, parse_utc_timestamp
 from .completeness import convert_amount_to_usd_exact
@@ -45,7 +47,30 @@ _BECH32_WALLET_RE = re.compile(r"^(?:bc1|tb1)[a-zA-Z0-9]{25,87}$")
 _CVC_PREFIX_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]{40}|(?:bc1|tb1)[a-zA-Z0-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|T[1-9A-HJ-NP-Za-km-z]{33})$")
 _PRIOR_DOC_NUM_RE = re.compile(r"^[0-9]{14}$")
 _CUMULATIVE_WHOLE_USD_RE = re.compile(r"^[1-9][0-9]{0,14}$")
+_TIN_9_DIGIT_RE = re.compile(r"^[0-9]{9}$")
 UNKNOWN_PRIOR_DOCUMENT_NUMBER = "00000000000000"
+FinCENFilingReadiness = Literal["EFILING_SUBMISSION_READY", "DRAFT_PLACEHOLDER_TIN"]
+_PLACEHOLDER_NAME_MARKERS: tuple[str, ...] = ("ARGUS DRAFT", "(UNFILED)")
+
+
+def _is_placeholder_tin(raw_tin: str | None) -> bool:
+    clean = (raw_tin or "").strip().replace("-", "")
+    if not _TIN_9_DIGIT_RE.fullmatch(clean):
+        return True
+    return len(set(clean)) == 1
+
+
+def _has_placeholder_name_marker(raw_name: str | None) -> bool:
+    upper = (raw_name or "").strip().upper()
+    if not upper:
+        return True
+    return any(marker in upper for marker in _PLACEHOLDER_NAME_MARKERS)
+
+
+def _reject_config_float(raw: str) -> Any:
+    raise ValueError(
+        f"Binary IEEE-754 float {raw!r} rejected in FilingInstitutionConfig: encode amounts as exact strings"
+    )
 
 
 def is_digital_wallet_address(identifier: str) -> bool:
@@ -129,6 +154,154 @@ class FilingInstitutionConfig:
     activity_ip_addresses: tuple[FinCENIPAddressIndicator, ...] = ()
     cyber_event_indicators: tuple[FinCENCyberEventIndicator, ...] = ()
 
+    def efiling_readiness_issues(self) -> tuple[str, ...]:
+        """Return concrete FinCEN BSA E-Filing submission-readiness blockers (placeholder TINs or unfiled draft names)."""
+        issues: list[str] = []
+        if _is_placeholder_tin(self.transmitter_tin):
+            issues.append(
+                f"Party 35 transmitter_tin ({self.transmitter_tin!r}) is a placeholder or non-9-digit TIN"
+            )
+        if _is_placeholder_tin(self.filing_institution_tin):
+            issues.append(
+                f"Party 30 filing_institution_tin ({self.filing_institution_tin!r}) is a placeholder or non-9-digit TIN"
+            )
+        if _has_placeholder_name_marker(self.transmitter_name):
+            issues.append(
+                f"Party 35 transmitter_name ({self.transmitter_name!r}) carries an unfiled draft placeholder"
+            )
+        if _has_placeholder_name_marker(self.filing_institution_name):
+            issues.append(
+                f"Party 30 filing_institution_name ({self.filing_institution_name!r}) carries an unfiled draft placeholder"
+            )
+        if _has_placeholder_name_marker(self.activity_institution_name):
+            issues.append(
+                f"Party 34 activity_institution_name ({self.activity_institution_name!r}) carries an unfiled draft placeholder"
+            )
+        return tuple(issues)
+
+    def is_efiling_submission_ready(self) -> bool:
+        """Return True iff all mandatory Party 30/34/35 institutional identifiers are non-placeholder."""
+        return len(self.efiling_readiness_issues()) == 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FilingInstitutionConfig:
+        """Strictly parse a `FilingInstitutionConfig` mapping, forbidding unknown keys and binary floats."""
+        if not isinstance(data, Mapping):
+            raise ValueError("FilingInstitutionConfig must be a JSON object")
+        allowed_keys = {
+            "transmitter_name",
+            "transmitter_tin",
+            "transmitter_contact_name",
+            "filing_institution_name",
+            "filing_institution_tin",
+            "activity_institution_name",
+            "activity_institution_rssd",
+            "filing_date_yyyymmdd",
+            "is_continuing_activity",
+            "is_corrects_amends",
+            "is_joint_report",
+            "prior_document_number",
+            "prior_cumulative_usd",
+            "activity_ip_addresses",
+            "cyber_event_indicators",
+        }
+        unknown = sorted(set(data.keys()) - allowed_keys)
+        if unknown:
+            raise ValueError(f"Unknown FilingInstitutionConfig field(s) rejected: {unknown}")
+
+        for k, v in data.items():
+            if isinstance(v, float):
+                raise ValueError(f"Binary float rejected for FilingInstitutionConfig.{k}; use an exact string")
+
+        ip_items: list[FinCENIPAddressIndicator] = []
+        raw_ips = data.get("activity_ip_addresses")
+        if raw_ips is not None:
+            if not isinstance(raw_ips, (list, tuple)):
+                raise ValueError("activity_ip_addresses must be a list")
+            for item in raw_ips:
+                if isinstance(item, str):
+                    ip_items.append(FinCENIPAddressIndicator(ip_address=validate_fincen_ip_address(item)))
+                elif isinstance(item, Mapping):
+                    ip_items.append(
+                        FinCENIPAddressIndicator(
+                            ip_address=validate_fincen_ip_address(str(item["ip_address"])),
+                            timestamp_utc=str(item["timestamp_utc"]) if item.get("timestamp_utc") else None,
+                        )
+                    )
+                else:
+                    raise ValueError(
+                        "activity_ip_addresses entries must be IP strings or {ip_address, timestamp_utc?} objects"
+                    )
+
+        cyber_items: list[FinCENCyberEventIndicator] = []
+        raw_cyber = data.get("cyber_event_indicators")
+        if raw_cyber is not None:
+            if not isinstance(raw_cyber, (list, tuple)):
+                raise ValueError("cyber_event_indicators must be a list")
+            for item in raw_cyber:
+                if not isinstance(item, Mapping):
+                    raise ValueError("cyber_event_indicators entries must be JSON objects")
+                cyber_items.append(
+                    FinCENCyberEventIndicator(
+                        event_type_code=str(item["event_type_code"]),
+                        event_value_text=str(item["event_value_text"]),
+                        event_timestamp_utc=(
+                            str(item["event_timestamp_utc"]) if item.get("event_timestamp_utc") else None
+                        ),
+                        other_type_text=str(item["other_type_text"]) if item.get("other_type_text") else None,
+                    )
+                )
+
+        defaults = cls()
+        return cls(
+            transmitter_name=str(data.get("transmitter_name", defaults.transmitter_name)),
+            transmitter_tin=str(data.get("transmitter_tin", defaults.transmitter_tin)).replace("-", ""),
+            transmitter_contact_name=str(
+                data.get("transmitter_contact_name", defaults.transmitter_contact_name)
+            ),
+            filing_institution_name=str(
+                data.get("filing_institution_name", defaults.filing_institution_name)
+            ),
+            filing_institution_tin=str(
+                data.get("filing_institution_tin", defaults.filing_institution_tin)
+            ).replace("-", ""),
+            activity_institution_name=str(
+                data.get("activity_institution_name", defaults.activity_institution_name)
+            ),
+            activity_institution_rssd=(
+                str(data["activity_institution_rssd"]) if data.get("activity_institution_rssd") else None
+            ),
+            filing_date_yyyymmdd=(
+                str(data["filing_date_yyyymmdd"]) if data.get("filing_date_yyyymmdd") else None
+            ),
+            is_continuing_activity=bool(data.get("is_continuing_activity", False)),
+            is_corrects_amends=bool(data.get("is_corrects_amends", False)),
+            is_joint_report=bool(data.get("is_joint_report", False)),
+            prior_document_number=(
+                str(data["prior_document_number"]) if data.get("prior_document_number") else None
+            ),
+            prior_cumulative_usd=(
+                str(data["prior_cumulative_usd"]) if data.get("prior_cumulative_usd") is not None else None
+            ),
+            activity_ip_addresses=tuple(ip_items),
+            cyber_event_indicators=tuple(cyber_items),
+        )
+
+
+def load_filing_institution_config(
+    source: FilingInstitutionConfig | Mapping[str, Any] | Path | str,
+) -> FilingInstitutionConfig:
+    """Load and validate a `FilingInstitutionConfig` from an instance, mapping, or JSON file path."""
+    if isinstance(source, FilingInstitutionConfig):
+        return source
+    if isinstance(source, Mapping):
+        return FilingInstitutionConfig.from_dict(source)
+    p = Path(source)
+    raw = json.loads(p.read_text(encoding="utf-8"), parse_float=_reject_config_float)
+    if not isinstance(raw, dict):
+        raise ValueError(f"FilingInstitutionConfig file {p.name} must contain a JSON object")
+    return FilingInstitutionConfig.from_dict(raw)
+
 
 @dataclass(frozen=True)
 class FinCENCompilationResult:
@@ -145,6 +318,8 @@ class FinCENCompilationResult:
     cyber_indicator_count: int = 0
     prior_document_number: str | None = None
     cumulative_whole_dollar_usd: str | None = None
+    filing_readiness: FinCENFilingReadiness = "DRAFT_PLACEHOLDER_TIN"
+    placeholder_warnings: tuple[str, ...] = ()
 
     def reconciliation_metadata(self) -> dict[str, Any]:
         meta: dict[str, Any] = {
@@ -154,7 +329,10 @@ class FinCENCompilationResult:
             "rounding_rule": "FINCEN_WHOLE_DOLLAR_CEILING",
             "narrative_block_count": self.narrative_block_count,
             "classifications": self.classifications,
+            "filing_readiness": self.filing_readiness,
         }
+        if self.placeholder_warnings:
+            meta["placeholder_warnings"] = list(self.placeholder_warnings)
         if self.fx_conversions:
             meta["fx_conversions"] = {k: dict(v) for k, v in sorted(self.fx_conversions.items())}
         if self.unconverted_currencies:
@@ -246,6 +424,8 @@ class FinCENXMLValidationResult:
     total_suspicious_amount: str | None = None
     narrative_blocks: int = 0
     narrative_total_chars: int = 0
+    filing_readiness: FinCENFilingReadiness = "DRAFT_PLACEHOLDER_TIN"
+    placeholder_warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -255,6 +435,8 @@ class FinCENXMLValidationResult:
             "total_suspicious_amount": self.total_suspicious_amount,
             "narrative_blocks": self.narrative_blocks,
             "narrative_total_chars": self.narrative_total_chars,
+            "filing_readiness": self.filing_readiness,
+            "placeholder_warnings": list(self.placeholder_warnings),
         }
 
 
@@ -587,6 +769,10 @@ def compile_fincen_sar_xml(
     ET.indent(root, space="  ")
     xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8") + b"\n"
 
+    readiness_issues = inst.efiling_readiness_issues()
+    filing_readiness: FinCENFilingReadiness = (
+        "EFILING_SUBMISSION_READY" if not readiness_issues else "DRAFT_PLACEHOLDER_TIN"
+    )
     return FinCENCompilationResult(
         xml_bytes=xml_bytes,
         exact_usd_total=decimal_string(exact_usd),
@@ -605,6 +791,8 @@ def compile_fincen_sar_xml(
             if cumulative_whole_usd is not None and cumulative_whole_usd > 0
             else None
         ),
+        filing_readiness=filing_readiness,
+        placeholder_warnings=readiness_issues,
     )
 
 
@@ -994,6 +1182,36 @@ def validate_fincen_sar_xml(
             f"EFilingBatchXML @TotalAmount ({batch_total_attr!r}) does not match sum of Activity suspicious amounts ({decimal_string(batch_amount_sum)})"
         )
 
+    placeholder_warnings: list[str] = []
+    for act in activities:
+        for party in act.findall(_q("Party")):
+            pcode = party.findtext(_q("ActivityPartyTypeCode"), default="").strip()
+            if pcode in ("35", "30", "34"):
+                for pn in party.findall(_q("PartyName")):
+                    if pn.findtext(_q("PartyNameTypeCode"), default="").strip() == "L":
+                        rname = pn.findtext(_q("RawPartyFullName"), default="").strip()
+                        if _has_placeholder_name_marker(rname):
+                            placeholder_warnings.append(
+                                f"Party {pcode} RawPartyFullName ({rname!r}) contains an unfiled draft placeholder"
+                            )
+            if pcode in ("35", "30"):
+                tins = [
+                    pid.findtext(_q("PartyIdentificationNumberText"), default="").strip()
+                    for pid in party.findall(_q("PartyIdentification"))
+                    if pid.findtext(_q("PartyIdentificationTypeCode"), default="").strip() in ("2", "4")
+                ]
+                if not tins:
+                    placeholder_warnings.append(f"Party {pcode} is missing a 9-digit TIN PartyIdentification")
+                else:
+                    for tin_val in tins:
+                        if _is_placeholder_tin(tin_val):
+                            placeholder_warnings.append(
+                                f"Party {pcode} TIN ({tin_val!r}) is a placeholder or non-9-digit TIN"
+                            )
+
+    readiness_val: FinCENFilingReadiness = (
+        "EFILING_SUBMISSION_READY" if (not errors and not placeholder_warnings) else "DRAFT_PLACEHOLDER_TIN"
+    )
     return FinCENXMLValidationResult(
         valid=len(errors) == 0,
         errors=errors,
@@ -1001,4 +1219,6 @@ def validate_fincen_sar_xml(
         total_suspicious_amount=total_amount_text,
         narrative_blocks=total_blocks,
         narrative_total_chars=total_chars,
+        filing_readiness=readiness_val,
+        placeholder_warnings=placeholder_warnings,
     )

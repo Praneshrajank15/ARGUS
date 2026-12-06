@@ -364,6 +364,10 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
                     "require_structural_claim_ir": {"type": "boolean", "default": False},
                     "include_fincen_xml": {"type": "boolean", "default": True},
+                    "filing_config": {
+                        "type": "object",
+                        "description": "Optional FilingInstitutionConfig JSON (transmitter/filing/activity names, 9-digit TINs, continuing-SAR metadata, IP/cyber indicators).",
+                    },
                     "include_inspector_markdown": {"type": "boolean", "default": False},
                     "log_to_scitt": {"type": "boolean", "default": True},
                     "knowledge_cutoff_utc": {"type": "string"},
@@ -976,12 +980,19 @@ class ArgusMCPServer:
             knowledge_cutoff_utc=cutoff,
         )
         log_to_scitt = bool(args.get("log_to_scitt", True))
+        raw_fcfg = args.get("filing_config")
+        inst_cfg = None
+        if raw_fcfg is not None:
+            from .fincen_xml import load_filing_institution_config
+
+            inst_cfg = load_filing_institution_config(raw_fcfg)
         bundle = compile_signed_bundle(
             proposal,
             ledger,
             self._signer,
             policy=ver_pol,
             include_fincen_xml=bool(args.get("include_fincen_xml", True)),
+            institution=inst_cfg,
             transparency_log=self._tlog if log_to_scitt else None,
             compiled_at_utc=str(args["compiled_at_utc"]) if args.get("compiled_at_utc") else None,
         )

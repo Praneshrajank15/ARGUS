@@ -41,6 +41,7 @@ from .security import (
 )
 from .showcase import (
     build_showcase_artifacts,
+    export_bundle_workpaper,
     export_replay_workpaper_bundle,
     export_static_inspector_bundle,
 )
@@ -83,6 +84,7 @@ __all__ = [
     "dumps_html_safe_json",
     "escape_html_text",
     "estimate_markdown_tokens",
+    "export_bundle_workpaper",
     "export_replay_workpaper_bundle",
     "export_static_inspector_bundle",
     "generate_spotlighting_nonce",

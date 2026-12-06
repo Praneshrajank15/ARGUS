@@ -2818,3 +2818,166 @@ def verify_bundle_zip(
         require_embedded_policy_file=True,
         expected_knowledge_cutoff_utc=expected_knowledge_cutoff_utc,
     )
+
+
+def export_salt_redacted_bundle_zip(
+    source_zip: Path,
+    dest_zip: Path,
+    *,
+    compiler_public_key_pem: bytes | None = None,
+    reviewer_public_key_pem: bytes | None = None,
+    log_public_key_pem: bytes | None = None,
+    sql_public_key_pem: bytes | None = None,
+    settlement_public_key_pem: bytes | None = None,
+    intake_public_key_pem: bytes | None = None,
+    witness_quorum_policy: WitnessQuorumPolicy | None = None,
+    policy_pack: BankPolicyPack | None = None,
+    require_approval: bool = False,
+    require_scitt: bool = False,
+    require_witness_quorum: bool = False,
+) -> dict[str, Any]:
+    """Verify a `.zip` bundle fail-closed and export a `31 U.S.C. § 5318(g)(2)` salt-redacted archive.
+
+    Strips privileged `salts.json` while preserving bit-deterministic ZIP framing and every signed
+    artifact so external auditors and examiners can re-verify the exported archive offline without
+    holding raw 256-bit selective-disclosure salts.
+    """
+    audit = verify_bundle_zip(
+        source_zip,
+        compiler_public_key_pem=compiler_public_key_pem,
+        reviewer_public_key_pem=reviewer_public_key_pem,
+        log_public_key_pem=log_public_key_pem,
+        sql_public_key_pem=sql_public_key_pem,
+        settlement_public_key_pem=settlement_public_key_pem,
+        intake_public_key_pem=intake_public_key_pem,
+        witness_quorum_policy=witness_quorum_policy,
+        policy_pack=policy_pack,
+        require_approval=require_approval,
+        require_scitt=require_scitt,
+        require_witness_quorum=require_witness_quorum,
+    )
+    if not audit.verified:
+        raise BundleError(
+            f"Refusing to export salt-redacted copy of unverified bundle: {audit.errors[:3]}"
+        )
+
+    members = read_hardened_bundle_zip(source_zip)
+    had_salts = "salts.json" in members
+    redacted_members = {k: v for k, v in members.items() if k != "salts.json"}
+
+    dest_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for arcname in sorted(redacted_members):
+            _write_deterministic_zip_member(zf, arcname, redacted_members[arcname])
+
+    recheck_members = read_hardened_bundle_zip(dest_zip)
+    if "salts.json" in recheck_members:
+        raise BundleSecurityError(
+            "31 U.S.C. 5318(g)(2) redaction invariant violated: salts.json present in exported archive"
+        )
+    recheck_audit = verify_bundle_zip(
+        dest_zip,
+        compiler_public_key_pem=compiler_public_key_pem,
+        reviewer_public_key_pem=reviewer_public_key_pem,
+        log_public_key_pem=log_public_key_pem,
+        sql_public_key_pem=sql_public_key_pem,
+        settlement_public_key_pem=settlement_public_key_pem,
+        intake_public_key_pem=intake_public_key_pem,
+        witness_quorum_policy=witness_quorum_policy,
+        policy_pack=policy_pack,
+        require_approval=require_approval,
+        require_scitt=require_scitt,
+        require_witness_quorum=require_witness_quorum,
+    )
+    if not recheck_audit.verified:
+        raise BundleError(f"Redacted archive failed post-export offline verification: {recheck_audit.errors[:3]}")
+    sigs_obj = json.loads(recheck_members["signatures.json"].decode("utf-8"))
+    return {
+        "status": "EXPORTED_SALT_REDACTED_BUNDLE",
+        "bundle_id": str(sigs_obj.get("bundle_id") or ""),
+        "source_zip": str(source_zip),
+        "out_zip": str(dest_zip),
+        "out_zip_sha256": sha256_hex(dest_zip.read_bytes()),
+        "salts_stripped": True,
+        "source_had_salts": had_salts,
+        "members": sorted(recheck_members.keys()),
+        "verified": True,
+    }
+
+
+def extract_verified_fincen_xml(
+    source_zip: Path,
+    *,
+    out_xml_path: Path | None = None,
+    compiler_public_key_pem: bytes | None = None,
+    reviewer_public_key_pem: bytes | None = None,
+    log_public_key_pem: bytes | None = None,
+    sql_public_key_pem: bytes | None = None,
+    settlement_public_key_pem: bytes | None = None,
+    intake_public_key_pem: bytes | None = None,
+    witness_quorum_policy: WitnessQuorumPolicy | None = None,
+    policy_pack: BankPolicyPack | None = None,
+    require_approval: bool = True,
+    require_scitt: bool = False,
+    require_witness_quorum: bool = False,
+    require_submission_ready_tin: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed extraction of `fincen_sar.xml` gated on signatures, MLRO approval & non-placeholder TINs."""
+    audit = verify_bundle_zip(
+        source_zip,
+        compiler_public_key_pem=compiler_public_key_pem,
+        reviewer_public_key_pem=reviewer_public_key_pem,
+        log_public_key_pem=log_public_key_pem,
+        sql_public_key_pem=sql_public_key_pem,
+        settlement_public_key_pem=settlement_public_key_pem,
+        intake_public_key_pem=intake_public_key_pem,
+        witness_quorum_policy=witness_quorum_policy,
+        policy_pack=policy_pack,
+        require_approval=require_approval,
+        require_scitt=require_scitt,
+        require_witness_quorum=require_witness_quorum,
+    )
+    if not audit.verified:
+        raise BundleError(
+            f"Refusing to extract FinCEN SAR XML from unverified or unapproved bundle: {audit.errors[:3]}"
+        )
+    if require_approval and audit.reviewer_signature_status != "VERIFIED":
+        raise BundleError(
+            "Independent MLRO approval signature (approval.json + --reviewer-pub) is required before extracting "
+            f"FinCEN SAR XML (got reviewer_signature_status={audit.reviewer_signature_status!r})"
+        )
+
+    members = read_hardened_bundle_zip(source_zip)
+    xml_bytes = members.get("fincen_sar.xml")
+    if xml_bytes is None:
+        raise BundleError(
+            f"Bundle does not contain fincen_sar.xml (disposition={audit.disposition}, fincen_xml_status={audit.fincen_xml_status})"
+        )
+    xml_res = validate_fincen_sar_xml(xml_bytes)
+    if not xml_res.valid:
+        raise BundleError(f"Embedded fincen_sar.xml failed FinCEN SAR XML 2.0 validation: {xml_res.errors[:3]}")
+    if require_submission_ready_tin and xml_res.filing_readiness != "EFILING_SUBMISSION_READY":
+        raise BundleError(
+            "FinCEN SAR XML carries draft placeholder institution identifiers and is NOT E-Filing submission-ready: "
+            f"{'; '.join(xml_res.placeholder_warnings[:3])}. "
+            "Re-seal with --filing-config <institution.json> (or pass --allow-draft-tin for non-filing review)."
+        )
+
+    if out_xml_path is not None:
+        out_xml_path.parent.mkdir(parents=True, exist_ok=True)
+        out_xml_path.write_bytes(xml_bytes)
+
+    sigs_obj = json.loads(members["signatures.json"].decode("utf-8"))
+    return {
+        "status": "EXTRACTED_VERIFIED_FINCEN_XML",
+        "verified": True,
+        "bundle_id": str(sigs_obj.get("bundle_id") or ""),
+        "disposition": audit.disposition,
+        "reviewer_signature_status": audit.reviewer_signature_status,
+        "filing_readiness": xml_res.filing_readiness,
+        "placeholder_warnings": list(xml_res.placeholder_warnings),
+        "total_suspicious_amount": xml_res.total_suspicious_amount,
+        "xml_sha256": sha256_hex(xml_bytes),
+        "xml_bytes_len": len(xml_bytes),
+        "out_xml_path": str(out_xml_path) if out_xml_path is not None else None,
+    }

@@ -865,3 +865,80 @@ def export_replay_workpaper_bundle(
         "zero_salts_verified": True,
         "files": {rel: sha256_hex((out_root / rel).read_bytes()) for rel in written},
     }
+
+
+def export_bundle_workpaper(
+    bundle_zip_path: Path,
+    out_dir: Path,
+    *,
+    compiler_public_key_pem: bytes | None = None,
+    reviewer_public_key_pem: bytes | None = None,
+    log_public_key_pem: bytes | None = None,
+    sql_public_key_pem: bytes | None = None,
+    settlement_public_key_pem: bytes | None = None,
+    intake_public_key_pem: bytes | None = None,
+    witness_quorum_policy: Any | None = None,
+    require_approval: bool = False,
+    require_scitt: bool = False,
+    require_witness_quorum: bool = False,
+) -> dict[str, Any]:
+    """Export an air-gapped 4-dep Swiss-Ledger HTML + CaMeL `/md` Proof Inspector workpaper for any `.zip` bundle."""
+    vm = build_inspector_view_model_from_zip(
+        Path(bundle_zip_path),
+        compiler_public_key_pem=compiler_public_key_pem,
+        reviewer_public_key_pem=reviewer_public_key_pem,
+        log_public_key_pem=log_public_key_pem,
+        sql_public_key_pem=sql_public_key_pem,
+        settlement_public_key_pem=settlement_public_key_pem,
+        intake_public_key_pem=intake_public_key_pem,
+        witness_quorum_policy=witness_quorum_policy,
+        require_approval=require_approval,
+        require_scitt=require_scitt,
+        require_witness_quorum=require_witness_quorum,
+    )
+    html_doc = render_inspector_html(
+        vm,
+        asset_prefix="./assets",
+        md_href="./index.md",
+        home_href="./index.html",
+    )
+    md_doc = render_inspector_markdown(vm)
+    audit_payload = {
+        "verdict": vm.verdict,
+        "verdict_token": vm.verdict_token,
+        "trusted_verdict_commitment_sha256": vm.trusted_verdict_commitment_sha256,
+        "bundle_id": vm.panel_crypto_cose.bundle_id,
+        "case_id": vm.panel_crypto_cose.case_id,
+        "audit_report": vm.audit_report.to_dict(),
+    }
+    audit_json = json.dumps(audit_payload, indent=2, sort_keys=True) + "\n"
+
+    # 31 U.S.C. § 5318(g)(2) defense-in-depth zero-salt & zero-private-key boundary guard
+    for label, content in (("index.html", html_doc), ("index.md", md_doc), ("audit_report.json", audit_json)):
+        for forbidden in ("salts_bytes", "salt_hex", "PRIVATE KEY-----"):
+            if forbidden in content:
+                raise ValueError(
+                    f"31 U.S.C. 5318(g)(2) workpaper guard blocked forbidden marker {forbidden!r} in {label}"
+                )
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    assets_dir = out_root / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    _write_lf_text(assets_dir / "inspector.css", load_inspector_asset_text("inspector.css"))
+    _write_lf_text(assets_dir / "inspector.js", load_inspector_asset_text("inspector.js"))
+    _write_lf_text(out_root / "index.html", html_doc)
+    _write_lf_text(out_root / "index.md", md_doc)
+    _write_lf_text(out_root / "audit_report.json", audit_json)
+
+    written = ("assets/inspector.css", "assets/inspector.js", "index.html", "index.md", "audit_report.json")
+    return {
+        "out_dir": str(out_root),
+        "bundle_id": vm.panel_crypto_cose.bundle_id,
+        "case_id": vm.panel_crypto_cose.case_id,
+        "verdict": vm.verdict,
+        "trusted_verdict_commitment_sha256": vm.trusted_verdict_commitment_sha256,
+        "zero_salts_verified": True,
+        "files": {rel: sha256_hex((out_root / rel).read_bytes()) for rel in written},
+    }
