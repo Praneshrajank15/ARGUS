@@ -211,6 +211,9 @@ if TYPE_CHECKING:
         extract_verified_fincen_xml as extract_verified_fincen_xml,
     )
     from .bundle import (
+        extract_verified_goaml_xml as extract_verified_goaml_xml,
+    )
+    from .bundle import (
         read_hardened_bundle_zip as read_hardened_bundle_zip,
     )
     from .bundle import (
@@ -313,6 +316,9 @@ if TYPE_CHECKING:
         ClaimIRError as ClaimIRError,
     )
     from .claim_ir import (
+        ClearanceRefutedError as ClearanceRefutedError,
+    )
+    from .claim_ir import (
         EventLegBinding as EventLegBinding,
     )
     from .claim_ir import (
@@ -353,6 +359,9 @@ if TYPE_CHECKING:
     )
     from .claim_ir import (
         compile_claim_ir_to_sections as compile_claim_ir_to_sections,
+    )
+    from .claim_ir import (
+        compile_faq4_no_sar_clearance as compile_faq4_no_sar_clearance,
     )
     from .claim_ir import (
         compute_claim_ir_compilation_proof as compute_claim_ir_compilation_proof,
@@ -833,6 +842,42 @@ if TYPE_CHECKING:
     )
     from .fincen_xml import (
         validate_fincen_sar_xml as validate_fincen_sar_xml,
+    )
+    from .goaml_xml import (
+        AMLA_OBLIGED_SECTORS as AMLA_OBLIGED_SECTORS,
+    )
+    from .goaml_xml import (
+        EU_AMLR_CITATION as EU_AMLR_CITATION,
+    )
+    from .goaml_xml import (
+        GOAML_SCHEMA_VERSION as GOAML_SCHEMA_VERSION,
+    )
+    from .goaml_xml import (
+        GOAML_STR_DIGEST_DOMAIN as GOAML_STR_DIGEST_DOMAIN,
+    )
+    from .goaml_xml import (
+        TYPOLOGY_TO_GOAML_INDICATORS as TYPOLOGY_TO_GOAML_INDICATORS,
+    )
+    from .goaml_xml import (
+        GoAMLCompilationResult as GoAMLCompilationResult,
+    )
+    from .goaml_xml import (
+        GoAMLFilingReadiness as GoAMLFilingReadiness,
+    )
+    from .goaml_xml import (
+        GoAMLReportingEntityConfig as GoAMLReportingEntityConfig,
+    )
+    from .goaml_xml import (
+        GoAMLValidationResult as GoAMLValidationResult,
+    )
+    from .goaml_xml import (
+        compile_goaml_str_xml as compile_goaml_str_xml,
+    )
+    from .goaml_xml import (
+        load_goaml_reporting_entity_config as load_goaml_reporting_entity_config,
+    )
+    from .goaml_xml import (
+        validate_goaml_str_xml as validate_goaml_str_xml,
     )
     from .interbank import (
         AGENT_MANDATE_CERT_DOMAIN as AGENT_MANDATE_CERT_DOMAIN,
@@ -1362,11 +1407,74 @@ if TYPE_CHECKING:
     from .prose_ast import (
         strip_invisible_and_normalize_for_audit as strip_invisible_and_normalize_for_audit,
     )
+    from .queue_completeness import (
+        QUEUE_COMPLETENESS_DOMAIN as QUEUE_COMPLETENESS_DOMAIN,
+    )
+    from .queue_completeness import (
+        QUEUE_COMPLETENESS_SIG_DOMAIN as QUEUE_COMPLETENESS_SIG_DOMAIN,
+    )
+    from .queue_completeness import (
+        QUEUE_COMPLETENESS_VERSION as QUEUE_COMPLETENESS_VERSION,
+    )
+    from .queue_completeness import (
+        QUEUE_MANIFEST_DOMAIN as QUEUE_MANIFEST_DOMAIN,
+    )
+    from .queue_completeness import (
+        AlertQueueEntry as AlertQueueEntry,
+    )
+    from .queue_completeness import (
+        AlertQueueManifest as AlertQueueManifest,
+    )
+    from .queue_completeness import (
+        QueueCaseProofEntry as QueueCaseProofEntry,
+    )
+    from .queue_completeness import (
+        QueueCompletenessCertificate as QueueCompletenessCertificate,
+    )
+    from .queue_completeness import (
+        QueueCompletenessError as QueueCompletenessError,
+    )
+    from .queue_completeness import (
+        QueueViolation as QueueViolation,
+    )
+    from .queue_completeness import (
+        build_queue_case_proof_from_bundle_zip as build_queue_case_proof_from_bundle_zip,
+    )
+    from .queue_completeness import (
+        load_alert_queue_manifest as load_alert_queue_manifest,
+    )
+    from .queue_completeness import (
+        prove_alert_queue_completeness as prove_alert_queue_completeness,
+    )
+    from .queue_completeness import (
+        verify_queue_completeness_certificate as verify_queue_completeness_certificate,
+    )
+    from .reconciliation import (
+        CASH_STATEMENT_PART15_ASSET_CLASSES as CASH_STATEMENT_PART15_ASSET_CLASSES,
+    )
+    from .reconciliation import (
+        DAILY_LIQUID_PART15_ASSET_CLASSES as DAILY_LIQUID_PART15_ASSET_CLASSES,
+    )
+    from .reconciliation import (
+        ELIGIBLE_PART15_ASSET_CLASSES as ELIGIBLE_PART15_ASSET_CLASSES,
+    )
     from .reconciliation import (
         FBO_ATTESTATION_DIGEST_DOMAIN as FBO_ATTESTATION_DIGEST_DOMAIN,
     )
     from .reconciliation import (
         FBO_ATTESTATION_SIG_DOMAIN as FBO_ATTESTATION_SIG_DOMAIN,
+    )
+    from .reconciliation import (
+        OCC_PS01_CITATION as OCC_PS01_CITATION,
+    )
+    from .reconciliation import (
+        OCC_PS01_DIGEST_DOMAIN as OCC_PS01_DIGEST_DOMAIN,
+    )
+    from .reconciliation import (
+        OCC_PS01_SIG_DOMAIN as OCC_PS01_SIG_DOMAIN,
+    )
+    from .reconciliation import (
+        OCC_PS01_VERSION as OCC_PS01_VERSION,
     )
     from .reconciliation import (
         REGULATORY_PROFILE_METADATA as REGULATORY_PROFILE_METADATA,
@@ -1381,10 +1489,31 @@ if TYPE_CHECKING:
         FboReconciliationBreak as FboReconciliationBreak,
     )
     from .reconciliation import (
+        OCCFormPS01Attestation as OCCFormPS01Attestation,
+    )
+    from .reconciliation import (
+        OCCPart15Break as OCCPart15Break,
+    )
+    from .reconciliation import (
+        ReserveAssetHolding as ReserveAssetHolding,
+    )
+    from .reconciliation import (
+        StablecoinRedemptionRecord as StablecoinRedemptionRecord,
+    )
+    from .reconciliation import (
+        audit_occ_part15_ps01_reserves as audit_occ_part15_ps01_reserves,
+    )
+    from .reconciliation import (
+        count_us_business_days_between as count_us_business_days_between,
+    )
+    from .reconciliation import (
         reconcile_custodial_fbo as reconcile_custodial_fbo,
     )
     from .reconciliation import (
         verify_fbo_attestation as verify_fbo_attestation,
+    )
+    from .reconciliation import (
+        verify_occ_ps01_attestation as verify_occ_ps01_attestation,
     )
     from .repair import (
         RepairDirective as RepairDirective,
@@ -1694,6 +1823,45 @@ if TYPE_CHECKING:
     )
     from .sql_proof import (
         verify_sql_certificate_signature as verify_sql_certificate_signature,
+    )
+    from .trajectory import (
+        AGENT_TRACE_DIGEST_DOMAIN as AGENT_TRACE_DIGEST_DOMAIN,
+    )
+    from .trajectory import (
+        AGENT_TRACE_SIG_DOMAIN as AGENT_TRACE_SIG_DOMAIN,
+    )
+    from .trajectory import (
+        AGENT_TRACE_STEP_DOMAIN as AGENT_TRACE_STEP_DOMAIN,
+    )
+    from .trajectory import (
+        TRACE_SPEC_VERSION as TRACE_SPEC_VERSION,
+    )
+    from .trajectory import (
+        AgentInvestigationTrace as AgentInvestigationTrace,
+    )
+    from .trajectory import (
+        AgentTraceStep as AgentTraceStep,
+    )
+    from .trajectory import (
+        TraceStepKind as TraceStepKind,
+    )
+    from .trajectory import (
+        TraceStepStatus as TraceStepStatus,
+    )
+    from .trajectory import (
+        TrajectoryError as TrajectoryError,
+    )
+    from .trajectory import (
+        TrajectoryViolation as TrajectoryViolation,
+    )
+    from .trajectory import (
+        audit_proposal_against_trajectory as audit_proposal_against_trajectory,
+    )
+    from .trajectory import (
+        sign_agent_trace as sign_agent_trace,
+    )
+    from .trajectory import (
+        verify_agent_trace_integrity as verify_agent_trace_integrity,
     )
     from .transparency import (
         STH_DIGEST_DOMAIN as STH_DIGEST_DOMAIN,
@@ -2279,6 +2447,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "compute_bundle_payload_digest",
         "export_salt_redacted_bundle_zip",
         "extract_verified_fincen_xml",
+        "extract_verified_goaml_xml",
         "read_hardened_bundle_zip",
         "resolve_typed_holes_and_reseal",
         "sign_approval_envelope",
@@ -2319,6 +2488,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "ClaimIR",
         "ClaimIRCompilationProof",
         "ClaimIRError",
+        "ClearanceRefutedError",
         "EventLegBinding",
         "ExclusionReasonCode",
         "FlowChainBinding",
@@ -2333,6 +2503,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "compile_claim_ir_to_claims",
         "compile_claim_ir_to_proposal",
         "compile_claim_ir_to_sections",
+        "compile_faq4_no_sar_clearance",
         "compute_claim_ir_compilation_proof",
         "validate_exclusion_explanation",
         "verify_claim_ir_compilation_proof",
@@ -2495,6 +2666,20 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "verify_witness_cosignature",
         "verify_witness_quorum",
         "verify_zero_pii_drift_telemetry_payload",
+    ),
+    ".goaml_xml": (
+        "AMLA_OBLIGED_SECTORS",
+        "EU_AMLR_CITATION",
+        "GOAML_SCHEMA_VERSION",
+        "GOAML_STR_DIGEST_DOMAIN",
+        "TYPOLOGY_TO_GOAML_INDICATORS",
+        "GoAMLCompilationResult",
+        "GoAMLFilingReadiness",
+        "GoAMLReportingEntityConfig",
+        "GoAMLValidationResult",
+        "compile_goaml_str_xml",
+        "load_goaml_reporting_entity_config",
+        "validate_goaml_str_xml",
     ),
     ".longitudinal": (
         "CTR_AGGREGATION_DOMAIN",
@@ -2706,15 +2891,45 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "scan_unicode_smuggling",
         "strip_invisible_and_normalize_for_audit",
     ),
+    ".queue_completeness": (
+        "QUEUE_COMPLETENESS_DOMAIN",
+        "QUEUE_COMPLETENESS_SIG_DOMAIN",
+        "QUEUE_COMPLETENESS_VERSION",
+        "QUEUE_MANIFEST_DOMAIN",
+        "AlertQueueEntry",
+        "AlertQueueManifest",
+        "QueueCaseProofEntry",
+        "QueueCompletenessCertificate",
+        "QueueCompletenessError",
+        "QueueViolation",
+        "build_queue_case_proof_from_bundle_zip",
+        "load_alert_queue_manifest",
+        "prove_alert_queue_completeness",
+        "verify_queue_completeness_certificate",
+    ),
     ".reconciliation": (
+        "CASH_STATEMENT_PART15_ASSET_CLASSES",
+        "DAILY_LIQUID_PART15_ASSET_CLASSES",
+        "ELIGIBLE_PART15_ASSET_CLASSES",
         "FBO_ATTESTATION_DIGEST_DOMAIN",
         "FBO_ATTESTATION_SIG_DOMAIN",
+        "OCC_PS01_CITATION",
+        "OCC_PS01_DIGEST_DOMAIN",
+        "OCC_PS01_SIG_DOMAIN",
+        "OCC_PS01_VERSION",
         "REGULATORY_PROFILE_METADATA",
         "BeneficialOwnerBalance",
         "FboReconciliationAttestation",
         "FboReconciliationBreak",
+        "OCCFormPS01Attestation",
+        "OCCPart15Break",
+        "ReserveAssetHolding",
+        "StablecoinRedemptionRecord",
+        "audit_occ_part15_ps01_reserves",
+        "count_us_business_days_between",
         "reconcile_custodial_fbo",
         "verify_fbo_attestation",
+        "verify_occ_ps01_attestation",
     ),
     ".repair": (
         "RepairDirective",
@@ -2832,6 +3047,21 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "is_duckdb_available",
         "load_csv_tables_to_readonly_sqlite",
         "verify_sql_certificate_signature",
+    ),
+    ".trajectory": (
+        "AGENT_TRACE_DIGEST_DOMAIN",
+        "AGENT_TRACE_SIG_DOMAIN",
+        "AGENT_TRACE_STEP_DOMAIN",
+        "TRACE_SPEC_VERSION",
+        "AgentInvestigationTrace",
+        "AgentTraceStep",
+        "TraceStepKind",
+        "TraceStepStatus",
+        "TrajectoryError",
+        "TrajectoryViolation",
+        "audit_proposal_against_trajectory",
+        "sign_agent_trace",
+        "verify_agent_trace_integrity",
     ),
     ".transparency": (
         "STH_DIGEST_DOMAIN",

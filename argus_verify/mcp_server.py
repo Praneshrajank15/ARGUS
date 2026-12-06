@@ -379,6 +379,11 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
                     "require_structural_claim_ir": {"type": "boolean", "default": False},
                     "include_fincen_xml": {"type": "boolean", "default": True},
+                    "include_goaml_xml": {"type": "boolean", "default": False},
+                    "goaml_config": {
+                        "type": "object",
+                        "description": "Optional GoAMLReportingEntityConfig JSON for UNODC goAML 5.0 / EU AMLR Art. 69 STR XML output.",
+                    },
                     "filing_config": {
                         "type": "object",
                         "description": "Optional FilingInstitutionConfig JSON (transmitter/filing/activity names, 9-digit TINs, continuing-SAR metadata, IP/cyber indicators).",
@@ -422,6 +427,19 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "baseline_sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
                     "sign_btl": {"type": "boolean", "default": True},
                     "include_workpaper_markdown": {"type": "boolean", "default": False},
+                    "queue_manifest": {
+                        "type": "object",
+                        "description": "Optional 7th-morphism pi_QUEUE AlertQueueManifest JSON for population alert queue completeness proof.",
+                    },
+                    "queue_proofs": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "List of zero-tipping-off QueueCaseProofEntry objects for pi_QUEUE.",
+                    },
+                    "authorized_policy_digests": {"type": "array", "items": {"type": "string"}},
+                    "max_decision_latency_hours": {"type": "integer", "default": 720},
+                    "log_public_key_pem": {"type": "string"},
+                    "compiler_public_key_pem": {"type": "string"},
                 },
             },
         },
@@ -544,6 +562,10 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "mandate_certificate": {"type": "object"},
                     "drift_check": {"type": "object"},
                     "drift_report": {"type": "object"},
+                    "ps01_audit": {
+                        "type": "object",
+                        "description": "Optional OCC 12 CFR Part 15 Form PS-01 prudential reserve & 2-BD par-redemption audit payload.",
+                    },
                     "forecast_registry_markdown": {"type": "string"},
                     "ledger": {"type": "object"},
                     "baseline_ledger": {"type": "object"},
@@ -1196,6 +1218,18 @@ class ArgusMCPServer:
             ),
             "fincen_xml_present": bundle.fincen_xml_bytes is not None,
         }
+        if bool(args.get("include_goaml_xml", False)) and bundle.disposition == "SAR_ESCALATION_DRAFT":
+            from .goaml_xml import compile_goaml_str_xml, load_goaml_reporting_entity_config
+
+            gcfg = load_goaml_reporting_entity_config(args["goaml_config"]) if args.get("goaml_config") else None
+            gcomp = compile_goaml_str_xml(
+                proposal,
+                ledger,
+                config=gcfg,
+                narrative_text=bundle.narrative_bytes.decode("utf-8"),
+            )
+            out["goaml_xml_b64"] = base64.b64encode(gcomp.xml_bytes).decode("ascii")
+            out["goaml_metadata"] = gcomp.to_dict()
         if bool(args.get("include_inspector_markdown", False)):
             im_meta = ledger.reconciliation.get("intake_mapping")
             im_sig = im_meta.get("signature") if isinstance(im_meta, Mapping) else None
@@ -1217,6 +1251,43 @@ class ArgusMCPServer:
         return out
 
     def _tool_replay_cohort(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("queue_manifest") is not None:
+            from .queue_completeness import (
+                QueueCaseProofEntry,
+                load_alert_queue_manifest,
+                prove_alert_queue_completeness,
+            )
+
+            qman = load_alert_queue_manifest(dict(args["queue_manifest"]))
+            raw_proofs = args.get("queue_proofs")
+            if not isinstance(raw_proofs, list):
+                raise ValueError("'queue_proofs' must be a JSON array when 'queue_manifest' is supplied")
+            qproofs = [QueueCaseProofEntry.from_dict(dict(p)) for p in raw_proofs]
+            auth_pols_raw = args.get("authorized_policy_digests")
+            auth_pols = tuple(str(x) for x in auth_pols_raw) if isinstance(auth_pols_raw, list) and auth_pols_raw else None
+            log_pub_raw = args.get("log_public_key_pem")
+            eff_log_pub = str(log_pub_raw).encode("utf-8") if log_pub_raw else self._tlog.signer.public_key_pem()
+            comp_pub_raw = args.get("compiler_public_key_pem")
+            eff_comp_pub = str(comp_pub_raw).encode("utf-8") if comp_pub_raw else None
+            want_sign_q = bool(args.get("sign_btl", True))
+            qcert = prove_alert_queue_completeness(
+                qman,
+                qproofs,
+                log_public_key_pem=eff_log_pub,
+                authorized_policy_digests=auth_pols,
+                compiler_public_key_pem=eff_comp_pub,
+                max_decision_latency_hours=int(args.get("max_decision_latency_hours", 720)),
+                signer=self._signer if want_sign_q else None,
+            )
+            q_out: dict[str, Any] = {
+                "mode": "PROVE_ALERT_QUEUE_COMPLETENESS",
+                "verified": qcert.status == "VERIFIED",
+                "queue_certificate": qcert.to_dict(),
+            }
+            if want_sign_q:
+                q_out["signer_public_key_pem"] = self._signer.public_key_pem().decode("utf-8")
+            return q_out
+
         default_ledger: CanonicalLedger | None = None
         cases: list[HistoricalCohortCase] = []
         intake_cert_dict: dict[str, Any] | None = None
@@ -1513,8 +1584,9 @@ class ArgusMCPServer:
         cert_raw = args.get("mandate_certificate")
         drift_raw = args.get("drift_check")
         drift_rep_raw = args.get("drift_report")
+        ps01_raw = args.get("ps01_audit")
         fc_md = args.get("forecast_registry_markdown")
-        mode_count = sum(int(x is not None) for x in (mandate_raw, cert_raw, drift_raw, drift_rep_raw))
+        mode_count = sum(int(x is not None) for x in (mandate_raw, cert_raw, drift_raw, drift_rep_raw, ps01_raw))
         if mode_count == 0 and fc_md is not None:
             fc_audit = audit_forecast_registry(
                 str(fc_md),
@@ -1528,11 +1600,39 @@ class ArgusMCPServer:
         if mode_count != 1:
             raise ValueError(
                 "Provide exactly one of 'agent_mandate', 'mandate_certificate', 'drift_check', "
-                "'drift_report', or standalone 'forecast_registry_markdown'"
+                "'drift_report', 'ps01_audit', or standalone 'forecast_registry_markdown'"
             )
 
         want_sign = bool(args.get("sign", True))
         ref_utc = str(args["reference_utc"]) if args.get("reference_utc") else None
+
+        if ps01_raw is not None:
+            from .adapters.iso20022 import parse_iso20022_camt053
+            from .reconciliation import audit_occ_part15_ps01_reserves
+
+            ps = dict(ps01_raw)
+            stmt = parse_iso20022_camt053(str(ps["camt053_xml"]).encode("utf-8")) if ps.get("camt053_xml") else None
+            att = audit_occ_part15_ps01_reserves(
+                str(ps["issuer_id"]),
+                str(ps["total_outstanding_token_liabilities"]),
+                list(ps.get("reserve_holdings") or ()),
+                redemption_records=list(ps.get("redemption_records") or ()),
+                camt053_statement=stmt,
+                currency=str(ps.get("currency", "USD")),
+                min_daily_liquidity_ratio=str(ps.get("min_daily_liquidity_ratio", "0.05")),
+                max_tbill_maturity_days=int(ps.get("max_tbill_maturity_days", 93)),
+                max_redemption_business_days=int(ps.get("max_redemption_business_days", 2)),
+                reporting_period_end_utc=str(ps["reporting_period_end_utc"]) if ps.get("reporting_period_end_utc") else ref_utc,
+                signer=self._signer if want_sign else None,
+            )
+            ps_out: dict[str, Any] = {
+                "mode": "OCC_FORM_PS01_AUDIT",
+                "verified": att.status == "COMPLIANT",
+                "ps01_attestation": att.to_dict(),
+            }
+            if want_sign:
+                ps_out["signer_public_key_pem"] = self._signer.public_key_pem().decode("utf-8")
+            return ps_out
 
         if cert_raw is not None:
             pub_raw = args.get("public_key_pem")

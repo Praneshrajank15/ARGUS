@@ -452,6 +452,10 @@ class VerifyRequest(BaseModel):
     require_verified_sql_proof: bool = False
     require_verified_settlement_anchor: bool = False
     require_verified_intake_mapping: bool = False
+    agent_trace: dict[str, Any] | None = None
+    auto_clear_no_sar: bool = False
+    case_id: str | None = None
+    subject_id: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -487,6 +491,10 @@ class CompileRequest(BaseModel):
     require_verified_sql_proof: bool = False
     require_verified_settlement_anchor: bool = False
     require_verified_intake_mapping: bool = False
+    agent_trace: dict[str, Any] | None = None
+    auto_clear_no_sar: bool = False
+    case_id: str | None = None
+    subject_id: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -589,6 +597,37 @@ class ReconcileFboRequest(BaseModel):
     log_to_scitt: bool = True
     regulatory_profile: str = "PROPOSED_FDIC_12_CFR_PART_375_FBO"
     allow_overcollateralization: bool | None = None
+
+
+class ProveQueueRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    queue_manifest: dict[str, Any]
+    case_proofs: list[dict[str, Any]]
+    authorized_policy_digests: list[str] = Field(default_factory=list)
+    max_decision_latency_hours: int = Field(default=720, ge=1, le=87_600)
+    compiler_public_key_pem: str | None = None
+    log_public_key_pem: str | None = None
+    expected_quorum_policy: dict[str, Any] | None = None
+    sign: bool = True
+
+
+class ReconcilePS01Request(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    issuer_id: str = Field(min_length=1, max_length=256)
+    total_outstanding_token_liabilities: str = Field(min_length=1, max_length=64)
+    reserve_holdings: list[dict[str, Any]]
+    redemption_records: list[dict[str, Any]] = Field(default_factory=list)
+    camt053_xml: str | None = None
+    currency: str = "USD"
+    min_daily_liquidity_ratio: str = "0.05"
+    max_tbill_maturity_days: int = Field(default=93, ge=1, le=3650)
+    max_redemption_business_days: int = Field(default=2, ge=0, le=30)
+    business_day_tz: str = "America/New_York"
+    reporting_period_end_utc: str | None = None
+    sign: bool = True
+    log_to_scitt: bool = True
 
 
 class TransparencyAppendRequest(BaseModel):
@@ -1545,11 +1584,13 @@ def create_sidecar_app(
 
     @app.get("/v1/telemetry/canary")
     def canary_telemetry_endpoint() -> dict[str, Any]:
-        """Execute the deterministic 72-case Benign Messy KYC + Paired Adversarial Canary Gate."""
+        """Execute the deterministic 80-case Benign Messy KYC + Paired Adversarial Canary Gate."""
         return run_canary_evaluation().to_dict()
 
     @app.post("/v1/verify")
     def verify_endpoint(req: VerifyRequest) -> dict[str, Any]:
+        from .claim_ir import ClearanceRefutedError, compile_faq4_no_sar_clearance
+
         try:
             ledger, _, _, _ = _parse_sidecar_ledger(
                 req.ledger,
@@ -1560,9 +1601,31 @@ def create_sidecar_app(
                 require_verified_settlement_anchor=req.require_verified_settlement_anchor,
                 require_verified_intake_mapping=req.require_verified_intake_mapping,
             )
-            proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
+            if req.auto_clear_no_sar:
+                if not req.case_id or not req.subject_id:
+                    raise ValueError("auto_clear_no_sar=True requires case_id and subject_id")
+                try:
+                    prop_c, res = compile_faq4_no_sar_clearance(
+                        req.case_id,
+                        req.subject_id,
+                        ledger,
+                        policy_pack=pack,
+                        smt_config=smt_cfg,
+                        allow_exact_policy_fallback=True,
+                        agent_trace=req.agent_trace,
+                        knowledge_cutoff_utc=req.knowledge_cutoff_utc,
+                    )
+                    out_c = res.to_dict()
+                    out_c["faq4_auto_cleared"] = True
+                    out_c["compiled_proposal"] = prop_c.model_dump(mode="json")
+                    return out_c
+                except ClearanceRefutedError as exc:
+                    out_ref = exc.verification_result.to_dict()
+                    out_ref["faq4_auto_cleared"] = False
+                    return out_ref
+            proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid ledger, proposal, ClaimIR, or policy pack schema: {exc}") from None
         pol = VerificationPolicy(
@@ -1572,6 +1635,7 @@ def create_sidecar_app(
             bank_policy_pack=pack,
             smt_config=smt_cfg,
             knowledge_cutoff_utc=req.knowledge_cutoff_utc,
+            agent_trace=req.agent_trace,
         )
         try:
             res = verify_investigation(proposal, ledger, policy=pol)
@@ -1630,10 +1694,37 @@ def create_sidecar_app(
                 require_verified_settlement_anchor=req.require_verified_settlement_anchor,
                 require_verified_intake_mapping=req.require_verified_intake_mapping,
             )
-            proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             inst = FilingInstitutionConfig(**req.institution) if req.institution else None
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
+            if req.auto_clear_no_sar:
+                from .claim_ir import ClearanceRefutedError, compile_faq4_no_sar_clearance
+
+                if not req.case_id or not req.subject_id:
+                    raise ValueError("auto_clear_no_sar=True requires case_id and subject_id")
+                try:
+                    proposal, _ = compile_faq4_no_sar_clearance(
+                        req.case_id,
+                        req.subject_id,
+                        ledger,
+                        policy_pack=pack,
+                        smt_config=smt_cfg,
+                        allow_exact_policy_fallback=True,
+                        agent_trace=req.agent_trace,
+                        knowledge_cutoff_utc=req.knowledge_cutoff_utc,
+                    )
+                except ClearanceRefutedError as exc:
+                    raise VerificationFailedError(exc.verification_result) from None
+            else:
+                proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
+        except VerificationFailedError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "VERIFICATION_FAILED",
+                    "verification": exc.result.to_dict(),
+                },
+            ) from None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid compile input: {exc}") from None
 
@@ -1642,9 +1733,16 @@ def create_sidecar_app(
                 require_structural_claim_ir=req.require_structural_claim_ir,
                 bank_policy_pack=pack,
                 smt_config=smt_cfg,
+                allow_exact_policy_fallback=req.auto_clear_no_sar,
                 knowledge_cutoff_utc=req.knowledge_cutoff_utc,
+                agent_trace=req.agent_trace,
             )
-            if (pack is not None or req.knowledge_cutoff_utc is not None or req.require_structural_claim_ir)
+            if (
+                pack is not None
+                or req.knowledge_cutoff_utc is not None
+                or req.require_structural_claim_ir
+                or req.agent_trace is not None
+            )
             else None
         )
         try:
@@ -2864,5 +2962,86 @@ def create_sidecar_app(
             return summary
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"MRM dossier verification failed: {exc}") from None
+
+    @app.post("/v1/queue/prove")
+    def queue_prove_endpoint(req: ProveQueueRequest) -> dict[str, Any]:
+        """7th-morphism pi_QUEUE population alert queue completeness prover (zero tipping-off leak)."""
+        from .federation import WitnessQuorumPolicy
+        from .queue_completeness import (
+            QueueCaseProofEntry,
+            load_alert_queue_manifest,
+            prove_alert_queue_completeness,
+        )
+
+        try:
+            manifest = load_alert_queue_manifest(req.queue_manifest)
+            proofs = [QueueCaseProofEntry.from_dict(p) for p in req.case_proofs]
+            qpol = (
+                WitnessQuorumPolicy.from_dict(req.expected_quorum_policy)
+                if req.expected_quorum_policy is not None
+                else None
+            )
+            eff_log_pub = (
+                req.log_public_key_pem.encode("utf-8")
+                if req.log_public_key_pem
+                else tlog.signer.public_key_pem()
+            )
+            cert = prove_alert_queue_completeness(
+                manifest,
+                proofs,
+                log_public_key_pem=eff_log_pub,
+                authorized_policy_digests=tuple(req.authorized_policy_digests) if req.authorized_policy_digests else None,
+                max_decision_latency_hours=req.max_decision_latency_hours,
+                compiler_public_key_pem=(
+                    req.compiler_public_key_pem.encode("utf-8") if req.compiler_public_key_pem else None
+                ),
+                witness_quorum_policy=qpol,
+                signer=signer if req.sign else None,
+            )
+            out = cert.to_dict()
+            out["verified"] = cert.status == "VERIFIED"
+            if req.sign:
+                out["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
+            return out
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Alert queue completeness audit failed: {exc}") from None
+
+    @app.post("/v1/reconcile/ps01")
+    def reconcile_ps01_endpoint(req: ReconcilePS01Request) -> dict[str, Any]:
+        """Enacted OCC Final Rule 12 CFR Part 15 weekly Form PS-01 prudential reserve & par-redemption prover."""
+        from .reconciliation import audit_occ_part15_ps01_reserves
+
+        try:
+            stmt = parse_iso20022_camt053(req.camt053_xml.encode("utf-8")) if req.camt053_xml else None
+            att = audit_occ_part15_ps01_reserves(
+                req.issuer_id,
+                req.total_outstanding_token_liabilities,
+                req.reserve_holdings,
+                redemption_records=req.redemption_records,
+                camt053_statement=stmt,
+                currency=req.currency,
+                min_daily_liquidity_ratio=req.min_daily_liquidity_ratio,
+                max_tbill_maturity_days=req.max_tbill_maturity_days,
+                max_redemption_business_days=req.max_redemption_business_days,
+                business_day_tz=req.business_day_tz,
+                reporting_period_end_utc=req.reporting_period_end_utc,
+                signer=signer if req.sign else None,
+                transparency_log=tlog if req.log_to_scitt else None,
+            )
+            out = att.to_dict()
+            out["verified"] = att.status == "COMPLIANT"
+            if req.sign:
+                out["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
+            return out
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"OCC Form PS-01 prudential audit failed: {exc}") from None
+
+    @app.post("/v1/goaml-xml/validate")
+    def validate_goaml_xml_endpoint(req: VerifyXMLRequest) -> dict[str, Any]:
+        """Fail-closed UNODC goAML 5.0 / EU AMLR Art. 69 STR XML validator (forbids XXE/DTD & truncated wallets)."""
+        from .goaml_xml import validate_goaml_str_xml
+
+        res = validate_goaml_str_xml(req.xml_text.encode("utf-8"))
+        return res.to_dict()
 
     return app

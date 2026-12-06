@@ -324,6 +324,9 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
             raise ValueError(
                 "ISO 20022 camt.053 statement detected; run `argus verify --camt053 <xml> --owners <owners.json>`"
             )
+        if b"<report" in head and b"EFilingBatchXML" not in head:
+            args.goaml_xml = target
+            return
         args.fincen_xml = target
         return
     if sfx in (".yaml", ".yml"):
@@ -433,6 +436,15 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
         if raw_obj.get("dossier_version") == "argus-mrm-dossier-v1":
             args.dossier = target
             return
+        if raw_obj.get("certificate_version") == "argus-queue-completeness-v1":
+            args.queue_cert = target
+            return
+        if raw_obj.get("attestation_version") == "argus-occ-part15-ps01-v1":
+            args.ps01_attestation = target
+            return
+        if raw_obj.get("spec_version") == "argus-agent-trace-v1":
+            args.agent_trace_cert = target
+            return
         if (
             raw_obj.get("mandate_version") == "argus-kya-mandate-v1"
             or raw_obj.get("certificate_version") == "argus-kya-mandate-v1"
@@ -459,19 +471,27 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     drift_check_mode = bool(getattr(args, "drift_check", False))
     verify_tiles_mode = bool(getattr(args, "verify_tiles", None))
     dossier_mode = bool(getattr(args, "dossier", None))
-    ctr_only_mode = bool(getattr(args, "ctr_check", False)) and not bool(args.proposal or getattr(args, "claim_ir", None))
+    prove_queue_mode = bool(getattr(args, "prove_queue", None) or getattr(args, "queue_manifest", None))
+    queue_cert_mode = bool(getattr(args, "queue_cert", None))
+    ps01_mode = bool(getattr(args, "ps01_reserves", None))
+    ps01_cert_mode = bool(getattr(args, "ps01_attestation", None))
+    goaml_xml_mode = bool(getattr(args, "goaml_xml", None))
+    agent_trace_cert_mode = bool(getattr(args, "agent_trace_cert", None))
+    auto_clear_mode = bool(getattr(args, "auto_clear_no_sar", False))
+    ctr_only_mode = bool(getattr(args, "ctr_check", False)) and not bool(args.proposal or getattr(args, "claim_ir", None) or auto_clear_mode)
     ledger_only_mode = (
         bool(args.ledger)
         and bool(getattr(args, "intake_map", None) or getattr(args, "intake_pub", None))
         and not bool(args.proposal or getattr(args, "claim_ir", None))
         and not bool(args.seal)
+        and not auto_clear_mode
         and not prove_settlement_mode
         and not agent_mandate_mode
         and not drift_check_mode
         and not ctr_only_mode
     )
     proposal_mode = (
-        bool(args.ledger or args.proposal or getattr(args, "claim_ir", None))
+        bool(args.ledger or args.proposal or getattr(args, "claim_ir", None) or auto_clear_mode)
         and not prove_settlement_mode
         and not agent_mandate_mode
         and not drift_check_mode
@@ -482,7 +502,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     bundle_mode = bool(args.bundle) and not approve_bundle_mode
     fincen_mode = bool(args.fincen_xml)
     disclosure_mode = bool(args.disclosure_proof)
-    fbo_mode = bool(args.camt053 or args.owners) and not prove_settlement_mode
+    fbo_mode = bool(args.camt053 or args.owners) and not prove_settlement_mode and not ps01_mode
     policy_mode = (
         bool(args.policy_pack)
         and not proposal_mode
@@ -507,6 +527,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             drift_check_mode,
             verify_tiles_mode,
             dossier_mode,
+            prove_queue_mode,
+            queue_cert_mode,
+            ps01_mode,
+            ps01_cert_mode,
+            goaml_xml_mode,
+            agent_trace_cert_mode,
             ctr_only_mode,
             ledger_only_mode,
             proposal_mode,
@@ -557,6 +583,212 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             ),
         )
         return 0 if ok_dos else 1
+
+    if prove_queue_mode:
+        from .federation import WitnessQuorumPolicy
+        from .queue_completeness import (
+            QueueCaseProofEntry,
+            build_queue_case_proof_from_bundle_zip,
+            load_alert_queue_manifest,
+            prove_alert_queue_completeness,
+        )
+
+        qman_path = getattr(args, "queue_manifest", None)
+        qproofs_path = getattr(args, "queue_proofs", None)
+        if not qman_path or not qproofs_path:
+            msg = "--prove-queue / --queue-manifest requires both --queue-manifest <manifest.json> and --queue-proofs <proofs.json|bundle_dir>"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        qman = load_alert_queue_manifest(Path(qman_path))
+        comp_pub_q = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
+        log_pub_q = Path(args.log_pub).read_bytes() if getattr(args, "log_pub", None) else None
+        if log_pub_q is None:
+            msg = "--prove-queue requires --log-pub <scitt_log.pub.pem> to offline-verify SCITT inclusion receipts"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        qp_p = Path(qproofs_path)
+        qproofs: list[QueueCaseProofEntry] = []
+        if qp_p.is_dir():
+            for zp in sorted(qp_p.glob("*.zip")):
+                qproofs.append(build_queue_case_proof_from_bundle_zip(zp))
+        else:
+            raw_qp = json.loads(qp_p.read_text(encoding="utf-8"))
+            items = raw_qp.get("case_proofs", raw_qp) if isinstance(raw_qp, dict) else raw_qp
+            if not isinstance(items, list):
+                raise ValueError("--queue-proofs JSON must be a list of QueueCaseProofEntry objects")
+            qproofs = [QueueCaseProofEntry.from_dict(p) for p in items]
+        auth_pols_arg = getattr(args, "authorized_policy_digest", None)
+        qpol_q = (
+            WitnessQuorumPolicy.from_dict(json.loads(Path(args.quorum_policy).read_text(encoding="utf-8")))
+            if getattr(args, "quorum_policy", None)
+            else None
+        )
+        q_signer = _load_signing_key_or_kms(
+            args.key,
+            getattr(args, "kms_uri", None),
+            allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+        )
+        qcert = prove_alert_queue_completeness(
+            qman,
+            qproofs,
+            log_public_key_pem=log_pub_q,
+            authorized_policy_digests=tuple(auth_pols_arg) if auth_pols_arg else None,
+            max_decision_latency_hours=int(getattr(args, "max_decision_latency_hours", 720)),
+            compiler_public_key_pem=comp_pub_q,
+            witness_quorum_policy=qpol_q,
+            signer=q_signer,
+        )
+        q_dict = qcert.to_dict()
+        q_dict["verified"] = qcert.status == "VERIFIED"
+        if q_signer is not None:
+            q_dict["signer_public_key_pem"] = q_signer.public_key_pem().decode("utf-8")
+        out_q = getattr(args, "prove_queue", None) or args.out
+        if out_q and str(out_q) != "-":
+            Path(out_q).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_q).write_text(json.dumps(q_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _emit(
+            q_dict,
+            fmt=fmt,
+            text_summary=(
+                f"QUEUE COMPLETENESS {qcert.status}: {qcert.verified_alerts}/{qcert.total_alerts} "
+                f"(bypassed={len(qcert.bypassed_case_ids)}, violations={len(qcert.violations)})"
+            ),
+        )
+        return 0 if qcert.status == "VERIFIED" else 1
+
+    if queue_cert_mode:
+        from .queue_completeness import verify_queue_completeness_certificate
+
+        raw_qc = json.loads(Path(args.queue_cert).read_text(encoding="utf-8"))
+        q_pub = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
+        ok_qc, errs_qc = verify_queue_completeness_certificate(raw_qc, public_key_pem=q_pub)
+        q_st = str(raw_qc.get("status", "UNKNOWN"))
+        if q_st != "VERIFIED":
+            errs_qc.append(f"QueueCompletenessCertificate status is {q_st}, not VERIFIED")
+        ok_qf = ok_qc and not errs_qc and q_st == "VERIFIED"
+        _emit(
+            {
+                "verified": ok_qf,
+                "certificate_type": "QueueCompletenessCertificate",
+                "status": q_st,
+                "certificate_digest": raw_qc.get("certificate_digest"),
+                "errors": errs_qc,
+            },
+            fmt=fmt,
+            text_summary=f"QUEUE CERTIFICATE {'VERIFIED' if ok_qf else 'FAILED'} (status={q_st})",
+        )
+        return 0 if ok_qf else 1
+
+    if ps01_mode:
+        from .adapters.iso20022 import parse_iso20022_camt053
+        from .reconciliation import audit_occ_part15_ps01_reserves
+
+        liab_arg = getattr(args, "ps01_liabilities", None)
+        if not liab_arg:
+            msg = "--ps01-reserves requires --ps01-liabilities <exact_decimal_string>"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        raw_res = json.loads(Path(args.ps01_reserves).read_text(encoding="utf-8"))
+        holdings = raw_res.get("reserve_holdings", raw_res) if isinstance(raw_res, dict) else raw_res
+        if not isinstance(holdings, list):
+            raise ValueError("--ps01-reserves JSON must be a list of ReserveAssetHolding objects")
+        redemptions: list[Any] = []
+        if getattr(args, "ps01_redemptions", None):
+            raw_red = json.loads(Path(args.ps01_redemptions).read_text(encoding="utf-8"))
+            r_items = raw_red.get("redemption_records", raw_red) if isinstance(raw_red, dict) else raw_red
+            if not isinstance(r_items, list):
+                raise ValueError("--ps01-redemptions JSON must be a list of StablecoinRedemptionRecord objects")
+            redemptions = r_items
+        stmt_ps = parse_iso20022_camt053(Path(args.camt053).read_bytes()) if args.camt053 else None
+        ps_signer = _load_signing_key_or_kms(
+            args.key,
+            getattr(args, "kms_uri", None),
+            allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+        )
+        att_ps = audit_occ_part15_ps01_reserves(
+            str(getattr(args, "ps01_issuer_id", None) or "PPSI-ISSUER"),
+            str(liab_arg),
+            holdings,
+            redemption_records=redemptions,
+            camt053_statement=stmt_ps,
+            reporting_period_end_utc=getattr(args, "reference_utc", None),
+            signer=ps_signer,
+        )
+        ps_dict = att_ps.to_dict()
+        ps_dict["verified"] = att_ps.status == "COMPLIANT"
+        if ps_signer is not None:
+            ps_dict["signer_public_key_pem"] = ps_signer.public_key_pem().decode("utf-8")
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(ps_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _emit(
+            ps_dict,
+            fmt=fmt,
+            text_summary=(
+                f"OCC FORM PS-01 {att_ps.status} (coverage={att_ps.reserve_coverage_ratio}, "
+                f"daily_liq={att_ps.daily_liquidity_ratio}, breaks={len(att_ps.breaks)})"
+            ),
+        )
+        return 0 if att_ps.status == "COMPLIANT" else 1
+
+    if ps01_cert_mode:
+        from .reconciliation import verify_occ_ps01_attestation
+
+        raw_ps = json.loads(Path(args.ps01_attestation).read_text(encoding="utf-8"))
+        ps_pub = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
+        log_pub_ps = Path(args.log_pub).read_bytes() if getattr(args, "log_pub", None) else None
+        ok_ps, errs_ps = verify_occ_ps01_attestation(raw_ps, public_key_pem=ps_pub, log_public_key_pem=log_pub_ps)
+        ps_st = str(raw_ps.get("status", "UNKNOWN"))
+        if ps_st != "COMPLIANT":
+            errs_ps.append(f"OCCFormPS01Attestation status is {ps_st}, not COMPLIANT")
+        ok_psf = ok_ps and not errs_ps and ps_st == "COMPLIANT"
+        _emit(
+            {
+                "verified": ok_psf,
+                "certificate_type": "OCCFormPS01Attestation",
+                "status": ps_st,
+                "attestation_digest": raw_ps.get("attestation_digest"),
+                "errors": errs_ps,
+            },
+            fmt=fmt,
+            text_summary=f"OCC FORM PS-01 ATTESTATION {'VERIFIED' if ok_psf else 'FAILED'} (status={ps_st})",
+        )
+        return 0 if ok_psf else 1
+
+    if goaml_xml_mode:
+        from .goaml_xml import validate_goaml_str_xml
+
+        res_ga = validate_goaml_str_xml(Path(args.goaml_xml).read_bytes())
+        _emit(
+            res_ga.to_dict(),
+            fmt=fmt,
+            text_summary=(
+                f"GOAML 5.0 STR XML VALID (readiness={res_ga.filing_readiness})"
+                if res_ga.valid
+                else f"GOAML 5.0 STR XML INVALID: {res_ga.errors[:3]}"
+            ),
+        )
+        return 0 if res_ga.valid else 1
+
+    if agent_trace_cert_mode:
+        from .trajectory import verify_agent_trace_integrity
+
+        raw_tr = json.loads(Path(args.agent_trace_cert).read_text(encoding="utf-8"))
+        tr_pub_path = getattr(args, "agent_trace_pub", None) or getattr(args, "compiler_pub", None)
+        tr_pub = Path(tr_pub_path).read_bytes() if tr_pub_path else None
+        ok_tr_i, errs_tr_i = verify_agent_trace_integrity(raw_tr, public_key_pem=tr_pub)
+        _emit(
+            {
+                "verified": ok_tr_i,
+                "certificate_type": "AgentInvestigationTrace",
+                "trace_digest": raw_tr.get("trace_digest"),
+                "step_count": len(raw_tr.get("steps") or []),
+                "errors": errs_tr_i,
+            },
+            fmt=fmt,
+            text_summary=f"AGENT TRACE {'VERIFIED' if ok_tr_i else 'FAILED'}",
+        )
+        return 0 if ok_tr_i else 1
 
     if ctr_only_mode:
         from .longitudinal import audit_ctr_cash_aggregation
@@ -689,18 +921,24 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             msg = "Specify either --proposal or --claim-ir, not both"
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
-        if not (args.ledger and (args.proposal or claim_ir_arg)):
+        if not auto_clear_mode and not (args.ledger and (args.proposal or claim_ir_arg)):
             msg = (
-                "Proposal verification requires --ledger and either --proposal or --claim-ir "
+                "Proposal verification requires --ledger and either --proposal, --claim-ir, or --auto-clear-no-sar "
                 "(or pass --intake-map / --intake-pub with --ledger for standalone TMS intake audit)"
             )
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        if auto_clear_mode and not (args.ledger and getattr(args, "case_id", None) and getattr(args, "subject_id", None)):
+            msg = "--auto-clear-no-sar requires --ledger, --case-id, and --subject-id"
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
         from .claim_ir import (
             ClaimIR,
             ClaimIRError,
+            ClearanceRefutedError,
             compile_claim_ir_submission_to_proposal,
             compile_claim_ir_to_proposal,
+            compile_faq4_no_sar_clearance,
         )
         from .proposer import ClaimIRSubmission, ProposedInvestigation
         from .smt_policy import SMTUnavailableError
@@ -743,8 +981,27 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             intake_signer=eff_intake_signer,
             intake_pub_path=getattr(args, "intake_pub", None),
         )
+        raw_trace_obj: dict[str, Any] | None = None
+        if getattr(args, "agent_trace", None):
+            raw_trace_obj = json.loads(Path(args.agent_trace).read_text(encoding="utf-8"))
+        trace_pub_bytes = (
+            Path(args.agent_trace_pub).read_bytes()
+            if getattr(args, "agent_trace_pub", None)
+            else None
+        )
+        pack = _load_policy_pack(args.policy_pack)
         try:
-            if claim_ir_arg:
+            if auto_clear_mode:
+                proposal, _ = compile_faq4_no_sar_clearance(
+                    str(args.case_id),
+                    str(args.subject_id),
+                    ledger,
+                    policy_pack=pack,
+                    allow_exact_policy_fallback=True,
+                    agent_trace=raw_trace_obj,
+                    agent_trace_public_key_pem=trace_pub_bytes,
+                )
+            elif claim_ir_arg:
                 raw_ir_obj = json.loads(_read_text_arg_or_stdin(claim_ir_arg))
                 if not isinstance(raw_ir_obj, dict):
                     raise ValueError("--claim-ir JSON must be an object")
@@ -761,6 +1018,16 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                     proposal, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
                 else:
                     proposal = ProposedInvestigation.model_validate(raw_prop_obj)
+        except ClearanceRefutedError as exc:
+            ref_out = exc.verification_result.to_dict()
+            ref_out["faq4_auto_cleared"] = False
+            _emit(
+                ref_out,
+                fmt=fmt,
+                text_summary=f"FAQ-4 AUTO-CLEARANCE REFUTED: {exc}",
+                err=(fmt == "text"),
+            )
+            return 1
         except ClaimIRError as exc:
             clean_err = _clean_cli_error(str(exc))
             hint = "Run `argus --schema claim-ir` (or `argus --schema verify`) for exact ClaimIR/Proposal schema fields."
@@ -781,11 +1048,16 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 err=True,
             )
             return 2
-        pack = _load_policy_pack(args.policy_pack)
         req_ir = bool(getattr(args, "require_claim_ir", False))
         pol = (
-            VerificationPolicy(bank_policy_pack=pack, require_structural_claim_ir=req_ir)
-            if (pack is not None or req_ir)
+            VerificationPolicy(
+                bank_policy_pack=pack,
+                require_structural_claim_ir=req_ir,
+                allow_exact_policy_fallback=auto_clear_mode,
+                agent_trace=raw_trace_obj,
+                agent_trace_public_key_pem=trace_pub_bytes,
+            )
+            if (pack is not None or req_ir or raw_trace_obj is not None or auto_clear_mode)
             else None
         )
 
@@ -905,6 +1177,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             BundleError,
             export_salt_redacted_bundle_zip,
             extract_verified_fincen_xml,
+            extract_verified_goaml_xml,
             verify_bundle_zip,
         )
         from .smt_policy import SMTUnavailableError
@@ -960,6 +1233,48 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 text_summary=(
                     f"FINCEN XML EXTRACTED: {ext_res['out_xml_path']} "
                     f"(readiness={ext_res['filing_readiness']}, amount=${ext_res['total_suspicious_amount']})"
+                ),
+            )
+            return 0
+
+        extract_goaml_out = getattr(args, "extract_goaml_xml", None)
+        if extract_goaml_out:
+            goaml_cfg_path = getattr(args, "goaml_config", None)
+            try:
+                ext_ga = extract_verified_goaml_xml(
+                    Path(args.bundle),
+                    goaml_config=Path(goaml_cfg_path) if goaml_cfg_path else None,
+                    out_xml_path=Path(extract_goaml_out),
+                    compiler_public_key_pem=comp_pub,
+                    reviewer_public_key_pem=rev_pub,
+                    log_public_key_pem=log_pub,
+                    sql_public_key_pem=sql_pub,
+                    settlement_public_key_pem=settle_pub,
+                    intake_public_key_pem=intake_pub,
+                    witness_quorum_policy=qpol_obj,
+                    policy_pack=pack,
+                    require_approval=not bool(getattr(args, "allow_unapproved_draft", False)),
+                    require_scitt=args.require_scitt,
+                    require_witness_quorum=bool(getattr(args, "require_witness_quorum", False)),
+                    require_submission_ready=not bool(getattr(args, "allow_draft_goaml", False)),
+                )
+            except BundleError as exc:
+                _emit(
+                    {"error": str(exc), "verified": False, "status": "GOAML_XML_EXTRACTION_BLOCKED"},
+                    fmt=fmt,
+                    text_summary=f"GOAML XML EXTRACTION BLOCKED: {exc}",
+                    err=True,
+                )
+                return 1
+            except SMTUnavailableError as exc:
+                _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=str(exc), err=True)
+                return 2
+            _emit(
+                ext_ga,
+                fmt=fmt,
+                text_summary=(
+                    f"GOAML 5.0 STR XML EXTRACTED: {ext_ga['out_xml_path']} "
+                    f"(readiness={ext_ga['filing_readiness']}, {ext_ga['currency_code_local']} {ext_ga['total_suspicious_amount']})"
                 ),
             )
             return 0
@@ -2672,8 +2987,8 @@ def _format_top_level_help() -> str:
     lines = [
         f"usage: argus [-h] [-V] [--schema [TOPIC]] {{{verb_list}}} ...",
         "",
-        "argus-verify v2.7 - 6-Morphism Proof-Carrying AML Verification, Signed TMS Intake,",
-        "Settlement Anchors, Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI",
+        "argus-verify v2.8 - 7-Morphism Proof-Carrying AML Verification, Queue Completeness,",
+        "Anti-Rationalization Traces, OCC Form PS-01, goAML 5.0, Z3 Policy & RFC 9942 COSE SCITT CLI",
         "",
         "positional arguments:",
         f"  {{{verb_list}}}",
@@ -2696,7 +3011,7 @@ def _format_top_level_help() -> str:
     return "\n".join(lines)
 
 
-_SCHEMA_TOPICS: tuple[str, ...] = ("presets", "claim-ir", "policy", "mcp")
+_SCHEMA_TOPICS: tuple[str, ...] = ("presets", "claim-ir", "policy", "mcp", "queue", "ps01", "goaml")
 
 
 def _build_tms_preset_specs_dict() -> dict[str, Any]:
@@ -2778,6 +3093,49 @@ def _build_cli_schema(verb: str | None = None, *, topic: str | None = None) -> d
                 "topic": "mcp",
                 "stdio_command": "argus serve --mcp-stdio",
                 "mcp_tools": export_agent_tool_schemas("mcp"),
+            }
+        if topic == "queue":
+            from .queue_completeness import QUEUE_COMPLETENESS_VERSION
+
+            return {
+                "cli_schema_version": "argus-cli-schema-v2.0",
+                "package": "argus-verify",
+                "version": __version__,
+                "topic": "queue",
+                "certificate_version": QUEUE_COMPLETENESS_VERSION,
+                "usage": "argus verify --queue-manifest <manifest.json> --queue-proofs <proofs.json|bundles_dir> --prove-queue <cert.json>",
+            }
+        if topic == "ps01":
+            from .reconciliation import (
+                DAILY_LIQUID_PART15_ASSET_CLASSES,
+                ELIGIBLE_PART15_ASSET_CLASSES,
+                OCC_PS01_CITATION,
+                OCC_PS01_VERSION,
+            )
+
+            return {
+                "cli_schema_version": "argus-cli-schema-v2.0",
+                "package": "argus-verify",
+                "version": __version__,
+                "topic": "ps01",
+                "attestation_version": OCC_PS01_VERSION,
+                "regulatory_citation": OCC_PS01_CITATION,
+                "eligible_asset_classes": sorted(ELIGIBLE_PART15_ASSET_CLASSES),
+                "daily_liquid_asset_classes": sorted(DAILY_LIQUID_PART15_ASSET_CLASSES),
+                "usage": "argus verify --ps01-reserves <holdings.json> --ps01-liabilities <amount> [--ps01-redemptions <redemptions.json>]",
+            }
+        if topic == "goaml":
+            from .goaml_xml import AMLA_OBLIGED_SECTORS, EU_AMLR_CITATION, GOAML_SCHEMA_VERSION
+
+            return {
+                "cli_schema_version": "argus-cli-schema-v2.0",
+                "package": "argus-verify",
+                "version": __version__,
+                "topic": "goaml",
+                "schema_version": GOAML_SCHEMA_VERSION,
+                "regulatory_citation": EU_AMLR_CITATION,
+                "amla_sectors": sorted(AMLA_OBLIGED_SECTORS),
+                "usage": "argus verify <approved.zip> --goaml-config <goaml_entity.json> --extract-goaml-xml <str.xml>",
             }
         raise ValueError(
             f"Unknown --schema topic {topic!r}; choose from {', '.join((*_SCHEMA_TOPICS, *VISIBLE_VERBS))}"
@@ -2926,8 +3284,17 @@ def build_parser() -> argparse.ArgumentParser:
     g_core.add_argument(
         "--canary",
         action="store_true",
-        help="Run the 72-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
+        help="Run the 80-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
     )
+    g_core.add_argument(
+        "--auto-clear-no-sar",
+        action="store_true",
+        help="Compile & verify a zero-token FinCEN Oct 2025 FAQ-4 AUTO_DISPOSITION_NO_SAR clearance (requires --ledger, --case-id, --subject-id)",
+    )
+    g_core.add_argument("--case-id", default=None, help="Case ID for --auto-clear-no-sar")
+    g_core.add_argument("--agent-trace", default=None, help="Hash-chained pi_TRACE AgentInvestigationTrace JSON for anti-rationalization enforcement")
+    g_core.add_argument("--agent-trace-pub", default=None, help="Public key PEM for verifying signed AgentInvestigationTrace")
+    g_core.add_argument("--agent-trace-cert", default=None, help="Standalone AgentInvestigationTrace JSON to verify hash chain & signature")
     g_core.add_argument("--namespace", default="cli_ledger")
     g_core.add_argument("--seal", default=None, help="Compile & sign hardened .zip bundle if proposal verifies")
     g_core.add_argument("--ephemeral-key", action="store_true", help="Generate ephemeral key when using --seal")
@@ -2959,6 +3326,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Fail-closed extraction of verified FinCEN SAR XML 2.0 from a .zip bundle (requires MLRO approval & non-placeholder TINs by default)",
     )
+    g_bundle.add_argument(
+        "--extract-goaml-xml",
+        default=None,
+        help="Fail-closed on-demand UNODC goAML 5.0 / EU AMLR Art. 69 STR XML compilation & extraction from a verified MLRO-approved .zip bundle",
+    )
+    g_bundle.add_argument(
+        "--goaml-config",
+        default=None,
+        help="GoAMLReportingEntityConfig JSON (non-placeholder rentity_id, EU AMLA sector, FIU country) for --extract-goaml-xml",
+    )
+    g_bundle.add_argument(
+        "--allow-draft-goaml",
+        action="store_true",
+        help="Allow --extract-goaml-xml with placeholder rentity_id (non-filing review only)",
+    )
+    g_bundle.add_argument("--goaml-xml", default=None, help="UNODC goAML 5.0 / EU AMLR STR XML document to validate")
     g_bundle.add_argument(
         "--allow-draft-tin",
         action="store_true",
@@ -3069,6 +3452,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="PROPOSED_FDIC_12_CFR_PART_375_FBO",
         choices=("PROPOSED_FDIC_12_CFR_PART_375_FBO", "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"),
     )
+    g_intake.add_argument("--ps01-reserves", default=None, help="OCC 12 CFR Part 15 Form PS-01 reserve holdings JSON")
+    g_intake.add_argument("--ps01-redemptions", default=None, help="Optional OCC Part 15 par-redemption execution records JSON")
+    g_intake.add_argument("--ps01-liabilities", default=None, help="Exact decimal string of total outstanding payment stablecoin liabilities")
+    g_intake.add_argument("--ps01-issuer-id", default=None, help="PPSI issuer identifier for OCC Form PS-01")
+    g_intake.add_argument("--ps01-attestation", default=None, help="Standalone OCCFormPS01Attestation JSON to verify offline")
+    g_intake.add_argument("--queue-manifest", default=None, help="7th-morphism pi_QUEUE AlertQueueManifest JSON")
+    g_intake.add_argument("--queue-proofs", default=None, help="QueueCaseProofEntry JSON list or directory of verified .zip bundles")
+    g_intake.add_argument("--prove-queue", default=None, help="Write signed QueueCompletenessCertificate JSON (or '-' for stdout)")
+    g_intake.add_argument("--queue-cert", default=None, help="Standalone QueueCompletenessCertificate JSON to verify offline")
+    g_intake.add_argument("--authorized-policy-digest", action="append", default=None, help="Authorized BankPolicyPack digest for --prove-queue (repeatable)")
+    g_intake.add_argument("--max-decision-latency-hours", type=int, default=720, help="BSA statutory decision SLA in hours (default 720h = 30 days)")
 
     g_gov = p_ver.add_argument_group("4. Policy SMT Audit, Longitudinal Continuity, CTR, Dossiers & Drift")
     g_gov.add_argument("--policy-pack", default=None, help="BankPolicyPack JSON/YAML/CSV SOP file")

@@ -77,10 +77,11 @@ class DemoReport:
     all_morphisms_passed: bool
     settlement_stage: dict[str, Any] = field(default_factory=dict)
     intake_stage: dict[str, Any] = field(default_factory=dict)
+    queue_stage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "demo_version": "argus-demo-v2.7",
+            "demo_version": "argus-demo-v2.8",
             "all_morphisms_passed": self.all_morphisms_passed,
             "elapsed_ms": round(self.elapsed_ms, 2),
             "smt_available": self.smt_available,
@@ -91,6 +92,7 @@ class DemoReport:
                 "pi_sql": dict(self.sql_stage),
                 "pi_z3_and_ir": dict(self.z3_ir_stage),
                 "pi_cose": dict(self.cose_stage),
+                "pi_queue": dict(self.queue_stage),
             },
         }
 
@@ -100,16 +102,17 @@ class DemoReport:
         sql = self.sql_stage
         z3ir = self.z3_ir_stage
         cose = self.cose_stage
+        queue = self.queue_stage
         lines = [
-            f"argus-verify v2.7 Live 6-Morphism Proof Chain ({self.elapsed_ms:.0f} ms | 0 API keys | engine={self.policy_engine})",
+            f"argus-verify v2.8 Live 7-Morphism Proof Chain ({self.elapsed_ms:.0f} ms | 0 API keys | engine={self.policy_engine})",
             "-" * 88,
             (
-                f"[1/5] pi_INTAKE: VERIFIED auto-detected {intake.get('vendor', 'Unit21')} TMS CSV "
+                f"[1/6] pi_INTAKE: VERIFIED auto-detected {intake.get('vendor', 'Unit21')} TMS CSV "
                 f"({intake.get('emitted_transactions', 5)} wires, ${intake.get('volume_usd', '29500')} USD, "
                 f"signed cert={str(intake.get('certificate_digest', ''))[:16]}...)"
             ),
             (
-                f"[2/5] pi_SETTLE: CAUGHT dropped upstream wire / Fedwire IMAD gap "
+                f"[2/6] pi_SETTLE: CAUGHT dropped upstream wire / Fedwire IMAD gap "
                 f"(codes={settle.get('etl_drop_violation_codes', [])})"
             ),
             (
@@ -117,7 +120,7 @@ class DemoReport:
                 f"(anchor={str(settle.get('anchor_digest', ''))[:16]}...)"
             ),
             (
-                f"[3/5] pi_SQL   : CAUGHT LIMIT 2 truncation -> omitted {sql['omitted_rows']} rows "
+                f"[3/6] pi_SQL   : CAUGHT LIMIT 2 truncation -> omitted {sql['omitted_rows']} rows "
                 f"(${sql['omitted_usd']} USD structuring hidden; codes={sql['limit_violation_codes']})"
             ),
             (
@@ -125,7 +128,7 @@ class DemoReport:
                 f"(cert={sql['certificate_digest'][:16]}...)"
             ),
             (
-                f"[4/5] pi_Z3+IR : CAUGHT false NO_SAR on $9,500 x 3 structuring "
+                f"[4/6] pi_Z3+IR : CAUGHT false NO_SAR on $9,500 x 3 structuring "
                 f"(codes={z3ir['false_dismissal_codes']}; MUS={z3ir['smt_unsat_core'] or ['EXACT_LATTICE']})"
             ),
             (
@@ -141,7 +144,7 @@ class DemoReport:
                 f"(${z3ir['claim_ir_verified_usd']} USD across 5 eligible wires)"
             ),
             (
-                f"[5/5] pi_COSE  : SEALED deterministic .zip (sha256={cose['zip_deterministic_sha256'][:16]}..., "
+                f"[5/6] pi_COSE  : SEALED deterministic .zip (sha256={cose['zip_deterministic_sha256'][:16]}..., "
                 f"COSE_Sign1={cose['cose_receipt_bytes']} B)"
             ),
             (
@@ -154,8 +157,13 @@ class DemoReport:
                 f"                 TAMPER TEST: smuggled unsigned_payload.exe REJECTED "
                 f"(verified={cose['tampered_verified']})"
             ),
+            (
+                f"[6/6] pi_QUEUE : CAUGHT bypassed TMS alert ({queue.get('bypass_violation_codes', [])}); "
+                f"VERIFIED 100% alert queue completeness (coverage={queue.get('coverage_ratio', '1.000000')}, "
+                f"FAQ-4 zero-token NO_SAR={queue.get('faq4_zero_token_cleared', True)})"
+            ),
             "-" * 88,
-            f"RESULT: ALL 6 MORPHISMS VERIFIED LIVE ({self.elapsed_ms:.0f} ms, rc=0)",
+            f"RESULT: ALL 7 MORPHISMS VERIFIED LIVE ({self.elapsed_ms:.0f} ms, rc=0)",
             "NEXT  : Run `argus demo --workspace ./my_pilot` for editable BYO-data starter files.",
         ]
         if cose.get("out_bundle_path"):
@@ -752,6 +760,83 @@ def run_demo(
             shutil.copyfile(zip_a, out_bundle_path)
             written_out = str(out_bundle_path)
 
+        # ── Stage 4: pi_QUEUE (7th Morphism Population Alert Completeness) + FAQ-4 Zero-Token NO_SAR ─
+        from .claim_ir import compile_faq4_no_sar_clearance
+        from .queue_completeness import (
+            AlertQueueEntry,
+            AlertQueueManifest,
+            build_queue_case_proof_from_bundle_zip,
+            prove_alert_queue_completeness,
+        )
+
+        faq4_prop, faq4_ver = compile_faq4_no_sar_clearance(
+            "CASE-DEMO-COFFEE-FAQ4",
+            "ENT-RETAIL-ALICE",
+            coffee_ledger,
+            policy_pack=pack,
+            allow_exact_policy_fallback=True,
+        )
+        if not faq4_ver.passed or faq4_prop.disposition != "AUTO_DISPOSITION_NO_SAR":
+            raise DemoIntegrityError("Live FAQ-4 zero-token NO_SAR clearance failed on benign $5.00 coffee ledger")
+        coffee_bundle = compile_signed_bundle(
+            faq4_prop,
+            coffee_ledger,
+            compiler_signer,
+            policy=ver_policy,
+            include_fincen_xml=False,
+            transparency_log=scitt_log,
+        )
+        coffee_zip = write_bundle_zip(coffee_bundle, tmp / "coffee_faq4.zip")
+
+        struct_proof = build_queue_case_proof_from_bundle_zip(zip_a)
+        coffee_proof = build_queue_case_proof_from_bundle_zip(coffee_zip)
+        demo_q_manifest = AlertQueueManifest(
+            queue_id="DEMO-QUEUE-2026-06",
+            window_start_utc="2026-06-15T00:00:00Z",
+            window_end_utc="2026-06-15T23:59:59Z",
+            alerts=(
+                AlertQueueEntry(
+                    case_id="CASE-DEMO-STRUCT-01",
+                    alerted_at_utc="2026-06-15T18:00:00Z",
+                    expected_ledger_digest=structuring_ledger.ledger_digest(),
+                ),
+                AlertQueueEntry(
+                    case_id="CASE-DEMO-COFFEE-FAQ4",
+                    alerted_at_utc="2026-06-15T18:05:00Z",
+                    expected_ledger_digest=coffee_ledger.ledger_digest(),
+                ),
+            ),
+        )
+        auth_pols = (pack.policy_digest(),) if smt_enabled else None
+        bypass_q_cert = prove_alert_queue_completeness(
+            demo_q_manifest,
+            (struct_proof,),
+            log_public_key_pem=log_signer.public_key_pem(),
+            authorized_policy_digests=auth_pols,
+            max_decision_latency_hours=87_600,
+            compiler_public_key_pem=compiler_signer.public_key_pem(),
+        )
+        bypass_codes = sorted({v.code for v in bypass_q_cert.violations})
+        if bypass_q_cert.status != "FAILED" or "UNVERIFIED_ALERT_BYPASS" not in bypass_codes:
+            raise DemoIntegrityError(
+                f"Live pi_QUEUE failed to catch bypassed alert: status={bypass_q_cert.status}, codes={bypass_codes}"
+            )
+        clean_q_cert = prove_alert_queue_completeness(
+            demo_q_manifest,
+            (struct_proof, coffee_proof),
+            log_public_key_pem=log_signer.public_key_pem(),
+            authorized_policy_digests=auth_pols,
+            max_decision_latency_hours=87_600,
+            compiler_public_key_pem=compiler_signer.public_key_pem(),
+            signer=compiler_signer,
+        )
+        if clean_q_cert.status != "VERIFIED" or clean_q_cert.verified_alerts != clean_q_cert.total_alerts:
+            raise DemoIntegrityError(
+                f"Clean pi_QUEUE verification unexpectedly failed: status={clean_q_cert.status}, "
+                f"violations={[v.code for v in clean_q_cert.violations]}"
+            )
+        cov_ratio_str = f"{clean_q_cert.verified_alerts}/{clean_q_cert.total_alerts}"
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return DemoReport(
         elapsed_ms=elapsed_ms,
@@ -810,6 +895,17 @@ def run_demo(
             "smuggled_payload_rejected": not tampered_audit.verified,
             "smuggled_payload_error": tampered_audit.errors[0] if tampered_audit.errors else "",
             "out_bundle_path": written_out,
+        },
+        queue_stage={
+            "bypass_status": bypass_q_cert.status,
+            "bypass_violation_codes": bypass_codes,
+            "clean_status": clean_q_cert.status,
+            "coverage_ratio": cov_ratio_str,
+            "verified_alerts": clean_q_cert.verified_alerts,
+            "total_alerts": clean_q_cert.total_alerts,
+            "certificate_digest": clean_q_cert.certificate_digest,
+            "faq4_zero_token_cleared": faq4_ver.passed,
+            "faq4_disposition": faq4_prop.disposition,
         },
         all_morphisms_passed=True,
     )
@@ -908,6 +1004,21 @@ def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
     }
     _write_lf(root / "filing_institution.json", json.dumps(filing_cfg_doc, indent=2) + "\n")
 
+    # 4b. Submission-ready UNODC goAML 5.0 / EU AMLR Art. 69 reporting entity config JSON
+    goaml_cfg_doc: dict[str, Any] = {
+        "rentity_id": "DE-FIU-49201",
+        "rentity_branch": "FRANKFURT_MAIN",
+        "submission_code": "E",
+        "report_code": "STR",
+        "currency_code_local": "USD",
+        "reporting_entity_name": "Pacific Meridian Europe GmbH",
+        "reporting_person_first_name": "Elena",
+        "reporting_person_last_name": "Weber",
+        "amla_sector": "CREDIT_INSTITUTION",
+        "fiu_country_code": "DE",
+    }
+    _write_lf(root / "goaml_entity.json", json.dumps(goaml_cfg_doc, indent=2) + "\n")
+
     # 5. Conserved ISO 20022 camt.053 bank statement XML
     _write_lf(root / "camt053.xml", _demo_camt053_xml().decode("utf-8"))
 
@@ -962,8 +1073,8 @@ def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
         raise DemoIntegrityError(f"Starter workspace self-verification failed: {audit.errors}")
 
     quickstart = "\n".join([
-        "argus-verify v2.7 — 60-Second BYO-Data Starter Workspace",
-        "========================================================",
+        "argus-verify v2.8 — 60-Second BYO-Data 7-Morphism Starter Workspace",
+        "====================================================================",
         "",
         "1. Dry-run TMS CSV intake conservation (auto-detects Unit21, Sardine, Hummingbird, Actimize, PPSI, Chainalysis, Stripe):",
         "   argus verify --ledger unit21_alert.csv --intake-map auto --format text",
@@ -977,16 +1088,17 @@ def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
         "4. Seal a custom bundle with submission-ready FinCEN metadata (replace --ephemeral-key with --key or --kms-uri in prod):",
         "   argus verify --ledger unit21_alert.csv --intake-map auto --claim-ir claim_ir.json --policy-pack bank_sop.yaml --filing-config filing_institution.json --seal custom.zip --ephemeral-key --format text",
         "",
-        "5. Verify the pre-sealed 6-Morphism bundle offline & export an air-gapped HTML + CaMeL /md Proof Inspector workpaper:",
+        "5. Verify the pre-sealed bundle offline & export an air-gapped HTML + CaMeL /md Proof Inspector workpaper:",
         "   argus verify case_sealed.zip --compiler-pub compiler.pub.pem --reviewer-pub mlro.pub.pem --intake-pub compiler.pub.pem --require-approval --export-workpaper ./workpaper --format text",
         "",
-        "6. Extract E-Filing-ready FinCEN SAR XML 2.0 (fail-closed unless verified, approved & non-placeholder TINs):",
+        "6. Extract E-Filing-ready FinCEN SAR XML 2.0 OR transatlantic UNODC goAML 5.0 / EU AMLR Art. 69 STR XML:",
         "   argus verify case_sealed.zip --compiler-pub compiler.pub.pem --reviewer-pub mlro.pub.pem --intake-pub compiler.pub.pem --extract-fincen-xml ./fincen_filing.xml --format text",
+        "   argus verify case_sealed.zip --compiler-pub compiler.pub.pem --reviewer-pub mlro.pub.pem --intake-pub compiler.pub.pem --goaml-config goaml_entity.json --extract-goaml-xml ./goaml_str.xml --format text",
         "",
         "7. Export a 31 U.S.C. 5318(g)(2) salt-redacted .zip archive (strips salts.json for external audit/archival):",
         "   argus verify case_sealed.zip --compiler-pub compiler.pub.pem --reviewer-pub mlro.pub.pem --intake-pub compiler.pub.pem --export-redacted-bundle ./case_redacted.zip --format text",
         "",
-        "Tip: Inspect exact column requirements for all 7 built-in TMS presets anytime with `argus --schema presets`.",
+        "Tip: Inspect schemas offline anytime with `argus --schema presets | claim-ir | policy | queue | ps01 | goaml | mcp`.",
         "",
     ])
     _write_lf(root / "QUICKSTART.txt", quickstart)
@@ -999,6 +1111,7 @@ def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
         "claim_ir.json",
         "compiler.pub.pem",
         "filing_institution.json",
+        "goaml_entity.json",
         "mlro.pub.pem",
         "unit21_alert.csv",
     )

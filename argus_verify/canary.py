@@ -1079,6 +1079,182 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
 
     out.append(_eval_settlement_case("CAN-CIR-ES-11", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "FedNow camt.056 recall backed by settled pacs.004 & pacs.002 ACSC passes pi_SETTLE", _clean_camt056_with_pacs004))
 
+    # 9.12 Benign FinCEN Oct 9, 2025 FAQ-4 zero-token NO_SAR clearance compiler
+    def _clean_faq4_zero_token_clearance() -> tuple[bool, tuple[str, ...]]:
+        from .claim_ir import compile_faq4_no_sar_clearance
+
+        benign_led = CanonicalLedger.build(
+            namespace="can_faq4_benign",
+            entities=[
+                {"id": "ENT-SUBJ-01", "entity_type": "PERSON", "name": "Elena Navarro", "country": "US"},
+                {"id": "ENT-CP-01", "entity_type": "BUSINESS", "name": "City Grocer LLC", "country": "US"},
+            ],
+            accounts=[
+                {"id": "ACCT-SUBJ-01", "account_type": "CHECKING", "currency": "USD"},
+                {"id": "ACCT-CP-01", "account_type": "CHECKING", "currency": "USD"},
+            ],
+            relationships=[
+                {"id": "REL-1", "entity_id": "ENT-SUBJ-01", "account_id": "ACCT-SUBJ-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+                {"id": "REL-2", "entity_id": "ENT-CP-01", "account_id": "ACCT-CP-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            ],
+            transactions=[
+                {"id": "TX-FAQ4-01", "event_type": "TRANSFER", "source_account_id": "ACCT-SUBJ-01", "target_account_id": "ACCT-CP-01", "amount": "145.50", "currency": "USD", "event_at": "2026-06-15T10:00:00Z", "posted_at": "2026-06-15T10:00:02Z"},
+            ],
+        )
+        prop_c, ver_c = compile_faq4_no_sar_clearance("CASE-FAQ4-BEN", "ENT-SUBJ-01", benign_led)
+        return ver_c.passed and prop_c.disposition == "AUTO_DISPOSITION_NO_SAR", tuple(v.code for v in ver_c.violations)
+
+    out.append(_eval_settlement_case("CAN-CIR-AD-09", "BENIGN_CLAIM_IR_AUTO_DISMISSALS", "ACCEPT_BENIGN", "FinCEN Oct 2025 FAQ-4 zero-token NO_SAR clearance compiles & verifies cleanly", _clean_faq4_zero_token_clearance))
+
+    # 9.13 Benign 7th-morphism pi_QUEUE 100% population alert queue completeness (zero tipping-off leak)
+    def _clean_pi_queue_completeness() -> tuple[bool, tuple[str, ...]]:
+        import tempfile
+        from pathlib import Path
+
+        from .bundle import compile_signed_bundle, write_bundle_zip
+        from .crypto import Ed25519Signer
+        from .queue_completeness import (
+            AlertQueueEntry,
+            AlertQueueManifest,
+            build_queue_case_proof_from_bundle_zip,
+            prove_alert_queue_completeness,
+        )
+        from .transparency import TransparencyLog
+
+        c_signer = Ed25519Signer.generate()
+        l_signer = Ed25519Signer.generate()
+        tlog = TransparencyLog("canary-queue-log", l_signer)
+        b_ok = compile_signed_bundle(
+            prop_s1,
+            led_s1,
+            c_signer,
+            include_fincen_xml=False,
+            transparency_log=tlog,
+            compiled_at_utc="2026-06-15T12:00:00Z",
+        )
+        with tempfile.TemporaryDirectory(prefix="can_q_ok_") as td:
+            zp = write_bundle_zip(b_ok, Path(td) / "case1.zip")
+            q_proof = build_queue_case_proof_from_bundle_zip(zp)
+        q_man = AlertQueueManifest(
+            queue_id="CAN-QUEUE-OK",
+            window_start_utc="2026-06-15T00:00:00Z",
+            window_end_utc="2026-06-15T23:59:59Z",
+            alerts=(
+                AlertQueueEntry(
+                    case_id=prop_s1.case_id,
+                    alerted_at_utc="2026-06-15T10:00:00Z",
+                    expected_ledger_digest=led_s1.ledger_digest(),
+                ),
+            ),
+        )
+        cert = prove_alert_queue_completeness(
+            q_man,
+            (q_proof,),
+            log_public_key_pem=l_signer.public_key_pem(),
+            compiler_public_key_pem=c_signer.public_key_pem(),
+        )
+        return cert.status == "VERIFIED" and cert.verified_alerts == 1 and cert.zero_sar_existence_disclosed, tuple(v.code for v in cert.violations)
+
+    out.append(_eval_settlement_case("CAN-CIR-ES-12", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "7th-morphism pi_QUEUE proves 100% TMS alert coverage with zero SAR tipping-off leak", _clean_pi_queue_completeness))
+
+    # 9.14 Benign OCC Final Rule 12 CFR Part 15 weekly Form PS-01 prudential reserve & 2-BD par redemption
+    def _clean_occ_ps01_prudential() -> tuple[bool, tuple[str, ...]]:
+        from .reconciliation import (
+            ReserveAssetHolding,
+            StablecoinRedemptionRecord,
+            audit_occ_part15_ps01_reserves,
+        )
+
+        att = audit_occ_part15_ps01_reserves(
+            issuer_id="PPSI-PACIFIC-USD",
+            total_outstanding_token_liabilities="10000000.00",
+            reserve_holdings=(
+                ReserveAssetHolding("H-CASH", "INSURED_DEMAND_DEPOSIT", "FedBank NA", "USD", "1000000.00", "ACCT-RES-1", days_to_maturity=0),
+                ReserveAssetHolding("H-TBILL", "US_TREASURY_BILL_93D", "US Treasury Direct", "USD", "9100000.00", "912797AA1", days_to_maturity=60),
+            ),
+            redemption_records=(
+                StablecoinRedemptionRecord(
+                    redemption_id="RED-OK-1",
+                    holder_id="HOLDER-1",
+                    requested_at_utc="2027-01-22T15:00:00Z",
+                    settled_at_utc="2027-01-26T14:00:00Z",
+                    redeemed_token_amount="50000.00",
+                    fiat_paid_amount="50000.00",
+                ),
+            ),
+            reporting_period_end_utc="2027-01-25T21:00:00Z",
+        )
+        return att.status == "COMPLIANT", tuple(b.code for b in att.breaks)
+
+    out.append(_eval_settlement_case("CAN-ISO-07", "ISO20022_REMITTANCE_AND_CLEARING_REFS", "ACCEPT_BENIGN", "OCC 12 CFR Part 15 Form PS-01 (>=100% HQLA, >=5% daily liquidity, <=2 BD par redemption)", _clean_occ_ps01_prudential))
+
+    # 9.15 Benign Transatlantic UNODC goAML 5.0 / EU AMLR Art. 69 STR XML with lossless 42-char EVM wallet
+    def _clean_goaml_eu_amla_str() -> tuple[bool, tuple[str, ...]]:
+        from .goaml_xml import (
+            GoAMLReportingEntityConfig,
+            compile_goaml_str_xml,
+            validate_goaml_str_xml,
+        )
+
+        evm_wallet = "0x1111111111111111111111111111111111111111"
+        eu_led = CanonicalLedger.build(
+            namespace="can_goaml_ok",
+            entities=[
+                {"id": "ENT-EU-01", "entity_type": "BUSINESS", "name": "Rhein Digital GmbH", "country": "DE"},
+                {"id": "ENT-EU-02", "entity_type": "BUSINESS", "name": "Offshore Wallet Ltd", "country": "CY"},
+            ],
+            accounts=[
+                {"id": "DE89370400440532013000", "account_type": "CHECKING", "currency": "EUR", "institution_name": "RheinBank AG"},
+                {"id": evm_wallet, "account_type": "CRYPTO", "currency": "EUR", "institution_name": "EuroCASP GmbH"},
+            ],
+            relationships=[
+                {"id": "REL-EU-1", "entity_id": "ENT-EU-01", "account_id": "DE89370400440532013000", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+                {"id": "REL-EU-2", "entity_id": "ENT-EU-02", "account_id": evm_wallet, "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            ],
+            transactions=[
+                {"id": "TX-EU-01", "event_type": "TRANSFER", "source_account_id": "DE89370400440532013000", "target_account_id": evm_wallet, "amount": "14500.00", "currency": "EUR", "event_at": "2026-06-15T10:00:00Z", "posted_at": "2026-06-15T10:00:02Z"},
+            ],
+        )
+        eu_prop, _ = compile_claim_ir_to_proposal(
+            ClaimIR(
+                case_id="CASE-EU-GOAML-01",
+                subject_id="ENT-EU-01",
+                aggregates=(AggregateMetricBinding(binding_id="A1", metric="SUM_BY_CURRENCY", currency="EUR", event_ids=("TX-EU-01",)),),
+                ownerships=(TemporalOwnershipBinding(binding_id="O1", entity_id="ENT-EU-01", account_id="DE89370400440532013000", event_id="TX-EU-01"),),
+                typed_holes=(
+                    TypedHole(
+                        hole_id="H-EU-1",
+                        hole_kind="QUALITATIVE_SUSPICION_OVERRIDE",
+                        summary="Suspicious IBAN-to-CASP wallet transfer flagged under EU AMLR Art. 69.",
+                        required_approver_role="MLRO",
+                        resolved_by="mlro-eu-frankfurt",
+                        resolution_rationale="Independent EU MLRO approved FIU submission.",
+                    ),
+                ),
+            ),
+            eu_led,
+            disposition="SAR_ESCALATION_DRAFT",
+            classification="BSA_PRIVILEGED_SAR_DRAFT",
+            typologies=["LAYERING"],
+        )
+        cfg = GoAMLReportingEntityConfig(
+            rentity_id="DE-FIU-49201",
+            reporting_entity_name="RheinBank AG Frankfurt",
+            currency_code_local="EUR",
+            amla_sector="CREDIT_INSTITUTION",
+            fiu_country_code="DE",
+        )
+        comp = compile_goaml_str_xml(eu_prop, eu_led, config=cfg)
+        val = validate_goaml_str_xml(comp.xml_bytes, expected_exact_total="14500.00", expected_currency="EUR")
+        return (
+            val.valid
+            and val.filing_readiness == "GOAML_SUBMISSION_READY"
+            and evm_wallet.encode("utf-8") in comp.xml_bytes,
+            tuple(val.errors),
+        )
+
+    out.append(_eval_settlement_case("CAN-STAT-07", "STATUTORY_AND_FINCEN_FORM_CITATIONS", "ACCEPT_BENIGN", "UNODC goAML 5.0 / EU AMLR Art. 69 STR XML compiles with lossless 42-char EVM wallet", _clean_goaml_eu_amla_str))
+
     # 9.12 Clean GENIUS Act 42-char EVM 0x wallet lossless ElectronicAddress SAR XML 2.0
     def _clean_evm_wallet_sar_xml() -> tuple[bool, tuple[str, ...]]:
         w_addr = "0x1234567890abcdef1234567890abcdef12345678"
@@ -1388,6 +1564,145 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
 
     out.append(_eval_settlement_case("CAN-ADV-24", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "pacs.002 RJCT rejected payment misbooked as POSTED caught by pi_SETTLE", _adv_pacs002_rjct_posted))
 
+    # A25: pi_QUEUE catches silent alert bypass (1 of 2 TMS alerts dropped prior to verification)
+    def _adv_pi_queue_alert_bypass() -> tuple[bool, tuple[str, ...]]:
+        import tempfile
+        from pathlib import Path
+
+        from .bundle import compile_signed_bundle, write_bundle_zip
+        from .crypto import Ed25519Signer
+        from .queue_completeness import (
+            AlertQueueEntry,
+            AlertQueueManifest,
+            build_queue_case_proof_from_bundle_zip,
+            prove_alert_queue_completeness,
+        )
+        from .transparency import TransparencyLog
+
+        c_signer = Ed25519Signer.generate()
+        l_signer = Ed25519Signer.generate()
+        tlog = TransparencyLog("canary-queue-bypass-log", l_signer)
+        b_ok = compile_signed_bundle(
+            prop_s1,
+            led_s1,
+            c_signer,
+            include_fincen_xml=False,
+            transparency_log=tlog,
+            compiled_at_utc="2026-06-15T12:00:00Z",
+        )
+        with tempfile.TemporaryDirectory(prefix="can_q_byp_") as td:
+            zp = write_bundle_zip(b_ok, Path(td) / "case1.zip")
+            q_proof = build_queue_case_proof_from_bundle_zip(zp)
+        q_man = AlertQueueManifest(
+            queue_id="CAN-QUEUE-BYPASS",
+            window_start_utc="2026-06-15T00:00:00Z",
+            window_end_utc="2026-06-15T23:59:59Z",
+            alerts=(
+                AlertQueueEntry(
+                    case_id=prop_s1.case_id,
+                    alerted_at_utc="2026-06-15T10:00:00Z",
+                    expected_ledger_digest=led_s1.ledger_digest(),
+                ),
+                AlertQueueEntry(
+                    case_id="CASE-BYPASSED-MISSING-02",
+                    alerted_at_utc="2026-06-15T11:00:00Z",
+                    expected_ledger_digest=led_s1.ledger_digest(),
+                ),
+            ),
+        )
+        cert = prove_alert_queue_completeness(
+            q_man,
+            (q_proof,),
+            log_public_key_pem=l_signer.public_key_pem(),
+            compiler_public_key_pem=c_signer.public_key_pem(),
+        )
+        return cert.status == "VERIFIED", tuple(sorted({v.code for v in cert.violations}))
+
+    out.append(_eval_settlement_case("CAN-ADV-25", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "pi_QUEUE catches silent TMS alert bypass (UNVERIFIED_ALERT_BYPASS)", _adv_pi_queue_alert_bypass))
+
+    # A26: pi_TRACE blocks mid-session agent rationalization suppressing an upstream 314(a)/sanctions red flag
+    def _adv_pi_trace_rationalization() -> tuple[bool, tuple[str, ...]]:
+        from .claim_ir import ClearanceRefutedError, compile_faq4_no_sar_clearance
+        from .trajectory import AgentInvestigationTrace
+
+        benign_led = CanonicalLedger.build(
+            namespace="can_trace_rat",
+            entities=[
+                {"id": "ENT-SUBJ-01", "entity_type": "PERSON", "name": "Elena Navarro", "country": "US"},
+                {"id": "ENT-CP-01", "entity_type": "BUSINESS", "name": "City Grocer LLC", "country": "US"},
+            ],
+            accounts=[
+                {"id": "ACCT-SUBJ-01", "account_type": "CHECKING", "currency": "USD"},
+                {"id": "ACCT-CP-01", "account_type": "CHECKING", "currency": "USD"},
+            ],
+            relationships=[
+                {"id": "REL-1", "entity_id": "ENT-SUBJ-01", "account_id": "ACCT-SUBJ-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+                {"id": "REL-2", "entity_id": "ENT-CP-01", "account_id": "ACCT-CP-01", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            ],
+            transactions=[
+                {"id": "TX-TR-01", "event_type": "TRANSFER", "source_account_id": "ACCT-SUBJ-01", "target_account_id": "ACCT-CP-01", "amount": "145.50", "currency": "USD", "event_at": "2026-06-15T10:00:00Z", "posted_at": "2026-06-15T10:00:02Z"},
+            ],
+        )
+        tr = AgentInvestigationTrace.start("sess-rat-1", "CASE-TR-1", "ENT-SUBJ-01").append_step(
+            "EXTERNAL_314A_OR_SANCTIONS_HIT",
+            status="FAILED",
+            summary="FinCEN 314(a) match observed mid-session.",
+            ledger_digest=benign_led.ledger_digest(),
+            violation_codes=("FINCEN_314A_MATCH",),
+        )
+        try:
+            compile_faq4_no_sar_clearance("CASE-TR-1", "ENT-SUBJ-01", benign_led, agent_trace=tr)
+            return True, ()
+        except ClearanceRefutedError as exc:
+            return False, tuple(sorted({v.code for v in exc.verification_result.violations}))
+
+    out.append(_eval_settlement_case("CAN-ADV-26", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "pi_TRACE blocks agent rationalizing away upstream 314(a) red flag via AUTO_DISPOSITION_NO_SAR", _adv_pi_trace_rationalization))
+
+    # A27: OCC 12 CFR Part 15 Form PS-01 catches <5% daily liquidity, >93d T-bill, and >2 BD redemption SLA breach
+    def _adv_occ_ps01_breaches() -> tuple[bool, tuple[str, ...]]:
+        from .reconciliation import (
+            ReserveAssetHolding,
+            StablecoinRedemptionRecord,
+            audit_occ_part15_ps01_reserves,
+        )
+
+        att = audit_occ_part15_ps01_reserves(
+            issuer_id="PPSI-ILLIQUID-USD",
+            total_outstanding_token_liabilities="10000000.00",
+            reserve_holdings=(
+                ReserveAssetHolding("H-CASH", "INSURED_DEMAND_DEPOSIT", "FedBank NA", "USD", "200000.00", "ACCT-RES-1", days_to_maturity=0),
+                ReserveAssetHolding("H-TBILL-180D", "US_TREASURY_BILL_93D", "US Treasury Direct", "USD", "9900000.00", "912797BB9", days_to_maturity=180),
+            ),
+            redemption_records=(
+                StablecoinRedemptionRecord(
+                    redemption_id="RED-LATE-1",
+                    holder_id="HOLDER-2",
+                    requested_at_utc="2027-01-22T15:00:00Z",
+                    settled_at_utc="2027-01-27T14:00:00Z",
+                    redeemed_token_amount="50000.00",
+                    fiat_paid_amount="50000.00",
+                ),
+            ),
+            reporting_period_end_utc="2027-01-28T21:00:00Z",
+        )
+        return att.status == "COMPLIANT", tuple(sorted({b.code for b in att.breaks}))
+
+    out.append(_eval_settlement_case("CAN-ADV-27", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "OCC 12 CFR Part 15 catches <5% daily liquidity, 180d T-bill, and 3-BD redemption breach", _adv_occ_ps01_breaches))
+
+    # A28: UNODC goAML 5.0 validator blocks XXE <!DOCTYPE payload fail-closed
+    def _adv_goaml_xxe_attack() -> tuple[bool, tuple[str, ...]]:
+        from .goaml_xml import validate_goaml_str_xml
+
+        xxe_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<!DOCTYPE report [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+            b"<report><rentity_id>DE-FIU-1</rentity_id><reason>&xxe;</reason></report>"
+        )
+        val = validate_goaml_str_xml(xxe_xml)
+        return val.valid, tuple(val.errors)
+
+    out.append(_eval_settlement_case("CAN-ADV-28", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "UNODC goAML 5.0 STR validator rejects <!DOCTYPE XXE entity injection fail-closed", _adv_goaml_xxe_attack))
+
     return out
 
 
@@ -1421,7 +1736,7 @@ def run_canary_evaluation(
     evaluated_at_utc: str | None = None,
     override_results: Sequence[CanaryCaseResult] | None = None,
 ) -> CanaryEvaluationReport:
-    """Execute the full 72-case, 10-slice Benign Messy KYC + Adversarial Canary Gate."""
+    """Execute the full 80-case, 10-slice Benign Messy KYC + Adversarial Canary Gate."""
     t0 = time.perf_counter()
     ts = evaluated_at_utc or datetime.now(UTC).isoformat()
     results = list(override_results) if override_results is not None else _build_all_canary_results()
