@@ -1801,6 +1801,7 @@ def _coerce_ledger(
     *,
     namespace: str = "sdk_ledger",
     intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
+    intake_signer: AnySigner | None = None,
 ) -> CanonicalLedger:
     import json
     from pathlib import Path
@@ -1821,7 +1822,10 @@ def _coerce_ledger(
 
         if isinstance(ledger, (str, Path)):
             return ingest_external_tms_export(
-                ledger, spec_or_preset=intake_map, namespace=namespace
+                ledger,
+                spec_or_preset=intake_map,
+                namespace=namespace,
+                signer=intake_signer,
             ).ledger
         raw_json = json.dumps(dict(ledger)).encode("utf-8")
         return ingest_external_tms_export(
@@ -1829,6 +1833,7 @@ def _coerce_ledger(
             spec_or_preset=intake_map,
             namespace=namespace,
             source_format="JSON",
+            signer=intake_signer,
         ).ledger
     if isinstance(ledger, (str, Path)):
         p = Path(ledger)
@@ -2063,6 +2068,7 @@ def seal(
     proposal: ProposedInvestigation | ClaimIRSubmission | ClaimIR | Mapping[str, Any] | Path | str,
     *,
     signer: AnySigner | None = None,
+    intake_signer: AnySigner | None = None,
     policy: VerificationPolicy | BankPolicyPack | Path | str | None = None,
     out_path: Path | str | None = None,
     transparency_log: TransparencyLog | None = None,
@@ -2077,10 +2083,16 @@ def seal(
     from .bundle import compile_signed_bundle, write_bundle_zip
     from .crypto import Ed25519Signer
 
-    led = _coerce_ledger(ledger, namespace=namespace, intake_map=intake_map)
+    eff_signer = signer if signer is not None else Ed25519Signer.generate()
+    eff_intake_signer = intake_signer if intake_signer is not None else (eff_signer if intake_map is not None else None)
+    led = _coerce_ledger(
+        ledger,
+        namespace=namespace,
+        intake_map=intake_map,
+        intake_signer=eff_intake_signer,
+    )
     prop = _coerce_proposal(proposal, ledger=led)
     ver_pol = _coerce_verification_policy(policy)
-    eff_signer = signer if signer is not None else Ed25519Signer.generate()
     bundle = compile_signed_bundle(
         prop,
         led,

@@ -42,7 +42,14 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs004, parse_iso20022_pacs008
+from .adapters.iso20022 import (
+    parse_iso20022_camt029,
+    parse_iso20022_camt053,
+    parse_iso20022_camt056,
+    parse_iso20022_pacs002,
+    parse_iso20022_pacs004,
+    parse_iso20022_pacs008,
+)
 from .adapters.tms_intake import ingest_external_tms_export
 from .bundle import (
     APPROVAL_DIGEST_DOMAIN,
@@ -441,8 +448,10 @@ class VerifyRequest(BaseModel):
     knowledge_cutoff_utc: str | None = None
     sql_public_key_pem: str | None = None
     settlement_public_key_pem: str | None = None
+    intake_public_key_pem: str | None = None
     require_verified_sql_proof: bool = False
     require_verified_settlement_anchor: bool = False
+    require_verified_intake_mapping: bool = False
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -474,8 +483,10 @@ class CompileRequest(BaseModel):
     knowledge_cutoff_utc: str | None = None
     sql_public_key_pem: str | None = None
     settlement_public_key_pem: str | None = None
+    intake_public_key_pem: str | None = None
     require_verified_sql_proof: bool = False
     require_verified_settlement_anchor: bool = False
+    require_verified_intake_mapping: bool = False
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
 
@@ -524,6 +535,9 @@ class SettlementProveRequest(BaseModel):
     camt053_xml: str | None = None
     pacs008_xml: str | None = None
     pacs004_xml: str | None = None
+    camt056_xml: str | None = None
+    camt029_xml: str | None = None
+    pacs002_xml: str | None = None
     fedwire_imads: list[str] = Field(default_factory=list, max_length=10_000)
     fedwire_expected_windows: list[dict[str, Any]] = Field(default_factory=list, max_length=256)
     evm_anchors: list[dict[str, Any]] = Field(default_factory=list, max_length=512)
@@ -702,6 +716,7 @@ class TMSIntakeRequest(BaseModel):
     source_format: Literal["AUTO", "CSV", "JSONL", "JSON"] = "AUTO"
     namespace: str | None = Field(default=None, max_length=128)
     include_ledger: bool = True
+    sign: bool = True
 
 
 class ReplayCohortRequest(BaseModel):
@@ -973,6 +988,7 @@ def create_sidecar_app(
     custodian_salts_dir: Path | None = None,
     sql_public_key_pem: bytes | None = None,
     settlement_public_key_pem: bytes | None = None,
+    intake_public_key_pem: bytes | None = None,
     api_token: str | None = None,
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
     max_inspector_entries: int = 128,
@@ -994,10 +1010,15 @@ def create_sidecar_app(
     default_settle_pub: bytes | None = settlement_public_key_pem or _load_public_key_pem_from_env(
         "ARGUS_SETTLEMENT_PUBLIC_KEY_PEM"
     )
+    default_intake_pub: bytes | None = intake_public_key_pem or _load_public_key_pem_from_env(
+        "ARGUS_INTAKE_PUBLIC_KEY_PEM"
+    )
     if default_sql_pub is not None:
         parse_public_key_pem_bundle(default_sql_pub)
     if default_settle_pub is not None:
         parse_public_key_pem_bundle(default_settle_pub)
+    if default_intake_pub is not None:
+        parse_public_key_pem_bundle(default_intake_pub)
     if transparency_log is not None:
         tlog = transparency_log
     else:
@@ -1033,6 +1054,7 @@ def create_sidecar_app(
         log_public_key_pem=tlog.signer.public_key_pem(),
         sql_public_key_pem=default_sql_pub or signer.public_key_pem(),
         settlement_public_key_pem=default_settle_pub or signer.public_key_pem(),
+        intake_public_key_pem=default_intake_pub or signer.public_key_pem(),
     )
 
     app = FastAPI(
@@ -1360,9 +1382,11 @@ def create_sidecar_app(
         *,
         sql_public_key_pem_str: str | None = None,
         settlement_public_key_pem_str: str | None = None,
+        intake_public_key_pem_str: str | None = None,
         require_verified_sql_proof: bool = False,
         require_verified_settlement_anchor: bool = False,
-    ) -> tuple[CanonicalLedger, bytes | None, bytes | None]:
+        require_verified_intake_mapping: bool = False,
+    ) -> tuple[CanonicalLedger, bytes | None, bytes | None, bytes | None]:
         raw_recon = raw_ledger.get("reconciliation")
         recon: dict[str, Any] = raw_recon if isinstance(raw_recon, dict) else {}
 
@@ -1375,6 +1399,11 @@ def create_sidecar_app(
         if settlement_public_key_pem_str is not None and settlement_public_key_pem_str.strip():
             explicit_sa_pub = settlement_public_key_pem_str.encode("utf-8")
             parse_public_key_pem_bundle(explicit_sa_pub)
+
+        explicit_im_pub: bytes | None = None
+        if intake_public_key_pem_str is not None and intake_public_key_pem_str.strip():
+            explicit_im_pub = intake_public_key_pem_str.encode("utf-8")
+            parse_public_key_pem_bundle(explicit_im_pub)
 
         sp_pub: bytes | None = None
         raw_sp = recon.get("sql_proof")
@@ -1416,21 +1445,45 @@ def create_sidecar_app(
                     "and pinned settlement_public_key_pem"
                 )
 
+        im_pub: bytes | None = None
+        raw_im = recon.get("intake_mapping")
+        im_sig: Any = None
+        if isinstance(raw_im, dict):
+            im_sig = raw_im.get("signature")
+            if explicit_im_pub is not None:
+                im_pub = explicit_im_pub
+            elif isinstance(im_sig, dict) and im_sig.get("key_id") == signer.key_id:
+                im_pub = signer.public_key_pem()
+            elif default_intake_pub is not None and isinstance(im_sig, dict):
+                im_pub = default_intake_pub
+        elif explicit_im_pub is not None:
+            raise ValueError("intake_public_key_pem was supplied but ledger carries no embedded intake_mapping")
+        if require_verified_intake_mapping:
+            if not isinstance(raw_im, dict) or not isinstance(im_sig, dict) or im_pub is None:
+                raise ValueError(
+                    "require_verified_intake_mapping=True requires a signed ledger intake_mapping "
+                    "and pinned intake_public_key_pem"
+                )
+
         parsed = CanonicalLedger.from_dict(
             raw_ledger,
             sql_public_key_pem=sp_pub,
             settlement_public_key_pem=sa_pub,
+            intake_public_key_pem=im_pub,
         )
-        return parsed, sp_pub, sa_pub
+        return parsed, sp_pub, sa_pub, im_pub
 
     @app.post("/v1/settlement/prove")
     def settlement_prove_endpoint(req: SettlementProveRequest) -> dict[str, Any]:
-        """Prove upstream 4-way settlement completeness (ISO 20022 camt.053/pacs.008/pacs.004, Fedwire IMAD, EVM MPT)."""
+        """Prove upstream 4-way settlement completeness (ISO 20022 camt.053/pacs.008/pacs.004/camt.056/camt.029/pacs.002, Fedwire IMAD, EVM MPT)."""
         try:
-            ledger, _, _ = _parse_sidecar_ledger(req.ledger)
+            ledger, _, _, _ = _parse_sidecar_ledger(req.ledger)
             camt_list = [parse_iso20022_camt053(req.camt053_xml.encode("utf-8"))] if req.camt053_xml else []
             pacs008_list = [parse_iso20022_pacs008(req.pacs008_xml.encode("utf-8"))] if req.pacs008_xml else []
             pacs004_list = [parse_iso20022_pacs004(req.pacs004_xml.encode("utf-8"))] if req.pacs004_xml else []
+            camt056_list = [parse_iso20022_camt056(req.camt056_xml.encode("utf-8"))] if req.camt056_xml else []
+            camt029_list = [parse_iso20022_camt029(req.camt029_xml.encode("utf-8"))] if req.camt029_xml else []
+            pacs002_list = [parse_iso20022_pacs002(req.pacs002_xml.encode("utf-8"))] if req.pacs002_xml else []
             fw_windows = [
                 FedwireSequenceWindow(
                     cycle_date_yyyymmdd=str(w["cycle_date_yyyymmdd"]),
@@ -1475,6 +1528,9 @@ def create_sidecar_app(
                 camt053_statements=camt_list,
                 pacs008_ledgers=pacs008_list,
                 pacs004_batches=pacs004_list,
+                camt056_batches=camt056_list,
+                camt029_batches=camt029_list,
+                pacs002_batches=pacs002_list,
                 fedwire_imads=req.fedwire_imads,
                 fedwire_expected_windows=fw_windows,
                 evm_anchors=evm_pairs,
@@ -1495,12 +1551,14 @@ def create_sidecar_app(
     @app.post("/v1/verify")
     def verify_endpoint(req: VerifyRequest) -> dict[str, Any]:
         try:
-            ledger, _, _ = _parse_sidecar_ledger(
+            ledger, _, _, _ = _parse_sidecar_ledger(
                 req.ledger,
                 sql_public_key_pem_str=req.sql_public_key_pem,
                 settlement_public_key_pem_str=req.settlement_public_key_pem,
+                intake_public_key_pem_str=req.intake_public_key_pem,
                 require_verified_sql_proof=req.require_verified_sql_proof,
                 require_verified_settlement_anchor=req.require_verified_settlement_anchor,
+                require_verified_intake_mapping=req.require_verified_intake_mapping,
             )
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
@@ -1525,12 +1583,14 @@ def create_sidecar_app(
     def verify_disposition_endpoint(req: VerifyRequest) -> dict[str, Any]:
         """Verify an AI investigation or autonomous No-SAR disposition and emit repair directives if rejected."""
         try:
-            ledger, _, _ = _parse_sidecar_ledger(
+            ledger, _, _, _ = _parse_sidecar_ledger(
                 req.ledger,
                 sql_public_key_pem_str=req.sql_public_key_pem,
                 settlement_public_key_pem_str=req.settlement_public_key_pem,
+                intake_public_key_pem_str=req.intake_public_key_pem,
                 require_verified_sql_proof=req.require_verified_sql_proof,
                 require_verified_settlement_anchor=req.require_verified_settlement_anchor,
+                require_verified_intake_mapping=req.require_verified_intake_mapping,
             )
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
@@ -1561,12 +1621,14 @@ def create_sidecar_app(
     @app.post("/v1/compile")
     def compile_endpoint(req: CompileRequest) -> dict[str, Any]:
         try:
-            ledger, verified_sql_pub, verified_settle_pub = _parse_sidecar_ledger(
+            ledger, verified_sql_pub, verified_settle_pub, verified_intake_pub = _parse_sidecar_ledger(
                 req.ledger,
                 sql_public_key_pem_str=req.sql_public_key_pem,
                 settlement_public_key_pem_str=req.settlement_public_key_pem,
+                intake_public_key_pem_str=req.intake_public_key_pem,
                 require_verified_sql_proof=req.require_verified_sql_proof,
                 require_verified_settlement_anchor=req.require_verified_settlement_anchor,
+                require_verified_intake_mapping=req.require_verified_intake_mapping,
             )
             proposal = _resolve_sidecar_proposal(ledger, req.proposal, req.claim_ir)
             inst = FilingInstitutionConfig(**req.institution) if req.institution else None
@@ -1617,6 +1679,7 @@ def create_sidecar_app(
             log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
             sql_public_key_pem=verified_sql_pub,
             settlement_public_key_pem=verified_settle_pub,
+            intake_public_key_pem=verified_intake_pub,
         )
 
         # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
@@ -2580,6 +2643,7 @@ def create_sidecar_app(
                 namespace=req.namespace,
                 source_format=fmt_eff,
                 source_filename=fname,
+                signer=signer if req.sign else None,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"TMS intake failed: {exc}") from None
@@ -2587,6 +2651,9 @@ def create_sidecar_app(
             "ledger_digest": res.ledger.ledger_digest(),
             "namespace": res.ledger.namespace,
             "certificate": res.certificate.to_dict(),
+            "signer_public_key_pem": (
+                signer.public_key_pem().decode("utf-8") if req.sign else None
+            ),
             "cohort_case_count": len(res.cohort_cases),
             "cohort_cases": [
                 {

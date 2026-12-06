@@ -544,7 +544,7 @@ class MorphismStepVM:
 
 @dataclass(frozen=True)
 class WebCryptoEnvelopeVM:
-    """Strictly PUBLIC detached Ed25519 verification envelope enabling zero-trust 6-domain browser `SubtleCrypto` re-audit."""
+    """Strictly PUBLIC detached Ed25519 verification envelope enabling zero-trust 7-domain browser `SubtleCrypto` re-audit."""
 
     expected_payload_digest: str
     compiler_public_key_pem: str | None
@@ -563,6 +563,9 @@ class WebCryptoEnvelopeVM:
     settlement_public_key_pem: str | None = None
     settlement_anchor_digest: str | None = None
     settlement_anchor_signature: dict[str, str] | None = None
+    intake_public_key_pem: str | None = None
+    intake_mapping_digest: str | None = None
+    intake_mapping_signature: dict[str, str] | None = None
     witness_cosignatures: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -586,6 +589,11 @@ class WebCryptoEnvelopeVM:
             "settlement_anchor_digest": self.settlement_anchor_digest,
             "settlement_anchor_signature": (
                 dict(self.settlement_anchor_signature) if self.settlement_anchor_signature else None
+            ),
+            "intake_public_key_pem": self.intake_public_key_pem,
+            "intake_mapping_digest": self.intake_mapping_digest,
+            "intake_mapping_signature": (
+                dict(self.intake_mapping_signature) if self.intake_mapping_signature else None
             ),
             "witness_cosignatures": [dict(item) for item in self.witness_cosignatures],
             "archive_security_error": self.archive_security_error,
@@ -1628,6 +1636,10 @@ def build_inspector_view_model(
     settle_digest_raw = (
         str(settlement_meta["anchor_digest"]) if settlement_meta.get("anchor_digest") else None
     )
+    intake_sig_raw = _extract_public_sig_dict(intake_meta.get("signature"))
+    intake_digest_raw = (
+        str(intake_meta["certificate_digest"]) if intake_meta.get("certificate_digest") else None
+    )
     witness_policy_pems: dict[str, str | None] = (
         {
             w.witness_id: _safe_public_pem_str(w.public_key_pem.encode("utf-8"))
@@ -1674,6 +1686,9 @@ def build_inspector_view_model(
         settlement_public_key_pem=_safe_public_pem_str(artifact.settlement_public_key_pem),
         settlement_anchor_digest=settle_digest_raw,
         settlement_anchor_signature=settle_sig_raw,
+        intake_public_key_pem=_safe_public_pem_str(artifact.intake_public_key_pem),
+        intake_mapping_digest=intake_digest_raw,
+        intake_mapping_signature=intake_sig_raw,
         witness_cosignatures=tuple(witness_wc_entries),
     )
     morphism_chain = _derive_morphism_chain(
@@ -1720,6 +1735,7 @@ def build_inspector_view_model_from_zip(
     log_public_key_pem: bytes | None = None,
     sql_public_key_pem: bytes | None = None,
     settlement_public_key_pem: bytes | None = None,
+    intake_public_key_pem: bytes | None = None,
     witness_quorum_policy: WitnessQuorumPolicy | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
@@ -1769,6 +1785,7 @@ def build_inspector_view_model_from_zip(
         log_public_key_pem=log_public_key_pem,
         sql_public_key_pem=sql_public_key_pem,
         settlement_public_key_pem=settlement_public_key_pem,
+        intake_public_key_pem=intake_public_key_pem,
         witness_quorum_policy=witness_quorum_policy,
         require_approval=require_approval,
         require_scitt=require_scitt,
@@ -1816,6 +1833,7 @@ class InspectorBundleStore:
         log_public_key_pem: bytes | None = None,
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
+        intake_public_key_pem: bytes | None = None,
         showcase_loader: Callable[[], dict[str, SealedInspectorArtifact]] | None = None,
     ) -> None:
         if max_entries < 1:
@@ -1827,6 +1845,7 @@ class InspectorBundleStore:
         self._log_pub = log_public_key_pem
         self._sql_pub = sql_public_key_pem
         self._settlement_pub = settlement_public_key_pem
+        self._intake_pub = intake_public_key_pem
         self._showcase_loader = showcase_loader
         self._showcase_cache: dict[str, SealedInspectorArtifact] | None = None
         self._artifacts: OrderedDict[str, SealedInspectorArtifact] = OrderedDict()
@@ -1855,6 +1874,7 @@ class InspectorBundleStore:
         log_public_key_pem: bytes | None = None,
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
+        intake_public_key_pem: bytes | None = None,
         approval_bytes: bytes | None = None,
         reviewer_public_key_pem: bytes | None = None,
     ) -> SealedInspectorArtifact:
@@ -1867,6 +1887,7 @@ class InspectorBundleStore:
             log_public_key_pem=log_public_key_pem,
             sql_public_key_pem=sql_public_key_pem,
             settlement_public_key_pem=settlement_public_key_pem,
+            intake_public_key_pem=intake_public_key_pem,
         )
         return self.put_artifact(artifact)
 
@@ -1969,7 +1990,8 @@ class InspectorBundleStore:
             if zip_file is not None:
                 sql_pub: bytes | None = None
                 settle_pub: bytes | None = None
-                if self._sql_pub is not None or self._settlement_pub is not None:
+                intake_pub: bytes | None = None
+                if self._sql_pub is not None or self._settlement_pub is not None or self._intake_pub is not None:
                     try:
                         probe_members = read_hardened_bundle_zip(zip_file)
                         probe_manifest = _safe_json_loads_dict(probe_members.get("manifest.json"))
@@ -1980,14 +2002,20 @@ class InspectorBundleStore:
                             probe_recon.get("settlement_anchor"), Mapping
                         ):
                             settle_pub = self._settlement_pub
+                        if self._intake_pub is not None and isinstance(
+                            probe_recon.get("intake_mapping"), Mapping
+                        ):
+                            intake_pub = self._intake_pub
                     except BundleError:
                         sql_pub = None
                         settle_pub = None
+                        intake_pub = None
                 return build_inspector_view_model_from_zip(
                     zip_file,
                     compiler_public_key_pem=self._compiler_pub,
                     log_public_key_pem=self._log_pub,
                     sql_public_key_pem=sql_pub,
                     settlement_public_key_pem=settle_pub,
+                    intake_public_key_pem=intake_pub,
                 )
         return None

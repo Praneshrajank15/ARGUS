@@ -106,6 +106,8 @@ def _load_ledger(
     settlement_anchor_path: str | None = None,
     settlement_pub_path: str | None = None,
     intake_map: str | None = None,
+    intake_signer: Any = None,
+    intake_pub_path: str | None = None,
 ) -> Any:
     import json
     from pathlib import Path
@@ -115,13 +117,17 @@ def _load_ledger(
 
     sql_pub = Path(sql_pub_path).read_bytes() if sql_pub_path else None
     settle_pub = Path(settlement_pub_path).read_bytes() if settlement_pub_path else None
+    intake_pub = Path(intake_pub_path).read_bytes() if intake_pub_path else None
 
     ledger_path = Path(ledger_path_str)
     if intake_map:
         from .adapters.tms_intake import ingest_external_tms_export
 
         ledger = ingest_external_tms_export(
-            ledger_path, spec_or_preset=intake_map, namespace=namespace
+            ledger_path,
+            spec_or_preset=intake_map,
+            namespace=namespace,
+            signer=intake_signer,
         ).ledger
     elif ledger_path.is_dir():
         ledger = load_canonical_csv_dir(ledger_path, namespace)
@@ -131,6 +137,7 @@ def _load_ledger(
             data,
             sql_public_key_pem=sql_pub if sql_cert_path is None else None,
             settlement_public_key_pem=settle_pub if settlement_anchor_path is None else None,
+            intake_public_key_pem=intake_pub,
         )
 
     if sql_cert_path:
@@ -385,12 +392,22 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     verify_tiles_mode = bool(getattr(args, "verify_tiles", None))
     dossier_mode = bool(getattr(args, "dossier", None))
     ctr_only_mode = bool(getattr(args, "ctr_check", False)) and not bool(args.proposal or getattr(args, "claim_ir", None))
+    ledger_only_mode = (
+        bool(args.ledger)
+        and not bool(args.proposal or getattr(args, "claim_ir", None))
+        and not bool(args.seal)
+        and not prove_settlement_mode
+        and not agent_mandate_mode
+        and not drift_check_mode
+        and not ctr_only_mode
+    )
     proposal_mode = (
         bool(args.ledger or args.proposal or getattr(args, "claim_ir", None))
         and not prove_settlement_mode
         and not agent_mandate_mode
         and not drift_check_mode
         and not ctr_only_mode
+        and not ledger_only_mode
     )
     canary_mode = bool(getattr(args, "canary", False))
     bundle_mode = bool(args.bundle) and not approve_bundle_mode
@@ -422,6 +439,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             verify_tiles_mode,
             dossier_mode,
             ctr_only_mode,
+            ledger_only_mode,
             proposal_mode,
             canary_mode,
             bundle_mode,
@@ -529,6 +547,73 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         _emit(rep_dict, fmt=fmt, text_summary=summary)
         return 0 if rep.gate_passed else 1
 
+    if ledger_only_mode:
+        from decimal import Decimal
+
+        from .canonical import decimal_string, exact_sum
+
+        intake_key_arg = getattr(args, "intake_key", None)
+        kms_uri_lo = getattr(args, "kms_uri", None)
+        allow_lb_lo = bool(getattr(args, "allow_insecure_loopback_http", False))
+        lo_signer = (
+            _load_signing_key(intake_key_arg)
+            if intake_key_arg
+            else _load_signing_key_or_kms(args.key, kms_uri_lo, allow_insecure_loopback_http=allow_lb_lo)
+        )
+        lo_ledger = _load_ledger(
+            str(args.ledger),
+            namespace=args.namespace,
+            sql_cert_path=getattr(args, "sql_cert", None),
+            sql_pub_path=getattr(args, "sql_pub", None),
+            settlement_anchor_path=getattr(args, "settlement_anchor", None),
+            settlement_pub_path=getattr(args, "settlement_pub", None),
+            intake_map=getattr(args, "intake_map", None),
+            intake_signer=lo_signer,
+            intake_pub_path=getattr(args, "intake_pub", None),
+        )
+        vols: dict[str, list[Decimal]] = {}
+        for tx in lo_ledger.transactions.values():
+            vols.setdefault(tx.currency, []).append(Decimal(tx.amount))
+        vol_str = {ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(vols.items())}
+        im_cert_dict = (
+            dict(lo_ledger.reconciliation["intake_mapping"])
+            if isinstance(lo_ledger.reconciliation.get("intake_mapping"), dict)
+            else None
+        )
+        lo_payload: dict[str, Any] = {
+            "verified": True,
+            "mode": "LEDGER_INTAKE_AUDIT",
+            "namespace": lo_ledger.namespace,
+            "ledger_digest": lo_ledger.ledger_digest(),
+            "entity_count": len(lo_ledger.entities),
+            "account_count": len(lo_ledger.accounts),
+            "relationship_count": len(lo_ledger.relationships),
+            "transaction_count": len(lo_ledger.transactions),
+            "volume_by_currency": vol_str,
+            "intake_certificate": im_cert_dict,
+            "intake_signed": bool(im_cert_dict and im_cert_dict.get("signature")),
+        }
+        if lo_signer is not None and im_cert_dict is not None:
+            lo_payload["signer_public_key_pem"] = lo_signer.public_key_pem().decode("utf-8")
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(
+                json.dumps(lo_ledger.to_dict(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            lo_payload["written_ledger_path"] = str(out_p)
+        _emit(
+            lo_payload,
+            fmt=fmt,
+            text_summary=(
+                f"LEDGER VERIFIED ({lo_ledger.namespace}: {len(lo_ledger.transactions)} tx, "
+                f"{len(lo_ledger.entities)} entities, volume={vol_str}, "
+                f"intake_signed={lo_payload['intake_signed']}, digest={lo_ledger.ledger_digest()[:16]}...)"
+            ),
+        )
+        return 0
+
     if proposal_mode:
         claim_ir_arg = getattr(args, "claim_ir", None)
         if bool(args.proposal) and bool(claim_ir_arg):
@@ -549,6 +634,32 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         from .smt_policy import SMTUnavailableError
         from .verifier import VerificationPolicy, verify_investigation
 
+        seal_signer: Any = None
+        if args.seal:
+            from .crypto import Ed25519Signer, HybridEd25519MLDSA65Signer
+
+            kms_uri = getattr(args, "kms_uri", None)
+            allow_lb = bool(getattr(args, "allow_insecure_loopback_http", False))
+            if args.key or kms_uri:
+                seal_signer = _load_signing_key_or_kms(args.key, kms_uri, allow_insecure_loopback_http=allow_lb)
+            elif args.ephemeral_key:
+                seal_signer = (
+                    HybridEd25519MLDSA65Signer.generate()
+                    if getattr(args, "hybrid", False)
+                    else Ed25519Signer.generate()
+                )
+            else:
+                msg = "--seal requires --key PEM or --kms-uri (or explicit --ephemeral-key for non-production runs)"
+                _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+                return 2
+
+        intake_key_arg = getattr(args, "intake_key", None)
+        eff_intake_signer = (
+            _load_signing_key(intake_key_arg)
+            if intake_key_arg
+            else (seal_signer if (args.seal and getattr(args, "intake_map", None)) else None)
+        )
+
         ledger = _load_ledger(
             args.ledger,
             namespace=args.namespace,
@@ -557,6 +668,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             settlement_anchor_path=getattr(args, "settlement_anchor", None),
             settlement_pub_path=getattr(args, "settlement_pub", None),
             intake_map=getattr(args, "intake_map", None),
+            intake_signer=eff_intake_signer,
+            intake_pub_path=getattr(args, "intake_pub", None),
         )
         try:
             if claim_ir_arg:
@@ -589,23 +702,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
         if args.seal:
             from .bundle import VerificationFailedError, compile_signed_bundle, write_bundle_zip
-            from .crypto import Ed25519Signer, HybridEd25519MLDSA65Signer
             from .transparency import JsonlFileLogStore, TransparencyLog
 
-            kms_uri = getattr(args, "kms_uri", None)
-            allow_lb = bool(getattr(args, "allow_insecure_loopback_http", False))
-            if args.key or kms_uri:
-                signer = _load_signing_key_or_kms(args.key, kms_uri, allow_insecure_loopback_http=allow_lb)
-            elif args.ephemeral_key:
-                signer = (
-                    HybridEd25519MLDSA65Signer.generate()
-                    if getattr(args, "hybrid", False)
-                    else Ed25519Signer.generate()
-                )
-            else:
-                msg = "--seal requires --key PEM or --kms-uri (or explicit --ephemeral-key for non-production runs)"
-                _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
-                return 2
+            signer = seal_signer
 
             tlog = None
             if args.log_file:
@@ -2528,6 +2627,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--sql-pub", default=None, help="SQL completeness certificate public key PEM")
     p_ver.add_argument("--settlement-pub", default=None, help="Settlement anchor certificate public key PEM")
     p_ver.add_argument("--intake-pub", default=None, help="Signed IntakeMappingCertificate public key PEM")
+    p_ver.add_argument(
+        "--intake-key",
+        default=None,
+        help="Optional separate Ed25519 or Hybrid private key PEM to sign IntakeMappingCertificate (defaults to --key/--kms-uri when using --seal)",
+    )
     p_ver.add_argument("--sql-cert", default=None, help="SQLCompletenessCertificate JSON (verify standalone or bind to --ledger)")
     p_ver.add_argument("--settlement-anchor", default=None, help="SettlementAnchorCertificate JSON (verify standalone or bind to --ledger)")
     p_ver.add_argument("--fbo-attestation", default=None, help="Standalone FboReconciliationAttestation JSON to verify")

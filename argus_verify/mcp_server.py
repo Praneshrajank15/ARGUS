@@ -220,8 +220,9 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
             "annotations": read_only_ann,
             "description": (
                 "Deterministically ingest a flat vendor/TMS CSV, JSONL, or JSON export "
-                "(Unit21, Sardine, Hummingbird, Actimize, PPSI stablecoin, auto, or custom TMSMappingSpec) "
-                "into a provenance-pinned CanonicalLedger + IntakeMappingCertificate + optional cohort cases."
+                "(Unit21, Sardine, Hummingbird, Actimize, PPSI stablecoin, Chainalysis, Stripe Treasury, "
+                "auto, or custom TMSMappingSpec) into a provenance-pinned CanonicalLedger + signed "
+                "IntakeMappingCertificate + optional cohort cases."
             ),
             "inputSchema": {
                 "type": "object",
@@ -237,7 +238,7 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                         "description": "Alternative to source_text: JSON array of flat TMS transaction/alert rows.",
                     },
                     "preset_or_spec": {
-                        "description": "Preset name ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', 'ppsi_stablecoin') or inline TMSMappingSpec object.",
+                        "description": "Preset name ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', 'ppsi_stablecoin', 'chainalysis', 'stripe_treasury') or inline TMSMappingSpec object.",
                         "oneOf": [{"type": "string"}, {"type": "object"}],
                         "default": "auto",
                     },
@@ -248,6 +249,11 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "namespace": {"type": "string"},
                     "include_ledger": {"type": "boolean", "default": True},
+                    "sign": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Cryptographically sign the emitted IntakeMappingCertificate (argus.intake.mapping.sig.v1).",
+                    },
                 },
             },
         },
@@ -807,17 +813,22 @@ class ArgusMCPServer:
             fmt_eff = source_format
             fname = "mcp_tms_export.csv" if fmt_eff == "CSV" else "mcp_tms_export.txt"
 
+        want_sign = bool(args.get("sign", True))
         res = ingest_external_tms_export(
             raw_bytes,
             spec_or_preset=preset_or_spec,
             namespace=str(namespace) if namespace else None,
             source_format=fmt_eff,
             source_filename=fname,
+            signer=self._signer if want_sign else None,
         )
         out: dict[str, Any] = {
             "ledger_digest": res.ledger.ledger_digest(),
             "namespace": res.ledger.namespace,
             "certificate": res.certificate.to_dict(),
+            "signer_public_key_pem": (
+                self._signer.public_key_pem().decode("utf-8") if want_sign else None
+            ),
             "cohort_case_count": len(res.cohort_cases),
             "cohort_cases": [
                 {
@@ -1001,10 +1012,18 @@ class ArgusMCPServer:
             "fincen_xml_present": bundle.fincen_xml_bytes is not None,
         }
         if bool(args.get("include_inspector_markdown", False)):
+            im_meta = ledger.reconciliation.get("intake_mapping")
+            im_sig = im_meta.get("signature") if isinstance(im_meta, Mapping) else None
+            eff_intake_pub = (
+                self._signer.public_key_pem()
+                if isinstance(im_sig, Mapping) and im_sig.get("key_id") == self._signer.key_id
+                else None
+            )
             artifact = SealedInspectorArtifact.from_compiled_bundle(
                 bundle,
                 compiler_public_key_pem=self._signer.public_key_pem(),
                 log_public_key_pem=self._tlog.signer.public_key_pem() if log_to_scitt else None,
+                intake_public_key_pem=eff_intake_pub,
                 showcase_slug=bundle.bundle_id,
                 showcase_label=f"MCP Sealed Case {proposal.case_id}",
             )
