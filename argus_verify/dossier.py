@@ -51,6 +51,10 @@ from .longitudinal import (
     verify_longitudinal_continuity_certificate,
 )
 from .policy import BankPolicyPack
+from .queue_completeness import (
+    QueueCompletenessCertificate,
+    verify_queue_completeness_certificate,
+)
 from .replay import BelowTheLineGovernanceReport, verify_btl_governance_report
 from .selective_disclosure import AUDIENCE_ALLOWED_FIELDS
 from .ui.security import (
@@ -160,10 +164,11 @@ class MRMExaminationDossier:
     artifacts: tuple[DossierArtifactRecord, ...]
     dossier_digest: str
     signature: dict[str, str] | None = None
+    queue_completeness_status: str | None = None
     _artifact_payloads: dict[str, bytes] = field(default_factory=dict, repr=False, compare=False)
 
     def body_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "dossier_version": self.dossier_version,
             "compiled_at_utc": self.compiled_at_utc,
             "institution_id": self.institution_id,
@@ -186,6 +191,9 @@ class MRMExaminationDossier:
             "forecasts_due_ids": list(self.forecasts_due_ids),
             "artifacts": [a.to_dict() for a in self.artifacts],
         }
+        if self.queue_completeness_status is not None:
+            out["queue_completeness_status"] = self.queue_completeness_status
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         out = self.body_dict()
@@ -238,6 +246,7 @@ def compile_mrm_examination_dossier(
     canary_report: CanaryEvaluationReport | None = None,
     longitudinal_cert: LongitudinalContinuityCertificate | None = None,
     ctr_cert: CTRAggregationCertificate | None = None,
+    queue_completeness_cert: QueueCompletenessCertificate | None = None,
     forecasts_source: Path | str | None = None,
     examination_title: str = "SR 11-7 / SR 26-2 BSA-AML Examination Dossier",
     signer: AnySigner | None = None,
@@ -462,6 +471,33 @@ def compile_mrm_examination_dossier(
             digest_ref=ctr_cert.certificate_digest,
         )
 
+    # 8b. Optional 7th-Morphism pi_QUEUE Population Alert Queue Completeness Certificate (0 SAR bits -> safe for all audiences)
+    queue_status: str | None = None
+    if queue_completeness_cert is not None:
+        ok_qc, qc_errs = verify_queue_completeness_certificate(
+            queue_completeness_cert,
+            public_key_pem=sub_pub_pem if queue_completeness_cert.signature is not None else None,
+        )
+        if not ok_qc or queue_completeness_cert.status != "VERIFIED":
+            raise DossierError(
+                f"Invalid or failed QueueCompletenessCertificate: {'; '.join(qc_errs) or queue_completeness_cert.status}"
+            )
+        if (
+            queue_completeness_cert.authorized_policy_digests
+            and policy_digest not in queue_completeness_cert.authorized_policy_digests
+        ):
+            raise DossierError(
+                f"QueueCompletenessCertificate authorized_policy_digests does not cover dossier policy_digest ({policy_digest})"
+            )
+        queue_status = queue_completeness_cert.status
+        _add_artifact(
+            "queue-completeness",
+            "QUEUE_COMPLETENESS_CERT",
+            "artifacts/queue_completeness_cert.json",
+            _json_bytes(queue_completeness_cert.to_dict()),
+            digest_ref=queue_completeness_cert.certificate_digest,
+        )
+
     # 9. Optional FORECASTS.md Horizon Audit
     forecasts_valid: bool | None = None
     forecasts_due: tuple[str, ...] = ()
@@ -502,6 +538,7 @@ def compile_mrm_examination_dossier(
         forecasts_due_ids=forecasts_due,
         artifacts=tuple(artifacts),
         dossier_digest="",
+        queue_completeness_status=queue_status,
     )
     dossier_digest = canonical_digest(provisional.body_dict(), domain=MRM_DOSSIER_DOMAIN)
     dossier_id = uuid7_from_digest(ts_iso, dossier_digest)
@@ -535,6 +572,7 @@ def compile_mrm_examination_dossier(
         artifacts=provisional.artifacts,
         dossier_digest=dossier_digest,
         signature=sig_env,
+        queue_completeness_status=provisional.queue_completeness_status,
         _artifact_payloads=payloads,
     )
 
@@ -612,6 +650,7 @@ def render_dossier_index_markdown(dossier: MRMExaminationDossier) -> str:
         f"- **Canary Gate Passed:** `{dossier.canary_gate_passed}` (`{dossier.canary_total_cases}` cases)",
         f"- **Longitudinal Status:** `{dossier.longitudinal_status}`",
         f"- **CTR Cash Status:** `{dossier.ctr_status}`",
+        f"- **Alert Queue Completeness (`pi_QUEUE`):** `{dossier.queue_completeness_status}`",
         f"- **Forecasts Registry Valid:** `{dossier.forecasts_valid}` (due: `{list(dossier.forecasts_due_ids)}`)",
         f"- **Dossier Digest (`argus.mrm.dossier.v1`):** `{dossier.dossier_digest}`",
         "",
@@ -889,6 +928,22 @@ def verify_mrm_examination_dossier(
                     errors.extend(f"CTR cert artifact: {e}" for e in c_errs)
             except Exception as exc:
                 errors.append(f"Invalid embedded ctr_cert.json: {exc}")
+        elif art.kind == "QUEUE_COMPLETENESS_CERT":
+            try:
+                qc_data = json.loads(raw_bytes.decode("utf-8"))
+                sub_pub = public_key_pem if qc_data.get("signature") is not None else None
+                ok_q, q_errs = verify_queue_completeness_certificate(qc_data, public_key_pem=sub_pub)
+                if not ok_q:
+                    errors.extend(f"Queue completeness artifact: {e}" for e in q_errs)
+                if qc_data.get("status") != "VERIFIED":
+                    errors.append("Embedded queue_completeness_cert.json status != VERIFIED")
+                auth_pols = qc_data.get("authorized_policy_digests")
+                if isinstance(auth_pols, list) and auth_pols and pinned_policy_digest not in auth_pols:
+                    errors.append(
+                        f"Embedded queue_completeness_cert.json authorized_policy_digests excludes dossier policy_digest ({pinned_policy_digest})"
+                    )
+            except Exception as exc:
+                errors.append(f"Invalid embedded queue_completeness_cert.json: {exc}")
         elif art.kind == "VERIFIED_BUNDLE_ZIP" and dossier_root is not None:
             b_rep = verify_bundle_zip(dossier_root / safe_rel, compiler_public_key_pem=compiler_public_key_pem)
             if not b_rep.verified:
