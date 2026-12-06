@@ -101,7 +101,58 @@ FEDERATION_WITNESS_COSIG_DOMAIN = b"argus.scitt.witness.cosig.v1"
 FEDERATION_WITNESS_SIG_DOMAIN = b"argus.scitt.witness.sig.v1"
 FEDERATION_EQUIVOCATION_DOMAIN = b"argus.scitt.equivocation.v1"
 FEDERATION_DIRECTORY_ENTRY_DOMAIN = b"argus.federation.directory.v1"
+FEDERATED_DRIFT_TELEMETRY_DOMAIN = b"argus.federation.drift_telemetry.v1"
+FEDERATED_DRIFT_TELEMETRY_SIG_DOMAIN = b"argus.federation.drift_telemetry.sig.v1"
 C2SP_TILES_MANIFEST_DOMAIN = b"argus.c2sp.tiles.v1"
+
+DEFAULT_MIN_K_ANONYMITY: int = 25
+HARD_MIN_K_ANONYMITY_FLOOR: int = 10
+ZERO_PII_DRIFT_BUCKET_NAMES: tuple[str, ...] = (
+    "under_50pct",
+    "band_50_to_80pct",
+    "near_miss_80_to_95pct",
+    "near_miss_95_to_100pct",
+    "at_or_above_100pct",
+)
+FORBIDDEN_ZERO_PII_TELEMETRY_KEYS: frozenset[str] = frozenset({
+    "sar_count",
+    "sar_filed_count",
+    "sar_rate",
+    "mlro_override_count",
+    "override_count",
+    "override_rate",
+    "subject_id",
+    "subject_ids",
+    "entity_id",
+    "entity_ids",
+    "account_id",
+    "account_ids",
+    "tx_id",
+    "tx_ids",
+    "transaction_ids",
+    "salts",
+    "salts_json",
+    "bsa_id",
+    "bsa_document_number",
+    "narrative",
+    "customer_name",
+    "tin",
+    "ssn",
+    "wallet_address",
+    "ip_address",
+    "private_key",
+})
+_FORBIDDEN_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "sar_",
+    "salt",
+    "override",
+    "subject_id",
+    "account_id",
+    "entity_id",
+    "tx_id",
+    "narrative",
+    "private_key",
+)
 
 EquivocationKind = Literal[
     "TREE_SIZE_ROLLBACK",
@@ -112,11 +163,16 @@ DirectoryEntryType = Literal[
     "REGISTER_314B_PARTICIPANT",
     "REVOKE_314B_PARTICIPANT",
     "ANCHOR_STATUTORY_FLOOR",
+    "PUBLISH_ZERO_PII_DRIFT_TELEMETRY",
 ]
 
 
 class FederationError(ValueError):
     """Fail-closed error raised on invalid witness, quorum, or federated directory inputs."""
+
+
+class FederationPrivacyError(FederationError):
+    """Raised fail-closed when federated telemetry violates k-anonymity or 31 U.S.C. 5318(g)(2) zero-PII/zero-SAR rules."""
 
 
 class WitnessConflictError(FederationError):
@@ -1647,6 +1703,40 @@ class FederatedComplianceDirectory:
             self._leaves.append(leaf)
             return seq, leaf, proof
 
+    def publish_zero_pii_drift_telemetry(
+        self,
+        telemetry: ZeroPiiDriftTelemetryPayload | Mapping[str, Any],
+        *,
+        min_k_anonymity: int = DEFAULT_MIN_K_ANONYMITY,
+        recorded_at_utc: str | None = None,
+    ) -> tuple[int, dict[str, Any], InclusionProof]:
+        """Anchor a k-anonymous, zero-PII, zero-SAR-count institutional drift snapshot into the directory."""
+        obj = (
+            telemetry
+            if isinstance(telemetry, ZeroPiiDriftTelemetryPayload)
+            else ZeroPiiDriftTelemetryPayload.from_dict(telemetry)
+        )
+        ok_tel, tel_errs = verify_zero_pii_drift_telemetry_payload(
+            obj,
+            min_k_anonymity=min_k_anonymity,
+        )
+        if not ok_tel:
+            raise FederationPrivacyError("; ".join(tel_errs))
+        ts = recorded_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        parse_utc_timestamp(ts)
+        with self._lock:
+            seq = len(self._leaves)
+            leaf = _build_directory_leaf(
+                entry_type="PUBLISH_ZERO_PII_DRIFT_TELEMETRY",
+                sequence_index=seq,
+                recorded_at_utc=ts,
+                payload=obj.to_dict(),
+                revoked_notice_ids=sorted(self._revoked_notice_ids),
+            )
+            _, proof = self._log.append_digest_leaf(leaf, timestamp_utc=ts)
+            self._leaves.append(leaf)
+            return seq, leaf, proof
+
     def _inclusion_proof_at_sth(self, leaf_index: int, sth: SignedTreeHead) -> InclusionProof:
         from .transparency import build_inclusion_path
 
@@ -2334,4 +2424,263 @@ def verify_c2sp_tile_inclusion(
     if reconstructed_root is None or reconstructed_root.hex() != manifest.sth.root_hash:
         errors.append("O(log N) static tile Merkle root reconstruction does not match SignedTreeHead root_hash")
 
+    return len(errors) == 0, errors
+
+
+# ── Post-TMNL Zero-PII k-Anonymous Federated Drift Telemetry (31 U.S.C. 5318(g)(2) Safe) ──
+
+
+def _scan_forbidden_telemetry_keys(obj: Any, *, path: str = "") -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, Mapping):
+        for raw_k, val in obj.items():
+            k = str(raw_k).strip().lower()
+            cur = f"{path}.{k}" if path else k
+            if k in FORBIDDEN_ZERO_PII_TELEMETRY_KEYS or any(sub in k for sub in _FORBIDDEN_KEY_SUBSTRINGS):
+                hits.append(cur)
+            hits.extend(_scan_forbidden_telemetry_keys(val, path=cur))
+    elif isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
+        for idx, elem in enumerate(obj):
+            hits.extend(_scan_forbidden_telemetry_keys(elem, path=f"{path}[{idx}]"))
+    return hits
+
+
+def validate_zero_pii_drift_payload(
+    payload: Mapping[str, Any],
+    *,
+    min_k_anonymity: int = DEFAULT_MIN_K_ANONYMITY,
+) -> None:
+    """Fail-closed privacy & k-anonymity firewall rejecting PII, IDs, SAR counts, and small cohorts."""
+    from decimal import Decimal
+
+    if isinstance(min_k_anonymity, bool) or min_k_anonymity < HARD_MIN_K_ANONYMITY_FLOOR:
+        raise FederationPrivacyError(
+            f"min_k_anonymity must be >= {HARD_MIN_K_ANONYMITY_FLOOR}, got {min_k_anonymity!r}"
+        )
+
+    # 1. Structurally forbid any SAR-existence, MLRO-override, salt, or entity/tx identifier keys (M261 target)
+    forbidden_hits = _scan_forbidden_telemetry_keys(payload)
+    if forbidden_hits:
+        raise FederationPrivacyError(
+            f"31 U.S.C. 5318(g)(2) / GDPR zero-PII violation: forbidden telemetry key(s) detected: {forbidden_hits}"
+        )
+
+    subj_cnt = payload.get("cohort_subject_count")
+    tx_cnt = payload.get("cohort_tx_count")
+    if isinstance(subj_cnt, bool) or not isinstance(subj_cnt, int) or isinstance(tx_cnt, bool) or not isinstance(tx_cnt, int):
+        raise FederationPrivacyError("cohort_subject_count and cohort_tx_count must be positive integers")
+    # 2. Enforce k-anonymity minimum cohort floor (M260 target)
+    if subj_cnt < min_k_anonymity or tx_cnt < min_k_anonymity:
+        raise FederationPrivacyError(
+            f"k-anonymity suppression violation: cohort_subject_count={subj_cnt}, cohort_tx_count={tx_cnt} "
+            f"below minimum cohort floor {min_k_anonymity}"
+        )
+
+    inst_id = str(payload.get("institution_id") or "").strip()
+    if not inst_id:
+        raise FederationPrivacyError("Zero-PII drift telemetry requires non-empty institution_id")
+
+    ws = parse_utc_timestamp(str(payload.get("window_start_utc") or ""))
+    we = parse_utc_timestamp(str(payload.get("window_end_utc") or ""))
+    if ws > we:
+        raise FederationPrivacyError("Zero-PII drift telemetry window_start_utc > window_end_utc")
+
+    raw_thresh = str(payload.get("threshold_usd") or "").strip()
+    try:
+        thresh_dec = Decimal(raw_thresh)
+    except Exception as exc:
+        raise FederationPrivacyError(f"Invalid threshold_usd: {raw_thresh!r}") from exc
+    if not thresh_dec.is_finite() or thresh_dec <= 0:
+        raise FederationPrivacyError(f"threshold_usd must be positive, got {raw_thresh!r}")
+
+    raw_fx = str(payload.get("max_fx_divergence_ratio") or "").strip()
+    try:
+        fx_dec = Decimal(raw_fx)
+    except Exception as exc:
+        raise FederationPrivacyError(f"Invalid max_fx_divergence_ratio: {raw_fx!r}") from exc
+    if not fx_dec.is_finite() or fx_dec < 0:
+        raise FederationPrivacyError(f"max_fx_divergence_ratio must be non-negative, got {raw_fx!r}")
+
+    raw_shares = payload.get("bucket_shares")
+    if not isinstance(raw_shares, Mapping):
+        raise FederationPrivacyError("bucket_shares must be a mapping of 5 normalized decimal shares")
+    if set(raw_shares.keys()) != set(ZERO_PII_DRIFT_BUCKET_NAMES):
+        raise FederationPrivacyError(
+            f"bucket_shares keys must match {list(ZERO_PII_DRIFT_BUCKET_NAMES)}, got {sorted(raw_shares.keys())}"
+        )
+    share_sum = Decimal("0")
+    for bname in ZERO_PII_DRIFT_BUCKET_NAMES:
+        raw_v = raw_shares[bname]
+        if isinstance(raw_v, float):
+            raise FederationPrivacyError(f"bucket_shares[{bname!r}] must be plain decimal string, not binary float")
+        try:
+            dval = Decimal(str(raw_v).strip())
+        except Exception as exc:
+            raise FederationPrivacyError(f"Invalid decimal share for {bname!r}: {raw_v!r}") from exc
+        if not dval.is_finite() or dval < 0 or dval > 1:
+            raise FederationPrivacyError(f"bucket_shares[{bname!r}] out of [0, 1]: {raw_v!r}")
+        share_sum += dval
+    if share_sum < Decimal("0.9990") or share_sum > Decimal("1.0010"):
+        raise FederationPrivacyError(
+            f"Normalized bucket_shares must sum to 1.0000 (+/-0.0010), got {share_sum}"
+        )
+
+
+@dataclass(frozen=True)
+class ZeroPiiDriftTelemetryPayload:
+    """Signed, k-anonymous, zero-PII/zero-SAR-count aggregate drift telemetry for federated consensus."""
+
+    institution_id: str
+    window_start_utc: str
+    window_end_utc: str
+    cohort_subject_count: int
+    cohort_tx_count: int
+    threshold_usd: str
+    bucket_shares: dict[str, str]
+    max_fx_divergence_ratio: str
+    published_at_utc: str
+    publisher_public_key_pem: str
+    telemetry_digest: str
+    publisher_signature: dict[str, str]
+
+    def body_dict(self) -> dict[str, Any]:
+        return {
+            "record_type": "ZERO_PII_DRIFT_TELEMETRY",
+            "institution_id": self.institution_id,
+            "window_start_utc": self.window_start_utc,
+            "window_end_utc": self.window_end_utc,
+            "cohort_subject_count": self.cohort_subject_count,
+            "cohort_tx_count": self.cohort_tx_count,
+            "threshold_usd": self.threshold_usd,
+            "bucket_shares": {k: self.bucket_shares[k] for k in ZERO_PII_DRIFT_BUCKET_NAMES},
+            "max_fx_divergence_ratio": self.max_fx_divergence_ratio,
+            "published_at_utc": self.published_at_utc,
+            "publisher_public_key_pem": self.publisher_public_key_pem.strip(),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        out = self.body_dict()
+        out["telemetry_digest"] = self.telemetry_digest
+        out["publisher_signature"] = dict(self.publisher_signature)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ZeroPiiDriftTelemetryPayload:
+        validate_zero_pii_drift_payload(data, min_k_anonymity=HARD_MIN_K_ANONYMITY_FLOOR)
+        raw_shares = data["bucket_shares"]
+        raw_sig = data.get("publisher_signature")
+        if not isinstance(raw_sig, Mapping):
+            raise FederationPrivacyError("ZeroPiiDriftTelemetryPayload missing publisher_signature")
+        return cls(
+            institution_id=str(data["institution_id"]).strip(),
+            window_start_utc=str(data["window_start_utc"]).strip(),
+            window_end_utc=str(data["window_end_utc"]).strip(),
+            cohort_subject_count=int(data["cohort_subject_count"]),
+            cohort_tx_count=int(data["cohort_tx_count"]),
+            threshold_usd=str(data["threshold_usd"]).strip(),
+            bucket_shares={k: str(raw_shares[k]).strip() for k in ZERO_PII_DRIFT_BUCKET_NAMES},
+            max_fx_divergence_ratio=str(data["max_fx_divergence_ratio"]).strip(),
+            published_at_utc=str(data["published_at_utc"]).strip(),
+            publisher_public_key_pem=str(data["publisher_public_key_pem"]).strip(),
+            telemetry_digest=str(data["telemetry_digest"]).strip(),
+            publisher_signature={str(k): str(v) for k, v in raw_sig.items()},
+        )
+
+
+def build_zero_pii_drift_telemetry(
+    *,
+    institution_id: str,
+    window_start_utc: str,
+    window_end_utc: str,
+    cohort_subject_count: int,
+    cohort_tx_count: int,
+    threshold_usd: str,
+    bucket_counts: Mapping[str, int],
+    max_fx_divergence_ratio: str,
+    signer: AnySigner,
+    min_k_anonymity: int = DEFAULT_MIN_K_ANONYMITY,
+    published_at_utc: str | None = None,
+) -> ZeroPiiDriftTelemetryPayload:
+    """Convert raw institutional bucket counts into a signed, k-anonymous, zero-PII normalized telemetry record."""
+    from decimal import ROUND_HALF_UP, Decimal
+
+    ts = published_at_utc or datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    parse_utc_timestamp(ts)
+    total_cnt = sum(int(bucket_counts.get(k, 0)) for k in ZERO_PII_DRIFT_BUCKET_NAMES)
+    if total_cnt <= 0 or total_cnt != cohort_tx_count:
+        raise FederationPrivacyError(
+            f"Sum of bucket_counts ({total_cnt}) must equal positive cohort_tx_count ({cohort_tx_count})"
+        )
+    shares: dict[str, str] = {}
+    for k in ZERO_PII_DRIFT_BUCKET_NAMES:
+        cnt = int(bucket_counts.get(k, 0))
+        if cnt < 0:
+            raise FederationPrivacyError(f"Negative bucket count for {k!r}: {cnt}")
+        ratio = (Decimal(cnt) / Decimal(total_cnt)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        shares[k] = str(ratio)
+
+    pub_pem = signer.public_key_pem().decode("utf-8").strip()
+    body = {
+        "record_type": "ZERO_PII_DRIFT_TELEMETRY",
+        "institution_id": institution_id.strip(),
+        "window_start_utc": window_start_utc.strip(),
+        "window_end_utc": window_end_utc.strip(),
+        "cohort_subject_count": cohort_subject_count,
+        "cohort_tx_count": cohort_tx_count,
+        "threshold_usd": threshold_usd.strip(),
+        "bucket_shares": shares,
+        "max_fx_divergence_ratio": max_fx_divergence_ratio.strip(),
+        "published_at_utc": ts,
+        "publisher_public_key_pem": pub_pem,
+    }
+    validate_zero_pii_drift_payload(body, min_k_anonymity=min_k_anonymity)
+    tel_digest = canonical_digest(body, domain=FEDERATED_DRIFT_TELEMETRY_DOMAIN)
+    sig_env = serialize_signature_envelope(signer, FEDERATED_DRIFT_TELEMETRY_SIG_DOMAIN, tel_digest)
+    return ZeroPiiDriftTelemetryPayload(
+        institution_id=institution_id.strip(),
+        window_start_utc=window_start_utc.strip(),
+        window_end_utc=window_end_utc.strip(),
+        cohort_subject_count=cohort_subject_count,
+        cohort_tx_count=cohort_tx_count,
+        threshold_usd=threshold_usd.strip(),
+        bucket_shares=shares,
+        max_fx_divergence_ratio=max_fx_divergence_ratio.strip(),
+        published_at_utc=ts,
+        publisher_public_key_pem=pub_pem,
+        telemetry_digest=tel_digest,
+        publisher_signature=sig_env,
+    )
+
+
+def verify_zero_pii_drift_telemetry_payload(
+    telemetry: ZeroPiiDriftTelemetryPayload | Mapping[str, Any],
+    *,
+    min_k_anonymity: int = DEFAULT_MIN_K_ANONYMITY,
+) -> tuple[bool, list[str]]:
+    """Verify privacy compliance, k-anonymity floor, digest integrity, and publisher signature."""
+    errors: list[str] = []
+    raw_map: Mapping[str, Any] = telemetry.to_dict() if isinstance(telemetry, ZeroPiiDriftTelemetryPayload) else telemetry
+    try:
+        validate_zero_pii_drift_payload(raw_map, min_k_anonymity=min_k_anonymity)
+        obj = (
+            telemetry
+            if isinstance(telemetry, ZeroPiiDriftTelemetryPayload)
+            else ZeroPiiDriftTelemetryPayload.from_dict(raw_map)
+        )
+    except FederationError as exc:
+        return False, [str(exc)]
+    except Exception as exc:
+        return False, [f"Malformed ZeroPiiDriftTelemetryPayload: {exc}"]
+
+    recomputed = canonical_digest(obj.body_dict(), domain=FEDERATED_DRIFT_TELEMETRY_DOMAIN)
+    if recomputed != obj.telemetry_digest:
+        errors.append("ZeroPiiDriftTelemetryPayload telemetry_digest mismatch")
+    ok_sig, err_sig = verify_any_signature_envelope(
+        obj.publisher_public_key_pem.encode("utf-8"),
+        FEDERATED_DRIFT_TELEMETRY_SIG_DOMAIN,
+        recomputed,
+        obj.publisher_signature,
+    )
+    if not ok_sig or obj.publisher_signature.get("signed_digest") != recomputed:
+        errors.append(f"ZeroPiiDriftTelemetryPayload publisher_signature invalid: {err_sig or 'signed_digest mismatch'}")
     return len(errors) == 0, errors

@@ -24,12 +24,15 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .federation import FederatedDirectoryProof, WitnessQuorumPolicy
 
 from .canary import wilson_score_interval
 from .canonical import canonical_digest, decimal_string, parse_utc_timestamp
@@ -41,6 +44,17 @@ from .policy import BankPolicyPack
 DRIFT_REPORT_VERSION = "argus-drift-telemetry-v1"
 DRIFT_REPORT_DOMAIN = b"argus.telemetry.drift.v1"
 DRIFT_REPORT_SIG_DOMAIN = b"argus.telemetry.drift.sig.v1"
+
+FEDERATED_DRIFT_CONSENSUS_VERSION = "argus-federated-drift-consensus-v1"
+FEDERATED_DRIFT_CONSENSUS_DOMAIN = b"argus.federation.drift_consensus.v1"
+FEDERATED_DRIFT_CONSENSUS_SIG_DOMAIN = b"argus.federation.drift_consensus.sig.v1"
+
+FederatedConsensusRegime = Literal[
+    "ALIGNED_STABLE",
+    "LOCAL_POLICY_MISCALIBRATION",
+    "SYSTEMIC_SMURFING_WAVE",
+    "SYSTEMIC_STABLECOIN_DEPEG",
+]
 
 USD_STABLECOIN_TICKERS: frozenset[str] = frozenset({"USDC", "PYUSD", "USDP", "USDT"})
 VALID_EPISTEMIC_LABELS: frozenset[str] = frozenset({
@@ -674,3 +688,348 @@ def validate_forecasts_markdown_text(raw_text: str) -> list[str]:
 def load_default_forecasts_path(repo_root: Path | None = None) -> Path:
     root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent
     return root / "FORECASTS.md"
+
+
+# ── Post-TMNL Offline Federated Drift & Typology Consensus ───────────────────
+
+
+@dataclass(frozen=True)
+class FederatedDriftConsensusReport:
+    """Offline consensus report comparing local drift against quorum-verified zero-PII peer telemetry."""
+
+    report_version: str
+    evaluated_at_utc: str
+    local_institution_id: str
+    local_report_digest: str
+    peer_institution_count: int
+    verified_peer_institution_ids: tuple[str, ...]
+    min_k_anonymity_enforced: int
+    local_near_miss_share: str
+    peer_median_near_miss_share: str
+    local_max_fx_divergence: str
+    peer_median_fx_divergence: str
+    local_vs_peer_jsd: str
+    peer_median_bucket_shares: dict[str, str]
+    regime: FederatedConsensusRegime
+    signals: tuple[DriftSignal, ...]
+    report_digest: str
+    signature: dict[str, str] | None = None
+
+    def body_dict(self) -> dict[str, Any]:
+        return {
+            "report_version": self.report_version,
+            "evaluated_at_utc": self.evaluated_at_utc,
+            "local_institution_id": self.local_institution_id,
+            "local_report_digest": self.local_report_digest,
+            "peer_institution_count": self.peer_institution_count,
+            "verified_peer_institution_ids": list(self.verified_peer_institution_ids),
+            "min_k_anonymity_enforced": self.min_k_anonymity_enforced,
+            "local_near_miss_share": self.local_near_miss_share,
+            "peer_median_near_miss_share": self.peer_median_near_miss_share,
+            "local_max_fx_divergence": self.local_max_fx_divergence,
+            "peer_median_fx_divergence": self.peer_median_fx_divergence,
+            "local_vs_peer_jsd": self.local_vs_peer_jsd,
+            "peer_median_bucket_shares": {k: self.peer_median_bucket_shares[k] for k in BUCKET_NAMES},
+            "regime": self.regime,
+            "signals": [s.to_dict() for s in self.signals],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        out = self.body_dict()
+        out["report_digest"] = self.report_digest
+        if self.signature is not None:
+            out["signature"] = dict(self.signature)
+        return out
+
+
+def _decimal_median(values: Sequence[Decimal]) -> Decimal:
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / Decimal("2")
+
+
+def _compute_share_jsd(p_shares: Mapping[str, Decimal], q_shares: Mapping[str, Decimal]) -> Decimal:
+    eps = 1e-6
+    p_raw = [max(eps, float(p_shares[k])) for k in BUCKET_NAMES]
+    q_raw = [max(eps, float(q_shares[k])) for k in BUCKET_NAMES]
+    p_sum = sum(p_raw)
+    q_sum = sum(q_raw)
+    p = [x / p_sum for x in p_raw]
+    q = [x / q_sum for x in q_raw]
+    jsd = 0.0
+    for pi, qi in zip(p, q, strict=True):
+        m = 0.5 * (pi + qi)
+        jsd += 0.5 * (pi * math.log2(pi / m) + qi * math.log2(qi / m))
+    return Decimal(_fmt_4dp(max(0.0, jsd)))
+
+
+def evaluate_federated_drift_consensus(
+    local_report: OperationalDriftReport,
+    peer_directory_proofs: Sequence[FederatedDirectoryProof | Mapping[str, Any]],
+    *,
+    local_institution_id: str,
+    expected_quorum_policy: WitnessQuorumPolicy,
+    expected_log_public_key_pem: bytes,
+    min_peer_institutions: int = 3,
+    min_k_anonymity: int = 25,
+    near_miss_wave_threshold: Decimal = Decimal("0.35"),
+    stablecoin_depeg_threshold: Decimal = Decimal("0.02"),
+    jsd_miscalibration_threshold: Decimal = Decimal("0.10"),
+    min_tree_size: int = 0,
+    signer: AnySigner | None = None,
+    evaluated_at_utc: str | None = None,
+) -> FederatedDriftConsensusReport:
+    """Compare local operational drift against >=min_peer_institutions quorum-verified zero-PII peer snapshots."""
+    from .federation import (
+        FederatedDirectoryProof,
+        FederationError,
+        FederationPrivacyError,
+        ZeroPiiDriftTelemetryPayload,
+        extract_public_key_spki_hashes,
+        verify_federated_directory_proof,
+        verify_zero_pii_drift_telemetry_payload,
+    )
+
+    local_inst = local_institution_id.strip()
+    if not local_inst:
+        raise ValueError("evaluate_federated_drift_consensus requires non-empty local_institution_id")
+    if min_peer_institutions < 1:
+        raise ValueError("min_peer_institutions must be >= 1")
+
+    ts_dt = parse_utc_timestamp(evaluated_at_utc) if evaluated_at_utc else datetime.now(UTC)
+    ts_iso = ts_dt.isoformat().replace("+00:00", "Z")
+
+    verified_peers: list[ZeroPiiDriftTelemetryPayload] = []
+    seen_inst_ids: set[str] = {local_inst}
+    seen_spki_hashes: set[str] = set()
+
+    for idx, raw_proof in enumerate(peer_directory_proofs):
+        proof_obj = (
+            raw_proof
+            if isinstance(raw_proof, FederatedDirectoryProof)
+            else FederatedDirectoryProof.from_dict(raw_proof)
+        )
+        # Mandatory witness-quorum & head-leaf verification on every peer directory proof (M262 target)
+        ok_dp, dp_errs = verify_federated_directory_proof(
+            proof_obj,
+            expected_quorum_policy=expected_quorum_policy,
+            expected_log_public_key_pem=expected_log_public_key_pem,
+            min_tree_size=min_tree_size,
+        )
+        if not ok_dp:
+            raise FederationError(
+                f"Peer directory proof[{idx}] failed offline witness-quorum verification: {'; '.join(dp_errs)}"
+            )
+        if proof_obj.entry_leaf.get("entry_type") != "PUBLISH_ZERO_PII_DRIFT_TELEMETRY":
+            raise FederationError(
+                f"Peer directory proof[{idx}] entry_type must be PUBLISH_ZERO_PII_DRIFT_TELEMETRY, "
+                f"got {proof_obj.entry_leaf.get('entry_type')!r}"
+            )
+        payload_raw = proof_obj.entry_leaf.get("payload")
+        if not isinstance(payload_raw, Mapping):
+            raise FederationError(f"Peer directory proof[{idx}] missing payload")
+
+        ok_tel, tel_errs = verify_zero_pii_drift_telemetry_payload(
+            payload_raw,
+            min_k_anonymity=min_k_anonymity,
+        )
+        if not ok_tel:
+            raise FederationPrivacyError(
+                f"Peer directory proof[{idx}] failed zero-PII/k-anonymity check: {'; '.join(tel_errs)}"
+            )
+        peer_tel = ZeroPiiDriftTelemetryPayload.from_dict(payload_raw)
+        if peer_tel.institution_id in seen_inst_ids:
+            raise FederationError(
+                f"Duplicate or self-referenced peer institution_id rejected (anti-Sybil): {peer_tel.institution_id!r}"
+            )
+        peer_spkis = extract_public_key_spki_hashes(peer_tel.publisher_public_key_pem.encode("utf-8"))
+        if peer_spkis & seen_spki_hashes:
+            raise FederationError(
+                f"Sybil peer key reuse rejected across federated drift consensus: {peer_tel.institution_id!r}"
+            )
+        seen_inst_ids.add(peer_tel.institution_id)
+        seen_spki_hashes.update(peer_spkis)
+        verified_peers.append(peer_tel)
+
+    if len(verified_peers) < min_peer_institutions:
+        raise FederationError(
+            f"Insufficient distinct quorum-verified peers ({len(verified_peers)} < {min_peer_institutions})"
+        )
+
+    # Local normalized shares
+    local_tot = max(1, sum(int(local_report.bucket_counts.get(k, 0)) for k in BUCKET_NAMES))
+    local_shares: dict[str, Decimal] = {
+        k: Decimal(int(local_report.bucket_counts.get(k, 0))) / Decimal(local_tot)
+        for k in BUCKET_NAMES
+    }
+    local_nm = Decimal(local_report.near_miss_share)
+    local_fx = Decimal(local_report.max_fx_divergence_ratio)
+
+    # Peer median shares (normalized to sum=1.0000) & medians
+    raw_peer_med: dict[str, Decimal] = {
+        k: _decimal_median([Decimal(p.bucket_shares[k]) for p in verified_peers])
+        for k in BUCKET_NAMES
+    }
+    med_sum = sum(raw_peer_med.values(), Decimal("0"))
+    if med_sum <= 0:
+        peer_med_shares = {k: Decimal("0.2000") for k in BUCKET_NAMES}
+    else:
+        peer_med_shares = {
+            k: Decimal(_fmt_4dp(raw_peer_med[k] / med_sum))
+            for k in BUCKET_NAMES
+        }
+
+    peer_nm_med = _decimal_median(
+        [
+            Decimal(p.bucket_shares["near_miss_80_to_95pct"])
+            + Decimal(p.bucket_shares["near_miss_95_to_100pct"])
+            for p in verified_peers
+        ]
+    )
+    peer_fx_med = _decimal_median([Decimal(p.max_fx_divergence_ratio) for p in verified_peers])
+    jsd_val = _compute_share_jsd(local_shares, peer_med_shares)
+
+    signals: list[DriftSignal] = []
+    regime: FederatedConsensusRegime = "ALIGNED_STABLE"
+
+    if peer_fx_med >= stablecoin_depeg_threshold and local_fx >= stablecoin_depeg_threshold:
+        regime = "SYSTEMIC_STABLECOIN_DEPEG"
+        signals.append(
+            DriftSignal(
+                code="SYSTEMIC_STABLECOIN_DEPEG_CORROBORATED",
+                severity="ALERT",
+                metric_name="peer_median_fx_divergence",
+                observed=_fmt_4dp(peer_fx_med),
+                threshold=_fmt_4dp(stablecoin_depeg_threshold),
+                message=(
+                    f"Systemic FX/stablecoin de-peg corroborated across {len(verified_peers)} peers "
+                    f"(local={_fmt_4dp(local_fx)}, peer_median={_fmt_4dp(peer_fx_med)})"
+                ),
+            )
+        )
+    elif peer_nm_med >= near_miss_wave_threshold and local_nm >= near_miss_wave_threshold:
+        regime = "SYSTEMIC_SMURFING_WAVE"
+        signals.append(
+            DriftSignal(
+                code="SYSTEMIC_MULTI_BANK_SMURFING_WAVE",
+                severity="ALERT",
+                metric_name="peer_median_near_miss_share",
+                observed=_fmt_4dp(peer_nm_med),
+                threshold=_fmt_4dp(near_miss_wave_threshold),
+                message=(
+                    f"Systemic multi-bank [80%, 100%) sub-threshold smurfing wave corroborated across "
+                    f"{len(verified_peers)} peers (local={_fmt_4dp(local_nm)}, peer_median={_fmt_4dp(peer_nm_med)})"
+                ),
+            )
+        )
+    elif (local_nm >= near_miss_wave_threshold and peer_nm_med < near_miss_wave_threshold) or (
+        jsd_val >= jsd_miscalibration_threshold
+    ):
+        regime = "LOCAL_POLICY_MISCALIBRATION"
+        signals.append(
+            DriftSignal(
+                code="LOCAL_VS_PEER_POLICY_DIVERGENCE",
+                severity="WARN",
+                metric_name="local_vs_peer_jsd",
+                observed=_fmt_4dp(jsd_val),
+                threshold=_fmt_4dp(jsd_miscalibration_threshold),
+                message=(
+                    f"Local policy distribution diverges from {len(verified_peers)} calm peers "
+                    f"(local_near_miss={_fmt_4dp(local_nm)}, peer_median={_fmt_4dp(peer_nm_med)}, JSD={_fmt_4dp(jsd_val)})"
+                ),
+            )
+        )
+
+    peer_ids = tuple(sorted(p.institution_id for p in verified_peers))
+    peer_shares_str = {k: _fmt_4dp(peer_med_shares[k]) for k in BUCKET_NAMES}
+    provisional = FederatedDriftConsensusReport(
+        report_version=FEDERATED_DRIFT_CONSENSUS_VERSION,
+        evaluated_at_utc=ts_iso,
+        local_institution_id=local_inst,
+        local_report_digest=local_report.report_digest,
+        peer_institution_count=len(verified_peers),
+        verified_peer_institution_ids=peer_ids,
+        min_k_anonymity_enforced=min_k_anonymity,
+        local_near_miss_share=_fmt_4dp(local_nm),
+        peer_median_near_miss_share=_fmt_4dp(peer_nm_med),
+        local_max_fx_divergence=_fmt_4dp(local_fx),
+        peer_median_fx_divergence=_fmt_4dp(peer_fx_med),
+        local_vs_peer_jsd=_fmt_4dp(jsd_val),
+        peer_median_bucket_shares=peer_shares_str,
+        regime=regime,
+        signals=tuple(signals),
+        report_digest="",
+    )
+    rep_digest = canonical_digest(provisional.body_dict(), domain=FEDERATED_DRIFT_CONSENSUS_DOMAIN)
+    sig_env: dict[str, str] | None = (
+        serialize_signature_envelope(signer, FEDERATED_DRIFT_CONSENSUS_SIG_DOMAIN, rep_digest)
+        if signer is not None
+        else None
+    )
+    return FederatedDriftConsensusReport(
+        report_version=provisional.report_version,
+        evaluated_at_utc=provisional.evaluated_at_utc,
+        local_institution_id=provisional.local_institution_id,
+        local_report_digest=provisional.local_report_digest,
+        peer_institution_count=provisional.peer_institution_count,
+        verified_peer_institution_ids=provisional.verified_peer_institution_ids,
+        min_k_anonymity_enforced=provisional.min_k_anonymity_enforced,
+        local_near_miss_share=provisional.local_near_miss_share,
+        peer_median_near_miss_share=provisional.peer_median_near_miss_share,
+        local_max_fx_divergence=provisional.local_max_fx_divergence,
+        peer_median_fx_divergence=provisional.peer_median_fx_divergence,
+        local_vs_peer_jsd=provisional.local_vs_peer_jsd,
+        peer_median_bucket_shares=provisional.peer_median_bucket_shares,
+        regime=provisional.regime,
+        signals=provisional.signals,
+        report_digest=rep_digest,
+        signature=sig_env,
+    )
+
+
+def verify_federated_drift_consensus_report(
+    report: FederatedDriftConsensusReport | Mapping[str, Any],
+    *,
+    public_key_pem: bytes | None = None,
+) -> tuple[bool, list[str]]:
+    """Independently verify RFC-8785 digest and optional signature of a FederatedDriftConsensusReport."""
+    errors: list[str] = []
+    if isinstance(report, FederatedDriftConsensusReport):
+        body = report.body_dict()
+        claimed = report.report_digest
+        sig = report.signature
+    elif isinstance(report, Mapping):
+        body = {k: v for k, v in report.items() if k not in ("report_digest", "signature")}
+        claimed = str(report.get("report_digest") or "")
+        raw_sig = report.get("signature")
+        sig = dict(raw_sig) if isinstance(raw_sig, Mapping) else None
+    else:
+        return False, ["FederatedDriftConsensusReport must be an object or mapping"]
+
+    if body.get("report_version") != FEDERATED_DRIFT_CONSENSUS_VERSION:
+        errors.append(
+            f"Unsupported FederatedDriftConsensusReport version {body.get('report_version')!r}"
+        )
+    recomputed = canonical_digest(body, domain=FEDERATED_DRIFT_CONSENSUS_DOMAIN)
+    if recomputed != claimed:
+        errors.append("FederatedDriftConsensusReport digest mismatch")
+    if sig is not None:
+        if public_key_pem is None:
+            errors.append("public_key_pem required to verify signed FederatedDriftConsensusReport")
+        else:
+            ok_s, err_s = verify_any_signature_envelope(
+                public_key_pem,
+                FEDERATED_DRIFT_CONSENSUS_SIG_DOMAIN,
+                recomputed,
+                sig,
+            )
+            if not ok_s or sig.get("signed_digest") != recomputed:
+                errors.append(
+                    f"FederatedDriftConsensusReport signature invalid: {err_s or 'signed_digest mismatch'}"
+                )
+    elif public_key_pem is not None:
+        errors.append("public_key_pem supplied, but FederatedDriftConsensusReport is unsigned")
+    return len(errors) == 0, errors

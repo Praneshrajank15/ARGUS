@@ -12,7 +12,12 @@
 | **`FC-03`** | `ALREADY_TRUE` | `2027-07-18` | `ACTIVE` | For CVC/Cyber XML adoption: PPSIs file zero FinCEN SARs requiring lossless `42`-char `0x...` wallets or IP/Cyber indicators within 6 months of `OCC 12 CFR Part 15` (`2027-01-18`). *(Fedwire FAIM retirement `2025-07-14` and `aid[:40]` truncation fix are already-true factual corrections.)* | Eliminated silent `aid[:40]` EVM wallet truncation via `<fc2:ElectronicAddress>` + `<fc2:ActivityIPAddress>`/`<fc2:CyberEventIndicators>` + post-`2025-07-14` `FEDWIRE_LEGACY` Travel Rule sunset (`fincen_xml.py`, `interbank.py`). |
 | **`FC-04`** | `TREND_WITH_EVIDENCE` | `2027-12-31` | `ACTIVE` | Agentic payment protocols (`AP2`, `x402`, Visa/Mastercard agentic tokens) remain `<0.1%` of PPSI/fintech volume and face zero BSA/MRM mandate scrutiny through `2027-12-31`. | Enforced `AgentDelegation` expiry/scope/signature in `verifier.py` + cryptographic Know-Your-Agent (`KYA`) `AgentPaymentMandate` smurfing & cap prover (`interbank.py`). |
 | **`FC-05`** | `REASONED_BET` | `2027-12-31` | `ACTIVE` | MRM validators under `SR 26-2` and `FinCEN 91 FR 18704` accept static policy packs with zero ongoing FX de-peg, PSI distribution, or MLRO override monitoring through `2027-12-31`. | Pure-stdlib deterministic drift sensor (`drift.py`: implied FX de-peg, `[80%, 100%)` near-miss clustering, PSI/JSD, MLRO override Wilson CI) + automated `SECURITY.md`/`FORECASTS.md` parity guards. |
+| **`FC-06`** | `ALREADY_TRUE` | `2027-12-31` | `ACTIVE` | Zero FinCEN E-Filing rejections or MRM findings involve Continuing-SAR `CumulativeTotalViolationAmountText` / double-counting, cross-alert splitting, or DST business-day CTR cash aggregation through `2027-12-31`. | Fixed FinCEN SAR XML 2.0 Continuing/Amended schema (`EFilingPriorDocumentNumber`, alphabetical `ActivityAssociation`, `CumulativeTotalViolationAmountText`) + built `longitudinal.py` case-chain & `tzdata` DST-aware `31 CFR § 1010.311/313` CTR prover. |
+| **`FC-07`** | `TREND_WITH_EVIDENCE` | `2027-09-30` | `ACTIVE` | FedNow / RTP instant-payment fraud recalls (`camt.056` / `camt.029`) and `pacs.002` status mismatches cause zero AML/ETL reconciliation defects or supervisory findings through `2027-09-30`. | Added XXE-safe `camt.056` / `camt.029` / `pacs.002` parsers in `iso20022.py` + `CAMT056_UNEXECUTED_RECALL_MISLABELED_AS_REVERSAL` & `PACS002_REJECTED_PAYMENT_BOOKED_AS_POSTED` gates in `settlement_anchor.py`. |
+| **`FC-08`** | `REASONED_BET` | `2028-03-31` | `ACTIVE` | Multi-bank/PPSI consortiums neither adopt zero-PII aggregate drift sharing nor face supervisory questions distinguishing local policy drift from systemic smurfing/de-peg waves by `2028-03-31`. | Added $k$-anonymous (`k >= 25`), zero-SAR-count `PUBLISH_ZERO_PII_DRIFT_TELEMETRY` in `federation.py` + offline witness-quorum `evaluate_federated_drift_consensus` in `drift.py`. |
+| **`FC-09`** | `TREND_WITH_EVIDENCE` | `2027-09-30` | `ACTIVE` | Bank MRM teams (`SR 11-7` / `SR 26-2`) and PPSI/BaaS engineering teams prefer stitching separate CLI outputs and custom YAML over single-command `MRMExaminationDossier` archives and built-in `chainalysis` / `stripe_treasury` presets through `2027-09-30`. | Built audience-redacted `MRMExaminationDossier` (`dossier.py`) with offline CLI auto-detect + `chainalysis` & `stripe_treasury` presets (`tms_intake.py`) + 72-case Canary gate. |
 | **`FC-HYPE-01`** | `HYPE_REJECTED` | `2028-06-30` | `RETIRED` | Re-evaluate ONLY if regulators mandate zero-knowledge SNARK/STARK circuits inside core AML verifiers AND prover latency drops `<50 ms` in pure Python without breaking 4-dep core purity. | Explicitly rejected ZK-SNARKs in core; retained `Q=2` `HMAC-SHA256` `SaltedClaimTree` + `DisclosureAudience` tipping-off firewall. |
+| **`FC-HYPE-02`** | `HYPE_REJECTED` | `2028-06-30` | `RETIRED` | Re-evaluate ONLY if federated GNN gradient sharing or Homomorphic Encryption achieves `<50 ms` CPU verification within 4 core deps AND passes `SR 11-7` / `SR 26-2` explainability audits without gradient-inversion PII leaks by `2028-06-30`. | Explicitly rejected federated GNNs / FHE in core; adopted `<5 ms` $k$-anonymous witness-quorum bucket consensus (`FC-08`). |
 
 ## Machine-Readable Forecast Registry
 
@@ -70,6 +75,46 @@
     "status": "ACTIVE"
   },
   {
+    "forecast_id": "FC-06",
+    "epistemic_label": "ALREADY_TRUE",
+    "statement": "FinCEN BSA E-Filing rejects Continuing SARs lacking EFilingPriorDocumentNumber and CumulativeTotalViolationAmountText, Oct 9 2025 FinCEN SAR FAQs require evidence-based longitudinal continuity over calendar loops, and 31 CFR 1010.311/1010.313 requires DST-aware local business-day cash CTR aggregation without cash-in/cash-out netting.",
+    "evidence": "Direct live execution of v2.5 fincen_xml.py with is_continuing_activity=True emitted invalid InitialReportIndicator='N' and omitted EFilingPriorDocumentNumber and CumulativeTotalViolationAmountText; Oct 9 2025 FinCEN/Fed/OCC/FDIC Joint SAR FAQs; AWS Dogwood temporal action verification.",
+    "failure_condition": "Zero FinCEN E-Filing rejections or MRM findings involve Continuing-SAR CumulativeTotalViolationAmountText or double-counting, cross-alert splitting, or DST business-day CTR cash aggregation through 2027-12-31.",
+    "review_by_utc": "2027-12-31T00:00:00Z",
+    "justified_change": "Fixed FinCEN SAR XML 2.0 Continuing/Amended XSD emission and validation in fincen_xml.py and built argus_verify/longitudinal.py (case-chain continuity, slow-drip evasion refutation, and tzdata DST-aware CTR cash aggregation).",
+    "status": "ACTIVE"
+  },
+  {
+    "forecast_id": "FC-07",
+    "epistemic_label": "TREND_WITH_EVIDENCE",
+    "statement": "24/7/365 FedNow and TCH RTP instant settlement finality creates ETL phantom-reversal bugs when administrative camt.056 recall requests or rejected camt.029 resolutions are misbooked as REVERSAL without a settled pacs.004 return, or when pacs.002 RJCT items are booked as POSTED.",
+    "evidence": "FedNow / ISO 20022 camt.056 / camt.029 / pacs.002 / pacs.004 recall lifecycle specification confirming camt.056 moves zero funds; v2.5 iso20022.py and settlement_anchor.py only parsed pacs.008, camt.053, and pacs.004.",
+    "failure_condition": "FedNow and RTP instant-payment fraud recalls (camt.056/camt.029) and pacs.002 status mismatches cause zero AML/ETL reconciliation defects or supervisory findings through 2027-09-30.",
+    "review_by_utc": "2027-09-30T00:00:00Z",
+    "justified_change": "Added XXE-safe parse_iso20022_camt056, parse_iso20022_camt029, and parse_iso20022_pacs002 in adapters/iso20022.py plus recall-finality and status-parity invariants in settlement_anchor.py.",
+    "status": "ACTIVE"
+  },
+  {
+    "forecast_id": "FC-08",
+    "epistemic_label": "REASONED_BET",
+    "statement": "Post-TMNL privacy laws (GDPR, EU AMLR July 2027, 31 U.S.C. 5318(g)(2)) block centralized raw transaction pooling while cross-bank smurfing syndicates require zero-PII, k-anonymous quorum telemetry to separate local policy miscalibration from systemic waves.",
+    "evidence": "TMNL shutdown in July 2024; BIS Innovation Hub Project Aurora findings on cross-bank blind spots; v2.5 drift.py operated strictly inside a single bank silo.",
+    "failure_condition": "Multi-bank and PPSI consortiums neither adopt zero-PII aggregate drift sharing nor face supervisory questions distinguishing local policy drift from systemic smurfing or de-peg waves by 2028-03-31.",
+    "review_by_utc": "2028-03-31T00:00:00Z",
+    "justified_change": "Added k-anonymous (k>=25) zero-SAR-count PUBLISH_ZERO_PII_DRIFT_TELEMETRY leaves to federation.py and offline witness-quorum evaluate_federated_drift_consensus to drift.py.",
+    "status": "ACTIVE"
+  },
+  {
+    "forecast_id": "FC-09",
+    "epistemic_label": "TREND_WITH_EVIDENCE",
+    "statement": "OCC and Federal Reserve SR 11-7 / SR 26-2 MRM examiners demand air-gapped, audience-redacted examination dossiers unifying policy packs, sealed bundles, BTL reports, drift telemetry, and canary gates, while PPSI and BaaS teams need zero-code Chainalysis and Stripe Treasury onboarding.",
+    "evidence": "SR 11-7 / SR 26-2 MRM governance expectations; 31 U.S.C. 5318(g)(2) external-auditor salt redaction boundary; GENIUS Act Jan 18 2027 statutory activation.",
+    "failure_condition": "Bank MRM teams and PPSI/BaaS engineering teams prefer stitching separate CLI outputs and custom mapping YAML over single-command MRMExaminationDossier archives and built-in chainalysis/stripe_treasury presets through 2027-09-30.",
+    "review_by_utc": "2027-09-30T00:00:00Z",
+    "justified_change": "Built argus_verify/dossier.py (audience-safe offline MRMExaminationDossier + Dual-Surface HTML/Markdown index), added chainalysis and stripe_treasury presets to tms_intake.py, and expanded canary.py to 72 cases.",
+    "status": "ACTIVE"
+  },
+  {
     "forecast_id": "FC-HYPE-01",
     "epistemic_label": "HYPE_REJECTED",
     "statement": "Rejected embedding zero-knowledge SNARK/STARK circuits inside argus-verify core because they break 4-dep purity, blow up prover RAM/latency, and reduce examiner auditability compared to Q=2 HMAC-SHA256 SaltedClaimTree.",
@@ -77,6 +122,16 @@
     "failure_condition": "Regulators mandate ZK-SNARK circuits inside core AML verifiers AND pure-Python/4-dep prover latency drops below 50 ms before 2028-06-30.",
     "review_by_utc": "2028-06-30T00:00:00Z",
     "justified_change": "Preserved 4-dep core purity and Q=2 HMAC-SHA256 SaltedClaimTree; explicitly documented rejection to prevent future hype drift.",
+    "status": "RETIRED"
+  },
+  {
+    "forecast_id": "FC-HYPE-02",
+    "epistemic_label": "HYPE_REJECTED",
+    "statement": "Rejected federated Graph Neural Network weight sharing and Homomorphic Encryption in argus-verify core because they violate 4-dep purity, suffer gradient-inversion privacy leaks, and fail SR 11-7 / SR 26-2 MRM explainability audits compared to k-anonymous deterministic bucket consensus.",
+    "evidence": "4-dep core purity, 14 GB laptop envelope, deterministic <5 ms consensus verification SLA, and strict 31 U.S.C. 5318(g)(2) examiner legibility.",
+    "failure_condition": "Federated GNN gradient sharing or Homomorphic Encryption achieves <50 ms CPU verification within 4 core deps AND passes SR 11-7/SR 26-2 explainability audits without gradient-inversion PII leaks before 2028-06-30.",
+    "review_by_utc": "2028-06-30T00:00:00Z",
+    "justified_change": "Preserved 4-dep zero-ML verification purity and built deterministic k-anonymous quorum drift consensus instead.",
     "status": "RETIRED"
   }
 ]
