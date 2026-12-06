@@ -15,12 +15,14 @@ exit code `2` on any non-negotiable `CLAUDE.md` architectural or hygiene violati
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import tomllib
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -72,6 +74,53 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _UNITTEST_MOCK_RE = re.compile(r"(?m)^\s*(?:from\s+unittest(?:\.mock)?\s+import|import\s+unittest\.mock)\b")
 _BLANKET_TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*ignore(?!\[[A-Za-z0-9_,\s-]+\])")
+_FORECAST_BLOCK_RE = re.compile(
+    r"<!--\s*ARGUS-FORECASTS-JSON-START\s*-->\s*```json\s*(.*?)\s*```\s*<!--\s*ARGUS-FORECASTS-JSON-END\s*-->",
+    re.DOTALL,
+)
+_VALID_EPISTEMIC_LABELS: frozenset[str] = frozenset({
+    "ALREADY_TRUE",
+    "TREND_WITH_EVIDENCE",
+    "REASONED_BET",
+    "PREFERENCE",
+    "HYPE_REJECTED",
+})
+_VALID_FORECAST_STATUSES: frozenset[str] = frozenset({"ACTIVE", "CONFIRMED", "FALSIFIED", "RETIRED"})
+
+
+def _check_forecasts_md_schema(text: str, path: Path) -> list[str]:
+    match = _FORECAST_BLOCK_RE.search(text)
+    if match is None:
+        return [f"FORECASTS_MD_INVALID: {path} missing ARGUS-FORECASTS-JSON block"]
+    try:
+        parsed = json.loads(match.group(1))
+    except Exception as exc:
+        return [f"FORECASTS_MD_INVALID: {path} malformed JSON ({exc})"]
+    if not isinstance(parsed, list) or not parsed:
+        return [f"FORECASTS_MD_INVALID: {path} registry must be a non-empty JSON list"]
+    errs: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            errs.append(f"FORECASTS_MD_INVALID: {path} entry[{idx}] is not an object")
+            continue
+        fid = str(item.get("forecast_id") or "").strip()
+        if not fid or fid in seen:
+            errs.append(f"FORECASTS_MD_INVALID: {path} invalid/duplicate forecast_id {fid!r}")
+        seen.add(fid)
+        if str(item.get("epistemic_label") or "") not in _VALID_EPISTEMIC_LABELS:
+            errs.append(f"FORECASTS_MD_INVALID: {path} {fid} invalid epistemic_label")
+        if str(item.get("status") or "") not in _VALID_FORECAST_STATUSES:
+            errs.append(f"FORECASTS_MD_INVALID: {path} {fid} invalid status")
+        for req in ("statement", "evidence", "failure_condition", "justified_change"):
+            if len(str(item.get(req) or "").strip()) < 10:
+                errs.append(f"FORECASTS_MD_INVALID: {path} {fid} missing/short {req}")
+        rev = str(item.get("review_by_utc") or "").strip()
+        try:
+            datetime.fromisoformat(rev.replace("Z", "+00:00"))
+        except Exception:
+            errs.append(f"FORECASTS_MD_INVALID: {path} {fid} invalid review_by_utc {rev!r}")
+    return errs
 
 
 def _is_archive_path(path: Path) -> bool:
@@ -126,6 +175,8 @@ def check_files_hygiene(
             violations.append(
                 f"CLAUDE_MD_LINE_BUDGET_EXCEEDED: {path} has {len(text.splitlines())} lines (max {CLAUDE_MD_MAX_LINES})"
             )
+        if path.name == "FORECASTS.md":
+            violations.extend(_check_forecasts_md_schema(text, path))
 
         # Skip this guardrail module's own regex definitions when scanning source patterns
         if path.resolve() != self_resolved:

@@ -202,10 +202,10 @@ def _build_cbom_components(argus_domains: tuple[str, ...]) -> list[dict[str, Any
                 },
             },
             "properties": [
-                {"name": "argus:rfc", "value": "NIST FIPS 204, NIST IR 8547"},
+                {"name": "argus:rfc", "value": "NIST FIPS 204, NIST IR 8547, RFC 9964 (COSE alg=-49)"},
                 {"name": "argus:domain-prefix", "value": "argus.hybrid.ed25519_mldsa65.v1"},
-                {"name": "argus:combiner", "value": "Strongly Non-Separable (SNS) AND-combiner committing both SPKI DER keys"},
-                {"name": "argus:modules", "value": "argus_verify/crypto.py, scripts/generate_sbom.py"},
+                {"name": "argus:combiner", "value": "Strongly Non-Separable (SNS) AND-combiner committing both SPKI DER keys + RFC 9964 pure ML-DSA-65 COSE"},
+                {"name": "argus:modules", "value": "argus_verify/crypto.py, argus_verify/cose_scitt.py, argus_verify/kms.py, scripts/generate_sbom.py"},
             ],
         },
         {
@@ -317,12 +317,12 @@ def _build_cbom_components(argus_domains: tuple[str, ...]) -> list[dict[str, Any
                 },
             },
             "properties": [
-                {"name": "argus:rfc", "value": "RFC 8949, RFC 9052, RFC 9942, RFC 9943"},
-                {"name": "argus:cose-headers", "value": "alg=1(-8), crit=2, kid=4, cwt=15, receipts=394, vds=395(1), vdp=396"},
+                {"name": "argus:rfc", "value": "RFC 8949, RFC 9052, RFC 9942, RFC 9943, RFC 9964"},
+                {"name": "argus:cose-headers", "value": "alg=1(-8 EdDSA, -49 ML-DSA-65), crit=2, kid=4, cwt=15, receipts=394, vds=395(1), vdp=396"},
                 {"name": "argus:modules", "value": "argus_verify/cose_scitt.py, argus_verify/transparency.py"},
                 {
                     "name": "argus:pqc-transition-target",
-                    "value": "IETF COSE ML-DSA algorithm registration via COSE protected header `alg` dispatch",
+                    "value": "Active IETF RFC 9964 ML-DSA-65 (COSE alg=-49, Q=3, ctx=b'') with fail-closed PQC anti-downgrade",
                 },
             ],
         },
@@ -458,6 +458,21 @@ def _validate_cbom_ast_domain_bijection(
     return errors
 
 
+def _validate_security_md_parity(repo_root: Path) -> list[str]:
+    """Ensure SECURITY.md AST-domain count stays synchronized with live code (eliminates silent doc drift)."""
+    sec_path = repo_root / "SECURITY.md"
+    if not sec_path.is_file():
+        return []
+    live_count = len(discover_live_argus_domains(repo_root))
+    text = sec_path.read_text(encoding="utf-8")
+    expected_token = f"`{live_count}` AST-locked"
+    if expected_token not in text:
+        return [
+            f"SECURITY_MD_DOMAIN_COUNT_DRIFT: SECURITY.md missing {expected_token!r} matching live AST domain count"
+        ]
+    return []
+
+
 def validate_cyclonedx_sbom(
     bom: Mapping[str, Any],
     *,
@@ -530,6 +545,7 @@ def validate_cyclonedx_sbom(
 
     if repo_root is not None:
         errors.extend(_validate_cbom_ast_domain_bijection(crypto_by_ref.get("crypto/sha256-fips180-4"), repo_root))
+        errors.extend(_validate_security_md_parity(repo_root))
 
     deps_list = bom.get("dependencies")
     if not isinstance(deps_list, list) or not deps_list:
