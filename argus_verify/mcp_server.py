@@ -24,6 +24,7 @@ import contextlib
 import io
 import json
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -36,9 +37,11 @@ from .adapters.tms_intake import (
 from .bundle import VerificationFailedError, compile_signed_bundle
 from .claim_ir import (
     ClaimIR,
+    ClearanceRefutedError,
     build_claim_ir_json_schema,
     compile_claim_ir_submission_to_proposal,
     compile_claim_ir_to_proposal,
+    compile_faq4_no_sar_clearance,
 )
 from .crypto import AnySigner, Ed25519Signer, Signer
 from .drift import (
@@ -85,6 +88,7 @@ from .selective_disclosure import (
 )
 from .smt_policy import SMTConfig, is_smt_available
 from .sql_proof import SQLAuditConfig, audit_sql_query, load_csv_tables_to_readonly_sqlite
+from .trajectory import AgentInvestigationTrace, TraceStepKind, TraceStepStatus, sign_agent_trace
 from .transparency import TransparencyLog
 from .ui.markdown_renderer import render_inspector_markdown, render_llms_txt
 from .ui.security import generate_spotlighting_nonce, spotlight_untrusted_text
@@ -254,6 +258,9 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                         "default": True,
                         "description": "Cryptographically sign the emitted IntakeMappingCertificate (argus.intake.mapping.sig.v1).",
                     },
+                    "session_id": {"type": "string"},
+                    "case_id": {"type": "string"},
+                    "subject_id": {"type": "string"},
                 },
             },
         },
@@ -286,6 +293,9 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "currency_column": {"type": "string", "default": "currency"},
                     "event_at_column": {"type": "string", "default": "event_at"},
                     "sign": {"type": "boolean", "default": True},
+                    "session_id": {"type": "string"},
+                    "case_id": {"type": "string"},
+                    "subject_id": {"type": "string"},
                 },
             },
         },
@@ -340,6 +350,11 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "prior_case_anchors": {"type": "array", "items": {"type": "object"}},
                     "check_ctr_aggregation": {"type": "boolean", "default": False},
                     "business_day_tz": {"type": "string", "default": "America/New_York"},
+                    "session_id": {"type": "string"},
+                    "agent_trace": {"type": "object"},
+                    "auto_clear_no_sar": {"type": "boolean", "default": False},
+                    "case_id": {"type": "string"},
+                    "subject_id": {"type": "string"},
                 },
             },
         },
@@ -372,6 +387,11 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "log_to_scitt": {"type": "boolean", "default": True},
                     "knowledge_cutoff_utc": {"type": "string"},
                     "compiled_at_utc": {"type": "string"},
+                    "session_id": {"type": "string"},
+                    "agent_trace": {"type": "object"},
+                    "auto_clear_no_sar": {"type": "boolean", "default": False},
+                    "case_id": {"type": "string"},
+                    "subject_id": {"type": "string"},
                 },
             },
         },
@@ -441,6 +461,9 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                         "description": "Alternative to records: pre-signed TravelRuleComplianceCertificate JSON to verify.",
                     },
                     "public_key_pem": {"type": "string"},
+                    "session_id": {"type": "string"},
+                    "case_id": {"type": "string"},
+                    "subject_id": {"type": "string"},
                 },
             },
         },
@@ -538,6 +561,9 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "expected_quorum_policy": {"type": "object"},
                     "expected_log_public_key_pem": {"type": "string"},
                     "min_peer_institutions": {"type": "integer", "default": 3},
+                    "session_id": {"type": "string"},
+                    "case_id": {"type": "string"},
+                    "subject_id": {"type": "string"},
                 },
             },
         },
@@ -638,6 +664,51 @@ class ArgusMCPServer:
             self._tlog = TransparencyLog("argus-mcp-scitt-log", log_signer)
         self._allow_filesystem_paths = bool(allow_filesystem_paths)
         self._spotlight_output = bool(spotlight_output)
+        self._trace_lock = threading.Lock()
+        self._session_traces: dict[str, AgentInvestigationTrace] = {}
+
+    def get_session_trace(self, session_id: str) -> AgentInvestigationTrace | None:
+        """Return the current hash-chained AgentInvestigationTrace for `session_id`, if any."""
+        with self._trace_lock:
+            return self._session_traces.get(session_id.strip())
+
+    def record_session_step(
+        self,
+        session_id: str,
+        *,
+        case_id: str | None = None,
+        subject_id: str | None = None,
+        kind: TraceStepKind,
+        status: TraceStepStatus,
+        summary: str,
+        ledger_digest: str | None = None,
+        artifact_digest: str | None = None,
+        violation_codes: Sequence[str] = (),
+        provisional_hole_ids: Sequence[str] = (),
+    ) -> AgentInvestigationTrace | None:
+        """Thread-safely append a monotonic observation step to `session_id`'s trace."""
+        sid = session_id.strip()
+        if not sid:
+            return None
+        with self._trace_lock:
+            trace = self._session_traces.get(sid)
+            if trace is None:
+                cid = (case_id or "").strip()
+                sub = (subject_id or "").strip()
+                if not cid or not sub:
+                    return None
+                trace = AgentInvestigationTrace.start(sid, cid, sub)
+            trace = trace.append_step(
+                kind,
+                status=status,
+                summary=summary,
+                ledger_digest=ledger_digest,
+                artifact_digest=artifact_digest,
+                violation_codes=violation_codes,
+                provisional_hole_ids=provisional_hole_ids,
+            )
+            self._session_traces[sid] = trace
+            return trace
 
     @property
     def signer(self) -> AnySigner:
@@ -847,6 +918,20 @@ class ArgusMCPServer:
         }
         if include_ledger:
             out["ledger"] = res.ledger.to_dict()
+        sid = str(args.get("session_id") or "").strip()
+        if sid:
+            tr = self.record_session_step(
+                sid,
+                case_id=str(args.get("case_id") or "").strip() or None,
+                subject_id=str(args.get("subject_id") or "").strip() or None,
+                kind="INTAKE_INGEST",
+                status="PASSED",
+                summary=f"Ingested TMS ledger ({res.ledger.namespace})",
+                ledger_digest=res.ledger.ledger_digest(),
+                artifact_digest=res.certificate.certificate_digest,
+            )
+            if tr is not None:
+                out["session_trace_digest"] = tr.trace_digest
         return out
 
     def _tool_audit_sql(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -881,7 +966,7 @@ class ArgusMCPServer:
                 conn.close()
         else:
             cert = audit_sql_query(sql, Path(str(wh_path)), config=cfg, signer=signer_eff)
-        return {
+        res_sql = {
             "passed": cert.status == "VERIFIED",
             "status": cert.status,
             "certificate": cert.to_dict(),
@@ -889,6 +974,21 @@ class ArgusMCPServer:
                 self._signer.public_key_pem().decode("utf-8") if signer_eff is not None else None
             ),
         }
+        sid = str(args.get("session_id") or "").strip()
+        if sid:
+            tr = self.record_session_step(
+                sid,
+                case_id=str(args.get("case_id") or "").strip() or None,
+                subject_id=str(args.get("subject_id") or "").strip() or None,
+                kind="SQL_AUDIT",
+                status="PASSED" if cert.status == "VERIFIED" else "FAILED",
+                summary=f"SQL completeness audit status={cert.status}",
+                artifact_digest=cert.certificate_digest(),
+                violation_codes=[v.code for v in cert.violations],
+            )
+            if tr is not None:
+                res_sql["session_trace_digest"] = tr.trace_digest
+        return res_sql
 
     def _tool_compile_policy(self, args: dict[str, Any]) -> dict[str, Any]:
         sop_source = args.get("sop_source")
@@ -916,18 +1016,62 @@ class ArgusMCPServer:
 
     def _tool_verify_investigation(self, args: dict[str, Any]) -> dict[str, Any]:
         ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
-        proposal = _resolve_proposal(ledger, args.get("proposal"), args.get("claim_ir"))
         pack = _resolve_pack(args.get("policy_pack"), args.get("sop_source"), args.get("sop_format"))
         req_ir = bool(args.get("require_structural_claim_ir", False))
         cutoff = str(args["knowledge_cutoff_utc"]) if args.get("knowledge_cutoff_utc") else None
-        ver_pol = VerificationPolicy(
-            require_structural_claim_ir=req_ir,
-            bank_policy_pack=pack,
-            smt_config=SMTConfig() if (pack is not None and is_smt_available()) else None,
-            knowledge_cutoff_utc=cutoff,
+        sid = str(args.get("session_id") or "").strip()
+        raw_trace = args.get("agent_trace")
+        eff_trace: AgentInvestigationTrace | Mapping[str, Any] | None = (
+            raw_trace if isinstance(raw_trace, Mapping) else (self.get_session_trace(sid) if sid else None)
         )
-        res = verify_investigation(proposal, ledger, policy=ver_pol)
+
+        if bool(args.get("auto_clear_no_sar", False)):
+            cid = str(args.get("case_id") or "").strip()
+            sub = str(args.get("subject_id") or "").strip()
+            if not cid or not sub:
+                raise ValueError("'auto_clear_no_sar=True' requires non-empty 'case_id' and 'subject_id'")
+            try:
+                proposal, res = compile_faq4_no_sar_clearance(
+                    cid,
+                    sub,
+                    ledger,
+                    policy_pack=pack,
+                    smt_config=SMTConfig() if (pack is not None and is_smt_available()) else None,
+                    allow_exact_policy_fallback=True,
+                    agent_trace=eff_trace,
+                    knowledge_cutoff_utc=cutoff,
+                )
+            except ClearanceRefutedError as exc:
+                proposal = exc.proposal if exc.proposal is not None else _resolve_proposal(ledger, None, None)
+                res = exc.verification_result
+        else:
+            proposal = _resolve_proposal(ledger, args.get("proposal"), args.get("claim_ir"))
+            ver_pol = VerificationPolicy(
+                require_structural_claim_ir=req_ir,
+                bank_policy_pack=pack,
+                smt_config=SMTConfig() if (pack is not None and is_smt_available()) else None,
+                knowledge_cutoff_utc=cutoff,
+                agent_trace=eff_trace,
+            )
+            res = verify_investigation(proposal, ledger, policy=ver_pol)
         out: dict[str, Any] = res.to_dict()
+        if bool(args.get("auto_clear_no_sar", False)):
+            out["faq4_auto_cleared"] = res.passed
+            out["compiled_proposal"] = proposal.model_dump(mode="json")
+        if sid:
+            tr = self.record_session_step(
+                sid,
+                case_id=proposal.case_id,
+                subject_id=proposal.subject_id,
+                kind="PROPOSAL_ATTEMPT",
+                status="PASSED" if res.passed else "FAILED",
+                summary=f"Verification disposition={proposal.disposition} status={res.status}",
+                ledger_digest=res.ledger_digest,
+                violation_codes=[v.code for v in res.violations],
+                provisional_hole_ids=[h.hole_id for h in proposal.typed_holes],
+            )
+            if tr is not None:
+                out["session_trace_digest"] = tr.trace_digest
         passed_eff = res.passed
         raw_priors = args.get("prior_case_anchors")
         if raw_priors:
@@ -969,15 +1113,45 @@ class ArgusMCPServer:
 
     def _tool_seal_bundle(self, args: dict[str, Any]) -> dict[str, Any]:
         ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
-        proposal = _resolve_proposal(ledger, args.get("proposal"), args.get("claim_ir"))
         pack = _resolve_pack(args.get("policy_pack"), args.get("sop_source"), args.get("sop_format"))
         req_ir = bool(args.get("require_structural_claim_ir", False))
         cutoff = str(args["knowledge_cutoff_utc"]) if args.get("knowledge_cutoff_utc") else None
+        sid = str(args.get("session_id") or "").strip()
+        raw_trace = args.get("agent_trace")
+        eff_trace: AgentInvestigationTrace | Mapping[str, Any] | None = (
+            raw_trace if isinstance(raw_trace, Mapping) else (self.get_session_trace(sid) if sid else None)
+        )
+        if isinstance(eff_trace, AgentInvestigationTrace) and eff_trace.signature is None:
+            eff_trace = sign_agent_trace(eff_trace, self._signer)
+
+        if bool(args.get("auto_clear_no_sar", False)):
+            cid = str(args.get("case_id") or "").strip()
+            sub = str(args.get("subject_id") or "").strip()
+            if not cid or not sub:
+                raise ValueError("'auto_clear_no_sar=True' requires non-empty 'case_id' and 'subject_id'")
+            try:
+                proposal, _ = compile_faq4_no_sar_clearance(
+                    cid,
+                    sub,
+                    ledger,
+                    policy_pack=pack,
+                    smt_config=SMTConfig() if (pack is not None and is_smt_available()) else None,
+                    allow_exact_policy_fallback=True,
+                    agent_trace=eff_trace,
+                    knowledge_cutoff_utc=cutoff,
+                )
+            except ClearanceRefutedError as exc:
+                raise VerificationFailedError(exc.verification_result) from None
+        else:
+            proposal = _resolve_proposal(ledger, args.get("proposal"), args.get("claim_ir"))
+
         ver_pol = VerificationPolicy(
             require_structural_claim_ir=req_ir,
             bank_policy_pack=pack,
             smt_config=SMTConfig() if (pack is not None and is_smt_available()) else None,
+            allow_exact_policy_fallback=bool(args.get("auto_clear_no_sar", False)),
             knowledge_cutoff_utc=cutoff,
+            agent_trace=eff_trace,
         )
         log_to_scitt = bool(args.get("log_to_scitt", True))
         raw_fcfg = args.get("filing_config")
@@ -1165,6 +1339,21 @@ class ArgusMCPServer:
         }
         if want_sign:
             out["signer_public_key_pem"] = self._signer.public_key_pem().decode("utf-8")
+        sid = str(args.get("session_id") or "").strip()
+        if sid:
+            tr = self.record_session_step(
+                sid,
+                case_id=str(args.get("case_id") or "").strip() or None,
+                subject_id=str(args.get("subject_id") or "").strip() or None,
+                kind="TRAVEL_RULE_AUDIT",
+                status="PASSED" if cert.status == "VERIFIED" else "FAILED",
+                summary=f"Travel Rule IVMS101 audit status={cert.status}",
+                ledger_digest=led.ledger_digest() if led is not None else None,
+                artifact_digest=cert.certificate_digest,
+                violation_codes=[v.code for v in cert.violations],
+            )
+            if tr is not None:
+                out["session_trace_digest"] = tr.trace_digest
         return out
 
     def _tool_disclose_314b_safe(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1393,6 +1582,21 @@ class ArgusMCPServer:
             }
             if want_sign:
                 out["signer_public_key_pem"] = self._signer.public_key_pem().decode("utf-8")
+            sid = str(args.get("session_id") or "").strip()
+            if sid:
+                tr = self.record_session_step(
+                    sid,
+                    case_id=str(args.get("case_id") or "").strip() or None,
+                    subject_id=str(args.get("subject_id") or "").strip() or None,
+                    kind="KYA_MANDATE_AUDIT",
+                    status="PASSED" if cert.status == "VERIFIED" else "FAILED",
+                    summary=f"KYA mandate audit status={cert.status}",
+                    ledger_digest=led.ledger_digest(),
+                    artifact_digest=cert.certificate_digest,
+                    violation_codes=[v.code for v in cert.violations],
+                )
+                if tr is not None:
+                    out["session_trace_digest"] = tr.trace_digest
             return out
 
         assert drift_raw is not None

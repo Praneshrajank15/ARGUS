@@ -51,6 +51,7 @@ from .prose_ast import (
     strip_invisible_and_normalize_for_audit,
 )
 from .smt_policy import SMTConfig, is_smt_available, verify_proposal_with_policy_smt
+from .trajectory import AgentInvestigationTrace, audit_proposal_against_trajectory
 
 VERIFIER_VERSION = "argus-verify-engine-v1.1"
 
@@ -304,6 +305,9 @@ class VerificationPolicy:
     delegator_public_key_pem: bytes | None = None
     require_signed_agent_delegation: bool = False
     verification_reference_utc: str | None = None
+    agent_trace: AgentInvestigationTrace | Mapping[str, Any] | None = None
+    agent_trace_public_key_pem: bytes | None = None
+    require_signed_agent_trace: bool = False
     allowed_reference_amounts: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {
             "USD": ("10000",),
@@ -631,6 +635,25 @@ def verify_investigation(
                 observed="LEGACY_UNTRUSTED_PROSE_V1",
             )
         )
+
+    # ── 0b. Anti-Rationalization Agent Trajectory Prover (pi_TRACE) ───────────
+    if pol.agent_trace is not None:
+        for tv in audit_proposal_against_trajectory(
+            proposal,
+            ledger,
+            pol.agent_trace,
+            public_key_pem=pol.agent_trace_public_key_pem,
+            require_signature=pol.require_signed_agent_trace,
+        ):
+            violations.append(
+                Violation(
+                    code=tv.code,
+                    field=tv.field,
+                    message=tv.message,
+                    expected=tv.expected,
+                    observed=tv.observed,
+                )
+            )
 
     # ── 0. Typed Verification Holes (Cyrus Omar MLRO Holes) & Auxiliary Prose Gate ──
     def _audit_auxiliary_text(field_label: str, raw_text: str) -> None:

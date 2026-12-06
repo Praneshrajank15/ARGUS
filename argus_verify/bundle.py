@@ -18,7 +18,7 @@ import json
 import struct
 import zipfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -96,6 +96,7 @@ from .selective_disclosure import SaltedClaimTree, verify_salted_claim_tree
 from .settlement_anchor import SettlementAnchorCertificate, verify_settlement_anchor_signature
 from .smt_policy import SMTConfig, is_smt_available
 from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
+from .trajectory import AgentInvestigationTrace
 from .transparency import InclusionProof, SignedTreeHead, TransparencyLog, verify_inclusion_proof
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
@@ -353,6 +354,7 @@ def compile_signed_bundle(
     compiler_signer: AnySigner,
     *,
     policy: VerificationPolicy | None = None,
+    agent_trace: AgentInvestigationTrace | Mapping[str, Any] | None = None,
     include_fincen_xml: bool = True,
     institution: FilingInstitutionConfig | None = None,
     transparency_log: TransparencyLog | None = None,
@@ -363,12 +365,21 @@ def compile_signed_bundle(
 
     Fails closed via `VerificationFailedError` if ANY claim, prose, completeness, or counterfactual check fails.
     """
+    eff_policy: VerificationPolicy | None = policy
+    if agent_trace is not None:
+        eff_policy = (
+            replace(policy, agent_trace=agent_trace)
+            if policy is not None
+            else VerificationPolicy(agent_trace=agent_trace)
+        )
+    effective_trace = eff_policy.agent_trace if eff_policy is not None else None
+
     cutoff_utc: str | None = None
-    if policy is not None and policy.knowledge_cutoff_utc is not None:
-        cutoff_utc = parse_utc_timestamp(policy.knowledge_cutoff_utc).isoformat()
+    if eff_policy is not None and eff_policy.knowledge_cutoff_utc is not None:
+        cutoff_utc = parse_utc_timestamp(eff_policy.knowledge_cutoff_utc).isoformat()
         ledger = ledger.as_of(cutoff_utc)
 
-    ver = verify_investigation(proposal, ledger, policy=policy)
+    ver = verify_investigation(proposal, ledger, policy=eff_policy)
     if not ver.passed:
         raise VerificationFailedError(ver)
 
@@ -598,6 +609,13 @@ def compile_signed_bundle(
         manifest["claim_ir_proof"] = sealed_ir_proof.model_dump(mode="json")
     if proposal.span_proofs:
         manifest["span_proofs"] = list(proposal.span_proofs)
+    if effective_trace is not None:
+        trace_obj = (
+            effective_trace
+            if isinstance(effective_trace, AgentInvestigationTrace)
+            else AgentInvestigationTrace.from_dict(effective_trace)
+        )
+        manifest["case"]["agent_trace"] = trace_obj.to_dict()
 
     manifest_bytes = canonical_json(manifest)
     manifest_hash = sha256_hex(manifest_bytes)
@@ -1656,6 +1674,7 @@ def verify_bundle_files(
     expected_settlement_anchor_digest: str | None = None,
     intake_public_key_pem: bytes | None = None,
     expected_intake_mapping_digest: str | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
     require_witness_quorum: bool = False,
@@ -2408,15 +2427,22 @@ def verify_bundle_files(
 
         effective_policy_pack = policy_pack or embedded_policy_pack
         use_smt_recheck = effective_policy_pack is not None and (policy_pack is not None or is_smt_available())
+        raw_case_trace = (manifest.get("case") or {}).get("agent_trace")
+        if agent_trace_public_key_pem is not None and raw_case_trace is None:
+            errors.append("Expected embedded manifest.case.agent_trace is missing")
         recheck_policy = (
             VerificationPolicy(
                 bank_policy_pack=effective_policy_pack if use_smt_recheck else None,
                 smt_config=smt_config if use_smt_recheck else None,
                 knowledge_cutoff_utc=manifest_cutoff_utc,
+                agent_trace=raw_case_trace if isinstance(raw_case_trace, Mapping) else None,
+                agent_trace_public_key_pem=agent_trace_public_key_pem,
             )
-            if (use_smt_recheck or manifest_cutoff_utc is not None)
+            if (use_smt_recheck or manifest_cutoff_utc is not None or raw_case_trace is not None)
             else None
         )
+        if raw_case_trace is not None and not isinstance(raw_case_trace, Mapping):
+            errors.append("Malformed manifest.case.agent_trace: expected JSON object")
         recheck = verify_investigation(proposal, embedded_ledger, policy=recheck_policy)
         claims_checked = recheck.claims_checked
         rechecked_totals = dict(recheck.computed_totals_by_currency) if recheck.passed else None
@@ -2728,6 +2754,7 @@ def verify_bundle_zip(
     expected_settlement_anchor_digest: str | None = None,
     intake_public_key_pem: bytes | None = None,
     expected_intake_mapping_digest: str | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
     require_witness_quorum: bool = False,
@@ -2812,6 +2839,7 @@ def verify_bundle_zip(
         expected_settlement_anchor_digest=expected_settlement_anchor_digest,
         intake_public_key_pem=intake_public_key_pem,
         expected_intake_mapping_digest=expected_intake_mapping_digest,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
         require_approval=require_approval,
         require_scitt=require_scitt,
         require_witness_quorum=require_witness_quorum,
