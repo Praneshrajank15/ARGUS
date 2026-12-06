@@ -281,8 +281,13 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
     tp = Path(target)
     if not tp.exists():
         raise FileNotFoundError(f"Verification target does not exist: {tp}")
+    if tp.is_dir():
+        if (tp / "dossier_manifest.json").is_file():
+            args.dossier = target
+            return
+        raise ValueError(f"Positional directory target must be an MRM Examination Dossier containing dossier_manifest.json: {tp}")
     if not tp.is_file():
-        raise ValueError(f"Positional verification target must be a file: {tp}")
+        raise ValueError(f"Positional verification target must be a file or dossier directory: {tp}")
 
     sfx = tp.suffix.lower()
     if sfx in (".zip", ".argus"):
@@ -350,6 +355,9 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
         if "inquiry" in raw_obj and "requester_cert" in raw_obj and "responder_cert" in raw_obj:
             args.exchange_314b = target
             return
+        if raw_obj.get("dossier_version") == "argus-mrm-dossier-v1":
+            args.dossier = target
+            return
         if (
             raw_obj.get("mandate_version") == "argus-kya-mandate-v1"
             or raw_obj.get("certificate_version") == "argus-kya-mandate-v1"
@@ -375,11 +383,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     agent_mandate_mode = bool(getattr(args, "agent_mandate", None))
     drift_check_mode = bool(getattr(args, "drift_check", False))
     verify_tiles_mode = bool(getattr(args, "verify_tiles", None))
+    dossier_mode = bool(getattr(args, "dossier", None))
+    ctr_only_mode = bool(getattr(args, "ctr_check", False)) and not bool(args.proposal or getattr(args, "claim_ir", None))
     proposal_mode = (
         bool(args.ledger or args.proposal or getattr(args, "claim_ir", None))
         and not prove_settlement_mode
         and not agent_mandate_mode
         and not drift_check_mode
+        and not ctr_only_mode
     )
     canary_mode = bool(getattr(args, "canary", False))
     bundle_mode = bool(args.bundle) and not approve_bundle_mode
@@ -409,6 +420,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             agent_mandate_mode,
             drift_check_mode,
             verify_tiles_mode,
+            dossier_mode,
+            ctr_only_mode,
             proposal_mode,
             canary_mode,
             bundle_mode,
@@ -435,6 +448,55 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
+
+    if dossier_mode:
+        from .dossier import verify_mrm_examination_dossier
+
+        d_pub = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
+        dos_exp_aud: Any = getattr(args, "audience", None)
+        ok_dos, errs_dos, dos_summary = verify_mrm_examination_dossier(
+            Path(str(args.dossier)),
+            public_key_pem=d_pub,
+            expected_audience=dos_exp_aud,
+            compiler_public_key_pem=d_pub,
+        )
+        _emit(
+            dos_summary,
+            fmt=fmt,
+            text_summary=(
+                f"MRM EXAMINATION DOSSIER VERIFIED (audience={dos_summary.get('audience')}, artifacts={dos_summary.get('artifact_count')})"
+                if ok_dos
+                else f"MRM EXAMINATION DOSSIER FAILED ({len(errs_dos)} error(s): {errs_dos[:3]})"
+            ),
+        )
+        return 0 if ok_dos else 1
+
+    if ctr_only_mode:
+        from .longitudinal import audit_ctr_cash_aggregation
+
+        if not args.ledger or not getattr(args, "subject_id", None):
+            msg = "--ctr-check (standalone) requires --ledger and --subject-id"
+            _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        c_ledger = _load_ledger(args.ledger, namespace=args.namespace, intake_map=getattr(args, "intake_map", None))
+        c_signer = _load_signing_key_or_kms(
+            args.key,
+            getattr(args, "kms_uri", None),
+            allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
+        )
+        ctr_cert = audit_ctr_cash_aggregation(
+            c_ledger,
+            str(args.subject_id),
+            business_day_tz=str(getattr(args, "ctr_tz", "America/New_York") or "America/New_York"),
+            signer=c_signer,
+        )
+        ctr_dict = ctr_cert.to_dict()
+        _emit(
+            ctr_dict,
+            fmt=fmt,
+            text_summary=f"CTR CASH AGGREGATION {ctr_cert.status} (tz={ctr_cert.business_day_tz}, undeclared={len(ctr_cert.undeclared_ctr_days)})",
+        )
+        return 0 if ctr_cert.status == "VERIFIED" else 1
 
     if prove_settlement_mode:
         return _run_prove_settlement(args, out_path=str(args.prove_settlement), fmt=fmt)
@@ -598,16 +660,46 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         except SMTUnavailableError as exc:
             _emit({"error": str(exc), "passed": False}, fmt=fmt, text_summary=str(exc), err=True)
             return 2
+        res_out = res.to_dict()
+        passed_all = res.passed
+        prior_cases_path = getattr(args, "prior_cases", None)
+        if prior_cases_path:
+            from .longitudinal import prove_longitudinal_case_continuity
+
+            raw_priors = json.loads(Path(prior_cases_path).read_text(encoding="utf-8"))
+            if not isinstance(raw_priors, list):
+                raise ValueError("--prior-cases JSON must be a list of PriorCaseAnchor objects")
+            lc_cert = prove_longitudinal_case_continuity(
+                proposal,
+                ledger,
+                raw_priors,
+                bank_policy_pack=pack,
+            )
+            res_out["longitudinal_certificate"] = lc_cert.to_dict()
+            if lc_cert.status != "VERIFIED":
+                passed_all = False
+        if bool(getattr(args, "ctr_check", False)):
+            from .longitudinal import audit_ctr_cash_aggregation
+
+            ctr_cert = audit_ctr_cash_aggregation(
+                ledger,
+                proposal.subject_id,
+                business_day_tz=str(getattr(args, "ctr_tz", "America/New_York") or "America/New_York"),
+            )
+            res_out["ctr_certificate"] = ctr_cert.to_dict()
+            if ctr_cert.status != "VERIFIED":
+                passed_all = False
+        res_out["passed"] = passed_all
         _emit(
-            res.to_dict(),
+            res_out,
             fmt=fmt,
             text_summary=(
                 f"VERIFIED (disposition={proposal.disposition}, claims={res.claims_checked})"
-                if res.passed
+                if passed_all
                 else f"FAILED ({len(res.violations)} violation(s): {[v.code for v in res.violations]})"
             ),
         )
-        return 0 if res.passed else 1
+        return 0 if passed_all else 1
 
     if bundle_mode:
         from .bundle import verify_bundle_zip
@@ -1417,6 +1509,19 @@ def _cmd_replay(args: argparse.Namespace) -> int:
                 signer_public_key_pem=btl_signer.public_key_pem() if btl_signer is not None else None,
             )
             btl_dict["workpaper_export"] = wp_summary
+        export_dossier_dir = getattr(args, "export_dossier", None)
+        if export_dossier_dir and btl_report.btl_gate_passed:
+            from .dossier import compile_mrm_examination_dossier, export_mrm_examination_dossier
+
+            dos_aud: Any = getattr(args, "dossier_audience", "SOVEREIGN_EXAMINER") or "SOVEREIGN_EXAMINER"
+            dossier_obj = compile_mrm_examination_dossier(
+                institution_id=pack.institution_name,
+                policy_pack=pack,
+                audience=dos_aud,
+                btl_report=btl_report,
+                signer=btl_signer,
+            )
+            btl_dict["dossier_export"] = export_mrm_examination_dossier(dossier_obj, Path(export_dossier_dir))
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(json.dumps(btl_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1656,7 +1761,14 @@ def _run_prove_settlement(args: argparse.Namespace, *, out_path: str, fmt: str) 
     import sqlite3
     from pathlib import Path
 
-    from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs004, parse_iso20022_pacs008
+    from .adapters.iso20022 import (
+        parse_iso20022_camt029,
+        parse_iso20022_camt053,
+        parse_iso20022_camt056,
+        parse_iso20022_pacs002,
+        parse_iso20022_pacs004,
+        parse_iso20022_pacs008,
+    )
     from .settlement_anchor import (
         EvmBlockAnchor,
         EvmReceiptInclusionProof,
@@ -1673,12 +1785,15 @@ def _run_prove_settlement(args: argparse.Namespace, *, out_path: str, fmt: str) 
     camt_arg = getattr(args, "camt053", None)
     pacs008_arg = getattr(args, "pacs008", None)
     pacs004_arg = getattr(args, "pacs004", None)
+    camt056_arg = getattr(args, "camt056", None)
+    camt029_arg = getattr(args, "camt029", None)
+    pacs002_arg = getattr(args, "pacs002", None)
     fw_arg = getattr(args, "fedwire_imads", None)
     evm_arg = getattr(args, "evm_anchors", None)
-    if not any((camt_arg, pacs008_arg, pacs004_arg, fw_arg, evm_arg)):
+    if not any((camt_arg, pacs008_arg, pacs004_arg, camt056_arg, camt029_arg, pacs002_arg, fw_arg, evm_arg)):
         msg = (
             "--prove-settlement requires at least one settlement rail input "
-            "(--camt053, --pacs008, --pacs004, --fedwire-imads, or --evm-anchors)"
+            "(--camt053, --pacs008, --pacs004, --camt056, --camt029, --pacs002, --fedwire-imads, or --evm-anchors)"
         )
         _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
         return 2
@@ -1693,6 +1808,21 @@ def _run_prove_settlement(args: argparse.Namespace, *, out_path: str, fmt: str) 
     pacs004_list = (
         [parse_iso20022_pacs004(Path(pacs004_arg).read_bytes(), filename=Path(pacs004_arg).name)]
         if pacs004_arg
+        else []
+    )
+    camt056_list = (
+        [parse_iso20022_camt056(Path(camt056_arg).read_bytes(), filename=Path(camt056_arg).name)]
+        if camt056_arg
+        else []
+    )
+    camt029_list = (
+        [parse_iso20022_camt029(Path(camt029_arg).read_bytes(), filename=Path(camt029_arg).name)]
+        if camt029_arg
+        else []
+    )
+    pacs002_list = (
+        [parse_iso20022_pacs002(Path(pacs002_arg).read_bytes(), filename=Path(pacs002_arg).name)]
+        if pacs002_arg
         else []
     )
     fw_imads: list[str] = []
@@ -1771,6 +1901,9 @@ def _run_prove_settlement(args: argparse.Namespace, *, out_path: str, fmt: str) 
             camt053_statements=camt_list,
             pacs008_ledgers=pacs008_list,
             pacs004_batches=pacs004_list,
+            camt056_batches=camt056_list,
+            camt029_batches=camt029_list,
+            pacs002_batches=pacs002_list,
             fedwire_imads=fw_imads,
             fedwire_expected_windows=fw_windows,
             evm_anchors=evm_pairs,
@@ -2474,6 +2607,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--owners", default=None, help="Beneficial owner / token holder balances JSON")
     p_ver.add_argument("--pacs008", default=None, help="Optional ISO 20022 pacs.008 settled wire XML")
     p_ver.add_argument("--pacs004", default=None, help="Optional ISO 20022 pacs.004 payment return XML (for --prove-settlement)")
+    p_ver.add_argument("--camt056", default=None, help="Optional ISO 20022 camt.056 instant-rail recall request XML (for --prove-settlement)")
+    p_ver.add_argument("--camt029", default=None, help="Optional ISO 20022 camt.029 recall resolution XML (for --prove-settlement)")
+    p_ver.add_argument("--pacs002", default=None, help="Optional ISO 20022 pacs.002 payment status report XML (for --prove-settlement)")
+    p_ver.add_argument("--dossier", default=None, help="MRM Examination Dossier directory or dossier_manifest.json to verify offline")
+    p_ver.add_argument("--prior-cases", default=None, help="JSON list of PriorCaseAnchor records for longitudinal continuity & anti-splitting proof")
+    p_ver.add_argument("--ctr-check", action="store_true", help="Audit 31 CFR 1010.311/1010.313 DST-aware local business-day CTR cash aggregation")
+    p_ver.add_argument("--ctr-tz", default="America/New_York", help="IANA timezone for statutory CTR business-day aggregation (default America/New_York)")
+    p_ver.add_argument("--subject-id", default=None, help="Target subject_id for standalone --ctr-check")
     p_ver.add_argument(
         "--fedwire-imads",
         default=None,
@@ -2600,6 +2741,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--export-workpaper",
         default=None,
         help="Optional output directory to export air-gapped Swiss-Ledger HTML + Spotlighting /md + JSON replay/BTL workpaper",
+    )
+    p_rep.add_argument(
+        "--export-dossier",
+        default=None,
+        help="Optional output directory to export a self-contained SR 11-7/SR 26-2 MRM Examination Dossier (with --baseline-policy)",
+    )
+    p_rep.add_argument(
+        "--dossier-audience",
+        default="SOVEREIGN_EXAMINER",
+        choices=("SOVEREIGN_EXAMINER", "INTERNAL_MRM_VALIDATOR", "SECTION_314B_PARTNER", "PUBLIC_SCITT_VERIFIER"),
+        help="Confidentiality audience scope for --export-dossier (default SOVEREIGN_EXAMINER)",
     )
     p_rep.add_argument("--out", default=None, help="Optional output path for CohortReplayReport JSON")
     p_rep.add_argument(

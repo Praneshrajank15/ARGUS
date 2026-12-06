@@ -331,6 +331,9 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "sop_format": {"type": "string", "enum": ["JSON", "YAML", "CSV"]},
                     "require_structural_claim_ir": {"type": "boolean", "default": False},
                     "knowledge_cutoff_utc": {"type": "string"},
+                    "prior_case_anchors": {"type": "array", "items": {"type": "object"}},
+                    "check_ctr_aggregation": {"type": "boolean", "default": False},
+                    "business_day_tz": {"type": "string", "default": "America/New_York"},
                 },
             },
         },
@@ -520,6 +523,11 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "reference_utc": {"type": "string"},
                     "sign": {"type": "boolean", "default": True},
+                    "peer_directory_proofs": {"type": "array", "items": {"type": "object"}},
+                    "local_institution_id": {"type": "string"},
+                    "expected_quorum_policy": {"type": "object"},
+                    "expected_log_public_key_pem": {"type": "string"},
+                    "min_peer_institutions": {"type": "integer", "default": 3},
                 },
             },
         },
@@ -905,6 +913,34 @@ class ArgusMCPServer:
         )
         res = verify_investigation(proposal, ledger, policy=ver_pol)
         out: dict[str, Any] = res.to_dict()
+        passed_eff = res.passed
+        raw_priors = args.get("prior_case_anchors")
+        if raw_priors:
+            from .longitudinal import prove_longitudinal_case_continuity
+
+            lc = prove_longitudinal_case_continuity(
+                proposal,
+                ledger,
+                list(raw_priors),
+                bank_policy_pack=pack,
+                signer=self._signer,
+            )
+            out["longitudinal_certificate"] = lc.to_dict()
+            if lc.status != "VERIFIED":
+                passed_eff = False
+        if bool(args.get("check_ctr_aggregation", False)):
+            from .longitudinal import audit_ctr_cash_aggregation
+
+            ctr = audit_ctr_cash_aggregation(
+                ledger,
+                proposal.subject_id,
+                business_day_tz=str(args.get("business_day_tz", "America/New_York") or "America/New_York"),
+                signer=self._signer,
+            )
+            out["ctr_certificate"] = ctr.to_dict()
+            if ctr.status != "VERIFIED":
+                passed_eff = False
+        out["passed"] = passed_eff
         if not res.passed:
             fb = build_repair_feedback(1, res)
             out["repair_feedback"] = {
@@ -1363,6 +1399,29 @@ class ArgusMCPServer:
             "verified": rep.status == "NOMINAL",
             "drift_report": rep.to_dict(),
         }
+        raw_peers = args.get("peer_directory_proofs")
+        if raw_peers:
+            from .drift import evaluate_federated_drift_consensus
+            from .federation import WitnessQuorumPolicy
+
+            qpol_raw = args.get("expected_quorum_policy")
+            lpub_raw = args.get("expected_log_public_key_pem")
+            local_inst = str(args.get("local_institution_id") or "").strip()
+            if not isinstance(qpol_raw, Mapping) or not lpub_raw or not local_inst:
+                raise ValueError(
+                    "Federated drift consensus requires 'local_institution_id', 'expected_quorum_policy', and 'expected_log_public_key_pem'"
+                )
+            cons = evaluate_federated_drift_consensus(
+                rep,
+                list(raw_peers),
+                local_institution_id=local_inst,
+                expected_quorum_policy=WitnessQuorumPolicy.from_dict(dict(qpol_raw)),
+                expected_log_public_key_pem=str(lpub_raw).encode("utf-8"),
+                min_peer_institutions=int(args.get("min_peer_institutions", 3)),
+                signer=self._signer if want_sign else None,
+                evaluated_at_utc=ref_utc,
+            )
+            out_dr["federated_drift_consensus"] = cons.to_dict()
         if want_sign:
             out_dr["signer_public_key_pem"] = self._signer.public_key_pem().decode("utf-8")
         return out_dr

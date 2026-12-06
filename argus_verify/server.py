@@ -644,6 +644,29 @@ class OperationalDriftRequest(BaseModel):
     public_key_pem: str | None = Field(default=None, max_length=16_384)
 
 
+class LongitudinalVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ledger: dict[str, Any]
+    proposal: dict[str, Any] | None = None
+    prior_cases: list[dict[str, Any]] = Field(default_factory=list, max_length=256)
+    policy_pack: dict[str, Any] | None = None
+    is_continuing_activity: bool | None = None
+    check_ctr_aggregation: bool = False
+    subject_id: str | None = Field(default=None, max_length=128)
+    business_day_tz: str = Field(default="America/New_York", max_length=64)
+    declared_ctr_days: list[str] = Field(default_factory=list, max_length=128)
+    sign: bool = True
+
+
+class DossierVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dossier_manifest: dict[str, Any]
+    public_key_pem: str | None = Field(default=None, max_length=16_384)
+    expected_audience: str | None = Field(default=None, max_length=64)
+
+
 class Interbank314bVerifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -2707,5 +2730,72 @@ def create_sidecar_app(
             raise HTTPException(status_code=503, detail=str(exc)) from None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Cohort replay failed: {exc}") from None
+
+    @app.post("/v1/longitudinal/verify")
+    def longitudinal_verify_endpoint(req: LongitudinalVerifyRequest) -> dict[str, Any]:
+        """Prove continuing-SAR continuity, anti-alert-splitting, and DST-aware 31 CFR 1010.311/313 CTR aggregation."""
+        from .longitudinal import audit_ctr_cash_aggregation, prove_longitudinal_case_continuity
+
+        try:
+            led = CanonicalLedger.from_dict(req.ledger)
+            pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
+            out: dict[str, Any] = {}
+            ok_all = True
+            if req.proposal is not None:
+                prop = ProposedInvestigation.model_validate(req.proposal)
+                lc = prove_longitudinal_case_continuity(
+                    prop,
+                    led,
+                    req.prior_cases,
+                    is_continuing_activity=req.is_continuing_activity,
+                    bank_policy_pack=pack,
+                    signer=signer if req.sign else None,
+                )
+                out["longitudinal_certificate"] = lc.to_dict()
+                if lc.status != "VERIFIED":
+                    ok_all = False
+                subj = prop.subject_id
+            else:
+                subj = (req.subject_id or "").strip()
+            if req.check_ctr_aggregation:
+                if not subj:
+                    raise ValueError("subject_id or proposal is required when check_ctr_aggregation=True")
+                ctr = audit_ctr_cash_aggregation(
+                    led,
+                    subj,
+                    business_day_tz=req.business_day_tz,
+                    declared_ctr_days=req.declared_ctr_days,
+                    signer=signer if req.sign else None,
+                )
+                out["ctr_certificate"] = ctr.to_dict()
+                if ctr.status != "VERIFIED":
+                    ok_all = False
+            if not out:
+                raise ValueError("Provide 'proposal' and/or set 'check_ctr_aggregation=True'")
+            out["verified"] = ok_all
+            if req.sign:
+                out["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
+            return out
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Longitudinal/CTR verification failed: {exc}") from None
+
+    @app.post("/v1/dossier/verify")
+    def dossier_verify_endpoint(req: DossierVerifyRequest) -> dict[str, Any]:
+        """Verify an MRM Examination Dossier manifest digest, signature, and tipping-off audience scope."""
+        from .dossier import verify_mrm_examination_dossier
+
+        try:
+            pub_pem = req.public_key_pem.encode("utf-8") if req.public_key_pem else None
+            exp_aud: Any = req.expected_audience
+            ok_d, errs_d, summary = verify_mrm_examination_dossier(
+                req.dossier_manifest,
+                public_key_pem=pub_pem,
+                expected_audience=exp_aud,
+            )
+            summary["verified"] = ok_d
+            summary["errors"] = errs_d
+            return summary
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"MRM dossier verification failed: {exc}") from None
 
     return app

@@ -1,6 +1,6 @@
-# Security Policy & Cryptographic Posture (`argus-verify` v2.5)
+# Security Policy & Cryptographic Posture (`argus-verify` v2.6)
 
-> **Wire Protocol / Package SemVer:** `1.1.0` (`argus-pc-sar-v1.1`) · **Architecture Release:** `v2.5` (6-Morphism + RFC 9964 PQC COSE + Federated C2SP Quorum & Tiles + KYA Mandates + Drift Telemetry)
+> **Wire Protocol / Package SemVer:** `1.1.0` (`argus-pc-sar-v1.1`) · **Architecture Release:** `v2.6` (6-Morphism + RFC 9964 PQC COSE + Federated C2SP Quorum/Tiles/Zero-PII Drift Consensus + Longitudinal/CTR + Instant-Rail Recall Finality + MRM Examination Dossiers)
 > **Machine-Readable SBOM + CBOM:** [sbom.cdx.json](sbom.cdx.json) (CycloneDX `1.6`, verified via `python -B scripts/generate_sbom.py --check`)
 > **Dated Forecast Registry:** [FORECASTS.md](FORECASTS.md) (machine-checked via `scripts/pre_commit_guard.py` and `argus verify --drift-check`)
 
@@ -30,7 +30,7 @@ The complete machine-readable inventory lives in [sbom.cdx.json](sbom.cdx.json) 
 | **`ML-DSA-65` (Hybrid `Ed25519 + ML-DSA-65` & `RFC 9964` COSE `-49`)** | NIST FIPS 204 (`2.16.840.1.101.3.4.3.18`) / IETF RFC 9964 | `192`-bit | **`3`** | Active SNS `HybridEd25519MLDSA65Signer`, `AWSKMSSigner(ML_DSA_65)`, `SplitCustodyHybridSigner`, `AnySigner` `TransparencyLog` STHs, `RFC 9964` COSE `alg=-49` (`ctx=b""`) receipts & Transparent Statements, witness quorums, KYA mandates, drift reports, and release provenance (`.pqc.json`) with `0` extra dependencies | Active post-quantum NIST Category 3 signing across both JSON envelopes and binary COSE SCITT receipts via native `cryptography>=50` / OpenSSL 3.5+/4.0+ (`is_mldsa65_available()`). |
 | **`Ed25519`** | RFC 8032 | `128`-bit | **`0`** | Domain-separated (`argus.ed25519.v1`) compiler seals, MLRO approvals, SQL/intake/settlement certs, SCITT STHs, C2SP witness notes, FBO/314(b)/Travel Rule/KYA attestations, browser `SubtleCrypto` | Paired with `ML-DSA-65` in `HybridEd25519MLDSA65Signer` / `SplitCustodyHybridSigner`; fail-closed anti-downgrade blocks silent PQC stripping across JSON, STH, and COSE. |
 | **`COSE_Sign1` (`EdDSA -8` & `RFC 9964 ML-DSA-65 -49`)** | RFC 8949 / 9052 / 9942 / 9943 / 9964 | `128`-bit (`EdDSA`) / `192`-bit (`ML-DSA-65`) | **`0`** *(classical baseline; **`3`** active under `alg=-49`)* | Binary SCITT inclusion/consistency receipts (`vds=1`) and `394` Transparent Statements (AML bundles and `.scitt.cose` release provenance) | Native `RFC 9964` `ML-DSA-65` (`alg=-49`, `ctx=b""`) active for Hybrid and KMS `ML_DSA_65` signers with fail-closed anti-downgrade, while preserving 400-day `alg=-8` compatibility. |
-| **`SHA-256`** | FIPS 180-4 / RFC 9162 | `128`-bit collision (`256` preimage) | **`2`** | `59` AST-locked NUL-delimited `argus.*` content domains over RFC 8785 JCS + RFC 9162 `0x00`/`0x01` Merkle trees + C2SP static `tlog-tiles` + `CaMeL` verdict commitments | Quantum-safe at NIST Category 2; exact AST-to-CBOM and `SECURITY.md` parity enforced in CI (`M158`). |
+| **`SHA-256`** | FIPS 180-4 / RFC 9162 | `128`-bit collision (`256` preimage) | **`2`** | `61` AST-locked NUL-delimited `argus.*` content domains over RFC 8785 JCS + RFC 9162 `0x00`/`0x01` Merkle trees + C2SP static `tlog-tiles` + `CaMeL` verdict commitments | Quantum-safe at NIST Category 2; exact AST-to-CBOM and `SECURITY.md` parity enforced in CI (`M158`). |
 | **`SHA-384`** | FIPS 180-4 / W3C SRI | `192`-bit collision | **`4`** | `integrity="sha384-..."` Subresource Integrity over `inspector.css` & `inspector.js` | Quantum-safe at NIST Category 4. |
 | **`HMAC-SHA256`** | RFC 2104 / FIPS 198-1 | `256`-bit key | **`2`** | `SaltedClaimTree` (`argus.sd.field.v1`, 256-bit salts), post-quantum Section `314(b)` PSI tokens (`argus.interbank.314b.psi.v1`), constant-time bearer digest comparison, `KernelGuard` (`argus.kernelguard.v1`) | Quantum-safe at NIST Category 2 with 256-bit entropy keys. |
 
@@ -48,8 +48,8 @@ When deployed on Azure Container Apps Consumption (`minReplicas: 0`, `maxReplica
 
 | Series | Status | Notes |
 | :--- | :---: | :--- |
-| **`v2.5` Architecture (`argus-verify 1.1.0` / `argus-pc-sar-v1.1`)** | **Supported** | Active frontier release (6-Morphism + RFC 9964 PQC COSE + Federated C2SP Quorum & Tiles + KYA Mandates + Drift Telemetry, Python `3.11`–`3.14`). |
-| Pre-`v2.5` snapshots | Unsupported | Upgrade to the latest attested `v2.5` release commit/tag. |
+| **`v2.6` Architecture (`argus-verify 1.1.0` / `argus-pc-sar-v1.1`)** | **Supported** | Active frontier release (6-Morphism + RFC 9964 PQC COSE + Federated Quorum/Tiles/Zero-PII Consensus + Longitudinal/CTR + Instant-Rail Finality + MRM Dossiers, Python `3.11`–`3.14`). |
+| Pre-`v2.6` snapshots | Unsupported | Upgrade to the latest attested `v2.6` release commit/tag. |
 
 - **Reporting a Vulnerability:** Please report security or cryptographic findings privately via GitHub Security Advisories on `Praneshrajank15/ARGUS` rather than opening a public issue. Never include real customer PII, SAR narratives, live `salts.json`, or private PEM keys in bug reports.
 - **Response Target:** Acknowledgment within 72 hours; reproducible proofs of concept are converted into permanent regression tests and `scripts/mutation_gate.py` compliance mutants before patch release.

@@ -61,13 +61,31 @@ if TYPE_CHECKING:
         load_canonical_csv_dir as load_canonical_csv_dir,
     )
     from .adapters.iso20022 import (
+        Camt029Resolution as Camt029Resolution,
+    )
+    from .adapters.iso20022 import (
+        Camt029ResolutionBatch as Camt029ResolutionBatch,
+    )
+    from .adapters.iso20022 import (
         Camt053Entry as Camt053Entry,
     )
     from .adapters.iso20022 import (
         Camt053Statement as Camt053Statement,
     )
     from .adapters.iso20022 import (
+        Camt056RecallBatch as Camt056RecallBatch,
+    )
+    from .adapters.iso20022 import (
+        Camt056RecallRequest as Camt056RecallRequest,
+    )
+    from .adapters.iso20022 import (
         ISO20022Error as ISO20022Error,
+    )
+    from .adapters.iso20022 import (
+        Pacs002StatusBatch as Pacs002StatusBatch,
+    )
+    from .adapters.iso20022 import (
+        Pacs002StatusEntry as Pacs002StatusEntry,
     )
     from .adapters.iso20022 import (
         Pacs004Batch as Pacs004Batch,
@@ -76,7 +94,16 @@ if TYPE_CHECKING:
         Pacs004Return as Pacs004Return,
     )
     from .adapters.iso20022 import (
+        parse_iso20022_camt029 as parse_iso20022_camt029,
+    )
+    from .adapters.iso20022 import (
         parse_iso20022_camt053 as parse_iso20022_camt053,
+    )
+    from .adapters.iso20022 import (
+        parse_iso20022_camt056 as parse_iso20022_camt056,
+    )
+    from .adapters.iso20022 import (
+        parse_iso20022_pacs002 as parse_iso20022_pacs002,
     )
     from .adapters.iso20022 import (
         parse_iso20022_pacs004 as parse_iso20022_pacs004,
@@ -519,6 +546,42 @@ if TYPE_CHECKING:
     from .demo import (
         run_demo as run_demo,
     )
+    from .dossier import (
+        MRM_DOSSIER_DOMAIN as MRM_DOSSIER_DOMAIN,
+    )
+    from .dossier import (
+        MRM_DOSSIER_SIG_DOMAIN as MRM_DOSSIER_SIG_DOMAIN,
+    )
+    from .dossier import (
+        MRM_DOSSIER_VERSION as MRM_DOSSIER_VERSION,
+    )
+    from .dossier import (
+        DossierArtifactRecord as DossierArtifactRecord,
+    )
+    from .dossier import (
+        DossierAudience as DossierAudience,
+    )
+    from .dossier import (
+        DossierError as DossierError,
+    )
+    from .dossier import (
+        MRMExaminationDossier as MRMExaminationDossier,
+    )
+    from .dossier import (
+        compile_mrm_examination_dossier as compile_mrm_examination_dossier,
+    )
+    from .dossier import (
+        export_mrm_examination_dossier as export_mrm_examination_dossier,
+    )
+    from .dossier import (
+        render_dossier_index_html as render_dossier_index_html,
+    )
+    from .dossier import (
+        render_dossier_index_markdown as render_dossier_index_markdown,
+    )
+    from .dossier import (
+        verify_mrm_examination_dossier as verify_mrm_examination_dossier,
+    )
     from .drift import (
         DRIFT_REPORT_DOMAIN as DRIFT_REPORT_DOMAIN,
     )
@@ -529,7 +592,22 @@ if TYPE_CHECKING:
         DRIFT_REPORT_VERSION as DRIFT_REPORT_VERSION,
     )
     from .drift import (
+        FEDERATED_DRIFT_CONSENSUS_DOMAIN as FEDERATED_DRIFT_CONSENSUS_DOMAIN,
+    )
+    from .drift import (
+        FEDERATED_DRIFT_CONSENSUS_SIG_DOMAIN as FEDERATED_DRIFT_CONSENSUS_SIG_DOMAIN,
+    )
+    from .drift import (
+        FEDERATED_DRIFT_CONSENSUS_VERSION as FEDERATED_DRIFT_CONSENSUS_VERSION,
+    )
+    from .drift import (
         DriftSignal as DriftSignal,
+    )
+    from .drift import (
+        FederatedConsensusRegime as FederatedConsensusRegime,
+    )
+    from .drift import (
+        FederatedDriftConsensusReport as FederatedDriftConsensusReport,
     )
     from .drift import (
         ForecastEntry as ForecastEntry,
@@ -547,6 +625,9 @@ if TYPE_CHECKING:
         compute_psi_and_jsd as compute_psi_and_jsd,
     )
     from .drift import (
+        evaluate_federated_drift_consensus as evaluate_federated_drift_consensus,
+    )
+    from .drift import (
         evaluate_operational_drift as evaluate_operational_drift,
     )
     from .drift import (
@@ -556,10 +637,22 @@ if TYPE_CHECKING:
         validate_forecasts_markdown_text as validate_forecasts_markdown_text,
     )
     from .drift import (
+        verify_federated_drift_consensus_report as verify_federated_drift_consensus_report,
+    )
+    from .drift import (
         verify_operational_drift_report as verify_operational_drift_report,
     )
     from .federation import (
         C2SP_TILES_MANIFEST_DOMAIN as C2SP_TILES_MANIFEST_DOMAIN,
+    )
+    from .federation import (
+        DEFAULT_MIN_K_ANONYMITY as DEFAULT_MIN_K_ANONYMITY,
+    )
+    from .federation import (
+        FEDERATED_DRIFT_TELEMETRY_DOMAIN as FEDERATED_DRIFT_TELEMETRY_DOMAIN,
+    )
+    from .federation import (
+        FEDERATED_DRIFT_TELEMETRY_SIG_DOMAIN as FEDERATED_DRIFT_TELEMETRY_SIG_DOMAIN,
     )
     from .federation import (
         FEDERATION_DIRECTORY_ENTRY_DOMAIN as FEDERATION_DIRECTORY_ENTRY_DOMAIN,
@@ -601,6 +694,9 @@ if TYPE_CHECKING:
         FederationError as FederationError,
     )
     from .federation import (
+        FederationPrivacyError as FederationPrivacyError,
+    )
+    from .federation import (
         RemoteHTTPWitnessClient as RemoteHTTPWitnessClient,
     )
     from .federation import (
@@ -620,6 +716,12 @@ if TYPE_CHECKING:
     )
     from .federation import (
         WitnessQuorumPolicy as WitnessQuorumPolicy,
+    )
+    from .federation import (
+        ZeroPiiDriftTelemetryPayload as ZeroPiiDriftTelemetryPayload,
+    )
+    from .federation import (
+        build_zero_pii_drift_telemetry as build_zero_pii_drift_telemetry,
     )
     from .federation import (
         collect_quorum_cosignatures as collect_quorum_cosignatures,
@@ -658,6 +760,9 @@ if TYPE_CHECKING:
         parse_c2sp_checkpoint as parse_c2sp_checkpoint,
     )
     from .federation import (
+        validate_zero_pii_drift_payload as validate_zero_pii_drift_payload,
+    )
+    from .federation import (
         verify_c2sp_cosignature_note_line as verify_c2sp_cosignature_note_line,
     )
     from .federation import (
@@ -680,6 +785,9 @@ if TYPE_CHECKING:
     )
     from .federation import (
         verify_witness_quorum as verify_witness_quorum,
+    )
+    from .federation import (
+        verify_zero_pii_drift_telemetry_payload as verify_zero_pii_drift_telemetry_payload,
     )
     from .fincen_xml import (
         FilingInstitutionConfig as FilingInstitutionConfig,
@@ -950,6 +1058,60 @@ if TYPE_CHECKING:
     )
     from .llm_adapter import (
         strip_markdown_fences as strip_markdown_fences,
+    )
+    from .longitudinal import (
+        CTR_AGGREGATION_DOMAIN as CTR_AGGREGATION_DOMAIN,
+    )
+    from .longitudinal import (
+        CTR_AGGREGATION_SIG_DOMAIN as CTR_AGGREGATION_SIG_DOMAIN,
+    )
+    from .longitudinal import (
+        CTR_AGGREGATION_VERSION as CTR_AGGREGATION_VERSION,
+    )
+    from .longitudinal import (
+        LONGITUDINAL_CHAIN_DOMAIN as LONGITUDINAL_CHAIN_DOMAIN,
+    )
+    from .longitudinal import (
+        LONGITUDINAL_CHAIN_SIG_DOMAIN as LONGITUDINAL_CHAIN_SIG_DOMAIN,
+    )
+    from .longitudinal import (
+        LONGITUDINAL_VERSION as LONGITUDINAL_VERSION,
+    )
+    from .longitudinal import (
+        STATUTORY_CTR_THRESHOLD_USD as STATUTORY_CTR_THRESHOLD_USD,
+    )
+    from .longitudinal import (
+        CTRAggregationCertificate as CTRAggregationCertificate,
+    )
+    from .longitudinal import (
+        CTRBusinessDaySummary as CTRBusinessDaySummary,
+    )
+    from .longitudinal import (
+        LongitudinalContinuityCertificate as LongitudinalContinuityCertificate,
+    )
+    from .longitudinal import (
+        LongitudinalError as LongitudinalError,
+    )
+    from .longitudinal import (
+        LongitudinalViolation as LongitudinalViolation,
+    )
+    from .longitudinal import (
+        PriorCaseAnchor as PriorCaseAnchor,
+    )
+    from .longitudinal import (
+        audit_ctr_cash_aggregation as audit_ctr_cash_aggregation,
+    )
+    from .longitudinal import (
+        extract_prior_case_anchor_from_bundle_zip as extract_prior_case_anchor_from_bundle_zip,
+    )
+    from .longitudinal import (
+        prove_longitudinal_case_continuity as prove_longitudinal_case_continuity,
+    )
+    from .longitudinal import (
+        verify_ctr_aggregation_certificate as verify_ctr_aggregation_certificate,
+    )
+    from .longitudinal import (
+        verify_longitudinal_continuity_certificate as verify_longitudinal_continuity_certificate,
     )
     from .mcp_server import (
         MAX_MCP_MESSAGE_BYTES as MAX_MCP_MESSAGE_BYTES,
@@ -2026,12 +2188,21 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "load_canonical_csv_dir",
     ),
     ".adapters.iso20022": (
+        "Camt029Resolution",
+        "Camt029ResolutionBatch",
         "Camt053Entry",
         "Camt053Statement",
+        "Camt056RecallBatch",
+        "Camt056RecallRequest",
         "ISO20022Error",
+        "Pacs002StatusBatch",
+        "Pacs002StatusEntry",
         "Pacs004Batch",
         "Pacs004Return",
+        "parse_iso20022_camt029",
         "parse_iso20022_camt053",
+        "parse_iso20022_camt056",
+        "parse_iso20022_pacs002",
         "parse_iso20022_pacs004",
         "parse_iso20022_pacs008",
     ),
@@ -2198,23 +2369,47 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "DemoReport",
         "run_demo",
     ),
+    ".dossier": (
+        "MRM_DOSSIER_DOMAIN",
+        "MRM_DOSSIER_SIG_DOMAIN",
+        "MRM_DOSSIER_VERSION",
+        "DossierArtifactRecord",
+        "DossierAudience",
+        "DossierError",
+        "MRMExaminationDossier",
+        "compile_mrm_examination_dossier",
+        "export_mrm_examination_dossier",
+        "render_dossier_index_html",
+        "render_dossier_index_markdown",
+        "verify_mrm_examination_dossier",
+    ),
     ".drift": (
         "DRIFT_REPORT_DOMAIN",
         "DRIFT_REPORT_SIG_DOMAIN",
         "DRIFT_REPORT_VERSION",
+        "FEDERATED_DRIFT_CONSENSUS_DOMAIN",
+        "FEDERATED_DRIFT_CONSENSUS_SIG_DOMAIN",
+        "FEDERATED_DRIFT_CONSENSUS_VERSION",
         "DriftSignal",
+        "FederatedConsensusRegime",
+        "FederatedDriftConsensusReport",
         "ForecastEntry",
         "ForecastRegistryAudit",
         "OperationalDriftReport",
         "audit_forecast_registry",
         "compute_psi_and_jsd",
+        "evaluate_federated_drift_consensus",
         "evaluate_operational_drift",
         "load_default_forecasts_path",
         "validate_forecasts_markdown_text",
+        "verify_federated_drift_consensus_report",
         "verify_operational_drift_report",
     ),
     ".federation": (
         "C2SP_TILES_MANIFEST_DOMAIN",
+        "DEFAULT_MIN_K_ANONYMITY",
+        "FEDERATED_DRIFT_TELEMETRY_DOMAIN",
+        "FEDERATED_DRIFT_TELEMETRY_SIG_DOMAIN",
         "FEDERATION_DIRECTORY_ENTRY_DOMAIN",
         "FEDERATION_EQUIVOCATION_DOMAIN",
         "FEDERATION_PROTOCOL_VERSION",
@@ -2228,6 +2423,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "FederatedDirectoryProof",
         "FederationEquivocationError",
         "FederationError",
+        "FederationPrivacyError",
         "RemoteHTTPWitnessClient",
         "SCITTWitness",
         "WitnessCheckpointState",
@@ -2235,6 +2431,8 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "WitnessCosignature",
         "WitnessDescriptor",
         "WitnessQuorumPolicy",
+        "ZeroPiiDriftTelemetryPayload",
+        "build_zero_pii_drift_telemetry",
         "collect_quorum_cosignatures",
         "compute_c2sp_witness_key_hash4",
         "dispatch_witness_http_add_checkpoint",
@@ -2247,6 +2445,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "format_c2sp_tile_path",
         "has_pqc_hybrid_public_key",
         "parse_c2sp_checkpoint",
+        "validate_zero_pii_drift_payload",
         "verify_c2sp_cosignature_note_line",
         "verify_c2sp_tile_inclusion",
         "verify_equivocation_proof",
@@ -2255,6 +2454,27 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "verify_federated_statutory_floors",
         "verify_witness_cosignature",
         "verify_witness_quorum",
+        "verify_zero_pii_drift_telemetry_payload",
+    ),
+    ".longitudinal": (
+        "CTR_AGGREGATION_DOMAIN",
+        "CTR_AGGREGATION_SIG_DOMAIN",
+        "CTR_AGGREGATION_VERSION",
+        "LONGITUDINAL_CHAIN_DOMAIN",
+        "LONGITUDINAL_CHAIN_SIG_DOMAIN",
+        "LONGITUDINAL_VERSION",
+        "STATUTORY_CTR_THRESHOLD_USD",
+        "CTRAggregationCertificate",
+        "CTRBusinessDaySummary",
+        "LongitudinalContinuityCertificate",
+        "LongitudinalError",
+        "LongitudinalViolation",
+        "PriorCaseAnchor",
+        "audit_ctr_cash_aggregation",
+        "extract_prior_case_anchor_from_bundle_zip",
+        "prove_longitudinal_case_continuity",
+        "verify_ctr_aggregation_certificate",
+        "verify_longitudinal_continuity_certificate",
     ),
     ".fincen_xml": (
         "FilingInstitutionConfig",
