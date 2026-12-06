@@ -39,13 +39,13 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ -v
-      - name: Run zero-key 5-Morphism argus demo & static UI export (pure-Python core)
+      - name: Run zero-key 7-Morphism argus demo & static UI export (pure-Python core)
         run: argus demo --export-ui /tmp/argus_swa_dist --format json
-      - name: Run 26-journey End-to-End Verification Gate with red-to-green proof (pure-Python core)
+      - name: Run 30-journey End-to-End Verification Gate with red-to-green proof (pure-Python core)
         env:
           PYTHONHASHSEED: "0"
         run: python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2
-      - name: Run 72-case Operational Canary Gate (FP==0 & FN==0, pure-Python core)
+      - name: Run 80-case Operational Canary Gate (FP==0 & FN==0, pure-Python core)
         env:
           PYTHONHASHSEED: "0"
         run: argus verify --canary --format json
@@ -84,18 +84,18 @@ jobs:
         env:
           PYTHONHASHSEED: "0"
         run: pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-fail-under=90.0 -v
-      - name: Run 264-mutant source-level compliance mutation gate (100% kill required)
+      - name: Run 282-mutant source-level compliance mutation gate (100% kill required)
         env:
           PYTHONHASHSEED: "0"
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B scripts/mutation_gate.py
-      - name: Run 72-case Operational Canary Gate (FP==0 & FN==0, Z3 SMT)
+      - name: Run 80-case Operational Canary Gate (FP==0 & FN==0, Z3 SMT)
         env:
           PYTHONHASHSEED: "0"
         run: argus verify --canary --format json
-      - name: Run zero-key 5-Morphism argus demo (Z3 SMT)
+      - name: Run zero-key 7-Morphism argus demo (Z3 SMT)
         run: argus demo --format json
-      - name: Run 26-journey End-to-End Verification Gate with red-to-green proof (Z3 SMT)
+      - name: Run 30-journey End-to-End Verification Gate with red-to-green proof (Z3 SMT)
         env:
           PYTHONHASHSEED: "0"
         run: python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2
