@@ -3549,6 +3549,7 @@ def _journey_j26_federated_drift_consensus_and_mrm_dossier(
         forecasts_source=REPO_ROOT / "FORECASTS.md",
         bundle_zip_paths=(zpath,),
         compiler_public_key_pem=signer.public_key_pem(),
+        compiled_at_utc="2026-07-15T12:00:00Z",
         signer=signer,
     )
     sov_dir = tmp / "j26_sov_dossier"
@@ -3564,6 +3565,7 @@ def _journey_j26_federated_drift_consensus_and_mrm_dossier(
         canary_report=canary,
         forecasts_source=REPO_ROOT / "FORECASTS.md",
         compiler_public_key_pem=signer.public_key_pem(),
+        compiled_at_utc="2026-07-15T12:00:00Z",
         signer=signer,
     )
     pub_dir = tmp / "j26_pub_dossier"

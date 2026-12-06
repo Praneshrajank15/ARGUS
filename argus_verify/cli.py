@@ -993,11 +993,12 @@ class _VerifyModeHandlers:
             )
             return 2
         req_ir = bool(getattr(args, "require_claim_ir", False))
+        req_smt = bool(getattr(args, "require_smt", False))
         pol = (
             VerificationPolicy(
                 bank_policy_pack=pack,
                 require_structural_claim_ir=req_ir,
-                allow_exact_policy_fallback=auto_clear_mode,
+                allow_exact_policy_fallback=not req_smt,
                 agent_trace=raw_trace_obj,
                 agent_trace_public_key_pem=trace_pub_bytes,
             )
@@ -3643,6 +3644,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     g_gov = p_ver.add_argument_group("4. Policy SMT Audit, Longitudinal Continuity, CTR, Dossiers & Drift")
     g_gov.add_argument("--policy-pack", default=None, help="BankPolicyPack JSON/YAML/CSV SOP file")
+    g_gov.add_argument(
+        "--require-smt",
+        action="store_true",
+        help="Require Z3 SMT solver (fail closed with rc=2 if argus-verify[smt] is absent instead of pure-Python exact policy fallback)",
+    )
     g_gov.add_argument("--diff-against", default=None, help="Baseline BankPolicyPack for Z3 regression diff")
     g_gov.add_argument("--rlimit", type=int, default=2_000_000, help="Deterministic Z3 resource limit")
     g_gov.add_argument("--timeout-ms", type=int, default=2_000, help="Wall-clock Z3 solver timeout in ms")

@@ -94,3 +94,16 @@ S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py
 - **Rejected Alternatives:** Skipping mutant checks locally altogether (allows silent target drift like `M160`) or running full mutation sweeps locally (overloads 14 GB RAM workstation).
 - **Sacrifice:** Static competence verifies unique target match and AST validity locally, while dynamic kill proof (`rc == 1`) for all 285 mutants completes asynchronously in GitHub Actions (with local single-worker `--only` spot checks for newly added/edited mutants).
 - **Condition for Revisiting:** Revisit if a dedicated CI runner or higher-memory workstation replaces the 14 GB laptop constraint.
+
+---
+
+## ADR-007: Two-Tier 4-Dep Core vs. `[smt]` Z3 Policy Evaluation Contract
+
+- **Status:** Accepted & Enforced (`tests/test_architecture_invariants.py::test_4dep_core_policy_fallback_across_cli_kernel_and_reseal_without_z3`, `tests/test_policy_dsl_and_smt.py`, `scripts/verify_e2e_journeys.py::J27`)
+- **Context & Evidence:** CI runs both `verify-core-4deps` (pure 4-dep install, zero `z3-solver`) and `verify-smt-z3` (with `z3-solver`). Previously, `argus_verify/cli.py`, `argus_verify/kernel.py`, `argus_verify/bundle.py::resolve_typed_holes_and_reseal`, and `argus_verify/demo.py::materialize_starter_workspace` constructed `VerificationPolicy(bank_policy_pack=...)` with the low-level default `allow_exact_policy_fallback=False`, causing 4-dep CLI onboarding (`J27`), high-level SDK `verify`/`seal`, and MLRO `rev + 1` reseal to crash with `SMTUnavailableError` whenever `z3` was not installed.
+- **Decision:** Establish an explicit two-tier contract:
+  1. **Low-level formal-methods & sidecar APIs stay strictly fail-closed without Z3:** `VerificationPolicy(bank_policy_pack=...)` default (`allow_exact_policy_fallback=False`), `verify_policy_pack_smt`, `compile_policy_from_*` with `require_smt_audit=True`, `replay_historical_cohort`, Sidecar `POST /v1/compile` (HTTP `503`), and `argus verify --require-smt` (`rc=2`).
+  2. **High-level user-facing surfaces run Z3 when installed and the Cedar-DRT-proven exact `Decimal` lattice when Z3 is absent:** `argus verify --policy-pack` (unless `--require-smt` is passed), `kernel.verify`/`seal` (`coerce_verification_policy` for `BankPolicyPack | Path | str`), `resolve_typed_holes_and_reseal`, and `materialize_starter_workspace`.
+- **Rejected Alternatives:** Flipping `VerificationPolicy.allow_exact_policy_fallback` default globally to `True` (would silently downgrade callers explicitly invoking low-level formal verification or sidecar SMT endpoints expecting fail-closed `SMTUnavailableError` / HTTP `503`).
+- **Sacrifice:** Maintainers adding new user-facing entrypoints must opt into `allow_exact_policy_fallback=True` (or reuse `kernel.coerce_verification_policy`) and verify behavior under a `no-Z3` subprocess guard.
+- **Condition for Revisiting:** Revisit if `z3-solver` is ever promoted into core dependencies (currently forbidden by `ADR-005` air-gapped 4-dep purity).

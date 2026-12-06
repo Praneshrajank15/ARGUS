@@ -1041,7 +1041,7 @@ def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
     sub = ClaimIRSubmission.model_validate(claim_ir_doc)
     prop, _ = compile_claim_ir_submission_to_proposal(sub, ingested.ledger)
     inst_cfg = FilingInstitutionConfig.from_dict(filing_cfg_doc)
-    ver_pol = VerificationPolicy(bank_policy_pack=pack) if is_smt_available() else None
+    ver_pol = VerificationPolicy(bank_policy_pack=pack, allow_exact_policy_fallback=True)
     bundle = compile_signed_bundle(
         prop,
         ingested.ledger,
@@ -1079,7 +1079,7 @@ def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
         "1. Dry-run TMS CSV intake conservation (auto-detects Unit21, Sardine, Hummingbird, Actimize, PPSI, Chainalysis, Stripe):",
         "   argus verify --ledger unit21_alert.csv --intake-map auto --format text",
         "",
-        "2. Formally audit your SOP policy (Z3 SMT contradiction, dead-rule & statutory-floor check):",
+        "2. Formally audit your SOP policy (Z3 SMT contradiction, dead-rule & statutory-floor check; requires optional argus-verify[smt]):",
         "   argus verify bank_sop.yaml --format text",
         "",
         "3. Verify your ClaimIR investigation against the CSV + SOP policy:",

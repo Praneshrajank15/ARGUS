@@ -482,3 +482,187 @@ def test_governance_docs_and_ci_metric_parity() -> None:
 
     e2e_first = (REPO_ROOT / "scripts" / "verify_e2e_journeys.py").read_text(encoding="utf-8").splitlines()[0]
     assert f"{n_journeys}-Journey" in e2e_first
+
+
+def test_4dep_core_policy_fallback_across_cli_kernel_and_reseal_without_z3(tmp_path: Path) -> None:
+    """Prove 4-dep (z3 absent) works across CLI --policy-pack --seal, 5-line SDK, and rev+1 reseal while keeping --require-smt & low-level VerificationPolicy fail-closed."""
+    probe = r"""
+import importlib.machinery
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+_orig_find_spec = importlib.machinery.PathFinder.find_spec
+
+@classmethod
+def _block_z3(cls, fullname, path=None, target=None):
+    if fullname == "z3" or fullname.startswith("z3."):
+        return None
+    return _orig_find_spec(fullname, path, target)
+
+importlib.machinery.PathFinder.find_spec = _block_z3
+assert importlib.util.find_spec("z3") is None
+
+import argus_verify
+from argus_verify.bundle import (
+    compile_signed_bundle,
+    resolve_typed_holes_and_reseal,
+    verify_bundle_zip,
+    write_bundle_zip,
+)
+from argus_verify.claim_ir import (
+    AggregateMetricBinding,
+    ClaimIR,
+    EventLegBinding,
+    TemporalOwnershipBinding,
+    TypedHole,
+    compile_claim_ir_to_proposal,
+)
+from argus_verify.cli import main as cli_main
+from argus_verify.crypto import Ed25519Signer
+from argus_verify.demo import materialize_starter_workspace
+from argus_verify.ledger import CanonicalLedger
+from argus_verify.policy import us_bsa_institutional_policy_pack
+from argus_verify.smt_policy import SMTUnavailableError
+from argus_verify.verifier import VerificationPolicy, verify_investigation
+
+root = Path(sys.argv[1])
+ws = root / "ws"
+materialize_starter_workspace(ws)
+
+comp = Ed25519Signer.generate()
+mlro = Ed25519Signer.generate()
+ckey = root / "comp.pem"
+ckey.write_bytes(comp.private_key_pem())
+custom_zip = root / "cli_policy_sealed.zip"
+
+# 1. Unified CLI `argus verify --policy-pack ... --seal` MUST succeed in 4-dep core mode (J27 / QUICKSTART)
+rc_seal = cli_main([
+    "verify",
+    "--ledger", str(ws / "unit21_alert.csv"),
+    "--intake-map", "auto",
+    "--claim-ir", str(ws / "claim_ir.json"),
+    "--policy-pack", str(ws / "bank_sop.yaml"),
+    "--filing-config", str(ws / "filing_institution.json"),
+    "--seal", str(custom_zip),
+    "--key", str(ckey),
+    "--format", "json",
+])
+assert rc_seal == 0 and custom_zip.is_file(), f"4-dep CLI --policy-pack --seal failed rc={rc_seal}"
+
+# 2. Explicit `--require-smt` MUST fail closed with rc=2 when z3 is absent
+rc_req_smt = cli_main([
+    "verify",
+    "--ledger", str(ws / "unit21_alert.csv"),
+    "--intake-map", "auto",
+    "--claim-ir", str(ws / "claim_ir.json"),
+    "--policy-pack", str(ws / "bank_sop.yaml"),
+    "--require-smt",
+    "--format", "json",
+])
+assert rc_req_smt == 2, f"Expected rc=2 for --require-smt without z3, got {rc_req_smt}"
+
+# 3. 5-line Python SDK `argus_verify.verify` / `argus_verify.seal` with SOP YAML path MUST succeed in 4-dep mode
+sdk_res = argus_verify.verify(
+    ws / "unit21_alert.csv",
+    ws / "claim_ir.json",
+    intake_map="auto",
+    policy=ws / "bank_sop.yaml",
+)
+assert sdk_res.passed is True, sdk_res.violations
+
+sdk_zip = root / "sdk_policy_sealed.zip"
+argus_verify.seal(
+    ws / "unit21_alert.csv",
+    ws / "claim_ir.json",
+    intake_map="auto",
+    policy=ws / "bank_sop.yaml",
+    signer=comp,
+    out_path=sdk_zip,
+)
+assert sdk_zip.is_file()
+
+# 4. Locked low-level VerificationPolicy(bank_policy_pack=pack) default MUST remain fail-closed (SMTUnavailableError)
+led = CanonicalLedger.build(
+    namespace="arch_4dep_reseal",
+    entities=[
+        {"id": "E1", "entity_type": "BUSINESS", "name": "Alpha LLC", "country": "US"},
+        {"id": "E2", "entity_type": "BUSINESS", "name": "Beta Corp", "country": "US"},
+    ],
+    accounts=[
+        {"id": "A1", "account_type": "CHECKING", "currency": "USD"},
+        {"id": "A2", "account_type": "CHECKING", "currency": "USD"},
+    ],
+    relationships=[
+        {"id": "R1", "entity_id": "E1", "account_id": "A1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        {"id": "R2", "entity_id": "E2", "account_id": "A2", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+    ],
+    transactions=[{
+        "id": "T1",
+        "event_type": "TRANSFER",
+        "source_account_id": "A1",
+        "target_account_id": "A2",
+        "amount": "2500.00",
+        "currency": "USD",
+        "event_at": "2026-06-10T10:00:00Z",
+        "posted_at": "2026-06-10T10:01:00Z",
+    }],
+)
+hole = TypedHole(
+    hole_id="H-4DEP",
+    hole_kind="EXTERNAL_LAW_ENFORCEMENT_REFERRAL",
+    required_approver_role="MLRO",
+    summary="Off-ledger referral verified by MLRO.",
+)
+ir = ClaimIR(
+    case_id="CASE-4DEP-1",
+    subject_id="E1",
+    event_legs=(EventLegBinding(binding_id="L1", section="WHAT", event_id="T1"),),
+    aggregates=(AggregateMetricBinding(binding_id="A1", section="WHAT", metric="SUM_BY_CURRENCY", currency="USD", event_ids=("T1",)),),
+    ownerships=(TemporalOwnershipBinding(binding_id="O1", section="WHO", entity_id="E1", account_id="A1", at_utc="2026-06-10T10:00:00Z"),),
+    typed_holes=(hole,),
+)
+prop, _ = compile_claim_ir_to_proposal(
+    ir, led, disposition="SAR_ESCALATION_DRAFT", classification="BSA_PRIVILEGED_SAR_DRAFT",
+    typologies=["LAW_ENFORCEMENT_REFERRAL"], contributors=["agent-4dep"],
+)
+pack = us_bsa_institutional_policy_pack()
+try:
+    verify_investigation(prop, led, policy=VerificationPolicy(bank_policy_pack=pack))
+    raise AssertionError("Expected SMTUnavailableError for low-level VerificationPolicy default")
+except SMTUnavailableError:
+    pass
+
+# 5. MLRO rev+1 TypedHole reseal MUST succeed in 4-dep mode when policy_pack is pinned
+b1 = compile_signed_bundle(
+    prop, led, comp, policy=VerificationPolicy(bank_policy_pack=pack, allow_exact_policy_fallback=True),
+)
+z1 = root / "r1.zip"
+z2 = root / "r2.zip"
+write_bundle_zip(b1, z1)
+resealed, _ = resolve_typed_holes_and_reseal(
+    z1,
+    z2,
+    hole_resolutions={"H-4DEP": "MLRO verified off-ledger referral."},
+    reviewer_id="mlro-4dep",
+    reviewer_signer=mlro,
+    compiler_signer=comp,
+    policy_pack=pack,
+)
+assert (resealed.manifest.get("case") or {}).get("revision_number") == 2
+rep2 = verify_bundle_zip(z2, compiler_public_key_pem=comp.public_key_pem(), reviewer_public_key_pem=mlro.public_key_pem(), require_approval=True)
+assert rep2.verified is True, rep2.errors
+assert "z3" not in sys.modules
+print("ARCH_4DEP_ALL_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe, str(tmp_path)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"4-dep core guard failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "ARCH_4DEP_ALL_OK" in proc.stdout
+

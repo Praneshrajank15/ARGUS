@@ -99,7 +99,7 @@ def assert_zero_privileged_text(
     for forbidden in FORBIDDEN_WORKPAPER_TEXT_MARKERS:
         if forbidden in content:
             raise ConfidentialityViolationError(
-                f"31 U.S.C. 5318(g)(2) confidentiality guard blocked forbidden marker {forbidden!r} in {label}"
+                f"31 U.S.C. 5318(g)(2) workpaper guard blocked forbidden marker {forbidden!r} in {label}"
             )
 
 

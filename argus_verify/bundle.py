@@ -1427,6 +1427,7 @@ def resolve_typed_holes_and_reseal(
     institution: FilingInstitutionConfig | None = None,
     include_fincen_xml: bool = True,
     require_distinct_signing_key: bool = True,
+    allow_exact_policy_fallback: bool = True,
     compiled_at_utc: str | None = None,
     reviewed_at_utc: str | None = None,
 ) -> tuple[CompiledBundle, SignedApproval]:
@@ -1466,6 +1467,7 @@ def resolve_typed_holes_and_reseal(
         intake_public_key_pem=intake_public_key_pem,
         agent_trace_public_key_pem=agent_trace_public_key_pem,
         witness_quorum_policy=witness_quorum_policy,
+        allow_exact_policy_fallback=allow_exact_policy_fallback,
         policy_pack=policy_pack,
         require_approval=False,
         require_scitt=False,
@@ -1580,6 +1582,7 @@ def resolve_typed_holes_and_reseal(
     ver_policy = (
         VerificationPolicy(
             bank_policy_pack=eff_pack,
+            allow_exact_policy_fallback=allow_exact_policy_fallback,
             knowledge_cutoff_utc=str(cutoff_utc) if cutoff_utc is not None else None,
             agent_trace=embedded_trace,
             agent_trace_public_key_pem=agent_trace_public_key_pem,
@@ -1704,6 +1707,7 @@ def verify_bundle_files(
     policy_pack: BankPolicyPack | None = None,
     expected_policy_digest: str | None = None,
     smt_config: SMTConfig | None = None,
+    allow_exact_policy_fallback: bool = False,
     sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,
     sql_public_key_pem: bytes | None = None,
     expected_sql_proof_digest: str | None = None,
@@ -2473,6 +2477,7 @@ def verify_bundle_files(
             VerificationPolicy(
                 bank_policy_pack=effective_policy_pack if use_smt_recheck else None,
                 smt_config=smt_config if use_smt_recheck else None,
+                allow_exact_policy_fallback=allow_exact_policy_fallback,
                 knowledge_cutoff_utc=manifest_cutoff_utc,
                 agent_trace=raw_case_trace if isinstance(raw_case_trace, Mapping) else None,
                 agent_trace_public_key_pem=agent_trace_public_key_pem,
@@ -2854,6 +2859,7 @@ def verify_bundle_zip(
     policy_pack: BankPolicyPack | None = None,
     expected_policy_digest: str | None = None,
     smt_config: SMTConfig | None = None,
+    allow_exact_policy_fallback: bool = False,
     sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,
     sql_public_key_pem: bytes | None = None,
     expected_sql_proof_digest: str | None = None,
@@ -2939,6 +2945,7 @@ def verify_bundle_zip(
         policy_pack=policy_pack,
         expected_policy_digest=expected_policy_digest,
         smt_config=smt_config,
+        allow_exact_policy_fallback=allow_exact_policy_fallback,
         sql_certificate=sql_certificate,
         sql_public_key_pem=sql_public_key_pem,
         expected_sql_proof_digest=expected_sql_proof_digest,

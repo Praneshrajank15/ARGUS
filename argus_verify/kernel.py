@@ -171,9 +171,12 @@ def coerce_verification_policy(
     elif isinstance(policy, VerificationPolicy):
         base = policy
     elif isinstance(policy, BankPolicyPack):
-        base = VerificationPolicy(bank_policy_pack=policy)
+        base = VerificationPolicy(bank_policy_pack=policy, allow_exact_policy_fallback=True)
     elif isinstance(policy, (str, Path)):
-        base = VerificationPolicy(bank_policy_pack=load_or_compile_policy_pack(policy))
+        base = VerificationPolicy(
+            bank_policy_pack=load_or_compile_policy_pack(policy),
+            allow_exact_policy_fallback=True,
+        )
     else:
         raise TypeError(f"Unsupported policy argument type: {type(policy).__name__}")
 
