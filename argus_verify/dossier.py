@@ -1,6 +1,6 @@
 """Self-Contained, Audience-Safe `SR 11-7` / `SR 26-2` MRM Examination Dossier (`argus_verify/dossier.py`).
 
-Unifies an institution's complete 6-morphism compliance governance posture into one deterministic,
+Unifies an institution's complete 7-morphism compliance governance posture into one deterministic,
 air-gapped examination archive verifiable offline in a single command (`argus verify <dossier_dir>`):
   1. Active `BankPolicyPack` (`policy_digest` + `STATUTORY_FLOOR` rules);
   2. `0..N` verified `.zip` case bundles — automatically stripping `salts.json`, `fincen_sar.xml`,
@@ -252,6 +252,7 @@ def compile_mrm_examination_dossier(
     ctr_cert: CTRAggregationCertificate | None = None,
     queue_completeness_cert: QueueCompletenessCertificate | None = None,
     ps01_attestation: OCCFormPS01Attestation | None = None,
+    log_public_key_pem: bytes | None = None,
     forecasts_source: Path | str | None = None,
     examination_title: str = "SR 11-7 / SR 26-2 BSA-AML Examination Dossier",
     signer: AnySigner | None = None,
@@ -509,6 +510,7 @@ def compile_mrm_examination_dossier(
         ok_ps, ps_errs = verify_occ_ps01_attestation(
             ps01_attestation,
             public_key_pem=sub_pub_pem if ps01_attestation.signature is not None else None,
+            log_public_key_pem=log_public_key_pem,
         )
         if not ok_ps or ps01_attestation.status != "COMPLIANT":
             raise DossierError(
@@ -755,6 +757,7 @@ def verify_mrm_examination_dossier(
     public_key_pem: bytes | None = None,
     expected_audience: DossierAudience | None = None,
     compiler_public_key_pem: bytes | None = None,
+    log_public_key_pem: bytes | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Independently verify an exported or in-memory MRM Examination Dossier 100% offline."""
     errors: list[str] = []
@@ -975,7 +978,11 @@ def verify_mrm_examination_dossier(
             try:
                 ps_data = json.loads(raw_bytes.decode("utf-8"))
                 sub_pub = public_key_pem if ps_data.get("signature") is not None else None
-                ok_ps, ps_errs = verify_occ_ps01_attestation(ps_data, public_key_pem=sub_pub)
+                ok_ps, ps_errs = verify_occ_ps01_attestation(
+                    ps_data,
+                    public_key_pem=sub_pub,
+                    log_public_key_pem=log_public_key_pem,
+                )
                 if not ok_ps:
                     errors.extend(f"OCC Form PS-01 artifact: {e}" for e in ps_errs)
                 if ps_data.get("status") != "COMPLIANT":

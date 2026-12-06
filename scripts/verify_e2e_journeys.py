@@ -970,7 +970,7 @@ def _journey_j7_policy_and_canary(tmp: Path, *, inject_fault: bool = False) -> t
     assert rc == 0, stderr
     canary = json.loads(stdout)
     assert canary["gate_passed"] is True
-    assert canary["total_cases"] == 72 and canary["false_rejections"] == 0 and canary["false_acceptances"] == 0
+    assert canary["total_cases"] == 80 and canary["false_rejections"] == 0 and canary["false_acceptances"] == 0
 
     pack = us_bsa_institutional_policy_pack()
     base_dict = pack.model_dump()
@@ -3625,7 +3625,7 @@ def _journey_j27_newcomer_to_mlro_last_mile_product_loop(
     assert rc_ws == 0, f"demo --workspace failed: {err_ws}"
     ws_doc = json.loads(out_ws)["workspace"]
     assert ws_doc["verified"] is True and ws_doc["zero_private_keys_written"] is True
-    assert len(ws_doc["files"]) == 9
+    assert len(ws_doc["files"]) == 10
 
     # 1. Standalone TMS CSV conservation audit (`argus verify --ledger <csv> --intake-map auto`)
     rc_lo, out_lo, err_lo = _run_cli([
@@ -3728,10 +3728,322 @@ def _journey_j27_newcomer_to_mlro_last_mile_product_loop(
         ("CLI demo --workspace", "Signed pi_INTAKE --seal", "Air-gapped HTML/md workpaper", "MLRO --approve-out", "Fail-closed FinCEN XML extract", "Salt-redacted .zip"),
         (),
         (
-            "9 zero-key editable starter files materialized & verified live",
+            "10 zero-key editable starter files materialized & verified live",
             "Custom CSV + ClaimIR + SOP + FilingInstitutionConfig sealed with auto-signed pi_INTAKE",
             "Air-gapped HTML/md workpaper exported (0 salts), MLRO approved, FinCEN XML extracted (EFILING_SUBMISSION_READY), and salt-redacted archive verified",
         ),
+    )
+
+
+def _journey_j28_pi_queue_completeness_and_dossier(
+    tmp: Path,
+    *,
+    inject_fault: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """J28: BSA/IT Auditor proves 100% SCITT alert queue completeness (pi_QUEUE) with zero tipping-off leak."""
+    from argus_verify.bundle import compile_signed_bundle, write_bundle_zip
+    from argus_verify.claim_ir import (
+        AggregateMetricBinding,
+        ClaimIR,
+        TemporalOwnershipBinding,
+        TypedHole,
+        compile_claim_ir_to_proposal,
+        compile_faq4_no_sar_clearance,
+    )
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.dossier import (
+        compile_mrm_examination_dossier,
+        export_mrm_examination_dossier,
+        verify_mrm_examination_dossier,
+    )
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.policy import us_bsa_institutional_policy_pack
+    from argus_verify.queue_completeness import AlertQueueEntry, AlertQueueManifest
+    from argus_verify.transparency import TransparencyLog
+    from argus_verify.verifier import VerificationPolicy
+
+    comp = Ed25519Signer.generate()
+    log_s = Ed25519Signer.generate()
+    tlog = TransparencyLog("j28-queue-scitt", log_s)
+    pack = us_bsa_institutional_policy_pack()
+    vpol = VerificationPolicy(bank_policy_pack=pack, allow_exact_policy_fallback=True)
+
+    led_sar = CanonicalLedger.build(
+        namespace="j28_sar",
+        entities=[
+            {"id": "E-S1", "entity_type": "BUSINESS", "name": "Apex Shell LLC", "country": "US"},
+            {"id": "E-C1", "entity_type": "BUSINESS", "name": "Vendor Corp", "country": "US"},
+        ],
+        accounts=[
+            {"id": "A-S1", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "A-C1", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "R1", "entity_id": "E-S1", "account_id": "A-S1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            {"id": "R2", "entity_id": "E-C1", "account_id": "A-C1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {"id": f"T-{i}", "event_type": "TRANSFER", "source_account_id": "A-S1", "target_account_id": "A-C1", "amount": "9500.00", "currency": "USD", "event_at": f"2026-06-15T1{i}:00:00Z", "posted_at": f"2026-06-15T1{i}:00:02Z"}
+            for i in (0, 1, 2)
+        ],
+    )
+    prop_sar, _ = compile_claim_ir_to_proposal(
+        ClaimIR(
+            case_id="J28-CASE-1",
+            subject_id="E-S1",
+            aggregates=(AggregateMetricBinding(binding_id="A1", metric="SUM_BY_CURRENCY", currency="USD", event_ids=("T-0", "T-1", "T-2")),),
+            ownerships=(TemporalOwnershipBinding(binding_id="O1", entity_id="E-S1", account_id="A-S1", event_id="T-0"),),
+            typed_holes=(TypedHole(hole_id="H1", hole_kind="QUALITATIVE_SUSPICION_OVERRIDE", summary="MLRO confirmed structuring.", required_approver_role="MLRO", resolved_by="mlro-j28", resolution_rationale="Confirmed split wires without invoice."),),
+        ),
+        led_sar,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+    )
+    led_ben = CanonicalLedger.build(
+        namespace="j28_ben",
+        entities=[
+            {"id": "E-B1", "entity_type": "PERSON", "name": "Alice Retail", "country": "US"},
+            {"id": "E-B2", "entity_type": "BUSINESS", "name": "Corner Bakery", "country": "US"},
+        ],
+        accounts=[
+            {"id": "A-B1", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "A-B2", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "RB1", "entity_id": "E-B1", "account_id": "A-B1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            {"id": "RB2", "entity_id": "E-B2", "account_id": "A-B2", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {"id": "TB-1", "event_type": "TRANSFER", "source_account_id": "A-B1", "target_account_id": "A-B2", "amount": "42.00", "currency": "USD", "event_at": "2026-06-15T12:00:00Z", "posted_at": "2026-06-15T12:00:02Z"},
+        ],
+    )
+    prop_ben, _ = compile_faq4_no_sar_clearance("J28-CASE-2", "E-B1", led_ben, policy_pack=pack, allow_exact_policy_fallback=True)
+
+    b1 = compile_signed_bundle(prop_sar, led_sar, comp, policy=vpol, include_fincen_xml=False, transparency_log=tlog, compiled_at_utc="2026-06-16T09:00:00Z")
+    b2 = compile_signed_bundle(prop_ben, led_ben, comp, policy=vpol, include_fincen_xml=False, transparency_log=tlog, compiled_at_utc="2026-06-16T10:00:00Z")
+    bdir = tmp / "bundles"
+    z1 = write_bundle_zip(b1, bdir / "c1.zip")
+    z2 = write_bundle_zip(b2, bdir / "c2.zip")
+    if inject_fault:
+        z2.unlink()  # Simulate advisory-mode bypass dropping alert J28-CASE-2
+
+    qman = AlertQueueManifest(
+        queue_id="J28-QUEUE",
+        window_start_utc="2026-06-15T00:00:00Z",
+        window_end_utc="2026-06-16T00:00:00Z",
+        alerts=(
+            AlertQueueEntry(case_id="J28-CASE-1", alerted_at_utc="2026-06-15T18:00:00Z", expected_ledger_digest=led_sar.ledger_digest()),
+            AlertQueueEntry(case_id="J28-CASE-2", alerted_at_utc="2026-06-15T18:30:00Z", expected_ledger_digest=led_ben.ledger_digest()),
+        ),
+    )
+    qman_p = tmp / "qman.json"
+    qman_p.write_text(json.dumps(qman.model_dump(mode="json")), encoding="utf-8")
+    lpub_p = tmp / "log.pub.pem"
+    lpub_p.write_bytes(log_s.public_key_pem())
+    cpub_p = tmp / "comp.pub.pem"
+    cpub_p.write_bytes(comp.public_key_pem())
+    ckey_p = tmp / "comp.pem"
+    ckey_p.write_bytes(comp.private_key_pem())
+    qcert_p = tmp / "qcert.json"
+
+    rc_q, out_q, err_q = _run_cli([
+        "verify", "--queue-manifest", str(qman_p), "--queue-proofs", str(bdir),
+        "--log-pub", str(lpub_p), "--compiler-pub", str(cpub_p), "--key", str(ckey_p),
+        "--authorized-policy-digest", pack.policy_digest(), "--prove-queue", str(qcert_p),
+    ])
+    assert rc_q == 0, f"pi_QUEUE CLI failed rc={rc_q}: {out_q} {err_q}"
+    rc_v, _, err_v = _run_cli(["verify", str(qcert_p), "--compiler-pub", str(cpub_p)])
+    assert rc_v == 0, f"Standalone queue cert verification failed: {err_v}"
+
+    from argus_verify.queue_completeness import build_queue_case_proof_from_bundle_zip, prove_alert_queue_completeness
+
+    qcert_obj = prove_alert_queue_completeness(
+        qman,
+        (build_queue_case_proof_from_bundle_zip(z1), build_queue_case_proof_from_bundle_zip(z2)),
+        log_public_key_pem=log_s.public_key_pem(),
+        authorized_policy_digests=(pack.policy_digest(),),
+        signer=comp,
+    )
+    dos = compile_mrm_examination_dossier(
+        institution_id="J28-BANK",
+        policy_pack=pack,
+        audience="PUBLIC_SCITT_VERIFIER",
+        bundle_zip_paths=(z1, z2),
+        compiler_public_key_pem=comp.public_key_pem(),
+        queue_completeness_cert=qcert_obj,
+        signer=comp,
+    )
+    dos_dir = tmp / "j28_dossier"
+    export_mrm_examination_dossier(dos, dos_dir)
+    ok_d, errs_d, _ = verify_mrm_examination_dossier(dos_dir, public_key_pem=comp.public_key_pem(), expected_audience="PUBLIC_SCITT_VERIFIER")
+    assert ok_d and not errs_d
+
+    return (
+        ("Real SCITT TransparencyLog", "CLI --prove-queue over .zip dir", "Standalone queue cert auto-detect", "PUBLIC_SCITT_VERIFIER Dossier"),
+        (),
+        ("2/2 alerts verified zero-tipping-off under authorized policy", "Cross-bound into PUBLIC_SCITT_VERIFIER MRM Examination Dossier"),
+    )
+
+
+def _journey_j29_pi_trace_and_faq4_zero_token_no_sar(
+    tmp: Path,
+    *,
+    inject_fault: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """J29: Autonomous Compliance Agent executes FAQ-4 zero-token NO_SAR gated by pi_TRACE monotonicity."""
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.trajectory import AgentInvestigationTrace, sign_agent_trace
+
+    signer = Ed25519Signer.generate()
+    led = CanonicalLedger.build(
+        namespace="j29_retail",
+        entities=[
+            {"id": "E-R1", "entity_type": "PERSON", "name": "Sam Retail", "country": "US"},
+            {"id": "E-R2", "entity_type": "BUSINESS", "name": "Bookshop LLC", "country": "US"},
+        ],
+        accounts=[
+            {"id": "A-R1", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "A-R2", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "R1", "entity_id": "E-R1", "account_id": "A-R1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            {"id": "R2", "entity_id": "E-R2", "account_id": "A-R2", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {"id": "TR-1", "event_type": "TRANSFER", "source_account_id": "A-R1", "target_account_id": "A-R2", "amount": "75.00", "currency": "USD", "event_at": "2026-06-15T11:00:00Z", "posted_at": "2026-06-15T11:00:02Z"},
+        ],
+    )
+    tr = AgentInvestigationTrace.start("j29-sess", "J29-CASE-1", "E-R1").append_step(
+        "INTAKE_INGEST",
+        status="PASSED",
+        summary="Clean intake",
+        ledger_digest=led.ledger_digest(),
+    )
+    if inject_fault:
+        # Inject mid-session FinCEN 314(a) hit that agent tries to rationalize away via AUTO_DISPOSITION_NO_SAR
+        tr = tr.append_step(
+            "EXTERNAL_314A_OR_SANCTIONS_HIT",
+            status="FAILED",
+            summary="Mid-session 314(a) match",
+            ledger_digest=led.ledger_digest(),
+            violation_codes=("FINCEN_314A_MATCH",),
+        )
+    signed_tr = sign_agent_trace(tr, signer)
+    led_p = tmp / "j29_led.json"
+    led_p.write_text(json.dumps(led.to_dict()), encoding="utf-8")
+    tr_p = tmp / "j29_trace.json"
+    tr_p.write_text(json.dumps(signed_tr.to_dict()), encoding="utf-8")
+    pub_p = tmp / "tr.pub.pem"
+    pub_p.write_bytes(signer.public_key_pem())
+
+    rc_c, out_c, err_c = _run_cli([
+        "verify", "--ledger", str(led_p), "--auto-clear-no-sar",
+        "--case-id", "J29-CASE-1", "--subject-id", "E-R1",
+        "--agent-trace", str(tr_p), "--agent-trace-pub", str(pub_p),
+    ])
+    assert rc_c == 0, f"FAQ-4 zero-token clearance blocked rc={rc_c}: {out_c} {err_c}"
+    rc_tv, _, err_tv = _run_cli(["verify", str(tr_p), "--agent-trace-pub", str(pub_p)])
+    assert rc_tv == 0, f"Standalone trace verification failed: {err_tv}"
+
+    mcp_srv = ArgusMCPServer()
+    res_m, is_err = mcp_srv.call_tool(
+        "argus_verify_investigation",
+        {
+            "ledger": led.to_dict(),
+            "auto_clear_no_sar": True,
+            "case_id": "J29-CASE-1",
+            "subject_id": "E-R1",
+            "agent_trace": signed_tr.to_dict(),
+        },
+    )
+    assert not is_err and res_m["passed"] is True and res_m["faq4_auto_cleared"] is True
+    return (
+        ("CLI --auto-clear-no-sar + --agent-trace", "Signed hash-chained pi_TRACE", "MCP ArgusMCPServer"),
+        (),
+        ("FinCEN FAQ-4 zero-token NO_SAR verified against monotonic pi_TRACE", "Zero rationalization permitted under 314(a) red flag"),
+    )
+
+
+def _journey_j30_occ_ps01_and_transatlantic_goaml(
+    tmp: Path,
+    *,
+    inject_fault: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """J30: Transatlantic PPSI & EU AMLA MLRO proves OCC 12 CFR Part 15 Form PS-01 & extracts goAML 5.0 STR XML."""
+    from argus_verify.bundle import ALLOWED_BUNDLE_MEMBERS
+    from argus_verify.demo import materialize_starter_workspace
+
+    assert len(ALLOWED_BUNDLE_MEMBERS) == 12
+    holdings = [
+        {
+            "holding_id": "H-CASH",
+            "asset_class": "INSURED_DEMAND_DEPOSIT",
+            "custodian": "FedBank NA",
+            "currency": "USD",
+            "market_value": "1000000.00",
+            "cusip_or_account_id": "ACCT-PS01-1",
+            "days_to_maturity": 0,
+            "encumbered": False,
+        },
+        {
+            "holding_id": "H-TBILL",
+            "asset_class": "US_TREASURY_BILL_93D",
+            "custodian": "US Treasury Direct",
+            "currency": "USD",
+            "market_value": "9100000.00",
+            "cusip_or_account_id": "912797AA1",
+            "days_to_maturity": 120 if inject_fault else 60,
+            "encumbered": False,
+        },
+    ]
+    redemptions = [
+        {
+            "redemption_id": "RED-J30-1",
+            "holder_id": "HOLDER-J30",
+            "requested_at_utc": "2027-01-22T15:00:00Z",
+            "settled_at_utc": "2027-01-27T14:00:00Z" if inject_fault else "2027-01-26T14:00:00Z",
+            "redeemed_token_amount": "100000.00",
+            "fiat_paid_amount": "100000.00",
+            "currency": "USD",
+        }
+    ]
+    res_p = tmp / "ps01_res.json"
+    red_p = tmp / "ps01_red.json"
+    att_p = tmp / "ps01_att.json"
+    res_p.write_text(json.dumps(holdings), encoding="utf-8")
+    red_p.write_text(json.dumps(redemptions), encoding="utf-8")
+
+    rc_ps, out_ps, err_ps = _run_cli([
+        "verify", "--ps01-reserves", str(res_p), "--ps01-redemptions", str(red_p),
+        "--ps01-liabilities", "10000000.00", "--ps01-issuer-id", "PPSI-J30", "--out", str(att_p),
+    ])
+    assert rc_ps == 0, f"OCC Form PS-01 audit failed rc={rc_ps}: {out_ps} {err_ps}"
+    rc_psv, _, err_psv = _run_cli(["verify", str(att_p)])
+    assert rc_psv == 0, f"Standalone OCC Form PS-01 verification failed: {err_psv}"
+
+    ws_dir = tmp / "ws"
+    materialize_starter_workspace(ws_dir)
+    out_goaml = tmp / "eu_amla_str.xml"
+    rc_ga, out_ga, err_ga = _run_cli([
+        "verify", str(ws_dir / "case_sealed.zip"),
+        "--compiler-pub", str(ws_dir / "compiler.pub.pem"),
+        "--reviewer-pub", str(ws_dir / "mlro.pub.pem"),
+        "--intake-pub", str(ws_dir / "compiler.pub.pem"),
+        "--goaml-config", str(ws_dir / "goaml_entity.json"),
+        "--extract-goaml-xml", str(out_goaml),
+    ])
+    assert rc_ga == 0, f"goAML 5.0 STR extraction failed rc={rc_ga}: {out_ga} {err_ga}"
+    assert json.loads(out_ga)["filing_readiness"] == "GOAML_SUBMISSION_READY"
+    rc_gav, _, err_gav = _run_cli(["verify", str(out_goaml)])
+    assert rc_gav == 0, f"Standalone goAML 5.0 XML validation failed: {err_gav}"
+
+    return (
+        ("CLI --ps01-reserves/--ps01-redemptions", "Standalone PS-01 auto-detect", "CLI --extract-goaml-xml", "Standalone goAML 5.0 auto-detect"),
+        (),
+        ("OCC 12 CFR Part 15 Form PS-01 COMPLIANT (>=100% HQLA, >=5% daily liquidity, <=2 BD par redemption)", "UNODC goAML 5.0 / EU AMLR Art. 69 STR XML extracted & verified from 12-member MLRO-approved bundle"),
     )
 
 
@@ -3741,7 +4053,7 @@ def run_all_journeys(
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 27 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 30 ranked actor journeys, optionally proving each check fails on injected fault."""
     specs: list[
         tuple[
             str,
@@ -3750,13 +4062,13 @@ def run_all_journeys(
             Callable[[Path, bool], tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]],
         ]
     ] = [
-        ("J1", "Newcomer: Zero-key 6-Morphism demo & static UI export", "Rung 2 (E2E real local boundaries)", lambda p, f: _journey_j1_first_use_demo(p, inject_fault=f)),
+        ("J1", "Newcomer: Zero-key 7-Morphism demo & static UI export", "Rung 2 (E2E real local boundaries)", lambda p, f: _journey_j1_first_use_demo(p, inject_fault=f)),
         ("J2", "AML Platform: 5-Morphism Sidecar SQL->Settle->Compile->Verify->Inspector", "Rung 3 (E2E ASGI + real SQL/crypto/disk)", lambda p, f: _journey_j2_sidecar_5morphism(p, inject_fault=f)),
         ("J3", "Independent MLRO: TypedHole gate, anti-bypass & reseal with SCITT", "Rung 2 (E2E real CLI + disk zip/JSONL)", lambda p, f: _journey_j3_mlro_typedhole_reseal(p, inject_fault=f)),
         ("J4", "PQC Officer: Native FIPS 204 Hybrid ML-DSA-65 lifecycle & anti-downgrade", "Rung 2 (E2E real OpenSSL ML-DSA-65 + CLI/ASGI)", lambda p, f: _journey_j4_hybrid_pqc_lifecycle(p, inject_fault=f)),
         ("J5", "External Auditor: Standalone JSON cert & offline verification", "Rung 2 (E2E real CLI + disk certificates)", lambda p, f: _journey_j5_standalone_certs_and_auditor(p, inject_fault=f)),
         ("J6", "Compliance Engineer: 5-Line SDK & loopback LLM repair + SSRF guard", "Rung 3 (E2E real loopback TCP HTTP + SDK)", lambda p, f: _journey_j6_sdk_and_loopback_llm_repair(p, inject_fault=f)),
-        ("J7", "BSA Policy Author: SOP policy diff & 72-case zero-FP Canary Gate", "Rung 2 (E2E real Z3/lattice + 72-case Canary)", lambda p, f: _journey_j7_policy_and_canary(p, inject_fault=f)),
+        ("J7", "BSA Policy Author: SOP policy diff & 80-case zero-FP Canary Gate", "Rung 2 (E2E real Z3/lattice + 80-case Canary)", lambda p, f: _journey_j7_policy_and_canary(p, inject_fault=f)),
         ("J8", "314(b) Sharing Officer: Zero-tipping-off selective disclosure + COSE", "Rung 2 (E2E real CLI + Merkle/COSE)", lambda p, f: _journey_j8_selective_disclosure(p, inject_fault=f)),
         ("J9", "Treasury/Stablecoin Issuer: GENIUS Act 1:1 & FDIC Part 375 FBO", "Rung 2 (E2E real ISO 20022 XML + CLI + SCITT)", lambda p, f: _journey_j9_genius_and_fbo_reconciliation(p, inject_fault=f)),
         ("J10", "Model Risk Validator: Historical cohort replay & signed MLRO overrides", "Rung 2 (E2E real CLI + CSV/JSON)", lambda p, f: _journey_j10_replay_and_override_regression(p, inject_fault=f)),
@@ -3787,6 +4099,9 @@ def run_all_journeys(
         ("J25", "Treasury & Crypto Compliance Officer: FedNow camt.056/029/pacs.002 Finality & Chainalysis/Stripe Intake", "Rung 2 (E2E real ISO 20022 XMLs + CSV presets + CLI)", lambda p, f: _journey_j25_instant_rail_recalls_and_chainalysis_stripe_intake(p, inject_fault=f)),
         ("J26", "Model Risk & Federal Examiner: Post-TMNL k-Anonymous Federated Drift Consensus & Audience-Safe MRM Dossier", "Rung 3 (E2E real 3-peer quorum + disk dossiers + CLI/Sidecar/MCP)", lambda p, f: _journey_j26_federated_drift_consensus_and_mrm_dossier(p, inject_fault=f)),
         ("J27", "Newcomer-to-MLRO Product Loop: --workspace -> Signed pi_INTAKE Seal -> Workpaper -> Fail-Closed FinCEN & Redacted Export", "Rung 2 (E2E real CLI + disk ZIP/XML/HTML/MD)", lambda p, f: _journey_j27_newcomer_to_mlro_last_mile_product_loop(p, inject_fault=f)),
+        ("J28", "BSA/IT Auditor: 7th-Morphism pi_QUEUE Zero-Tipping-Off Alert Completeness & Public Dossier", "Rung 2 (E2E real SCITT + CLI + disk ZIP/Dossier)", lambda p, f: _journey_j28_pi_queue_completeness_and_dossier(p, inject_fault=f)),
+        ("J29", "Autonomous Compliance Agent: pi_TRACE Anti-Rationalization Lattice & FinCEN FAQ-4 Zero-Token NO_SAR", "Rung 2 (E2E real signed pi_TRACE + CLI + MCP)", lambda p, f: _journey_j29_pi_trace_and_faq4_zero_token_no_sar(p, inject_fault=f)),
+        ("J30", "Transatlantic PPSI & EU AMLA MLRO: OCC 12 CFR Part 15 Form PS-01 & UNODC goAML 5.0 STR XML", "Rung 2 (E2E real CLI + disk JSON/ZIP/XML)", lambda p, f: _journey_j30_occ_ps01_and_transatlantic_goaml(p, inject_fault=f)),
     ]
 
     results: list[JourneyResult] = []
@@ -3834,7 +4149,7 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 27 ranked argus-verify v2.7 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 30 ranked argus-verify v2.8 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -3886,7 +4201,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"argus-verify v2.7 E2E Journey Verification "
+            f"argus-verify v2.8 E2E Journey Verification "
             f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
             f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
         )
@@ -3902,7 +4217,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 27 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL 30 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 

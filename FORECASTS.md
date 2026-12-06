@@ -16,7 +16,11 @@
 | **`FC-07`** | `TREND_WITH_EVIDENCE` | `2027-09-30` | `ACTIVE` | FedNow / RTP instant-payment fraud recalls (`camt.056` / `camt.029`) and `pacs.002` status mismatches cause zero AML/ETL reconciliation defects or supervisory findings through `2027-09-30`. | Added XXE-safe `camt.056` / `camt.029` / `pacs.002` parsers in `iso20022.py` + `CAMT056_UNEXECUTED_RECALL_MISLABELED_AS_REVERSAL` & `PACS002_REJECTED_PAYMENT_BOOKED_AS_POSTED` gates in `settlement_anchor.py`. |
 | **`FC-08`** | `REASONED_BET` | `2028-03-31` | `ACTIVE` | Multi-bank/PPSI consortiums neither adopt zero-PII aggregate drift sharing nor face supervisory questions distinguishing local policy drift from systemic smurfing/de-peg waves by `2028-03-31`. | Added $k$-anonymous (`k >= 25`), zero-SAR-count `PUBLISH_ZERO_PII_DRIFT_TELEMETRY` in `federation.py` + offline witness-quorum `evaluate_federated_drift_consensus` in `drift.py`. |
 | **`FC-09`** | `TREND_WITH_EVIDENCE` | `2027-09-30` | `ACTIVE` | Bank MRM teams (`SR 11-7` / `SR 26-2`) and PPSI/BaaS engineering teams prefer stitching separate CLI outputs and custom YAML over single-command `MRMExaminationDossier` archives and built-in `chainalysis` / `stripe_treasury` presets through `2027-09-30`. | Built audience-redacted `MRMExaminationDossier` (`dossier.py`) with offline CLI auto-detect + `chainalysis` & `stripe_treasury` presets (`tms_intake.py`) + 72-case Canary gate. |
-| **`FC-10`** | `ALREADY_TRUE` | `2027-09-30` | `ACTIVE` | Zero compliance engineering or BSA/MLRO pilot teams encounter silent `000000000` placeholder TIN E-Filing rejections, unsigned `pi_INTAKE` gaps, or `salts.json` archival leakage when adopting CLI/SDK compliance verifiers through `2027-09-30`. | Closed last-mile product seams in `v2.7`: auto-signed `pi_INTAKE` across CLI/SDK/MCP/Sidecar + 7th WebCrypto domain, `--filing-config` & fail-closed `--extract-fincen-xml`, `--export-redacted-bundle`, `--export-workpaper`, and `argus demo --workspace` 60s onboarding. |
+| **`FC-10`** | `ALREADY_TRUE` | `2027-09-30` | `ACTIVE` | Zero compliance engineering or BSA/MLRO pilot teams encounter silent `000000000` placeholder TIN E-Filing rejections, unsigned `pi_INTAKE` gaps, or privileged selective-disclosure salt archival leakage when adopting CLI/SDK compliance verifiers through `2027-09-30`. | Closed last-mile product seams in `v2.7`: auto-signed `pi_INTAKE` across CLI/SDK/MCP/Sidecar + 7th WebCrypto domain, `--filing-config` & fail-closed `--extract-fincen-xml`, `--export-redacted-bundle`, `--export-workpaper`, and `argus demo --workspace` 60s onboarding. |
+| **`FC-11`** | `TREND_WITH_EVIDENCE` | `2028-01-31` | `ACTIVE` | Zero OCC/Fed/FinCEN MRM examinations question advisory-mode alert bypasses (unverified alerts closed outside the verification firewall) or require population-level zero-tipping-off SCITT completeness proofs through `2028-01-31`. | Built 7th Compositional Morphism `pi_QUEUE` (`queue_completeness.py`) proving `100%` TMS alert coverage under authorized `policy_digest` + `expected_ledger_digest` + 30-day BSA clock (`31 CFR § 1020.320(b)(3)`) with zero `31 U.S.C. § 5318(g)(2)` tipping-off disclosure, cross-bound into `MRMExaminationDossier`. |
+| **`FC-12`** | `ALREADY_TRUE` | `2027-12-31` | `ACTIVE` | Frontier LLM compliance agents stop exhibiting mid-trace red-flag rationalization (`< 1%` false-dismissal rate on L1 AML benchmarks without deterministic guardrails) AND zero banks adopt FinCEN Oct 9, 2025 FAQ-4 zero-token deterministic clearances through `2027-12-31`. | Built monotonic hash-chained `pi_TRACE` anti-rationalization prover (`trajectory.py`, wired across `verifier.py`, `bundle.py`, stateful MCP sessions) + FinCEN Oct 9, 2025 FAQ-4 `< 3 ms`, `$0.00`-token `compile_faq4_no_sar_clearance` (`claim_ir.py`). |
+| **`FC-13`** | `ALREADY_TRUE` | `2027-07-18` | `ACTIVE` | OCC rescinds or delays `12 CFR Part 15` weekly `Form PS-01` (`<= 93`-day T-bills, `>= 5%` daily liquidity floor, `<= 2` business-day par redemption SLA) beyond `2027-07-18`. | Built enacted `OCC Final Rule 12 CFR Part 15` weekly `Form PS-01` prudential reserve, liquidity, and `tzdata` US business-day par-redemption prover (`reconciliation.py`, cross-bound into `MRMExaminationDossier`, CLI, Sidecar & MCP). |
+| **`FC-14`** | `TREND_WITH_EVIDENCE` | `2028-01-10` | `ACTIVE` | EU `AMLA` / `Regulation (EU) 2024/1624` (`AMLR` Art. 69, general application July 10, 2027) and FATF FIUs abandon UNODC `goAML` 5.0 XML schemas before `2028-01-10`. | Built pure-stdlib UNODC `goAML` 5.0 / EU `AMLR` Art. 69 STR XML compiler & XXE-safe validator (`goaml_xml.py`) + fail-closed on-demand `extract_verified_goaml_xml` (`bundle.py`) preserving the wire-locked 12-member `.zip` bundle schema. |
 | **`FC-HYPE-01`** | `HYPE_REJECTED` | `2028-06-30` | `RETIRED` | Re-evaluate ONLY if regulators mandate zero-knowledge SNARK/STARK circuits inside core AML verifiers AND prover latency drops `<50 ms` in pure Python without breaking 4-dep core purity. | Explicitly rejected ZK-SNARKs in core; retained `Q=2` `HMAC-SHA256` `SaltedClaimTree` + `DisclosureAudience` tipping-off firewall. |
 | **`FC-HYPE-02`** | `HYPE_REJECTED` | `2028-06-30` | `RETIRED` | Re-evaluate ONLY if federated GNN gradient sharing or Homomorphic Encryption achieves `<50 ms` CPU verification within 4 core deps AND passes `SR 11-7` / `SR 26-2` explainability audits without gradient-inversion PII leaks by `2028-06-30`. | Explicitly rejected federated GNNs / FHE in core; adopted `<5 ms` $k$-anonymous witness-quorum bucket consensus (`FC-08`). |
 
@@ -120,9 +124,49 @@
     "epistemic_label": "ALREADY_TRUE",
     "statement": "Real-world BSA/MLRO adoption of proof-carrying AML verifiers fails at the last mile if CLI sealing defaults to 000000000 placeholder FinCEN TINs without a fail-closed extraction gate, leaves pi_INTAKE unsigned on CLI/SDK/MCP paths, omits single-bundle offline workpaper & salt-redacted archival exports, or lacks a zero-key editable starter workspace.",
     "evidence": "Direct live walkthrough of v2.6 CLI/SDK/Sidecar/MCP uncovered unsigned pi_INTAKE on --seal, 000000000 default FinCEN TINs with no --filing-config flag or extraction gate, missing --export-workpaper and --export-redacted-bundle commands, missing camt.056/029/pacs.002 on Sidecar /v1/settlement/prove, and 70-flag flat verify --help.",
-    "failure_condition": "Zero compliance engineering or BSA/MLRO pilot teams encounter placeholder-TIN E-Filing rejections, unsigned pi_INTAKE gaps, or salts.json archival leakage when adopting CLI/SDK compliance verifiers through 2027-09-30.",
+    "failure_condition": "Zero compliance engineering or BSA/MLRO pilot teams encounter placeholder-TIN E-Filing rejections, unsigned pi_INTAKE gaps, or privileged selective-disclosure salt archival leakage when adopting CLI/SDK compliance verifiers through 2027-09-30.",
     "review_by_utc": "2027-09-30T00:00:00Z",
     "justified_change": "Closed all last-mile product seams in v2.7: auto-signed pi_INTAKE across CLI/SDK/MCP/Sidecar + 7th WebCrypto domain, --filing-config & fail-closed --extract-fincen-xml, --export-redacted-bundle, --export-workpaper, argus demo --workspace, grouped verify --help, and --schema topics.",
+    "status": "ACTIVE"
+  },
+  {
+    "forecast_id": "FC-11",
+    "epistemic_label": "TREND_WITH_EVIDENCE",
+    "statement": "Case-level verification alone cannot prove an institution did not silently drop or bypass upstream TMS alerts outside the verification firewall; examiners will require population-level zero-tipping-off SCITT queue completeness proofs.",
+    "evidence": "BSA examination procedures under 31 CFR 1020.320(b)(3) 30-day timeliness clock; 31 U.S.C. 5318(g)(2) tipping-off boundary forbidding SAR counts/dispositions in IT/MRM audit logs; advisory-mode bypass gap identified in v2.7.",
+    "failure_condition": "Zero OCC/Fed/FinCEN MRM examinations question advisory-mode alert bypasses or require population-level zero-tipping-off SCITT completeness proofs through 2028-01-31.",
+    "review_by_utc": "2028-01-31T00:00:00Z",
+    "justified_change": "Built 7th Compositional Morphism pi_QUEUE (argus_verify/queue_completeness.py) proving 100% TMS alert verification under authorized policy_digest, expected_ledger_digest, and 30-day SLA with zero SAR-existence disclosure, cross-bound into MRMExaminationDossier.",
+    "status": "ACTIVE"
+  },
+  {
+    "forecast_id": "FC-12",
+    "epistemic_label": "ALREADY_TRUE",
+    "statement": "Autonomous LLM compliance agents fail primarily by rationalizing away red flags observed mid-trajectory, while FinCEN Oct 9 2025 Joint SAR FAQ 4 eliminates the statutory mandate to spend LLM tokens drafting prose No-SAR memos on clear below-threshold alerts.",
+    "evidence": "Bretton AI L1 AML Bench (2026: max 43% pass rate across 14 frontier models, ~50% rationalizing red flags mid-trace); FinCEN/Fed/FDIC/NCUA/OCC Joint SAR FAQs (Oct 9, 2025 FAQ 4); AWS Bedrock AgentCore trajectory verification.",
+    "failure_condition": "Frontier LLM compliance agents achieve <1% red-flag rationalization false-dismissal rates without deterministic trajectory guardrails AND zero banks adopt FinCEN FAQ-4 zero-token deterministic clearances through 2027-12-31.",
+    "review_by_utc": "2027-12-31T00:00:00Z",
+    "justified_change": "Built hash-chained monotonic pi_TRACE anti-rationalization prover (argus_verify/trajectory.py) integrated into verifier, bundle, and stateful MCP sessions, plus zero-token compile_faq4_no_sar_clearance in claim_ir.py.",
+    "status": "ACTIVE"
+  },
+  {
+    "forecast_id": "FC-13",
+    "epistemic_label": "ALREADY_TRUE",
+    "statement": "Enacted OCC Final Rule 12 CFR Part 15 (effective Jan 18, 2027; weekly Form PS-01 starting Jan 25, 2027) requires payment stablecoin issuers to prove >=100% unencumbered eligible HQLA reserves (<=93d T-bills), >=5% daily liquidity floor, and <=2 US business-day par redemption SLA.",
+    "evidence": "OCC Final Rule 12 CFR Part 15 implementing GENIUS Act (Pub. L. 119-27), issued Oct 21, 2026 and effective Jan 18, 2027; v2.7 reconciliation.py checked only cash CLBD coverage without asset-class maturity, daily liquidity, or 2-BD redemption SLAs.",
+    "failure_condition": "OCC rescinds or delays 12 CFR Part 15 weekly Form PS-01 reserve composition, 5% daily liquidity, and 2-business-day par redemption requirements beyond 2027-07-18.",
+    "review_by_utc": "2027-07-18T00:00:00Z",
+    "justified_change": "Added audit_occ_part15_ps01_reserves and verify_occ_ps01_attestation in argus_verify/reconciliation.py with tzdata US banking holiday business-day math, cross-bound into MRMExaminationDossier, CLI, Sidecar, and MCP.",
+    "status": "ACTIVE"
+  },
+  {
+    "forecast_id": "FC-14",
+    "epistemic_label": "TREND_WITH_EVIDENCE",
+    "statement": "Transatlantic banks, payment institutions, and MiCA CASPs operating under EU AMLA / Regulation (EU) 2024/1624 (AMLR Art. 69, general application July 10, 2027) require UNODC goAML 5.0 STR XML alongside FinCEN SAR XML 2.0 without breaking existing sealed bundle wire formats.",
+    "evidence": "Regulation (EU) 2024/1624 (AMLR) Art. 69 effective July 10, 2027; UNODC goAML 5.0 adoption across 70+ FIUs; wire-locked ALLOWED_BUNDLE_MEMBERS == 12 constraint in argus_verify/bundle.py.",
+    "failure_condition": "EU AMLA and FATF FIUs abandon UNODC goAML 5.0 XML schemas before 2028-01-10.",
+    "review_by_utc": "2028-01-10T00:00:00Z",
+    "justified_change": "Built pure-stdlib argus_verify/goaml_xml.py (lossless IBAN & 42-char EVM wallets, XXE/DTD guard) and fail-closed on-demand extract_verified_goaml_xml in bundle.py keeping ALLOWED_BUNDLE_MEMBERS == 12.",
     "status": "ACTIVE"
   },
   {

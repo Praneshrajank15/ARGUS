@@ -601,12 +601,12 @@ def test_v27_stage3_demo_workspace_schema_topics_diagnostics_and_surface_parity(
     assert rep.intake_stage["vendor"] == "Unit21" and rep.intake_stage["signed"] is True
     assert rep.intake_stage["emitted_transactions"] == 5 and rep.intake_stage["volume_usd"] == "29500"
     assert rep.cose_stage["intake_mapping_status"] == "VERIFIED"
-    assert "ALL 6 MORPHISMS VERIFIED LIVE" in rep.render_text()
+    assert "ALL 7 MORPHISMS VERIFIED LIVE" in rep.render_text()
 
     ws_dir = tmp_path / "starter_pilot"
     ws = materialize_starter_workspace(ws_dir)
     assert ws["verified"] is True and ws["zero_private_keys_written"] is True
-    assert len(ws["files"]) == 9
+    assert len(ws["files"]) == 10
     for rel in ws["files"]:
         p = ws_dir / rel
         assert p.is_file()
@@ -647,11 +647,11 @@ def test_v27_stage3_demo_workspace_schema_topics_diagnostics_and_surface_parity(
 
     # 5. Cross-surface parity guard: CLI help, MCP schema, llms.txt all match live 7 presets & live Canary count
     live_canary_count = run_canary_evaluation().total_cases
-    assert live_canary_count == 72
+    assert live_canary_count == 80
 
     llms_text = render_llms_txt()
     assert f"{live_canary_count}-case" in llms_text
-    assert "6-Morphism" in llms_text
+    assert "7-Morphism" in llms_text
     for preset in TMS_PRESET_NAMES:
         assert preset in llms_text
 

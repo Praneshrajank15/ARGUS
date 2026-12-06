@@ -638,14 +638,15 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             witness_quorum_policy=qpol_q,
             signer=q_signer,
         )
-        q_dict = qcert.to_dict()
-        q_dict["verified"] = qcert.status == "VERIFIED"
-        if q_signer is not None:
-            q_dict["signer_public_key_pem"] = q_signer.public_key_pem().decode("utf-8")
+        q_pure = qcert.to_dict()
         out_q = getattr(args, "prove_queue", None) or args.out
         if out_q and str(out_q) != "-":
             Path(out_q).parent.mkdir(parents=True, exist_ok=True)
-            Path(out_q).write_text(json.dumps(q_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            Path(out_q).write_text(json.dumps(q_pure, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        q_dict = dict(q_pure)
+        q_dict["verified"] = qcert.status == "VERIFIED"
+        if q_signer is not None:
+            q_dict["signer_public_key_pem"] = q_signer.public_key_pem().decode("utf-8")
         _emit(
             q_dict,
             fmt=fmt,
@@ -714,13 +715,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             reporting_period_end_utc=getattr(args, "reference_utc", None),
             signer=ps_signer,
         )
-        ps_dict = att_ps.to_dict()
+        ps_pure = att_ps.to_dict()
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(ps_pure, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        ps_dict = dict(ps_pure)
         ps_dict["verified"] = att_ps.status == "COMPLIANT"
         if ps_signer is not None:
             ps_dict["signer_public_key_pem"] = ps_signer.public_key_pem().decode("utf-8")
-        if args.out:
-            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.out).write_text(json.dumps(ps_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _emit(
             ps_dict,
             fmt=fmt,

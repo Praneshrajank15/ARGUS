@@ -229,7 +229,7 @@ def test_rc5_demo_executes_all_6_morphisms_including_pi_intake_and_pi_settle() -
     assert rep.settlement_stage["clean_status"] == "VERIFIED"
     assert rep.cose_stage["settlement_anchor_status"] == "VERIFIED"
     assert rep.cose_stage["intake_mapping_status"] == "VERIFIED"
-    assert "ALL 6 MORPHISMS VERIFIED LIVE" in rep.render_text()
+    assert "ALL 7 MORPHISMS VERIFIED LIVE" in rep.render_text()
 
     with pytest.raises(DemoIntegrityError, match="pi_SETTLE"):
         run_demo(inject_etl_drop=False)
@@ -331,10 +331,10 @@ def test_rc7_deployment_verifier_resilient_and_accepts_hybrid_sidecar() -> None:
         th.join(timeout=5.0)
 
 
-def test_all_27_e2e_journeys_pass_with_red_to_green_fault_injection() -> None:
-    """Master E2E proof: all 27 ranked journeys pass AND every single check is proven to go red on fault."""
+def test_all_30_e2e_journeys_pass_with_red_to_green_fault_injection() -> None:
+    """Master E2E proof: all 30 ranked journeys pass AND every single check is proven to go red on fault."""
     results = run_all_journeys(prove_checks_can_fail=True)
-    assert len(results) == 27
+    assert len(results) == 30
     for item in results:
         assert item.passed is True, f"{item.journey_id} failed: {item.failure_reason}"
         assert item.check_seen_to_fail is True, f"{item.journey_id} check did not go red under injected fault"

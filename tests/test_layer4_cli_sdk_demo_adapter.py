@@ -274,7 +274,7 @@ def test_demo_live_four_morphism_chain_and_cli_json(
     # CLI `demo` in both text and --format json modes
     assert cli_main(["demo"]) == 0
     txt_out = capsys.readouterr().out
-    assert "ALL 6 MORPHISMS VERIFIED LIVE" in txt_out
+    assert "ALL 7 MORPHISMS VERIFIED LIVE" in txt_out
     assert "pi_INTAKE" in txt_out
     assert "pi_SETTLE" in txt_out
     assert "TypedHole [MLRO]" in txt_out

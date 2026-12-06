@@ -1,14 +1,14 @@
-# `argus-verify` v2.7 — Proof-Carrying Financial Compliance Verification Protocol
+# `argus-verify` v2.8 — 7-Morphism Proof-Carrying Financial Compliance Verification Protocol
 
-**`argus-verify` is an air-gapped, zero-LLM formal verification firewall for AML investigations, SAR drafting, and stablecoin / custodial reconciliation.** It wraps untrusted AI triage agents, flat TMS exports, SQL queries, and payment rails inside a deterministic **6-Morphism proof chain** (`pi_INTAKE -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`) packaged in a strictly **4-dependency pure-Python wheel** (`mypy --strict = 0`, `27/27` E2E journeys, `270/270` compliance mutants, `72/72` Canary cases `FP == 0 & FN == 0`).
+**`argus-verify` is an air-gapped, zero-LLM formal verification firewall for AML investigations, SAR/STR drafting, and stablecoin / custodial reconciliation.** It wraps untrusted AI triage agents, alert queues, flat TMS exports, SQL queries, and payment rails inside a deterministic **7-Morphism proof chain** (`pi_QUEUE -> pi_INTAKE -> pi_SETTLE -> pi_SQL -> pi_TRACE + pi_Z3 -> pi_IR -> pi_COSE`) packaged in a strictly **4-dependency pure-Python wheel** (`mypy --strict = 0`, `30/30` E2E journeys, `282/282` compliance mutants, `80/80` Canary cases `FP == 0 & FN == 0`).
 
-- **Prove every number from raw feed to filing:** Auto-detect & sign 7 vendor TMS presets (`Unit21`, `Sardine`, `Hummingbird`, `Actimize`, `PPSI`, `Chainalysis`, `Stripe Treasury`), reconcile multi-rail finality (`ISO 20022` `camt.053`/`pacs.008`/`pacs.004`/`camt.056`/`camt.029`/`pacs.002`, Fedwire `IMAD`, `EIP-2718` EVM MPT), refute truncated `LIMIT`/fan-out SQL queries, and compile lossless Continuing/Initial FinCEN SAR XML 2.0 with fail-closed E-Filing readiness (`--filing-config`, `--extract-fincen-xml`).
-- **Block both false dismissals and defensive SAR spam:** Optional lazy-imported Z3 `QF_LIA` SMT policy verification (`evaluate_policy_pack_exact` isomorphic), `ClaimIR` + Cyrus Omar `TypedHoles` ($\square_{\text{MLRO}}$), longitudinal anti-alert-splitting + DST `31 CFR § 1010.311/313` CTR cash prover, and Know-Your-Agent (`KYA`) `AgentPaymentMandate` smurfing bounds.
-- **Air-gapped human review & 31 U.S.C. § 5318(g)(2) confidentiality:** Export self-verifying zero-CDN Swiss-Ledger HTML + `CaMeL` Spotlighting `/md` workpapers (`--export-workpaper`, `7-Domain` browser `WebCrypto` under `trusted-types 'none'` + `sha384` SRI), strip privileged salts for external audit (`--export-redacted-bundle`), and seal `SR 11-7`/`SR 26-2` audience-safe MRM Examination Dossiers.
-- **Post-quantum sovereign non-repudiation & consortium federation:** Native `NIST FIPS 204` Hybrid `Ed25519 + ML-DSA-65`, `RFC 9964` COSE `ML-DSA-65` (`alg = -49`), C2SP `tlog-witness` `k-of-n` quorums + static `tlog-tiles`, post-TMNL zero-PII $k$-anonymous (`>= 25`) federated drift consensus, zero-dep Cloud KMS/Split-Custody, 10-tool `MCP 2025-06-18` firewall, and `$0.00/mo` Azure Always Free deployment.
+- **Prove 100% alert queue completeness & eliminate advisory-mode bypass (`pi_QUEUE`):** Triple-bound `(case_id, ledger_digest, policy_digest)` SCITT queue completeness (`queue_completeness.py`) proves `100%` of upstream TMS alerts passed through `argus-verify` under authorized policies within the `31 CFR § 1020.320(b)(3)` 30-day statutory clock without leaking SAR existence (`31 U.S.C. § 5318(g)(2)`), cross-bound into `MRMExaminationDossier`.
+- **Defeat mid-session agent rationalization (`pi_TRACE`) & eliminate No-SAR LLM token burn (FinCEN Oct 9, 2025 FAQ 4):** Hash-chained monotonic `AgentInvestigationTrace` (`trajectory.py`) blocks autonomous agents from rationalizing away upstream red flags or silently dropping `TypedHole`s (`AGENT_RATIONALIZATION_SUPPRESSED_RED_FLAG`), paired with a deterministic `< 3 ms`, `$0.00`-token `compile_faq4_no_sar_clearance` (`--auto-clear-no-sar`) that fails closed on structuring/policy triggers.
+- **Prove enacted `OCC 12 CFR Part 15` weekly `Form PS-01` & transatlantic UNODC `goAML` 5.0 / EU `AMLR` Art. 69 STR XML:** Audit PPSI reserve eligibility (`<= 93`-day T-bills, unencumbered HQLA `>= 100%`, `>= 5%` daily liquidity floor, `<= 2` US business-day `tzdata` par redemption SLA) and extract validated transatlantic `goAML` 5.0 STR XML (`goaml_xml.py`, lossless 42-char `0x` EVM wallets & IBANs, XXE-safe) from MLRO-approved bundles alongside FinCEN SAR XML 2.0 while keeping `ALLOWED_BUNDLE_MEMBERS == 12`.
+- **Post-quantum sovereign non-repudiation & consortium federation:** Native `NIST FIPS 204` Hybrid `Ed25519 + ML-DSA-65`, `RFC 9964` COSE `ML-DSA-65` (`alg = -49`), C2SP `tlog-witness` `k-of-n` quorums + static `tlog-tiles`, post-TMNL zero-PII $k$-anonymous (`>= 25`) federated drift consensus, `7`-domain browser `WebCrypto`, zero-dep Cloud KMS/Split-Custody, 10-tool `MCP 2025-06-18` firewall, and `$0.00/mo` Azure Always Free deployment.
 
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](#installation)
-[![Release Architecture](https://img.shields.io/badge/architecture-v2.7%20(6--Morphism%20%2B%20Safe%20FinCEN%20%2B%20Starter%20Workspace)-indigo.svg)](CHANGELOG.md)
+[![Release Architecture](https://img.shields.io/badge/architecture-v2.8%20(7--Morphism%20%2B%20pi__QUEUE%20%2B%20pi__TRACE%20%2B%20OCC%20PS--01%20%2B%20goAML%205.0)-indigo.svg)](CHANGELOG.md)
 [![Wire Protocol](https://img.shields.io/badge/wire%20semver-1.1.0%20(argus--pc--sar--v1.1)-emerald.svg)](SPEC.md)
 [![SBOM + CBOM](https://img.shields.io/badge/CycloneDX-1.6%20SBOM%2BCBOM-0f766e.svg)](sbom.cdx.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
@@ -59,20 +59,21 @@ git config core.hooksPath .githooks
 
 ## Quickstart (`<= 2.0s` Zero-Key Cold Start & 60-Second BYO-Data Pilot)
 
-### 1. Run the Live 6-Morphism Proof Showcase & Materialize an Editable Starter Workspace
+### 1. Run the Live 7-Morphism Proof Showcase & Materialize an Editable Starter Workspace
 
 ```bash
 pip install -e ".[smt]"                 # or `pip install -e .` for strict 4-dependency pure-Python mode
-argus demo                              # live pi_INTAKE + pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE in <= 2.0s
-argus demo --workspace ./pilot          # writes 9 editable starter files (CSV, SOP YAML, ClaimIR, FilingConfig, bundle, QUICKSTART.txt; 0 private keys)
+argus demo                              # live pi_INTAKE + pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE + pi_QUEUE & FAQ-4 in <= 2.0s
+argus demo --workspace ./pilot          # writes 10 editable starter files (CSV, SOP YAML, ClaimIR, FinCEN + goAML configs, bundle, QUICKSTART.txt; 0 private keys)
 
-# Run your first BYO-data verification -> MLRO workpaper -> fail-closed FinCEN XML & salt-redacted export:
+# Run your first BYO-data verification -> MLRO workpaper -> fail-closed FinCEN & goAML XML + salt-redacted export:
 argus verify --ledger ./pilot/unit21_alert.csv --intake-map auto --format text
 argus verify ./pilot/case_sealed.zip --compiler-pub ./pilot/compiler.pub.pem --reviewer-pub ./pilot/mlro.pub.pem --intake-pub ./pilot/compiler.pub.pem --require-approval --export-workpaper ./workpaper
 argus verify ./pilot/case_sealed.zip --compiler-pub ./pilot/compiler.pub.pem --reviewer-pub ./pilot/mlro.pub.pem --intake-pub ./pilot/compiler.pub.pem --extract-fincen-xml ./fincen_filing.xml
+argus verify ./pilot/case_sealed.zip --compiler-pub ./pilot/compiler.pub.pem --reviewer-pub ./pilot/mlro.pub.pem --intake-pub ./pilot/compiler.pub.pem --goaml-config ./pilot/goaml_entity.json --extract-goaml-xml ./goaml_str.xml
 argus verify ./pilot/case_sealed.zip --compiler-pub ./pilot/compiler.pub.pem --reviewer-pub ./pilot/mlro.pub.pem --intake-pub ./pilot/compiler.pub.pem --export-redacted-bundle ./case_redacted.zip
 
-# One-command 27-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
+# One-command 30-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
 python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail
 ```
 

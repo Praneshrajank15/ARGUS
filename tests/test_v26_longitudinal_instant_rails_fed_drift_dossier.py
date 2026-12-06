@@ -570,7 +570,7 @@ def test_v26_mrm_examination_dossier_audience_redaction_cli_sidecar_mcp_and_cana
     assert btl.btl_gate_passed is True
     drift_rep = evaluate_operational_drift(led, policy_pack=pack, signer=signer)
     canary_rep = run_canary_evaluation()
-    assert canary_rep.gate_passed is True and canary_rep.total_cases == 72
+    assert canary_rep.gate_passed is True and canary_rep.total_cases == 80
 
     # 1. Sovereign Examiner dossier embeds full verified .zip + BTL + Drift + Canary + FORECASTS.md
     sov_dossier = compile_mrm_examination_dossier(
