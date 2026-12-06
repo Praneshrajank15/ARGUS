@@ -10,33 +10,36 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
-if TYPE_CHECKING:
-    from .adapters.tms_intake import IntakeMappingCertificate
-    from .settlement_anchor import SettlementAnchorCertificate
-    from .sql_proof import SQLCompletenessCertificate
 
 from .canonical import (
     CanonicalError,
     canonical_digest,
+    compute_result_set_digest,
     decimal_string,
     exact_sum,
     parse_non_negative_money,
     parse_positive_money,
     parse_utc_timestamp,
 )
+from .proof_envelopes import (
+    IntakeMappingCertificate,
+    SettlementAnchorCertificate,
+    SQLCompletenessCertificate,
+    verify_intake_mapping_certificate,
+    verify_settlement_anchor_signature,
+    verify_sql_certificate_signature,
+)
+from .proof_envelopes import (
+    LedgerError as LedgerError,
+)
 
 LEDGER_SCHEMA_VERSION = "argus-ledger-v1"
 LEDGER_DIGEST_DOMAIN = b"argus.ledger.snapshot.v1"
 
 _ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3,5}$")
-
-
-class LedgerError(ValueError):
-    """Raised when ledger records violate accounting or referential invariants."""
 
 
 class LedgerIntegrityError(LedgerError):
@@ -649,8 +652,6 @@ def verify_sql_certificate_ledger_parity(
     transactions: Sequence[TransactionRecord],
 ) -> None:
     """Verify exact row-count, currency-total, and ROW_MULTISET_V1 parity between a SQL proof and ledger transactions."""
-    from .sql_proof import compute_result_set_digest
-
     has_collapsed_paired = any(tx.posting_leg == "PAIRED" for tx in transactions)
     if has_collapsed_paired:
         max_uncollapsed = sum(2 if tx.posting_leg == "PAIRED" else 1 for tx in transactions)
@@ -792,8 +793,6 @@ class CanonicalLedger:
 
         reconciliation = evaluate_reconciliation(raw_txs, list(tx_map.values()), namespace, controls)
         if sql_certificate is not None:
-            from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
-
             cert_obj = (
                 sql_certificate
                 if isinstance(sql_certificate, SQLCompletenessCertificate)
@@ -868,8 +867,6 @@ class CanonicalLedger:
         public_key_pem: bytes | None = None,
     ) -> None:
         """Verify and bind a cryptographic `IntakeMappingCertificate` (`argus.intake.mapping.v1`) to this ledger."""
-        from .adapters.tms_intake import IntakeMappingCertificate, verify_intake_mapping_certificate
-
         cert_obj = (
             intake_mapping
             if isinstance(intake_mapping, IntakeMappingCertificate)
@@ -890,6 +887,28 @@ class CanonicalLedger:
                 )
         self.reconciliation["intake_mapping"] = cert_obj.to_dict()
 
+    def with_intake_mapping(
+        self,
+        intake_mapping: IntakeMappingCertificate | Mapping[str, Any],
+        *,
+        public_key_pem: bytes | None = None,
+    ) -> CanonicalLedger:
+        """Return a new CanonicalLedger copy with a verified `IntakeMappingCertificate` bound (non-mutating)."""
+        clone = CanonicalLedger(
+            namespace=self.namespace,
+            entities=dict(self.entities),
+            accounts=dict(self.accounts),
+            relationships=list(self.relationships),
+            transactions=dict(self.transactions),
+            raw_leg_aliases=dict(self.raw_leg_aliases),
+            reconciliation=dict(self.reconciliation),
+            source_files=list(self.source_files),
+            provenance=dict(self.provenance),
+            schema_version=self.schema_version,
+        )
+        clone.bind_intake_mapping(intake_mapping, public_key_pem=public_key_pem)
+        return clone
+
     def bind_settlement_anchor(
         self,
         settlement_anchor: SettlementAnchorCertificate | Mapping[str, Any],
@@ -898,8 +917,6 @@ class CanonicalLedger:
         require_passed: bool = True,
     ) -> None:
         """Verify and attach an external multi-rail `SettlementAnchorCertificate` (`pi_SETTLE`) to this ledger."""
-        from .settlement_anchor import SettlementAnchorCertificate, verify_settlement_anchor_signature
-
         cert_obj = (
             settlement_anchor
             if isinstance(settlement_anchor, SettlementAnchorCertificate)
@@ -923,6 +940,33 @@ class CanonicalLedger:
                 f"but ledger base_ledger_digest={expected_base}"
             )
         self.reconciliation["settlement_anchor"] = cert_obj.ledger_summary()
+
+    def with_settlement_anchor(
+        self,
+        settlement_anchor: SettlementAnchorCertificate | Mapping[str, Any],
+        *,
+        public_key_pem: bytes | None = None,
+        require_passed: bool = True,
+    ) -> CanonicalLedger:
+        """Return a new CanonicalLedger copy with a verified `SettlementAnchorCertificate` bound (non-mutating)."""
+        clone = CanonicalLedger(
+            namespace=self.namespace,
+            entities=dict(self.entities),
+            accounts=dict(self.accounts),
+            relationships=list(self.relationships),
+            transactions=dict(self.transactions),
+            raw_leg_aliases=dict(self.raw_leg_aliases),
+            reconciliation=dict(self.reconciliation),
+            source_files=list(self.source_files),
+            provenance=dict(self.provenance),
+            schema_version=self.schema_version,
+        )
+        clone.bind_settlement_anchor(
+            settlement_anchor,
+            public_key_pem=public_key_pem,
+            require_passed=require_passed,
+        )
+        return clone
 
     def eligibility(self, tx_id: str) -> tuple[bool, str | None]:
         """Return (is_eligible, exclusion_reason) for a transaction ID."""

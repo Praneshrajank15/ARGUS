@@ -17,7 +17,6 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
 from .canonical import CanonicalError, decimal_string, exact_sum, parse_positive_money, parse_utc_timestamp
-from .claim_ir import verify_claim_ir_compilation_proof
 from .completeness import (
     CompletenessPolicy,
     CompletenessReport,
@@ -25,6 +24,7 @@ from .completeness import (
     check_material_completeness,
     verify_disposition_claims_and_counterfactuals,
 )
+from .ir_compiler import verify_claim_ir_compilation_proof
 from .ledger import CanonicalLedger
 from .policy import (
     BankPolicyPack,

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -31,6 +32,7 @@ from ..bundle import (
     compute_bundle_payload_digest,
     read_hardened_bundle_zip,
     verify_bundle_files,
+    write_bundle_zip,
 )
 from ..canonical import canonical_digest, decimal_string, parse_utc_timestamp, sha256_hex
 from ..confidentiality import assert_zero_privileged_material
@@ -38,6 +40,7 @@ from ..federation import WitnessQuorumPolicy
 from ..ledger import CanonicalLedger, SourceFileMeta
 from ..policy import BankPolicyPack, evaluate_policy_pack_exact, extract_subject_policy_metrics
 from ..proposer import ProposedInvestigation
+from .demo_seeds import build_raw_showcase_seeds
 from .security import make_safe_dom_id, validate_inspector_id
 from .spans import ResolvedProofSpan, SectionSegment, resolve_section_proof_spans
 
@@ -1846,8 +1849,6 @@ class InspectorBundleStore:
             if self._showcase_loader is not None:
                 self._showcase_cache = dict(self._showcase_loader())
             else:
-                from .showcase import build_showcase_artifacts
-
                 self._showcase_cache = build_showcase_artifacts()
         return self._showcase_cache
 
@@ -2008,3 +2009,85 @@ class InspectorBundleStore:
                     intake_public_key_pem=intake_pub,
                 )
         return None
+
+
+def build_showcase_artifacts() -> dict[str, SealedInspectorArtifact]:
+    """Compile and verify all 3 live contrastive showcase artifacts (zero salts, zero canned strings)."""
+    seeds = build_raw_showcase_seeds()
+    clean_bundle = seeds.clean_bundle
+    hole_bundle = seeds.hole_bundle
+
+    demo_artifact = SealedInspectorArtifact.from_compiled_bundle(
+        clean_bundle,
+        compiler_public_key_pem=seeds.compiler_public_key_pem,
+        approval_bytes=seeds.clean_approval_bytes,
+        reviewer_public_key_pem=seeds.reviewer_public_key_pem,
+        log_public_key_pem=seeds.log_public_key_pem,
+        sql_public_key_pem=seeds.sql_public_key_pem,
+        settlement_public_key_pem=seeds.settlement_public_key_pem,
+        require_approval=True,
+        require_scitt=True,
+        showcase_slug="demo",
+        showcase_label="Verified MLRO-Approved Structuring SAR ($29,500.00)",
+    )
+
+    hole_artifact = SealedInspectorArtifact.from_compiled_bundle(
+        hole_bundle,
+        compiler_public_key_pem=seeds.compiler_public_key_pem,
+        approval_bytes=None,
+        reviewer_public_key_pem=None,
+        log_public_key_pem=seeds.log_public_key_pem,
+        sql_public_key_pem=seeds.sql_public_key_pem,
+        settlement_public_key_pem=seeds.settlement_public_key_pem,
+        require_approval=False,
+        require_scitt=True,
+        showcase_slug="demo-hole-open",
+        showcase_label="Open MLRO TypedHole (Section 314(a) — FinCEN XML Withheld)",
+    )
+
+    tampered_artifact = SealedInspectorArtifact(
+        bundle_id=clean_bundle.bundle_id,
+        case_id="CASE-SHOW-TAMPER-03",
+        revision_number=1,
+        narrative_bytes=seeds.tampered_narrative_bytes,
+        manifest_bytes=seeds.tampered_manifest_bytes,
+        signatures_bytes=clean_bundle.signatures_bytes,
+        audit_receipt_bytes=clean_bundle.audit_receipt_bytes,
+        fincen_xml_bytes=clean_bundle.fincen_xml_bytes,
+        approval_bytes=seeds.clean_approval_bytes,
+        scitt_receipt_bytes=demo_artifact.scitt_receipt_bytes,
+        scitt_cose_bytes=clean_bundle.scitt_cose_bytes,
+        scitt_statement_bytes=clean_bundle.scitt_statement_bytes,
+        policy_pack_bytes=clean_bundle.policy_pack_bytes,
+        compiler_public_key_pem=seeds.compiler_public_key_pem,
+        reviewer_public_key_pem=seeds.reviewer_public_key_pem,
+        log_public_key_pem=seeds.log_public_key_pem,
+        sql_public_key_pem=seeds.sql_public_key_pem,
+        settlement_public_key_pem=seeds.settlement_public_key_pem,
+        require_approval=True,
+        require_scitt=True,
+        showcase_slug="demo-tampered",
+        showcase_label="Caught Tampered Bundle (Signature, Ledger Digest, Settlement & SQL Break)",
+    )
+
+    # Confirm via a temporary hardened .zip round-trip that demo_artifact verifies identically from disk .zip
+    with tempfile.TemporaryDirectory(prefix="argus_showcase_") as tmp_dir:
+        zpath = write_bundle_zip(clean_bundle, Path(tmp_dir) / "demo.zip", approval=seeds.clean_approval)
+        vm_zip = build_inspector_view_model_from_zip(
+            zpath,
+            compiler_public_key_pem=seeds.compiler_public_key_pem,
+            reviewer_public_key_pem=seeds.reviewer_public_key_pem,
+            log_public_key_pem=seeds.log_public_key_pem,
+            sql_public_key_pem=seeds.sql_public_key_pem,
+            settlement_public_key_pem=seeds.settlement_public_key_pem,
+            require_approval=True,
+            require_scitt=True,
+        )
+        if vm_zip.verdict != "VERIFIED_MLRO_APPROVED":
+            raise RuntimeError(f"Showcase demo.zip failed self-audit: {vm_zip.verdict} {vm_zip.audit_report.errors}")
+
+    return {
+        "demo": demo_artifact,
+        "demo-hole-open": hole_artifact,
+        "demo-tampered": tampered_artifact,
+    }

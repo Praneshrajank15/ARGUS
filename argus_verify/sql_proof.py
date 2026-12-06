@@ -42,7 +42,6 @@ from .canonical import (
 from .canonical import (
     CanonicalError,
     canonical_digest,
-    canonical_json,
     decimal_string,
     exact_sum,
     parse_utc_timestamp,
@@ -58,20 +57,35 @@ from .canonical import (
 from .crypto import (
     AnySigner,
     serialize_signature_envelope,
-    validate_signature_envelope_structure,
-    verify_any_signature_envelope,
+)
+from .proof_envelopes import (
+    SQL_PROOF_DIGEST_DOMAIN as SQL_PROOF_DIGEST_DOMAIN,
+)
+from .proof_envelopes import (
+    SQL_PROOF_SIG_DOMAIN as SQL_PROOF_SIG_DOMAIN,
+)
+from .proof_envelopes import (
+    SQL_PROOF_VERSION as SQL_PROOF_VERSION,
+)
+from .proof_envelopes import (
+    CertificateStatus as CertificateStatus,
+)
+from .proof_envelopes import (
+    SQLCompletenessCertificate as SQLCompletenessCertificate,
+)
+from .proof_envelopes import (
+    SQLProofViolation as SQLProofViolation,
+)
+from .proof_envelopes import (
+    verify_sql_certificate_signature as verify_sql_certificate_signature,
 )
 
-SQL_PROOF_VERSION = "argus-sql-proof-v1"
-SQL_PROOF_DIGEST_DOMAIN = b"argus.sql.proof.v1"
-SQL_PROOF_SIG_DOMAIN = b"argus.sql.proof.sig.v1"
 _SCHEMA_DIGEST_DOMAIN = b"argus.sql.schema.v1"
 
 MAX_CSV_BATCH_BYTES = 50 * 1024 * 1024
 MAX_CSV_ROWS_PER_TABLE = 250_000
 MAX_CSV_CELL_CHARS = 4_096
 
-CertificateStatus = Literal["VERIFIED", "FAILED", "INCOMPLETE_FAIL_CLOSED"]
 ScopeKind = Literal["ROOT", "CTE", "FROM_SUBQUERY", "UNION_BRANCH", "EXPR_SUBQUERY"]
 ExprSubqueryKind = Literal["IN", "EXISTS", "SCALAR"]
 
@@ -379,303 +393,6 @@ class SQLAuditConfig:
     max_omitted_amount: Decimal = Decimal("0")
     max_vm_steps: int = 500_000
     max_materialized_rows: int = 250_000
-
-
-@dataclass(frozen=True)
-class SQLProofViolation:
-    """Deterministic completeness, safety, float-drift, or epistemic violation."""
-
-    code: str
-    severity: Literal["CRITICAL", "HIGH", "MEDIUM"]
-    message: str
-    omitted_rows: int = 0
-    amount_delta_by_currency: dict[str, str] = field(default_factory=dict)
-    details: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "code": self.code,
-            "severity": self.severity,
-            "message": self.message,
-            "omitted_rows": self.omitted_rows,
-            "amount_delta_by_currency": dict(sorted(self.amount_delta_by_currency.items())),
-            "details": self.details,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SQLProofViolation:
-        sev = str(data.get("severity", "HIGH"))
-        sev_lit: Literal["CRITICAL", "HIGH", "MEDIUM"] = (
-            "CRITICAL" if sev == "CRITICAL" else ("MEDIUM" if sev == "MEDIUM" else "HIGH")
-        )
-        return cls(
-            code=str(data["code"]),
-            severity=sev_lit,
-            message=str(data["message"]),
-            omitted_rows=int(data.get("omitted_rows", 0)),
-            amount_delta_by_currency={
-                str(k): str(v) for k, v in (data.get("amount_delta_by_currency") or {}).items()
-            },
-            details=dict(data.get("details") or {}),
-        )
-
-
-@dataclass(frozen=True)
-class SQLCompletenessCertificate:
-    """Cryptographically signed RFC-8785 SQL-to-Ledger completeness certificate."""
-
-    certificate_version: str
-    certificate_id: str
-    status: CertificateStatus
-    audited_at_utc: str
-    dialect: str
-    query_sha256: str
-    warehouse_schema_digest: str
-    base_table: str
-    pk_column: str
-    returned_row_count: int
-    untruncated_row_count: int
-    omitted_row_count: int
-    base_table_row_count: int
-    distinct_base_pk_count: int
-    dropped_pk_count: int
-    fanout_extra_rows: int
-    null_dropped_row_count: int
-    temporal_omitted_row_count: int
-    dedup_or_having_omitted_row_count: int
-    returned_amount_by_currency: dict[str, str]
-    untruncated_amount_by_currency: dict[str, str]
-    omitted_amount_by_currency: dict[str, str]
-    dropped_amount_by_currency: dict[str, str]
-    inflated_amount_delta_by_currency: dict[str, str]
-    float_drift_by_currency: dict[str, str]
-    null_dropped_amount_by_currency: dict[str, str]
-    temporal_omitted_amount_by_currency: dict[str, str]
-    dedup_or_having_omitted_amount_by_currency: dict[str, str]
-    result_set_mode: ResultSetMode
-    result_set_digest: str
-    limit_clause_detected: bool
-    float_storage_or_cast_detected: bool
-    latest_event_at_utc: str | None
-    feed_lag_seconds: str | None
-    violations: list[SQLProofViolation]
-    certificate_digest_hex: str
-    signature: dict[str, str] | None = None
-
-    @property
-    def passed(self) -> bool:
-        return self.status == "VERIFIED" and len(self.violations) == 0
-
-    def body_dict(self) -> dict[str, Any]:
-        return {
-            "certificate_version": self.certificate_version,
-            "status": self.status,
-            "audited_at_utc": self.audited_at_utc,
-            "dialect": self.dialect,
-            "query_sha256": self.query_sha256,
-            "warehouse_schema_digest": self.warehouse_schema_digest,
-            "base_table": self.base_table,
-            "pk_column": self.pk_column,
-            "returned_row_count": self.returned_row_count,
-            "untruncated_row_count": self.untruncated_row_count,
-            "omitted_row_count": self.omitted_row_count,
-            "base_table_row_count": self.base_table_row_count,
-            "distinct_base_pk_count": self.distinct_base_pk_count,
-            "dropped_pk_count": self.dropped_pk_count,
-            "fanout_extra_rows": self.fanout_extra_rows,
-            "null_dropped_row_count": self.null_dropped_row_count,
-            "temporal_omitted_row_count": self.temporal_omitted_row_count,
-            "dedup_or_having_omitted_row_count": self.dedup_or_having_omitted_row_count,
-            "returned_amount_by_currency": dict(sorted(self.returned_amount_by_currency.items())),
-            "untruncated_amount_by_currency": dict(sorted(self.untruncated_amount_by_currency.items())),
-            "omitted_amount_by_currency": dict(sorted(self.omitted_amount_by_currency.items())),
-            "dropped_amount_by_currency": dict(sorted(self.dropped_amount_by_currency.items())),
-            "inflated_amount_delta_by_currency": dict(sorted(self.inflated_amount_delta_by_currency.items())),
-            "float_drift_by_currency": dict(sorted(self.float_drift_by_currency.items())),
-            "null_dropped_amount_by_currency": dict(sorted(self.null_dropped_amount_by_currency.items())),
-            "temporal_omitted_amount_by_currency": dict(sorted(self.temporal_omitted_amount_by_currency.items())),
-            "dedup_or_having_omitted_amount_by_currency": dict(
-                sorted(self.dedup_or_having_omitted_amount_by_currency.items())
-            ),
-            "result_set_mode": self.result_set_mode,
-            "result_set_digest": self.result_set_digest,
-            "limit_clause_detected": self.limit_clause_detected,
-            "float_storage_or_cast_detected": self.float_storage_or_cast_detected,
-            "latest_event_at_utc": self.latest_event_at_utc,
-            "feed_lag_seconds": self.feed_lag_seconds,
-            "violations": [v.to_dict() for v in self.violations],
-        }
-
-    def canonical_bytes(self) -> bytes:
-        return canonical_json(self.body_dict())
-
-    def certificate_digest(self) -> str:
-        return canonical_digest(self.body_dict(), domain=SQL_PROOF_DIGEST_DOMAIN)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            **self.body_dict(),
-            "certificate_id": self.certificate_id,
-            "certificate_digest": self.certificate_digest_hex,
-            "signature": dict(self.signature) if self.signature is not None else None,
-        }
-
-    def ledger_summary(self) -> dict[str, Any]:
-        """Compact, zero-PII digest summary + self-contained certificate embedded into `reconciliation['sql_proof']`."""
-        return {
-            "certificate_version": self.certificate_version,
-            "certificate_id": self.certificate_id,
-            "certificate_digest": self.certificate_digest_hex,
-            "status": self.status,
-            "audited_at_utc": self.audited_at_utc,
-            "dialect": self.dialect,
-            "query_sha256": self.query_sha256,
-            "warehouse_schema_digest": self.warehouse_schema_digest,
-            "base_table": self.base_table,
-            "returned_row_count": self.returned_row_count,
-            "untruncated_row_count": self.untruncated_row_count,
-            "omitted_row_count": self.omitted_row_count,
-            "dropped_pk_count": self.dropped_pk_count,
-            "fanout_extra_rows": self.fanout_extra_rows,
-            "null_dropped_row_count": self.null_dropped_row_count,
-            "temporal_omitted_row_count": self.temporal_omitted_row_count,
-            "dedup_or_having_omitted_row_count": self.dedup_or_having_omitted_row_count,
-            "result_set_mode": self.result_set_mode,
-            "result_set_digest": self.result_set_digest,
-            "violation_codes": [v.code for v in self.violations],
-            "signer_key_id": self.signature.get("key_id") if self.signature else None,
-            "certificate": self.to_dict(),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SQLCompletenessCertificate:
-        raw_status = str(data["status"])
-        status_lit: CertificateStatus = (
-            "VERIFIED"
-            if raw_status == "VERIFIED"
-            else ("INCOMPLETE_FAIL_CLOSED" if raw_status == "INCOMPLETE_FAIL_CLOSED" else "FAILED")
-        )
-        raw_mode = str(data.get("result_set_mode", "EMPTY_ERROR_V1"))
-        mode_lit: ResultSetMode = (
-            "ROW_MULTISET_V1"
-            if raw_mode == "ROW_MULTISET_V1"
-            else ("AGGREGATE_SUMMARY_V1" if raw_mode == "AGGREGATE_SUMMARY_V1" else "EMPTY_ERROR_V1")
-        )
-        sig_raw = data.get("signature")
-        sig_dict = {str(k): str(v) for k, v in sig_raw.items()} if isinstance(sig_raw, Mapping) else None
-        return cls(
-            certificate_version=str(data["certificate_version"]),
-            certificate_id=str(data["certificate_id"]),
-            status=status_lit,
-            audited_at_utc=str(data["audited_at_utc"]),
-            dialect=str(data["dialect"]),
-            query_sha256=str(data["query_sha256"]),
-            warehouse_schema_digest=str(data["warehouse_schema_digest"]),
-            base_table=str(data["base_table"]),
-            pk_column=str(data["pk_column"]),
-            returned_row_count=int(data["returned_row_count"]),
-            untruncated_row_count=int(data["untruncated_row_count"]),
-            omitted_row_count=int(data["omitted_row_count"]),
-            base_table_row_count=int(data["base_table_row_count"]),
-            distinct_base_pk_count=int(data["distinct_base_pk_count"]),
-            dropped_pk_count=int(data["dropped_pk_count"]),
-            fanout_extra_rows=int(data["fanout_extra_rows"]),
-            null_dropped_row_count=int(data["null_dropped_row_count"]),
-            temporal_omitted_row_count=int(data["temporal_omitted_row_count"]),
-            dedup_or_having_omitted_row_count=int(data.get("dedup_or_having_omitted_row_count", 0)),
-            returned_amount_by_currency={str(k): str(v) for k, v in (data.get("returned_amount_by_currency") or {}).items()},
-            untruncated_amount_by_currency={str(k): str(v) for k, v in (data.get("untruncated_amount_by_currency") or {}).items()},
-            omitted_amount_by_currency={str(k): str(v) for k, v in (data.get("omitted_amount_by_currency") or {}).items()},
-            dropped_amount_by_currency={str(k): str(v) for k, v in (data.get("dropped_amount_by_currency") or {}).items()},
-            inflated_amount_delta_by_currency={str(k): str(v) for k, v in (data.get("inflated_amount_delta_by_currency") or {}).items()},
-            float_drift_by_currency={str(k): str(v) for k, v in (data.get("float_drift_by_currency") or {}).items()},
-            null_dropped_amount_by_currency={str(k): str(v) for k, v in (data.get("null_dropped_amount_by_currency") or {}).items()},
-            temporal_omitted_amount_by_currency={str(k): str(v) for k, v in (data.get("temporal_omitted_amount_by_currency") or {}).items()},
-            dedup_or_having_omitted_amount_by_currency={
-                str(k): str(v)
-                for k, v in (data.get("dedup_or_having_omitted_amount_by_currency") or {}).items()
-            },
-            result_set_mode=mode_lit,
-            result_set_digest=str(data.get("result_set_digest", "")),
-            limit_clause_detected=bool(data["limit_clause_detected"]),
-            float_storage_or_cast_detected=bool(data["float_storage_or_cast_detected"]),
-            latest_event_at_utc=str(data["latest_event_at_utc"]) if data.get("latest_event_at_utc") is not None else None,
-            feed_lag_seconds=str(data["feed_lag_seconds"]) if data.get("feed_lag_seconds") is not None else None,
-            violations=[SQLProofViolation.from_dict(v) for v in (data.get("violations") or [])],
-            certificate_digest_hex=str(data["certificate_digest"]),
-            signature=sig_dict,
-        )
-
-
-def verify_sql_certificate_signature(
-    certificate: SQLCompletenessCertificate | Mapping[str, Any],
-    *,
-    public_key_pem: bytes | None = None,
-    allow_unkeyed_structural_only: bool = False,
-) -> tuple[bool, list[str]]:
-    """Independently verify a `SQLCompletenessCertificate`'s digest, internal status consistency, and Ed25519 signature."""
-    errors: list[str] = []
-    try:
-        cert = (
-            certificate
-            if isinstance(certificate, SQLCompletenessCertificate)
-            else SQLCompletenessCertificate.from_dict(certificate)
-        )
-    except Exception as exc:
-        return False, [f"Malformed SQLCompletenessCertificate: {type(exc).__name__}: {exc}"]
-
-    if cert.certificate_version != SQL_PROOF_VERSION:
-        errors.append(
-            f"Unsupported certificate_version {cert.certificate_version!r} (expected {SQL_PROOF_VERSION!r})"
-        )
-
-    try:
-        recomputed = cert.certificate_digest()
-    except CanonicalError as exc:
-        return False, [f"Certificate body failed RFC-8785 canonicalization: {exc}"]
-
-    if cert.certificate_digest_hex != recomputed:
-        errors.append(
-            f"SQL certificate_digest mismatch: declared {cert.certificate_digest_hex}, recomputed {recomputed}"
-        )
-
-    if cert.status == "VERIFIED" and cert.violations:
-        errors.append(
-            f"Certificate status is VERIFIED but carries {len(cert.violations)} violation(s)"
-        )
-    if cert.status != "VERIFIED" and not cert.violations:
-        errors.append(f"Certificate status is {cert.status} but carries 0 violations")
-
-    if cert.signature is not None:
-        if public_key_pem is None:
-            if allow_unkeyed_structural_only:
-                ok_struct, struct_err = validate_signature_envelope_structure(
-                    SQL_PROOF_SIG_DOMAIN,
-                    recomputed,
-                    cert.signature,
-                )
-                if not ok_struct:
-                    errors.append(
-                        f"SQL certificate signature envelope structurally invalid: {struct_err}"
-                    )
-            else:
-                errors.append("public_key_pem is required to verify a signed SQLCompletenessCertificate")
-        else:
-            ok, sig_err = verify_any_signature_envelope(
-                public_key_pem,
-                SQL_PROOF_SIG_DOMAIN,
-                recomputed,
-                cert.signature,
-            )
-            if not ok or cert.signature.get("signed_digest") != recomputed:
-                alg_label = str(cert.signature.get("algorithm") or "Ed25519")
-                errors.append(
-                    f"SQL certificate {alg_label} signature invalid: {sig_err or 'signed_digest mismatch'}"
-                )
-    elif public_key_pem is not None:
-        errors.append("public_key_pem was supplied but SQLCompletenessCertificate is unsigned")
-
-    return len(errors) == 0, errors
 
 
 # ── Stage 1: Deterministic Pure-Python SQL Lexer ─────────────────────────────

@@ -28,9 +28,9 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -42,29 +42,45 @@ from ..canonical import (
     parse_utc_timestamp,
     sha256_hex,
 )
+from ..cohort_types import (
+    HistoricalCohortCase,
+    LegacyDisposition,
+    normalize_legacy_disposition,
+)
 from ..crypto import (
     AnySigner,
     serialize_signature_envelope,
-    validate_signature_envelope_structure,
-    verify_any_signature_envelope,
 )
 from ..ledger import (
     AccountRecord,
     CanonicalLedger,
     EntityRecord,
-    LedgerError,
     RecordProvenance,
     RelationshipRecord,
     SourceFileMeta,
     TransactionRecord,
 )
-
-if TYPE_CHECKING:
-    from ..replay import HistoricalCohortCase, LegacyDisposition
-
-INTAKE_MAPPING_VERSION = "argus-intake-mapping-v1"
-INTAKE_MAPPING_DIGEST_DOMAIN = b"argus.intake.mapping.v1"
-INTAKE_MAPPING_SIG_DOMAIN = b"argus.intake.mapping.sig.v1"
+from ..proof_envelopes import (
+    INTAKE_MAPPING_DIGEST_DOMAIN as INTAKE_MAPPING_DIGEST_DOMAIN,
+)
+from ..proof_envelopes import (
+    INTAKE_MAPPING_SIG_DOMAIN as INTAKE_MAPPING_SIG_DOMAIN,
+)
+from ..proof_envelopes import (
+    INTAKE_MAPPING_VERSION as INTAKE_MAPPING_VERSION,
+)
+from ..proof_envelopes import (
+    IntakeMappingCertificate as IntakeMappingCertificate,
+)
+from ..proof_envelopes import (
+    TMSFormat as TMSFormat,
+)
+from ..proof_envelopes import (
+    TMSIntakeError as TMSIntakeError,
+)
+from ..proof_envelopes import (
+    verify_intake_mapping_certificate as verify_intake_mapping_certificate,
+)
 
 MAX_TMS_BYTES: int = 50 * 1024 * 1024
 MAX_TMS_ROWS: int = 250_000
@@ -72,7 +88,6 @@ MAX_TMS_CELL_CHARS: int = 4_096
 MAX_SPEC_BYTES: int = 256 * 1024
 MAX_SPEC_LINES: int = 500
 
-TMSFormat = Literal["CSV", "JSONL", "JSON"]
 TimestampMode = Literal["ISO8601_UTC", "EPOCH_SECONDS", "EPOCH_MILLISECONDS"]
 
 _ISO_CCY_RE = re.compile(r"^[A-Z]{3,5}$")
@@ -161,10 +176,6 @@ _ENTITY_TYPE_ALIASES: Mapping[str, Literal["PERSON", "BUSINESS", "UNKNOWN"]] = {
 _INBOUND_DIRECTIONS: frozenset[str] = frozenset({"CREDIT", "CR", "INBOUND", "IN", "RECEIVE", "RECEIVED"})
 _OUTBOUND_DIRECTIONS: frozenset[str] = frozenset({"DEBIT", "DR", "OUTBOUND", "OUT", "SEND", "SENT"})
 _CRYPTO_CURRENCIES: frozenset[str] = frozenset({"USDC", "PYUSD", "USDT", "BTC", "ETH", "USDP"})
-
-
-class TMSIntakeError(LedgerError):
-    """Raised fail-closed on invalid TMS mapping specs, schema mismatches, floats, or conservation breaks."""
 
 
 class TMSMappingSpec(BaseModel):
@@ -458,142 +469,6 @@ TMS_PRESETS: Mapping[str, TMSMappingSpec] = {
 }
 
 TMS_PRESET_NAMES: tuple[str, ...] = tuple(sorted(TMS_PRESETS))
-
-
-@dataclass(frozen=True)
-class IntakeMappingCertificate:
-    """Cryptographically pinned provenance & conservation proof for external TMS ingestion."""
-
-    certificate_version: str
-    preset_or_spec_id: str
-    vendor: str
-    spec_digest: str
-    source_format: TMSFormat
-    source_filename: str
-    source_sha256: str
-    input_row_count: int
-    emitted_transaction_count: int
-    extracted_entity_count: int
-    extracted_account_count: int
-    extracted_relationship_count: int
-    extracted_cohort_case_count: int
-    total_volume_by_currency: dict[str, str]
-    status: Literal["VERIFIED"]
-    certificate_digest: str
-    collapsed_posting_leg_count: int = 0
-    signature: dict[str, str] | None = None
-
-    def body_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "certificate_version": self.certificate_version,
-            "preset_or_spec_id": self.preset_or_spec_id,
-            "vendor": self.vendor,
-            "spec_digest": self.spec_digest,
-            "source_format": self.source_format,
-            "source_filename": self.source_filename,
-            "source_sha256": self.source_sha256,
-            "input_row_count": self.input_row_count,
-            "emitted_transaction_count": self.emitted_transaction_count,
-            "extracted_entity_count": self.extracted_entity_count,
-            "extracted_account_count": self.extracted_account_count,
-            "extracted_relationship_count": self.extracted_relationship_count,
-            "extracted_cohort_case_count": self.extracted_cohort_case_count,
-            "total_volume_by_currency": {
-                k: str(v) for k, v in sorted(self.total_volume_by_currency.items())
-            },
-            "status": self.status,
-        }
-        if self.collapsed_posting_leg_count > 0:
-            out["collapsed_posting_leg_count"] = self.collapsed_posting_leg_count
-        return out
-
-    def to_dict(self) -> dict[str, Any]:
-        out = self.body_dict()
-        out["certificate_digest"] = self.certificate_digest
-        if self.signature is not None:
-            out["signature"] = dict(self.signature)
-        return out
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> IntakeMappingCertificate:
-        if not isinstance(data, Mapping):
-            raise TMSIntakeError("IntakeMappingCertificate payload must be a JSON object")
-        req_fields = (
-            "certificate_version",
-            "preset_or_spec_id",
-            "vendor",
-            "spec_digest",
-            "source_format",
-            "source_filename",
-            "source_sha256",
-            "input_row_count",
-            "emitted_transaction_count",
-            "extracted_entity_count",
-            "extracted_account_count",
-            "extracted_relationship_count",
-            "extracted_cohort_case_count",
-            "total_volume_by_currency",
-            "status",
-            "certificate_digest",
-        )
-        missing = [f for f in req_fields if f not in data]
-        if missing:
-            raise TMSIntakeError(f"IntakeMappingCertificate missing required field(s): {missing}")
-
-        fmt_raw = str(data["source_format"])
-        if fmt_raw not in ("CSV", "JSONL", "JSON"):
-            raise TMSIntakeError(f"Invalid IntakeMappingCertificate source_format: {fmt_raw!r}")
-        fmt_lit: TMSFormat = "CSV" if fmt_raw == "CSV" else ("JSONL" if fmt_raw == "JSONL" else "JSON")
-
-        status_raw = str(data["status"])
-        if status_raw != "VERIFIED":
-            raise TMSIntakeError(f"IntakeMappingCertificate status must be 'VERIFIED', got {status_raw!r}")
-
-        raw_vols = data["total_volume_by_currency"]
-        if not isinstance(raw_vols, Mapping):
-            raise TMSIntakeError("IntakeMappingCertificate total_volume_by_currency must be a mapping")
-        norm_vols: dict[str, str] = {}
-        for k, v in sorted(raw_vols.items()):
-            if isinstance(v, float):
-                raise TMSIntakeError(f"Binary float forbidden in total_volume_by_currency[{k!r}]")
-            norm_vols[str(k)] = decimal_string(parse_positive_money(str(v)))
-
-        def _non_neg_int(name: str) -> int:
-            raw = data[name]
-            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-                raise TMSIntakeError(f"IntakeMappingCertificate.{name} must be a non-negative integer")
-            return int(raw)
-
-        collapsed_raw = data.get("collapsed_posting_leg_count", 0)
-        if isinstance(collapsed_raw, bool) or not isinstance(collapsed_raw, int) or collapsed_raw < 0:
-            raise TMSIntakeError("IntakeMappingCertificate.collapsed_posting_leg_count must be a non-negative integer")
-        raw_sig = data.get("signature")
-        sig_out: dict[str, str] | None = None
-        if raw_sig is not None:
-            if not isinstance(raw_sig, Mapping):
-                raise TMSIntakeError("IntakeMappingCertificate.signature must be a JSON object")
-            sig_out = {str(k): str(v) for k, v in raw_sig.items()}
-
-        return cls(
-            certificate_version=str(data["certificate_version"]),
-            preset_or_spec_id=str(data["preset_or_spec_id"]),
-            vendor=str(data["vendor"]),
-            spec_digest=str(data["spec_digest"]),
-            source_format=fmt_lit,
-            source_filename=str(data["source_filename"]),
-            source_sha256=str(data["source_sha256"]),
-            input_row_count=_non_neg_int("input_row_count"),
-            emitted_transaction_count=_non_neg_int("emitted_transaction_count"),
-            extracted_entity_count=_non_neg_int("extracted_entity_count"),
-            extracted_account_count=_non_neg_int("extracted_account_count"),
-            extracted_relationship_count=_non_neg_int("extracted_relationship_count"),
-            extracted_cohort_case_count=_non_neg_int("extracted_cohort_case_count"),
-            total_volume_by_currency=norm_vols,
-            status="VERIFIED",
-            certificate_digest=str(data["certificate_digest"]),
-            collapsed_posting_leg_count=int(collapsed_raw),
-            signature=sig_out,
-        )
 
 
 @dataclass(frozen=True)
@@ -982,92 +857,6 @@ def _infer_account_type(currency: str, payment_format: str | None) -> Literal["C
     return "CHECKING"
 
 
-def verify_intake_mapping_certificate(
-    cert: IntakeMappingCertificate | Mapping[str, Any],
-    ledger: CanonicalLedger,
-    *,
-    public_key_pem: bytes | None = None,
-    allow_unkeyed_structural_only: bool = True,
-) -> tuple[bool, list[str]]:
-    """Verify IntakeMappingCertificate digest, optional asymmetric signature, and row/amount/source parity."""
-    errors: list[str] = []
-    try:
-        cert_obj = (
-            cert
-            if isinstance(cert, IntakeMappingCertificate)
-            else IntakeMappingCertificate.from_dict(cert)
-        )
-    except TMSIntakeError as exc:
-        return False, [str(exc)]
-
-    if cert_obj.certificate_version != INTAKE_MAPPING_VERSION:
-        errors.append(
-            f"Unsupported IntakeMappingCertificate version {cert_obj.certificate_version!r} "
-            f"(expected {INTAKE_MAPPING_VERSION!r})"
-        )
-    expected_digest = canonical_digest(cert_obj.body_dict(), domain=INTAKE_MAPPING_DIGEST_DOMAIN)
-    if cert_obj.certificate_digest != expected_digest:
-        errors.append(
-            f"IntakeMappingCertificate digest mismatch: claimed {cert_obj.certificate_digest}, "
-            f"computed {expected_digest}"
-        )
-
-    actual_tx_count = len(ledger.transactions)
-    expected_post_collapse = cert_obj.emitted_transaction_count - cert_obj.collapsed_posting_leg_count
-    if actual_tx_count != expected_post_collapse:
-        errors.append(
-            f"Intake row conservation violation: certificate post-collapse count="
-            f"{expected_post_collapse} (emitted={cert_obj.emitted_transaction_count}, "
-            f"collapsed={cert_obj.collapsed_posting_leg_count}) != ledger transactions={actual_tx_count}"
-        )
-
-    by_ccy: dict[str, list[Decimal]] = {}
-    for tx in ledger.transactions.values():
-        try:
-            by_ccy.setdefault(tx.currency, []).append(Decimal(tx.amount))
-        except InvalidOperation:
-            errors.append(f"Invalid ledger transaction amount on {tx.id}")
-    actual_vols = {ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(by_ccy.items())}
-    if actual_vols != cert_obj.total_volume_by_currency:
-        errors.append(
-            f"Intake volume conservation violation: certificate total_volume_by_currency="
-            f"{cert_obj.total_volume_by_currency} != ledger={actual_vols}"
-        )
-
-    if ledger.source_files:
-        if not any(sf.sha256 == cert_obj.source_sha256 for sf in ledger.source_files):
-            errors.append(
-                f"Intake source_sha256 {cert_obj.source_sha256} not pinned in ledger.source_files"
-            )
-
-    if public_key_pem is not None:
-        if cert_obj.signature is None:
-            errors.append("public_key_pem supplied, but IntakeMappingCertificate is unsigned")
-        else:
-            ok_sig, sig_err = verify_any_signature_envelope(
-                public_key_pem,
-                INTAKE_MAPPING_SIG_DOMAIN,
-                expected_digest,
-                cert_obj.signature,
-            )
-            if not ok_sig or cert_obj.signature.get("signed_digest") != expected_digest:
-                errors.append(
-                    f"IntakeMappingCertificate signature invalid: {sig_err or 'signed_digest mismatch'}"
-                )
-    elif cert_obj.signature is not None:
-        ok_struct, struct_err = validate_signature_envelope_structure(
-            INTAKE_MAPPING_SIG_DOMAIN,
-            expected_digest,
-            cert_obj.signature,
-        )
-        if not ok_struct:
-            errors.append(f"IntakeMappingCertificate signature structure invalid: {struct_err}")
-        elif not allow_unkeyed_structural_only:
-            errors.append("public_key_pem required to verify signed IntakeMappingCertificate")
-
-    return len(errors) == 0, errors
-
-
 def ingest_external_tms_export(
     source: Path | bytes | str,
     *,
@@ -1083,8 +872,6 @@ def ingest_external_tms_export(
     and `legacy_disposition_col` and the export populates them, enabling immediate `<10`-minute
     shadow-audit & Below-the-Line replay on live vendor extracts.
     """
-    from ..replay import HistoricalCohortCase, normalize_legacy_disposition
-
     if isinstance(source, Path):
         if not source.is_file():
             raise TMSIntakeError(f"TMS export file does not exist: {source}")

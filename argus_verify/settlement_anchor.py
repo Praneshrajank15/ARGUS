@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any
 
 from .adapters.iso20022 import (
     Camt029ResolutionBatch,
@@ -44,20 +44,33 @@ from .canonical import (
 from .crypto import (
     AnySigner,
     serialize_signature_envelope,
-    validate_signature_envelope_structure,
-    verify_any_signature_envelope,
 )
 from .ledger import CanonicalLedger
-
-SETTLEMENT_ANCHOR_VERSION = "argus-settlement-anchor-v1"
-SETTLEMENT_ANCHOR_DIGEST_DOMAIN = b"argus.settlement.anchor.v1"
-SETTLEMENT_ANCHOR_SIG_DOMAIN = b"argus.settlement.anchor.sig.v1"
+from .proof_envelopes import (
+    SETTLEMENT_ANCHOR_DIGEST_DOMAIN as SETTLEMENT_ANCHOR_DIGEST_DOMAIN,
+)
+from .proof_envelopes import (
+    SETTLEMENT_ANCHOR_SIG_DOMAIN as SETTLEMENT_ANCHOR_SIG_DOMAIN,
+)
+from .proof_envelopes import (
+    SETTLEMENT_ANCHOR_VERSION as SETTLEMENT_ANCHOR_VERSION,
+)
+from .proof_envelopes import (
+    SettlementAnchorCertificate as SettlementAnchorCertificate,
+)
+from .proof_envelopes import (
+    SettlementStatus as SettlementStatus,
+)
+from .proof_envelopes import (
+    SettlementViolation as SettlementViolation,
+)
+from .proof_envelopes import (
+    verify_settlement_anchor_signature as verify_settlement_anchor_signature,
+)
 
 ERC20_TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 MAX_RLP_DEPTH: int = 32
 MAX_MATERIALIZED_MISSING_IMADS: int = 256
-
-SettlementStatus = Literal["VERIFIED", "FAILED"]
 
 _IMAD_22_RE = re.compile(r"^([0-9]{8})([A-Z0-9]{8})([0-9]{6})$")
 _HEX_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]+$")
@@ -845,31 +858,6 @@ class FedwireSequenceWindow:
 
 
 @dataclass(frozen=True)
-class SettlementViolation:
-    """Deterministic upstream settlement or ETL completeness break."""
-
-    code: str
-    rail: str
-    reference_id: str
-    message: str
-    expected: str | None = None
-    observed: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "code": self.code,
-            "rail": self.rail,
-            "reference_id": self.reference_id,
-            "message": self.message,
-        }
-        if self.expected is not None:
-            out["expected"] = self.expected
-        if self.observed is not None:
-            out["observed"] = self.observed
-        return out
-
-
-@dataclass(frozen=True)
 class FedwireContinuityReport:
     """Result of auditing Fedwire 22-char IMAD/OMAD sequence continuity."""
 
@@ -1066,137 +1054,6 @@ def audit_fedwire_imad_continuity(
 
 
 # ── 4-Way Upstream ETL-to-Warehouse-to-Ledger Certificate (`pi_SETTLE`) ──────
-
-
-@dataclass(frozen=True)
-class SettlementAnchorCertificate:
-    """Ed25519-signed external multi-rail settlement & upstream ETL completeness certificate."""
-
-    certificate_version: str
-    certificate_id: str
-    anchored_at_utc: str
-    status: SettlementStatus
-    ledger_namespace: str
-    ledger_digest: str
-    rails_verified: tuple[str, ...]
-    anchored_event_count: int
-    warehouse_checked: bool
-    camt053_conservation: tuple[dict[str, Any], ...]
-    fedwire_continuity: dict[str, Any] | None
-    evm_verified_receipts: tuple[dict[str, Any], ...]
-    violations: tuple[SettlementViolation, ...]
-    anchor_digest: str
-    signature: dict[str, str] | None = None
-    instant_rail_recalls: tuple[dict[str, Any], ...] = ()
-
-    def body_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "certificate_version": self.certificate_version,
-            "certificate_id": self.certificate_id,
-            "anchored_at_utc": self.anchored_at_utc,
-            "status": self.status,
-            "ledger_namespace": self.ledger_namespace,
-            "ledger_digest": self.ledger_digest,
-            "rails_verified": list(self.rails_verified),
-            "anchored_event_count": self.anchored_event_count,
-            "warehouse_checked": self.warehouse_checked,
-            "camt053_conservation": [dict(c) for c in self.camt053_conservation],
-            "fedwire_continuity": dict(self.fedwire_continuity) if self.fedwire_continuity else None,
-            "evm_verified_receipts": [dict(r) for r in self.evm_verified_receipts],
-            "violations": [v.to_dict() for v in self.violations],
-        }
-        if self.instant_rail_recalls:
-            out["instant_rail_recalls"] = [dict(x) for x in self.instant_rail_recalls]
-        return out
-
-    def to_dict(self) -> dict[str, Any]:
-        out = self.body_dict()
-        out["anchor_digest"] = self.anchor_digest
-        if self.signature is not None:
-            out["signature"] = dict(self.signature)
-        return out
-
-    def ledger_summary(self) -> dict[str, Any]:
-        """Compact summary embedded in `CanonicalLedger.reconciliation['settlement_anchor']`."""
-        return self.to_dict()
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SettlementAnchorCertificate:
-        raw_status = str(data["status"])
-        status_lit: SettlementStatus = "VERIFIED" if raw_status == "VERIFIED" else "FAILED"
-        viols = tuple(
-            SettlementViolation(
-                code=str(v["code"]),
-                rail=str(v["rail"]),
-                reference_id=str(v["reference_id"]),
-                message=str(v["message"]),
-                expected=str(v["expected"]) if v.get("expected") is not None else None,
-                observed=str(v["observed"]) if v.get("observed") is not None else None,
-            )
-            for v in (data.get("violations") or ())
-        )
-        raw_fed = data.get("fedwire_continuity")
-        raw_sig = data.get("signature")
-        return cls(
-            certificate_version=str(data["certificate_version"]),
-            certificate_id=str(data["certificate_id"]),
-            anchored_at_utc=str(data["anchored_at_utc"]),
-            status=status_lit,
-            ledger_namespace=str(data["ledger_namespace"]),
-            ledger_digest=str(data["ledger_digest"]),
-            rails_verified=tuple(str(r) for r in (data.get("rails_verified") or ())),
-            anchored_event_count=int(data["anchored_event_count"]),
-            warehouse_checked=bool(data.get("warehouse_checked", False)),
-            camt053_conservation=tuple(dict(c) for c in (data.get("camt053_conservation") or ())),
-            fedwire_continuity=dict(raw_fed) if isinstance(raw_fed, Mapping) else None,
-            evm_verified_receipts=tuple(dict(r) for r in (data.get("evm_verified_receipts") or ())),
-            violations=viols,
-            anchor_digest=str(data["anchor_digest"]),
-            signature={str(k): str(v) for k, v in raw_sig.items()} if isinstance(raw_sig, Mapping) else None,
-            instant_rail_recalls=tuple(dict(x) for x in (data.get("instant_rail_recalls") or ())),
-        )
-
-
-def verify_settlement_anchor_signature(
-    certificate: SettlementAnchorCertificate | Mapping[str, Any],
-    *,
-    public_key_pem: bytes | None = None,
-) -> tuple[bool, list[str]]:
-    """Recompute RFC-8785 `anchor_digest` and optionally verify Ed25519 / Hybrid PQC signature."""
-    cert = (
-        certificate
-        if isinstance(certificate, SettlementAnchorCertificate)
-        else SettlementAnchorCertificate.from_dict(certificate)
-    )
-    errors: list[str] = []
-    expected_digest = canonical_digest(cert.body_dict(), domain=SETTLEMENT_ANCHOR_DIGEST_DOMAIN)
-    if cert.anchor_digest != expected_digest:
-        errors.append(
-            f"SettlementAnchorCertificate digest mismatch: observed={cert.anchor_digest}, expected={expected_digest}"
-        )
-    if cert.status == "VERIFIED" and cert.violations:
-        errors.append("SettlementAnchorCertificate claims VERIFIED despite non-empty violations")
-    if public_key_pem is not None:
-        if not cert.signature:
-            errors.append("SettlementAnchorCertificate missing signature while public_key_pem was supplied")
-        else:
-            ok_sig, sig_err = verify_any_signature_envelope(
-                public_key_pem,
-                SETTLEMENT_ANCHOR_SIG_DOMAIN,
-                expected_digest,
-                cert.signature,
-            )
-            if not ok_sig:
-                errors.append(f"SettlementAnchorCertificate signature failed: {sig_err}")
-    elif cert.signature is not None:
-        ok_struct, struct_err = validate_signature_envelope_structure(
-            SETTLEMENT_ANCHOR_SIG_DOMAIN,
-            expected_digest,
-            cert.signature,
-        )
-        if not ok_struct:
-            errors.append(f"SettlementAnchorCertificate signature envelope structurally invalid: {struct_err}")
-    return len(errors) == 0, errors
 
 
 def _read_warehouse_tx_index(

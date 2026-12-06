@@ -22,7 +22,7 @@ from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Any
 
 from .canonical import decimal_string, exact_sum, parse_non_negative_money, parse_utc_timestamp
-from .claim_ir import validate_exclusion_explanation
+from .ir_types import validate_exclusion_explanation
 from .ledger import CanonicalLedger, TransactionRecord
 from .proposer import NoThresholdBreachClaim, ProposedInvestigation, ReversalClearanceClaim
 

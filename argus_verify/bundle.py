@@ -85,6 +85,14 @@ from .policy import (
     evaluate_policy_pack_exact,
     extract_subject_policy_metrics,
 )
+from .proof_envelopes import (
+    IntakeMappingCertificate,
+    SettlementAnchorCertificate,
+    SQLCompletenessCertificate,
+    verify_intake_mapping_certificate,
+    verify_settlement_anchor_signature,
+    verify_sql_certificate_signature,
+)
 from .proposer import (
     AgentDelegation,
     NoThresholdBreachClaim,
@@ -93,9 +101,7 @@ from .proposer import (
     TemporalOwnershipClaim,
 )
 from .selective_disclosure import SaltedClaimTree, verify_salted_claim_tree
-from .settlement_anchor import SettlementAnchorCertificate, verify_settlement_anchor_signature
 from .smt_policy import SMTConfig, is_smt_available
-from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
 from .trajectory import AgentInvestigationTrace
 from .transparency import InclusionProof, SignedTreeHead, TransparencyLog, verify_inclusion_proof
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
@@ -2515,8 +2521,6 @@ def verify_bundle_files(
         raw_intake = embedded_ledger.reconciliation.get("intake_mapping")
         sig_im_digest = signatures.get("intake_mapping_digest")
         if isinstance(raw_intake, Mapping):
-            from .adapters.tms_intake import IntakeMappingCertificate, verify_intake_mapping_certificate
-
             try:
                 im_cert = IntakeMappingCertificate.from_dict(raw_intake)
                 intake_mapping_digest = im_cert.certificate_digest

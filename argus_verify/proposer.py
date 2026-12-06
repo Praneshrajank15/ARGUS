@@ -13,8 +13,8 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .canonical import canonical_digest, parse_utc_timestamp
-from .claim_ir import ClaimIR, ClaimIRCompilationProof, StructuredExclusion, TypedHole
 from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
+from .ir_types import ClaimIR, ClaimIRCompilationProof, StructuredExclusion, TypedHole
 
 AGENT_DELEGATION_DIGEST_DOMAIN = b"argus.agent.delegation.v1"
 AGENT_DELEGATION_SIG_DOMAIN = b"argus.agent.delegation.sig.v1"

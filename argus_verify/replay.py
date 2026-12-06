@@ -30,16 +30,27 @@ from .canonical import (
     uuid7_from_digest,
     wilson_score_interval,
 )
-from .claim_ir import (
+from .cohort_types import (
+    HistoricalCohortCase as HistoricalCohortCase,
+)
+from .cohort_types import (
+    LegacyDisposition as LegacyDisposition,
+)
+from .cohort_types import (
+    ReplayError as ReplayError,
+)
+from .cohort_types import (
+    normalize_legacy_disposition as normalize_legacy_disposition,
+)
+from .completeness import check_material_completeness, resolve_subject_accounts
+from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
+from .ir_compiler import compile_claim_ir_to_proposal
+from .ir_types import (
     AggregateMetricBinding,
     ClaimIR,
     EventLegBinding,
     TemporalOwnershipBinding,
-    TypedHole,
-    compile_claim_ir_to_proposal,
 )
-from .completeness import check_material_completeness, resolve_subject_accounts
-from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 from .ledger import CanonicalLedger
 from .policy import (
     ALL_POLICY_ATTRIBUTES,
@@ -52,9 +63,9 @@ from .policy import (
     evaluate_policy_pack_exact,
     extract_subject_policy_metrics,
 )
+from .proof_envelopes import SQLCompletenessCertificate, verify_sql_certificate_signature
 from .proposer import NarrativeSections, ProposedInvestigation
 from .smt_policy import SMTConfig, check_policy_regression_smt, is_smt_available
-from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
 REPLAY_REPORT_VERSION = "argus-replay-cohort-v1"
@@ -94,7 +105,6 @@ ReplayCategory = Literal[
     "GROUNDING_DEFECT_CAUGHT",
     "MLRO_TYPED_HOLE_REQUIRED",
 ]
-LegacyDisposition = Literal["FILE_SAR", "NO_SAR", "ESCALATE"]
 
 ALL_REPLAY_CATEGORIES: tuple[ReplayCategory, ...] = (
     "CONFIRMED_MATCH",
@@ -103,23 +113,6 @@ ALL_REPLAY_CATEGORIES: tuple[ReplayCategory, ...] = (
     "GROUNDING_DEFECT_CAUGHT",
     "MLRO_TYPED_HOLE_REQUIRED",
 )
-
-_DISPOSITION_ALIASES: dict[str, LegacyDisposition] = {
-    "FILE_SAR": "FILE_SAR",
-    "SAR": "FILE_SAR",
-    "SAR_ESCALATION_DRAFT": "FILE_SAR",
-    "ESCALATED_SAR": "FILE_SAR",
-    "FILED": "FILE_SAR",
-    "NO_SAR": "NO_SAR",
-    "DISMISS": "NO_SAR",
-    "FALSE_POSITIVE": "NO_SAR",
-    "AUTO_DISPOSITION_NO_SAR": "NO_SAR",
-    "CLOSED_NO_SAR": "NO_SAR",
-    "ESCALATE": "ESCALATE",
-    "ESCALATE_HUMAN_REVIEW": "ESCALATE",
-    "REVIEW": "ESCALATE",
-    "PENDING_MLRO": "ESCALATE",
-}
 
 _TO_PROPOSAL_DISPOSITION: dict[
     LegacyDisposition,
@@ -145,10 +138,6 @@ _MLRO_HOLE_CODES: frozenset[str] = frozenset({
 })
 
 
-class ReplayError(ValueError):
-    """Raised on malformed historical cohort records or override fixtures."""
-
-
 def _parse_replay_category(raw: str) -> ReplayCategory:
     if raw == "CONFIRMED_MATCH":
         return "CONFIRMED_MATCH"
@@ -161,32 +150,6 @@ def _parse_replay_category(raw: str) -> ReplayCategory:
     if raw == "MLRO_TYPED_HOLE_REQUIRED":
         return "MLRO_TYPED_HOLE_REQUIRED"
     raise ReplayError(f"Unknown replay_category in fixture: {raw!r}")
-
-
-def normalize_legacy_disposition(raw: str) -> LegacyDisposition:
-    """Normalize legacy TMS disposition labels to FILE_SAR, NO_SAR, or ESCALATE."""
-    key = raw.strip().upper().replace("-", "_").replace(" ", "_")
-    if key not in _DISPOSITION_ALIASES:
-        raise ReplayError(f"Unsupported legacy disposition '{raw}' (expected FILE_SAR, NO_SAR, or ESCALATE)")
-    return _DISPOSITION_ALIASES[key]
-
-
-@dataclass(frozen=True)
-class HistoricalCohortCase:
-    """One historical bank disposition record to shadow-audit against argus-verify."""
-
-    case_id: str
-    subject_id: str
-    legacy_disposition: LegacyDisposition
-    ledger: CanonicalLedger | Mapping[str, Any] | None = None
-    proposal: ProposedInvestigation | Mapping[str, Any] | None = None
-    sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None
-    window_start_utc: str | None = None
-    window_end_utc: str | None = None
-    cited_event_ids: tuple[str, ...] = ()
-    typed_holes: tuple[TypedHole, ...] = ()
-    legacy_analyst_id: str | None = None
-    legacy_notes: str = ""
 
 
 @dataclass(frozen=True)
@@ -1806,6 +1769,105 @@ def verify_btl_governance_report(
     return len(errors) == 0, errors
 
 
+def _coerce_replay_ledger(
+    ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
+    *,
+    namespace: str = "sdk_replay",
+    intake_map: Any = None,
+) -> CanonicalLedger:
+    if isinstance(ledger, ProposedInvestigation):
+        raise TypeError(
+            "Expected CanonicalLedger as ledger argument; got ProposedInvestigation instead"
+        )
+    if isinstance(ledger, CanonicalLedger):
+        return ledger
+    if intake_map is not None:
+        from .adapters.tms_intake import ingest_external_tms_export
+
+        if isinstance(ledger, (str, Path)):
+            return ingest_external_tms_export(
+                ledger,
+                spec_or_preset=intake_map,
+                namespace=namespace,
+            ).ledger
+        raw_json = json.dumps(dict(ledger)).encode("utf-8")
+        return ingest_external_tms_export(
+            raw_json,
+            spec_or_preset=intake_map,
+            namespace=namespace,
+            source_format="JSON",
+        ).ledger
+    if isinstance(ledger, (str, Path)):
+        p = Path(ledger)
+        if p.is_dir():
+            from .adapters.csv_intake import load_canonical_csv_dir
+
+            return load_canonical_csv_dir(p, namespace)
+        return CanonicalLedger.from_dict(json.loads(p.read_text(encoding="utf-8")))
+    return CanonicalLedger.from_dict(dict(ledger))
+
+
+def _load_or_compile_replay_policy(source: Path | str) -> BankPolicyPack:
+    from .policy_compiler import compile_policy_from_json, compile_sop_policy
+
+    p = Path(source)
+    if p.suffix.lower() in (".yaml", ".yml", ".csv"):
+        return compile_sop_policy(p, require_smt_audit=False).pack
+    raw = p.read_text(encoding="utf-8")
+    try:
+        return BankPolicyPack.model_validate_json(raw)
+    except Exception:
+        return compile_policy_from_json(raw.encode("utf-8"), require_smt_audit=False).pack
+
+
+def replay_cohort_auto(
+    cases: Sequence[HistoricalCohortCase] | Path | str | bytes,
+    *,
+    ledger: CanonicalLedger | Mapping[str, Any] | Path | str | None = None,
+    policy: BankPolicyPack | Path | str | None = None,
+    smt_config: SMTConfig | None = None,
+    replayed_at_utc: str | None = None,
+    namespace: str = "sdk_replay",
+    intake_map: Any = None,
+) -> CohortReplayReport:
+    """Shadow-audit a historical bank disposition cohort read-only (downward S3 helper)."""
+    default_led: CanonicalLedger | None = None
+    if intake_map is not None and isinstance(cases, (Path, str, bytes)):
+        from .adapters.tms_intake import ingest_external_tms_export
+
+        ingested = ingest_external_tms_export(cases, spec_or_preset=intake_map, namespace=namespace)
+        cohort_cases = ingested.cohort_cases
+        default_led = (
+            _coerce_replay_ledger(ledger, namespace=namespace, intake_map=intake_map)
+            if ledger is not None
+            else ingested.ledger
+        )
+    else:
+        cohort_cases = (
+            load_historical_cohort_csv(cases)
+            if isinstance(cases, (Path, str, bytes))
+            else list(cases)
+        )
+        default_led = (
+            _coerce_replay_ledger(ledger, namespace=namespace, intake_map=intake_map)
+            if ledger is not None
+            else None
+        )
+    pack: BankPolicyPack | None = None
+    if isinstance(policy, BankPolicyPack):
+        pack = policy
+    elif isinstance(policy, (str, Path)):
+        pack = _load_or_compile_replay_policy(policy)
+    return replay_historical_cohort(
+        cohort_cases,
+        default_ledger=default_led,
+        policy_pack=pack,
+        smt_config=smt_config,
+        replayed_at_utc=replayed_at_utc,
+        allow_exact_policy_fallback=True,
+    )
+
+
 class _CallableReplayModule(types.ModuleType):
     """Keep `argus_verify.replay(...)` callable even after `import argus_verify.replay` binds this submodule."""
 
@@ -1820,9 +1882,7 @@ class _CallableReplayModule(types.ModuleType):
         namespace: str = "sdk_replay",
         intake_map: Any = None,
     ) -> CohortReplayReport:
-        from . import _replay_sdk
-
-        return _replay_sdk(
+        return replay_cohort_auto(
             cases,
             ledger=ledger,
             policy=policy,
