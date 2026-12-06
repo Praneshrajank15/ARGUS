@@ -15,6 +15,8 @@ exit code `2` on any non-negotiable `CLAUDE.md` architectural or hygiene violati
 from __future__ import annotations
 
 import argparse
+import ast
+import collections
 import json
 import os
 import re
@@ -26,6 +28,79 @@ from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Canonical architectural strata S0 (foundation) -> S6 (root PEP 562 gateway & CLI).
+# Every runtime import (top-level or function-scoped, excluding TYPE_CHECKING) MUST satisfy
+# `MODULE_STRATA[src] >= MODULE_STRATA[dst]` AND form zero Tarjan SCCs > 1 (strict DAG).
+MODULE_STRATA: dict[str, int] = {
+    # Stratum 0: Sovereign Foundation (version, canonical math, confidentiality, crypto, envelopes, transparency)
+    "argus_verify._version": 0,
+    "argus_verify.canonical": 0,
+    "argus_verify.confidentiality": 0,
+    "argus_verify.crypto": 0,
+    "argus_verify.kms": 0,
+    "argus_verify.cose_scitt": 0,
+    "argus_verify.transparency": 0,
+    "argus_verify.selective_disclosure": 0,
+    "argus_verify.proof_envelopes": 0,
+    # Stratum 1: Bi-Temporal Ledger, Cohort Types, Intake Adapters & Upstream Rail Provers
+    "argus_verify.cohort_types": 1,
+    "argus_verify.ledger": 1,
+    "argus_verify.adapters.csv_intake": 1,
+    "argus_verify.adapters.iso20022": 1,
+    "argus_verify.adapters.tms_intake": 1,
+    "argus_verify.adapters.amlworld": 1,
+    "argus_verify.adapters": 1,
+    "argus_verify.sql_proof": 1,
+    "argus_verify.settlement_anchor": 1,
+    "argus_verify.reconciliation": 1,
+    "argus_verify.interbank": 1,
+    # Stratum 2: Deterministic Verification Core, IR Types/Compiler, Policy/Z3 & Regulatory Compilers
+    "argus_verify.ir_types": 2,
+    "argus_verify.ir_compiler": 2,
+    "argus_verify.proposer": 2,
+    "argus_verify.prose_ast": 2,
+    "argus_verify.trajectory": 2,
+    "argus_verify.completeness": 2,
+    "argus_verify.policy": 2,
+    "argus_verify.smt_policy": 2,
+    "argus_verify.policy_compiler": 2,
+    "argus_verify.verifier": 2,
+    "argus_verify.repair": 2,
+    "argus_verify.claim_ir": 2,
+    "argus_verify.fincen_xml": 2,
+    "argus_verify.goaml_xml": 2,
+    "argus_verify.federation": 2,
+    # Stratum 3: Archival Bundles, Population Queue, Longitudinal, Replay, Drift & Canary
+    "argus_verify.bundle": 3,
+    "argus_verify.queue_completeness": 3,
+    "argus_verify.longitudinal": 3,
+    "argus_verify.replay": 3,
+    "argus_verify.drift": 3,
+    "argus_verify.canary": 3,
+    # Stratum 4: Shared Application Kernel, Dual-Surface Proof Inspector & MRM Dossier
+    "argus_verify.ui.security": 4,
+    "argus_verify.ui.negotiation": 4,
+    "argus_verify.ui.spans": 4,
+    "argus_verify.ui.demo_seeds": 4,
+    "argus_verify.ui.view_model": 4,
+    "argus_verify.ui.html_renderer": 4,
+    "argus_verify.ui.markdown_renderer": 4,
+    "argus_verify.ui.showcase": 4,
+    "argus_verify.ui": 4,
+    "argus_verify.dossier": 4,
+    "argus_verify.kernel": 4,
+    # Stratum 5: External Transport Surfaces & Demo Showcase
+    "argus_verify.demo": 5,
+    "argus_verify.mcp_server": 5,
+    "argus_verify.llm_adapter": 5,
+    "argus_verify.server": 5,
+    # Stratum 6: Root PEP 562 Gateway & CLI Dispatcher
+    "argus_verify.cli": 6,
+    "argus_verify": 6,
+}
+
+_SPLIT_CONFIDENTIALITY_TABLE_RE = re.compile(r"(?m)^_FORBIDDEN_(?:SALT|PUBLIC)_KEYS\b")
 
 REQUIRED_CORE_DEPS: tuple[str, ...] = (
     "cryptography>=43.0.0",
@@ -190,6 +265,15 @@ def check_files_hygiene(
                 is_test_file = path.name.startswith("test_") or any(p.lower() == "tests" for p in path.parts)
                 if is_test_file and _UNITTEST_MOCK_RE.search(text):
                     violations.append(f"MOCK_FORBIDDEN_IN_TESTS: {path}")
+                if (
+                    "argus_verify" in path.parts
+                    and path.name != "confidentiality.py"
+                    and _SPLIT_CONFIDENTIALITY_TABLE_RE.search(text)
+                ):
+                    violations.append(
+                        f"SINGLE_CONFIDENTIALITY_AUTHORITY_VIOLATION: ad-hoc salt/key guard table in {path} "
+                        "(use argus_verify.confidentiality)"
+                    )
 
     if pyproject_path is not None and pyproject_path.exists():
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
@@ -198,6 +282,204 @@ def check_files_hygiene(
             violations.append(
                 f"CORE_4DEP_PURITY_DRIFT: expected {list(REQUIRED_CORE_DEPS)}, got {list(deps)}"
             )
+
+    return violations
+
+
+def _module_name_for_path(path: Path, repo_root: Path) -> str:
+    rel = path.resolve().relative_to(repo_root.resolve()).with_suffix("")
+    parts = list(rel.parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _walk_runtime_imports(
+    nodes: list[ast.stmt],
+    *,
+    me: str,
+    py_file: Path,
+    repo_root: Path,
+    adj: dict[str, set[str]],
+    bypasses: list[str],
+) -> None:
+    for node in nodes:
+        if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
+            continue
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("argus_verify") and alias.name != me:
+                    adj[me].add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level > 0:
+                pkg_parts = list(py_file.resolve().relative_to(repo_root.resolve()).parent.parts)
+                if node.level > 1:
+                    pkg_parts = pkg_parts[: -(node.level - 1)]
+                full = ".".join(pkg_parts + ([base] if base else []))
+            else:
+                full = base
+            if full.startswith("argus_verify"):
+                for alias in node.names:
+                    cand = f"{full}.{alias.name}"
+                    cand_py = repo_root.joinpath(*cand.split(".")).with_suffix(".py")
+                    cand_pkg = repo_root.joinpath(*cand.split(".")) / "__init__.py"
+                    target = cand if (cand_py.exists() or cand_pkg.exists()) else full
+                    if target != me:
+                        adj[me].add(target)
+        if me != "argus_verify":
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "import_module"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.Constant)
+                    and isinstance(sub.args[0].value, str)
+                    and (
+                        sub.args[0].value.startswith("argus_verify")
+                        or sub.args[0].value.startswith(".")
+                    )
+                ):
+                    bypasses.append(f"{me}:{sub.lineno} dynamic import_module({sub.args[0].value!r})")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _walk_runtime_imports(
+                node.body, me=me, py_file=py_file, repo_root=repo_root, adj=adj, bypasses=bypasses
+            )
+        else:
+            for attr in ("body", "orelse", "finalbody", "handlers"):
+                child_list = getattr(node, attr, None)
+                if isinstance(child_list, list):
+                    _walk_runtime_imports(
+                        [c for c in child_list if isinstance(c, ast.stmt)],
+                        me=me,
+                        py_file=py_file,
+                        repo_root=repo_root,
+                        adj=adj,
+                        bypasses=bypasses,
+                    )
+
+
+def _tarjan_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
+    index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    result: list[list[str]] = []
+
+    def strongconnect(v: str) -> None:
+        nonlocal index
+        indices[v] = index
+        lowlink[v] = index
+        index += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(graph.get(v, ())):
+            if w not in graph:
+                continue
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1:
+                result.append(sorted(comp))
+
+    for node in sorted(graph):
+        if node not in indices:
+            strongconnect(node)
+    return result
+
+
+def check_architecture_invariants(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Enforce zero-cycle S0..S6 DAG, single confidentiality authority, and SDK export bijection."""
+    pkg_root = repo_root / "argus_verify"
+    if not pkg_root.is_dir():
+        return []
+    violations: list[str] = []
+    adj: dict[str, set[str]] = collections.defaultdict(set)
+    bypasses: list[str] = []
+
+    for py_file in sorted(pkg_root.rglob("*.py")):
+        me = _module_name_for_path(py_file, repo_root)
+        adj.setdefault(me, set())
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_file))
+        _walk_runtime_imports(
+            tree.body, me=me, py_file=py_file, repo_root=repo_root, adj=adj, bypasses=bypasses
+        )
+        if py_file.name != "confidentiality.py" and _SPLIT_CONFIDENTIALITY_TABLE_RE.search(src):
+            violations.append(
+                f"SINGLE_CONFIDENTIALITY_AUTHORITY_VIOLATION: ad-hoc salt/key guard table in {py_file}"
+            )
+
+    for bp in bypasses:
+        violations.append(f"AST_DAG_BYPASS_FORBIDDEN: {bp}")
+
+    unclassified = sorted(m for m in adj if m not in MODULE_STRATA)
+    if unclassified:
+        violations.append(f"AST_DAG_UNCLASSIFIED_MODULES: {unclassified}")
+
+    sccs = _tarjan_sccs(adj)
+    if sccs:
+        violations.append(f"AST_DAG_RUNTIME_CYCLE_DETECTED: {sccs}")
+
+    for src_mod, targets in sorted(adj.items()):
+        if src_mod not in MODULE_STRATA:
+            continue
+        for dst_mod in sorted(targets):
+            if dst_mod in MODULE_STRATA and MODULE_STRATA[src_mod] < MODULE_STRATA[dst_mod]:
+                violations.append(
+                    f"AST_DAG_UPWARD_IMPORT: S{MODULE_STRATA[src_mod]} {src_mod} -> "
+                    f"S{MODULE_STRATA[dst_mod]} {dst_mod}"
+                )
+
+    init_py = pkg_root / "__init__.py"
+    if init_py.is_file():
+        init_tree = ast.parse(init_py.read_text(encoding="utf-8"), filename=str(init_py))
+        tc_exports: set[str] = set()
+        lazy_exports: set[str] = set()
+        primary_fns: set[str] = set()
+        all_exports: set[str] = set()
+        for node in init_tree.body:
+            if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
+                for stmt in node.body:
+                    if isinstance(stmt, ast.ImportFrom) and stmt.level >= 1:
+                        for alias in stmt.names:
+                            if alias.asname == alias.name:
+                                tc_exports.add(alias.name)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id == "_LAZY_MODULE_EXPORTS" and isinstance(node.value, ast.Dict):
+                    for v_node in node.value.values:
+                        if isinstance(v_node, ast.Tuple):
+                            for elt in v_node.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                    lazy_exports.add(elt.value)
+                elif node.target.id == "PRIMARY_SDK_EXPORTS" and isinstance(node.value, ast.Tuple):
+                    for elt in node.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            primary_fns.add(elt.value)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "__all__" and isinstance(node.value, ast.List):
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                all_exports.add(elt.value)
+        missing_tc = sorted(lazy_exports - tc_exports - primary_fns)
+        if missing_tc:
+            violations.append(f"SDK_EXPORT_BIJECTION_MISSING_TYPE_CHECKING: {missing_tc[:10]}")
+        orphan_tc = sorted(tc_exports - lazy_exports - all_exports - primary_fns)
+        if orphan_tc:
+            violations.append(f"SDK_EXPORT_BIJECTION_ORPHAN_TYPE_CHECKING: {orphan_tc[:10]}")
 
     return violations
 
@@ -308,6 +590,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     pyproject_path = Path(args.pyproject) if args.pyproject else None
     violations = check_files_hygiene(target_files, pyproject_path=pyproject_path)
+    touches_pkg = args.all_tracked or any("argus_verify" in p.parts for p in target_files)
+    if touches_pkg:
+        violations.extend(check_architecture_invariants(REPO_ROOT))
 
     if not args.skip_tools:
         ruff_proc = subprocess.run(

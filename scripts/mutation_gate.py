@@ -1,10 +1,10 @@
 """In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–7).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 264 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 285 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`264 / 264` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`285 / 285` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
@@ -303,7 +303,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M25",
-        module="argus_verify.claim_ir",
+        module="argus_verify.ir_types",
         description="BUG_7b regression: accept trivial 1-char 'x' omission exclusion waiver",
         target=(
             '    # 400-day backward-compatible descriptive exclusion check: still rejects "x", "ok", filler words\n'
@@ -556,7 +556,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M49",
-        module="argus_verify.sql_proof",
+        module="argus_verify.proof_envelopes",
         description="Bypass Ed25519 signature check inside verify_sql_certificate_signature",
         target='            if not ok or cert.signature.get("signed_digest") != recomputed:',
         replacement='            if False and (not ok or cert.signature.get("signed_digest") != recomputed):',
@@ -647,7 +647,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M59",
-        module="argus_verify.sql_proof",
+        module="argus_verify.canonical",
         description="EXPLOIT_1 replay regression: drop row-level (pk, currency, amount) tuples from result_set_digest",
         target='            "rows": [{"pk": r[0], "currency": r[1], "amount": r[2]} for r in sorted_rows],',
         replacement='            "rows": [],',
@@ -1335,8 +1335,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M123",
         module="argus_verify.ui.view_model",
         description="Layer-6 31 U.S.C. 5318(g)(2) regression: disable zero-salt public mapping check allowing salt_hex exposure",
-        target="            if str(k) in _FORBIDDEN_SALT_KEYS:",
-        replacement="            if False and str(k) in _FORBIDDEN_SALT_KEYS:",
+        target='    assert_zero_privileged_material(obj, context="public view model")',
+        replacement="    pass",
         fast_tests=("tests/test_dual_surface_inspector.py::test_zero_salt_boundary_across_store_view_model_html_and_md",),
     ),
     ComplianceMutant(
@@ -1671,13 +1671,13 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.bundle",
         description="D1 bi-temporal regression: skip ledger.as_of(cutoff_utc) projection in compile_signed_bundle",
         target=(
-            "    if policy is not None and policy.knowledge_cutoff_utc is not None:\n"
-            "        cutoff_utc = parse_utc_timestamp(policy.knowledge_cutoff_utc).isoformat()\n"
+            "    if eff_policy is not None and eff_policy.knowledge_cutoff_utc is not None:\n"
+            "        cutoff_utc = parse_utc_timestamp(eff_policy.knowledge_cutoff_utc).isoformat()\n"
             "        ledger = ledger.as_of(cutoff_utc)"
         ),
         replacement=(
-            "    if False and policy is not None and policy.knowledge_cutoff_utc is not None:\n"
-            "        cutoff_utc = parse_utc_timestamp(policy.knowledge_cutoff_utc).isoformat()\n"
+            "    if False and eff_policy is not None and eff_policy.knowledge_cutoff_utc is not None:\n"
+            "        cutoff_utc = parse_utc_timestamp(eff_policy.knowledge_cutoff_utc).isoformat()\n"
             "        ledger = ledger.as_of(cutoff_utc)"
         ),
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d1_bitemporal_knowledge_cutoff_bundle_sealing_and_offline_audit",),
@@ -2001,7 +2001,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M187",
-        module="argus_verify.claim_ir",
+        module="argus_verify.ir_compiler",
         description="Pillar-1 regression: bypass post-compilation narrative section tampering detection in verify_claim_ir_compilation_proof",
         target="    if proposal.sections != recompiled.sections:",
         replacement="    if False and proposal.sections != recompiled.sections:",
@@ -2009,7 +2009,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M188",
-        module="argus_verify.claim_ir",
+        module="argus_verify.ir_compiler",
         description="Pillar-1 regression: bypass ClaimIRCompilationProof digest mismatch rejection in verify_claim_ir_compilation_proof",
         target="    if proposal.claim_ir_proof != expected_self_proof:",
         replacement="    if False and proposal.claim_ir_proof != expected_self_proof:",
@@ -2017,7 +2017,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M189",
-        module="argus_verify.claim_ir",
+        module="argus_verify.ir_compiler",
         description="Pillar-1 grammar regression: drop recursive additionalProperties: false enforcement in build_claim_ir_json_schema",
         target='            out["additionalProperties"] = False',
         replacement='            out["additionalProperties"] = True',
@@ -2025,7 +2025,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M190",
-        module="argus_verify.claim_ir",
+        module="argus_verify.ir_compiler",
         description="Pillar-1 regression: bypass ReversalClearanceBinding eligibility check allowing unreversed transfers as cleared",
         target='        if reason != "REVERSED_ORIGINAL_EVENT":',
         replacement='        if False and reason != "REVERSED_ORIGINAL_EVENT":',
@@ -2204,7 +2204,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ),
     ComplianceMutant(
         mutant_id="M209",
-        module="argus_verify.settlement_anchor",
+        module="argus_verify.proof_envelopes",
         description="F2a structural envelope regression: skip validate_signature_envelope_structure on unkeyed SettlementAnchorCertificate",
         target="    elif cert.signature is not None:\n        ok_struct, struct_err = validate_signature_envelope_structure(",
         replacement="    elif False and cert.signature is not None:\n        ok_struct, struct_err = validate_signature_envelope_structure(",
@@ -2279,15 +2279,9 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ComplianceMutant(
         mutant_id="M216",
         module="argus_verify.mcp_server",
-        description="v2.2 Bet 2 31 U.S.C. 5318(g)(2) MCP zero-salt regression: bypass _FORBIDDEN_PUBLIC_KEYS output firewall",
-        target=(
-            "            if k_low in _FORBIDDEN_PUBLIC_KEYS:\n"
-            "                raise MCPProtocolError("
-        ),
-        replacement=(
-            "            if False and k_low in _FORBIDDEN_PUBLIC_KEYS:\n"
-            "                raise MCPProtocolError("
-        ),
+        description="v2.2 Bet 2 31 U.S.C. 5318(g)(2) MCP zero-salt regression: bypass unified confidentiality output firewall",
+        target='        assert_zero_privileged_material(obj, path=path, context="MCP output")',
+        replacement="        pass",
         fast_tests=("tests/test_v22_tms_mcp_btl_workpaper.py::test_mcp_stdio_subprocess_full_agent_loop_and_float_salt_defenses",),
     ),
     ComplianceMutant(
@@ -2857,8 +2851,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M268",
         module="argus_verify.ui.showcase",
         description="v2.7 31 U.S.C. 5318(g)(2) workpaper regression: bypass salt/private-key marker guard in export_bundle_workpaper",
-        target='        for forbidden in ("salts_bytes", "salt_hex", "PRIVATE KEY-----"):\n            if forbidden in content:',
-        replacement='        for forbidden in ("salts_bytes", "salt_hex", "PRIVATE KEY-----"):\n            if False and forbidden in content:',
+        target="        assert_zero_privileged_text(content, label=label)",
+        replacement="        pass",
         fast_tests=("tests/test_v27_last_mile_product_closure.py::test_v27_stage2_fincen_readiness_fail_closed_extract_redacted_and_workpaper",),
     ),
     ComplianceMutant(
@@ -2973,6 +2967,30 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         target='    if require_submission_ready and xml_res.filing_readiness != "GOAML_SUBMISSION_READY":',
         replacement='    if False and require_submission_ready and xml_res.filing_readiness != "GOAML_SUBMISSION_READY":',
         fast_tests=("tests/test_v28_queue_trace_ps01_goaml.py::test_v28_stage4_goaml_eu_amla_xml_extractor_canary80_and_demo_7morphism",),
+    ),
+    ComplianceMutant(
+        mutant_id="M283",
+        module="argus_verify.bundle",
+        description="Architecture pi_TRACE continuity regression: silently drop embedded agent_trace during resolve_typed_holes_and_reseal",
+        target="        embedded_trace = AgentInvestigationTrace.from_dict(raw_agent_trace)",
+        replacement="        embedded_trace = None",
+        fast_tests=("tests/test_architecture_invariants.py::test_pi_trace_preserved_across_mlro_typed_hole_reseal_and_inspector_8th_domain",),
+    ),
+    ComplianceMutant(
+        mutant_id="M284",
+        module="argus_verify.ui.view_model",
+        description="Architecture pi_TRACE inspector regression: ignore FAILED agent_trace_status in derive_verdict_lattice",
+        target='        or audit.agent_trace_status == "FAILED"',
+        replacement='        or (False and audit.agent_trace_status == "FAILED")',
+        fast_tests=("tests/test_architecture_invariants.py::test_pi_trace_preserved_across_mlro_typed_hole_reseal_and_inspector_8th_domain",),
+    ),
+    ComplianceMutant(
+        mutant_id="M285",
+        module="argus_verify.confidentiality",
+        description="Architecture 31 U.S.C. 5318(g)(2) single-authority regression: bypass FORBIDDEN_PRIVILEGED_FIELD_KEYS check",
+        target="            if k_norm in FORBIDDEN_PRIVILEGED_FIELD_KEYS:",
+        replacement="            if False and k_norm in FORBIDDEN_PRIVILEGED_FIELD_KEYS:",
+        fast_tests=("tests/test_architecture_invariants.py::test_single_confidentiality_authority_no_split_guards",),
     ),
 )
 

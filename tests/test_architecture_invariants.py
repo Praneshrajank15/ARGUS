@@ -1,0 +1,484 @@
+"""Architectural Fitness & Structural Invariant Suite (`tests/test_architecture_invariants.py`).
+
+Encodes the non-negotiable structural laws of `argus-verify` as fast (`< 3s`), zero-mock,
+fail-closed tests that prevent architectural erosion:
+  1. Zero-Cycle Stratified DAG (`S0..S6`, 0 Tarjan SCCs > 1, 0 upward runtime imports);
+  2. PEP 562 SDK Lazy-Export <-> `TYPE_CHECKING` <-> Module Attribute 3-way bijection & version parity;
+  3. Single `31 U.S.C. § 5318(g)(2)` Confidentiality & Secret-Leak Authority (`confidentiality.py`);
+  4. End-to-End `pi_TRACE` preservation across MLRO `TypedHole` `rev + 1` resealing, `OfflineAuditReport`,
+     `InspectorViewModel` fail-closed lattice, and 8th-domain browser WebCrypto (`inspector.js`);
+  5. Cross-Surface Parity (`kernel.py` < 500 LOC, CLI `_cmd_verify` < 200 LOC, Sidecar dynamic routes,
+     bounded `MCP` LRU state);
+  6. Static 100% Competence of all `scripts/mutation_gate.py` `MUTANTS` (`count == 1` + valid AST);
+  7. Governance Documentation, ADR Registry (`ARCHITECTURE.md`), and CI Metric Parity.
+"""
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from scripts.pre_commit_guard import MODULE_STRATA, check_architecture_invariants
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PKG_ROOT = REPO_ROOT / "argus_verify"
+
+
+def test_zero_runtime_import_cycles_and_strict_strata_dag() -> None:
+    """Prove 0 Tarjan SCCs > 1 (top-level + lazy) and 0 upward stratum imports across argus_verify."""
+    violations = check_architecture_invariants(REPO_ROOT)
+    assert violations == [], f"Architectural DAG/bijection violations: {violations}"
+    assert len(MODULE_STRATA) >= 57
+
+
+def test_sdk_lazy_export_and_type_checking_bijection() -> None:
+    """Prove exact bijection between TYPE_CHECKING re-exports, _LAZY_MODULE_EXPORTS, and cold-import purity."""
+    import argus_verify
+    from argus_verify import _version
+
+    assert argus_verify.__version__ == _version.__version__
+
+    init_path = PKG_ROOT / "__init__.py"
+    tree = ast.parse(init_path.read_text(encoding="utf-8"))
+
+    tc_exports: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
+            for stmt in node.body:
+                if isinstance(stmt, ast.ImportFrom) and stmt.level >= 1:
+                    for alias in stmt.names:
+                        if alias.asname == alias.name:
+                            tc_exports.add(alias.name)
+
+    lazy_map: dict[str, str] = dict(argus_verify._SYMBOL_TO_MODULE)
+    primary_fns = set(argus_verify.PRIMARY_SDK_EXPORTS)
+    missing_tc = sorted(set(lazy_map) - tc_exports - primary_fns)
+    assert missing_tc == [], f"_LAZY_MODULE_EXPORTS symbols missing from TYPE_CHECKING: {missing_tc}"
+
+    orphan_tc = sorted(tc_exports - set(lazy_map) - set(argus_verify.__all__))
+    assert orphan_tc == [], f"TYPE_CHECKING symbols missing from _LAZY_MODULE_EXPORTS: {orphan_tc}"
+
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import argus_verify; print(len(argus_verify._EAGER_IMPORTED_SUBMODULES))",
+        ],
+        cwd=str(REPO_ROOT),
+        text=True,
+    ).strip()
+    assert out == "0", f"Cold import eagerly imported submodules: {out}"
+
+    replay_check = subprocess.check_output(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import argus_verify, argus_verify.replay; assert callable(argus_verify.replay); print('OK')",
+        ],
+        cwd=str(REPO_ROOT),
+        text=True,
+    ).strip()
+    assert replay_check == "OK"
+
+
+def test_single_confidentiality_authority_no_split_guards() -> None:
+    """Prove 31 U.S.C. 5318(g)(2) salt/key guards are unified in confidentiality.py with zero split tables."""
+    from argus_verify.confidentiality import (
+        FORBIDDEN_PRIVILEGED_FIELD_KEYS,
+        ConfidentialityViolationError,
+        assert_zero_privileged_material,
+    )
+
+    for key in (
+        "salts",
+        "salts_bytes",
+        "salts_json",
+        "salts_b64",
+        "salt_b64",
+        "salt_hex",
+        "claim_tree",
+        "private_key",
+        "private_key_pem",
+        "reviewer_private_key_pem",
+        "signing_key_pem",
+    ):
+        assert key in FORBIDDEN_PRIVILEGED_FIELD_KEYS
+        with pytest.raises(ConfidentialityViolationError):
+            assert_zero_privileged_material({"nested": {key: "secret"}})
+
+    pem_fixture = "-----BEGIN " + "PRIVATE KEY-----\nAAAA"
+    with pytest.raises(ConfidentialityViolationError):
+        assert_zero_privileged_material({"blob": pem_fixture})
+
+    offenders: list[str] = []
+    for py_file in sorted(PKG_ROOT.rglob("*.py")):
+        if py_file.name == "confidentiality.py":
+            continue
+        src = py_file.read_text(encoding="utf-8")
+        if re.search(r"(?m)^_FORBIDDEN_(?:SALT|PUBLIC)_KEYS\b", src):
+            offenders.append(py_file.relative_to(REPO_ROOT).as_posix())
+    assert offenders == [], f"Ad-hoc salt/key guard tables outside confidentiality.py: {offenders}"
+
+
+def test_pi_trace_preserved_across_mlro_typed_hole_reseal_and_inspector_8th_domain() -> None:
+    """Prove rev=1 -> rev=2 MLRO TypedHole reseal preserves pi_TRACE + fails closed on trace break + 8th WebCrypto."""
+    from dataclasses import replace
+
+    from argus_verify.bundle import (
+        compile_signed_bundle,
+        resolve_typed_holes_and_reseal,
+        verify_bundle_zip,
+        write_bundle_zip,
+    )
+    from argus_verify.claim_ir import (
+        AggregateMetricBinding,
+        ClaimIR,
+        EventLegBinding,
+        TemporalOwnershipBinding,
+        TypedHole,
+        compile_claim_ir_to_proposal,
+    )
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.federation import SCITTWitness, WitnessQuorumPolicy
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.policy import us_bsa_institutional_policy_pack
+    from argus_verify.trajectory import AgentInvestigationTrace, sign_agent_trace
+    from argus_verify.transparency import TransparencyLog
+    from argus_verify.ui.view_model import build_inspector_view_model_from_zip, derive_verdict_lattice
+    from argus_verify.verifier import VerificationPolicy
+
+    comp = Ed25519Signer.generate()
+    rev = Ed25519Signer.generate()
+    trace_signer = Ed25519Signer.generate()
+    log_signer = Ed25519Signer.generate()
+    w1 = SCITTWitness("witness-alpha", Ed25519Signer.generate())
+    tlog = TransparencyLog("argus-arch-log", log_signer)
+
+    ledger = CanonicalLedger.build(
+        namespace="arch_trace_reseal",
+        entities=[
+            {"id": "ENT-SUBJ", "entity_type": "BUSINESS", "name": "Apex Trade LLC", "country": "US"},
+            {"id": "ENT-CP", "entity_type": "BUSINESS", "name": "Meridian Supply Corp", "country": "US"},
+        ],
+        accounts=[
+            {"id": "ACCT-S1", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "ACCT-C1", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "REL-1", "entity_id": "ENT-SUBJ", "account_id": "ACCT-S1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            {"id": "REL-2", "entity_id": "ENT-CP", "account_id": "ACCT-C1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {
+                "id": "TX-1",
+                "event_type": "TRANSFER",
+                "source_account_id": "ACCT-S1",
+                "target_account_id": "ACCT-C1",
+                "amount": "2500.00",
+                "currency": "USD",
+                "event_at": "2026-06-10T10:00:00Z",
+                "posted_at": "2026-06-10T10:01:00Z",
+                "payment_format": "Wire",
+            }
+        ],
+    )
+    hole = TypedHole(
+        hole_id="HOLE-314A-ARCH",
+        hole_kind="EXTERNAL_LAW_ENFORCEMENT_REFERRAL",
+        required_approver_role="MLRO",
+        summary="Off-ledger FinCEN 314(a) law enforcement inquiry matched Apex Trade LLC",
+    )
+    ir = ClaimIR(
+        case_id="CASE-ARCH-TRACE-01",
+        subject_id="ENT-SUBJ",
+        event_legs=(EventLegBinding(binding_id="B1", section="WHAT", event_id="TX-1"),),
+        aggregates=(
+            AggregateMetricBinding(
+                binding_id="B2",
+                section="WHAT",
+                metric="SUM_BY_CURRENCY",
+                currency="USD",
+                event_ids=("TX-1",),
+            ),
+        ),
+        ownerships=(
+            TemporalOwnershipBinding(
+                binding_id="B3",
+                section="WHO",
+                entity_id="ENT-SUBJ",
+                account_id="ACCT-S1",
+                at_utc="2026-06-10T10:00:00Z",
+            ),
+        ),
+        typed_holes=(hole,),
+        methodology_note="Verified off-ledger 314(a) hole escalation with monotonic pi_TRACE.",
+    )
+    prop, _ = compile_claim_ir_to_proposal(
+        ir,
+        ledger,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["LAW_ENFORCEMENT_REFERRAL"],
+        contributors=["agent-investigator"],
+    )
+    trace = AgentInvestigationTrace.start("sess-arch-1", "CASE-ARCH-TRACE-01", "ENT-SUBJ")
+    trace = trace.append_step(
+        "PROVISIONAL_TYPED_HOLE",
+        status="INFO",
+        summary="Opened off-ledger 314(a) hole",
+        ledger_digest=ledger.ledger_digest(),
+        provisional_hole_ids=("HOLE-314A-ARCH",),
+    )
+    signed_trace = sign_agent_trace(trace, trace_signer)
+    pack = us_bsa_institutional_policy_pack()
+    ver_pol = VerificationPolicy(
+        bank_policy_pack=pack,
+        allow_exact_policy_fallback=True,
+        agent_trace=signed_trace,
+        agent_trace_public_key_pem=trace_signer.public_key_pem(),
+    )
+    bundle_v1 = compile_signed_bundle(
+        prop,
+        ledger,
+        comp,
+        policy=ver_pol,
+        transparency_log=tlog,
+    )
+    sth = tlog.current_sth()
+    assert sth is not None
+    cosig = w1.cosign_sth(sth, log_public_key_pem=log_signer.public_key_pem())
+    qpol = WitnessQuorumPolicy(policy_id="arch-qpol-1", threshold=1, witnesses=(w1.descriptor(),))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        z1 = Path(tmp) / "rev1.zip"
+        z2 = Path(tmp) / "rev2.zip"
+        write_bundle_zip(bundle_v1, z1, witness_cosignatures=[cosig])
+
+        audit1 = verify_bundle_zip(
+            z1,
+            compiler_public_key_pem=comp.public_key_pem(),
+            log_public_key_pem=log_signer.public_key_pem(),
+            agent_trace_public_key_pem=trace_signer.public_key_pem(),
+            witness_quorum_policy=qpol,
+            require_approval=False,
+        )
+        assert audit1.agent_trace_digest == signed_trace.trace_digest
+        assert audit1.agent_trace_status == "VERIFIED"
+
+        resealed, _approval = resolve_typed_holes_and_reseal(
+            z1,
+            z2,
+            hole_resolutions={"HOLE-314A-ARCH": "MLRO verified FinCEN 314(a) case file 2026-06-10 and approved filing."},
+            reviewer_id="mlro-director-arch",
+            reviewer_signer=rev,
+            compiler_signer=comp,
+            compiler_public_key_pem=comp.public_key_pem(),
+            log_public_key_pem=log_signer.public_key_pem(),
+            agent_trace_public_key_pem=trace_signer.public_key_pem(),
+            witness_quorum_policy=qpol,
+            policy_pack=pack,
+            transparency_log=tlog,
+        )
+        assert (resealed.manifest.get("case") or {}).get("agent_trace") is not None
+        assert resealed.signatures.get("agent_trace_digest") == signed_trace.trace_digest
+        assert resealed.audit_receipt.get("agent_trace_digest") == signed_trace.trace_digest
+
+        audit2 = verify_bundle_zip(
+            z2,
+            compiler_public_key_pem=comp.public_key_pem(),
+            reviewer_public_key_pem=rev.public_key_pem(),
+            log_public_key_pem=log_signer.public_key_pem(),
+            agent_trace_public_key_pem=trace_signer.public_key_pem(),
+            require_approval=True,
+        )
+        assert audit2.verified is True, f"rev=2 audit failed: {audit2.errors}"
+        assert audit2.agent_trace_digest == signed_trace.trace_digest
+        assert audit2.agent_trace_status == "VERIFIED"
+
+        # Verdict lattice MUST fail closed if agent_trace_status == "FAILED" (kills M284)
+        failed_trace_audit = replace(audit2, agent_trace_status="FAILED")
+        assert derive_verdict_lattice(failed_trace_audit, unresolved_typed_hole_count=0) == "TAMPERED_OR_FAILED"
+
+        vm = build_inspector_view_model_from_zip(
+            z2,
+            compiler_public_key_pem=comp.public_key_pem(),
+            reviewer_public_key_pem=rev.public_key_pem(),
+            log_public_key_pem=log_signer.public_key_pem(),
+            agent_trace_public_key_pem=trace_signer.public_key_pem(),
+            require_approval=True,
+        )
+        assert vm.verdict == "VERIFIED_MLRO_APPROVED"
+        morphism_ids = [m.morphism_id for m in vm.morphism_chain]
+        assert "pi_TRACE" in morphism_ids
+        assert vm.webcrypto_envelope.agent_trace_digest == signed_trace.trace_digest
+        assert vm.webcrypto_envelope.agent_trace_signature is not None
+        assert vm.webcrypto_envelope.agent_trace_public_key_pem is not None
+
+        js_src = (PKG_ROOT / "ui" / "assets" / "inspector.js").read_text(encoding="utf-8")
+        assert "argus.agent.trace.sig.v1" in js_src
+
+
+def test_surface_parity_kernel_budget_dynamic_routes_and_mcp_bounded_sessions() -> None:
+    """Prove kernel.py < 500 LOC, _cmd_verify < 200 LOC, dynamic sidecar routes, and bounded MCP LRU."""
+    kernel_lines = (PKG_ROOT / "kernel.py").read_text(encoding="utf-8").splitlines()
+    assert len(kernel_lines) < 500, f"kernel.py exceeded 500-LOC budget ({len(kernel_lines)} LOC)"
+
+    cli_tree = ast.parse((PKG_ROOT / "cli.py").read_text(encoding="utf-8"))
+    cmd_verify = next(n for n in cli_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_cmd_verify")
+    assert cmd_verify.end_lineno is not None
+    cmd_verify_loc = cmd_verify.end_lineno - cmd_verify.lineno + 1
+    assert cmd_verify_loc < 200, f"_cmd_verify regressed above 200-LOC budget ({cmd_verify_loc} LOC)"
+
+    fastapi = pytest.importorskip("fastapi")
+    _ = fastapi
+    from fastapi.testclient import TestClient
+
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.server import create_sidecar_app
+
+    app = create_sidecar_app()
+    client = TestClient(app)
+    resp = client.get("/", headers={"Accept": "application/json"})
+    assert resp.status_code == 200
+    listed = set(resp.json()["endpoints"])
+
+    live_v1 = {
+        f"{method} {route.path}"
+        for route in app.routes
+        if hasattr(route, "path") and hasattr(route, "methods") and str(route.path).startswith("/v1/")
+        for method in sorted(route.methods)
+        if method in ("GET", "POST")
+    }
+    missing = sorted(live_v1 - listed)
+    assert missing == [], f"Live /v1 routes missing from GET / endpoints: {missing}"
+
+    openapi = app.openapi()
+    vb_props = openapi["components"]["schemas"]["VerifyBundleRequest"]["properties"]
+    assert "scitt_quorum_b64" in vb_props
+    assert "agent_trace_public_key_pem" in vb_props
+    v_props = openapi["components"]["schemas"]["VerifyRequest"]["properties"]
+    assert "agent_trace" in v_props
+    assert "agent_trace_public_key_pem" in v_props
+
+    srv = ArgusMCPServer(max_session_traces=3, max_steps_per_session=2)
+    for i in range(5):
+        srv.record_session_step(
+            f"sess-{i}",
+            case_id=f"CASE-{i}",
+            subject_id=f"ENT-{i}",
+            kind="SQL_AUDIT",
+            status="PASSED",
+            summary=f"step {i}",
+        )
+    assert len(srv._session_traces) == 3
+    assert srv.get_session_trace("sess-0") is None
+    assert srv.get_session_trace("sess-4") is not None
+
+    srv.record_session_step(
+        "sess-4",
+        case_id="CASE-4",
+        subject_id="ENT-4",
+        kind="SQL_AUDIT",
+        status="PASSED",
+        summary="step 2",
+    )
+    with pytest.raises(ValueError, match="step limit|max_steps"):
+        srv.record_session_step(
+            "sess-4",
+            case_id="CASE-4",
+            subject_id="ENT-4",
+            kind="SQL_AUDIT",
+            status="PASSED",
+            summary="step 3 overflow",
+        )
+
+
+def test_all_compliance_mutants_statically_competent() -> None:
+    """Fast (< 0.3s) static check proving 100% of MUTANTS hit uniquely and compile cleanly."""
+    from scripts.mutation_gate import MUTANTS
+
+    seen_ids: set[str] = set()
+    failures: list[str] = []
+    source_cache: dict[str, str] = {}
+
+    for m in MUTANTS:
+        if m.mutant_id in seen_ids:
+            failures.append(f"{m.mutant_id}: duplicate mutant_id")
+        seen_ids.add(m.mutant_id)
+        mod_path = REPO_ROOT.joinpath(*m.module.split(".")).with_suffix(".py")
+        if not mod_path.exists():
+            mod_path = REPO_ROOT.joinpath(*m.module.split(".")) / "__init__.py"
+        if not mod_path.exists():
+            failures.append(f"{m.mutant_id}: module file missing for {m.module}")
+            continue
+        key = str(mod_path)
+        if key not in source_cache:
+            source_cache[key] = mod_path.read_text(encoding="utf-8")
+        src = source_cache[key]
+        hits = src.count(m.target)
+        if hits != 1:
+            failures.append(f"{m.mutant_id} ({m.module}): target matched {hits} times (expected 1)")
+            continue
+        mutated = src.replace(m.target, m.replacement, 1)
+        try:
+            ast.parse(mutated, filename=key)
+        except SyntaxError as exc:
+            failures.append(f"{m.mutant_id} ({m.module}): mutated source SyntaxError: {exc}")
+
+    assert failures == [], "Incompetent compliance mutants detected:\n" + "\n".join(failures)
+    assert len(MUTANTS) >= 285
+
+
+def test_governance_docs_and_ci_metric_parity() -> None:
+    """Prevent stale mutant/journey/member/ADR counts across docs and CI workflows."""
+    from scripts.mutation_gate import MUTANTS
+
+    n_mutants = len(MUTANTS)
+    e2e_path = REPO_ROOT / "scripts" / "verify_e2e_journeys.py"
+    e2e_src = e2e_path.read_text(encoding="utf-8")
+    e2e_tree = ast.parse(e2e_src, filename=str(e2e_path))
+    n_journeys = sum(
+        1
+        for node in e2e_tree.body
+        if isinstance(node, ast.FunctionDef) and re.match(r"^_journey_j\d+_", node.name)
+    )
+
+    arch_md = REPO_ROOT / "ARCHITECTURE.md"
+    assert arch_md.is_file(), "ARCHITECTURE.md ADR registry missing"
+    arch_text = arch_md.read_text(encoding="utf-8")
+    for adr in ("ADR-001", "ADR-002", "ADR-003", "ADR-004", "ADR-005", "ADR-006"):
+        assert adr in arch_text, f"{adr} missing from ARCHITECTURE.md"
+
+    claude_text = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    assert len(claude_text.splitlines()) <= 79
+    assert f"{n_mutants}/{n_mutants}" in claude_text
+    assert f"{n_journeys}/{n_journeys}" in claude_text
+    assert "ARCHITECTURE.md" in claude_text
+
+    fmap_text = (REPO_ROOT / "FEATURE_MAP.md").read_text(encoding="utf-8")
+    assert f"{n_mutants}" in fmap_text
+    assert f"{n_journeys}/{n_journeys}" in fmap_text
+    assert "252/252" not in fmap_text
+    assert "270 / 270" not in fmap_text
+    assert "23/23" not in fmap_text
+
+    spec_text = (REPO_ROOT / "SPEC.md").read_text(encoding="utf-8")
+    assert "11-file allowlist" not in spec_text
+    assert f"{n_mutants}" in spec_text
+
+    sec_text = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert "8-domain" in sec_text
+
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+    assert f"{n_mutants}-mutant" in ci_text
+    assert f"{n_journeys}-journey" in ci_text
+
+    e2e_first = (REPO_ROOT / "scripts" / "verify_e2e_journeys.py").read_text(encoding="utf-8").splitlines()[0]
+    assert f"{n_journeys}-Journey" in e2e_first

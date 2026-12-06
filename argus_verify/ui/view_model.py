@@ -92,8 +92,8 @@ VERDICT_METADATA: dict[InspectorVerdict, dict[str, str]] = {
         "border_geometry": "solid",
         "css_class": "verdict-approved",
         "guidance": (
-            "All 6 proof morphisms (pi_INTAKE, pi_SETTLE, pi_SQL, pi_Z3, pi_IR, pi_COSE) and independent MLRO Ed25519 "
-            "approval verified offline with zero unresolved TypedHoles. Filing remains an institutional act."
+            "All pinned proof morphisms (pi_INTAKE, pi_SETTLE, pi_SQL, pi_Z3, pi_IR, pi_TRACE, pi_COSE) and "
+            "independent MLRO Ed25519 approval verified offline with zero unresolved TypedHoles. Filing remains an institutional act."
         ),
     },
 }

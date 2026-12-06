@@ -1,6 +1,6 @@
-"""Repeatable 26-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
+"""Repeatable 30-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
 
-Exercises every promised actor journey across `argus-verify` v2.6 from realistic entry point
+Exercises every promised actor journey across `argus-verify` v2.8 from realistic entry point
 to far-end observed effect (disk artifacts, signatures, zero-salt isolation, HTTP/TCP sockets,
 stdio MCP JSON-RPC subprocess, TMS intake certificates, signed BTL workpapers, longitudinal/CTR
 proofs, FedNow instant-rail finality, federated drift consensus, audience-safe MRM dossiers,
