@@ -3009,3 +3009,161 @@ def extract_verified_fincen_xml(
         "xml_bytes_len": len(xml_bytes),
         "out_xml_path": str(out_xml_path) if out_xml_path is not None else None,
     }
+
+
+def extract_verified_goaml_xml(
+    source_zip: Path,
+    *,
+    goaml_config: Any | None = None,
+    out_xml_path: Path | None = None,
+    compiler_public_key_pem: bytes | None = None,
+    reviewer_public_key_pem: bytes | None = None,
+    log_public_key_pem: bytes | None = None,
+    sql_public_key_pem: bytes | None = None,
+    settlement_public_key_pem: bytes | None = None,
+    intake_public_key_pem: bytes | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
+    witness_quorum_policy: WitnessQuorumPolicy | None = None,
+    policy_pack: BankPolicyPack | None = None,
+    require_approval: bool = True,
+    require_scitt: bool = False,
+    require_witness_quorum: bool = False,
+    require_submission_ready: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed on-demand UNODC goAML 5.0 / EU AMLR Art. 69 STR XML compiler & extractor.
+
+    Preserves the wire-locked 12-member `.zip` bundle schema (`ALLOWED_BUNDLE_MEMBERS == 12`):
+    verifies signatures, MLRO approval, and embedded ledger integrity offline before compiling
+    and validating a canonical goAML 5.0 STR XML payload gated on `GOAML_SUBMISSION_READY`.
+    """
+    from .goaml_xml import (
+        compile_goaml_str_xml,
+        load_goaml_reporting_entity_config,
+        validate_goaml_str_xml,
+    )
+
+    audit = verify_bundle_zip(
+        source_zip,
+        compiler_public_key_pem=compiler_public_key_pem,
+        reviewer_public_key_pem=reviewer_public_key_pem,
+        log_public_key_pem=log_public_key_pem,
+        sql_public_key_pem=sql_public_key_pem,
+        settlement_public_key_pem=settlement_public_key_pem,
+        intake_public_key_pem=intake_public_key_pem,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
+        witness_quorum_policy=witness_quorum_policy,
+        policy_pack=policy_pack,
+        require_approval=require_approval,
+        require_scitt=require_scitt,
+        require_witness_quorum=require_witness_quorum,
+    )
+    if not audit.verified:
+        raise BundleError(
+            f"Refusing to compile/extract goAML 5.0 STR XML from unverified or unapproved bundle: {audit.errors[:3]}"
+        )
+    if require_approval and audit.reviewer_signature_status != "VERIFIED":
+        raise BundleError(
+            "Independent MLRO approval signature (approval.json + --reviewer-pub) is required before extracting "
+            f"goAML 5.0 STR XML (got reviewer_signature_status={audit.reviewer_signature_status!r})"
+        )
+    if audit.disposition != "SAR_ESCALATION_DRAFT":
+        raise BundleError(
+            f"Refusing to emit goAML 5.0 STR XML for non-SAR disposition {audit.disposition!r}"
+        )
+
+    members = read_hardened_bundle_zip(source_zip)
+    manifest = json.loads(members["manifest.json"].decode("utf-8"))
+    narrative_text = members["narrative.txt"].decode("utf-8")
+    case_meta = manifest.get("case") or {}
+    if int(case_meta.get("unresolved_typed_hole_count") or 0) > 0:
+        raise BundleError("Cannot extract goAML 5.0 STR XML while unresolved MLRO TypedHoles remain")
+
+    ledger_hdr = manifest.get("ledger") or {}
+    snap = ledger_hdr.get("snapshot") if isinstance(ledger_hdr, dict) else None
+    if isinstance(snap, dict) and "transactions" in snap:
+        reconstructed_ledger = CanonicalLedger.build(
+            namespace=str(ledger_hdr.get("namespace", "embedded")),
+            entities=snap.get("entities") or [],
+            accounts=snap.get("accounts") or [],
+            relationships=snap.get("relationships") or [],
+            transactions=snap.get("transactions") or [],
+            source_files=[SourceFileMeta(**sf) for sf in (snap.get("source_files") or [])],
+            validate_references=False,
+        )
+    else:
+        cited = manifest.get("cited_records") or []
+        reconstructed_ledger = CanonicalLedger.build(
+            namespace=str(ledger_hdr.get("namespace", "embedded")),
+            entities=[r["payload"] for r in cited if r["kind"] == "entities"],
+            accounts=[r["payload"] for r in cited if r["kind"] == "accounts"],
+            relationships=[r["payload"] for r in cited if r["kind"] == "relationships"],
+            transactions=[r["payload"] for r in cited if r["kind"] == "transactions"],
+            validate_references=False,
+        )
+    reconstructed_ledger.reconciliation = ledger_hdr.get("reconciliation") or reconstructed_ledger.reconciliation
+
+    proposal = ProposedInvestigation.model_validate({
+        "case_id": case_meta["case_id"],
+        "subject_id": case_meta["subject_id"],
+        "disposition": audit.disposition,
+        "classification": audit.classification,
+        "typologies": case_meta.get("typologies") or [],
+        "proposer_model": case_meta.get("proposer_model", "unknown"),
+        "proposer_prompt_digest": case_meta.get("proposer_prompt_digest"),
+        "declared_window_start_utc": case_meta.get("declared_window_start_utc"),
+        "declared_window_end_utc": case_meta.get("declared_window_end_utc"),
+        "excluded_event_explanations": case_meta.get("excluded_event_explanations") or {},
+        "structured_exclusions": case_meta.get("structured_exclusions") or [],
+        "typed_holes": case_meta.get("typed_holes") or [],
+        "cited_event_ids": manifest.get("cited_event_ids") or [],
+        "cited_entity_ids": manifest.get("cited_entity_ids") or [],
+        "cited_account_ids": manifest.get("cited_account_ids") or [],
+        "factual_claims": manifest.get("factual_claims") or [],
+        "sections": manifest.get("sections"),
+        "interpretations": manifest.get("analyst_interpretations") or [],
+        "contributors": case_meta.get("material_contributors") or [],
+        "agent_delegation": case_meta.get("agent_delegation"),
+    })
+
+    cfg = load_goaml_reporting_entity_config(goaml_config) if goaml_config is not None else None
+    compiled = compile_goaml_str_xml(
+        proposal,
+        reconstructed_ledger,
+        config=cfg,
+        narrative_text=narrative_text,
+    )
+    xml_res = validate_goaml_str_xml(
+        compiled.xml_bytes,
+        expected_exact_total=compiled.total_suspicious_amount,
+        expected_currency=compiled.currency_code_local,
+    )
+    if not xml_res.valid:
+        raise BundleError(f"Compiled goAML 5.0 STR XML failed validation: {xml_res.errors[:3]}")
+    if require_submission_ready and xml_res.filing_readiness != "GOAML_SUBMISSION_READY":
+        raise BundleError(
+            "goAML 5.0 STR XML carries draft placeholder reporting-entity identifiers and is NOT FIU submission-ready: "
+            f"{'; '.join(xml_res.placeholder_warnings[:3])}. "
+            "Supply --goaml-config <goaml_entity.json> (or pass --allow-draft-goaml for non-filing review)."
+        )
+
+    if out_xml_path is not None:
+        out_xml_path.parent.mkdir(parents=True, exist_ok=True)
+        out_xml_path.write_bytes(compiled.xml_bytes)
+
+    sigs_obj = json.loads(members["signatures.json"].decode("utf-8"))
+    return {
+        "status": "EXTRACTED_VERIFIED_GOAML_XML",
+        "verified": True,
+        "bundle_id": str(sigs_obj.get("bundle_id") or ""),
+        "disposition": audit.disposition,
+        "reviewer_signature_status": audit.reviewer_signature_status,
+        "filing_readiness": xml_res.filing_readiness,
+        "placeholder_warnings": list(xml_res.placeholder_warnings),
+        "currency_code_local": compiled.currency_code_local,
+        "total_suspicious_amount": compiled.total_suspicious_amount,
+        "transaction_count": compiled.transaction_count,
+        "report_digest": compiled.report_digest,
+        "xml_sha256": compiled.xml_sha256,
+        "xml_bytes_len": len(compiled.xml_bytes),
+        "out_xml_path": str(out_xml_path) if out_xml_path is not None else None,
+    }

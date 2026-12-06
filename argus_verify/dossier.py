@@ -55,6 +55,7 @@ from .queue_completeness import (
     QueueCompletenessCertificate,
     verify_queue_completeness_certificate,
 )
+from .reconciliation import OCCFormPS01Attestation, verify_occ_ps01_attestation
 from .replay import BelowTheLineGovernanceReport, verify_btl_governance_report
 from .selective_disclosure import AUDIENCE_ALLOWED_FIELDS
 from .ui.security import (
@@ -165,6 +166,7 @@ class MRMExaminationDossier:
     dossier_digest: str
     signature: dict[str, str] | None = None
     queue_completeness_status: str | None = None
+    ps01_status: str | None = None
     _artifact_payloads: dict[str, bytes] = field(default_factory=dict, repr=False, compare=False)
 
     def body_dict(self) -> dict[str, Any]:
@@ -193,6 +195,8 @@ class MRMExaminationDossier:
         }
         if self.queue_completeness_status is not None:
             out["queue_completeness_status"] = self.queue_completeness_status
+        if self.ps01_status is not None:
+            out["ps01_status"] = self.ps01_status
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -247,6 +251,7 @@ def compile_mrm_examination_dossier(
     longitudinal_cert: LongitudinalContinuityCertificate | None = None,
     ctr_cert: CTRAggregationCertificate | None = None,
     queue_completeness_cert: QueueCompletenessCertificate | None = None,
+    ps01_attestation: OCCFormPS01Attestation | None = None,
     forecasts_source: Path | str | None = None,
     examination_title: str = "SR 11-7 / SR 26-2 BSA-AML Examination Dossier",
     signer: AnySigner | None = None,
@@ -498,6 +503,26 @@ def compile_mrm_examination_dossier(
             digest_ref=queue_completeness_cert.certificate_digest,
         )
 
+    # 8c. Optional OCC Final Rule 12 CFR Part 15 Weekly Form PS-01 Attestation (0 SAR bits -> safe for all audiences)
+    ps01_status: str | None = None
+    if ps01_attestation is not None:
+        ok_ps, ps_errs = verify_occ_ps01_attestation(
+            ps01_attestation,
+            public_key_pem=sub_pub_pem if ps01_attestation.signature is not None else None,
+        )
+        if not ok_ps or ps01_attestation.status != "COMPLIANT":
+            raise DossierError(
+                f"Invalid or non-compliant OCC Form PS-01 attestation: {'; '.join(ps_errs) or ps01_attestation.status}"
+            )
+        ps01_status = ps01_attestation.status
+        _add_artifact(
+            "occ-form-ps01",
+            "OCC_FORM_PS01_ATTESTATION",
+            "artifacts/occ_ps01_attestation.json",
+            _json_bytes(ps01_attestation.to_dict()),
+            digest_ref=ps01_attestation.attestation_digest,
+        )
+
     # 9. Optional FORECASTS.md Horizon Audit
     forecasts_valid: bool | None = None
     forecasts_due: tuple[str, ...] = ()
@@ -539,6 +564,7 @@ def compile_mrm_examination_dossier(
         artifacts=tuple(artifacts),
         dossier_digest="",
         queue_completeness_status=queue_status,
+        ps01_status=ps01_status,
     )
     dossier_digest = canonical_digest(provisional.body_dict(), domain=MRM_DOSSIER_DOMAIN)
     dossier_id = uuid7_from_digest(ts_iso, dossier_digest)
@@ -573,6 +599,7 @@ def compile_mrm_examination_dossier(
         dossier_digest=dossier_digest,
         signature=sig_env,
         queue_completeness_status=provisional.queue_completeness_status,
+        ps01_status=provisional.ps01_status,
         _artifact_payloads=payloads,
     )
 
@@ -944,6 +971,17 @@ def verify_mrm_examination_dossier(
                     )
             except Exception as exc:
                 errors.append(f"Invalid embedded queue_completeness_cert.json: {exc}")
+        elif art.kind == "OCC_FORM_PS01_ATTESTATION":
+            try:
+                ps_data = json.loads(raw_bytes.decode("utf-8"))
+                sub_pub = public_key_pem if ps_data.get("signature") is not None else None
+                ok_ps, ps_errs = verify_occ_ps01_attestation(ps_data, public_key_pem=sub_pub)
+                if not ok_ps:
+                    errors.extend(f"OCC Form PS-01 artifact: {e}" for e in ps_errs)
+                if ps_data.get("status") != "COMPLIANT":
+                    errors.append("Embedded occ_ps01_attestation.json status != COMPLIANT")
+            except Exception as exc:
+                errors.append(f"Invalid embedded occ_ps01_attestation.json: {exc}")
         elif art.kind == "VERIFIED_BUNDLE_ZIP" and dossier_root is not None:
             b_rep = verify_bundle_zip(dossier_root / safe_rel, compiler_public_key_pem=compiler_public_key_pem)
             if not b_rep.verified:
