@@ -3044,7 +3044,7 @@ def _build_cli_schema(verb: str | None = None, *, topic: str | None = None) -> d
     """Emit machine-readable JSON introspection contract for the 5 visible MECE verbs or focused topic."""
     import argparse
 
-    from . import __version__
+    from ._version import __version__
     from .proposer import ProposedInvestigation
 
     if topic is not None:
@@ -3827,7 +3827,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_format_top_level_help())
         return 0
     if raw_argv in (["-V"], ["--version"]):
-        from . import __version__
+        from ._version import __version__
 
         print(f"argus-verify {__version__}")
         return 0

@@ -37,6 +37,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .canonical import (
+    SQL_RESULTSET_DIGEST_DOMAIN as SQL_RESULTSET_DIGEST_DOMAIN,
+)
+from .canonical import (
     CanonicalError,
     canonical_digest,
     canonical_json,
@@ -45,6 +48,12 @@ from .canonical import (
     parse_utc_timestamp,
     sha256_hex,
     uuid7_from_digest,
+)
+from .canonical import (
+    ResultSetMode as ResultSetMode,
+)
+from .canonical import (
+    compute_result_set_digest as compute_result_set_digest,
 )
 from .crypto import (
     AnySigner,
@@ -56,7 +65,6 @@ from .crypto import (
 SQL_PROOF_VERSION = "argus-sql-proof-v1"
 SQL_PROOF_DIGEST_DOMAIN = b"argus.sql.proof.v1"
 SQL_PROOF_SIG_DOMAIN = b"argus.sql.proof.sig.v1"
-SQL_RESULTSET_DIGEST_DOMAIN = b"argus.sql.resultset.v1"
 _SCHEMA_DIGEST_DOMAIN = b"argus.sql.schema.v1"
 
 MAX_CSV_BATCH_BYTES = 50 * 1024 * 1024
@@ -65,7 +73,6 @@ MAX_CSV_CELL_CHARS = 4_096
 
 CertificateStatus = Literal["VERIFIED", "FAILED", "INCOMPLETE_FAIL_CLOSED"]
 ScopeKind = Literal["ROOT", "CTE", "FROM_SUBQUERY", "UNION_BRANCH", "EXPR_SUBQUERY"]
-ResultSetMode = Literal["ROW_MULTISET_V1", "AGGREGATE_SUMMARY_V1", "EMPTY_ERROR_V1"]
 ExprSubqueryKind = Literal["IN", "EXISTS", "SCALAR"]
 
 _FORBIDDEN_KEYWORDS: frozenset[str] = frozenset({
@@ -322,39 +329,6 @@ def _sum_rows_by_currency(
         ccy = str(raw_ccy).strip().upper() if raw_ccy not in (None, "") else default_currency
         buckets.setdefault(ccy, []).append(amt)
     return {ccy: exact_sum(vals) for ccy, vals in sorted(buckets.items())}
-
-
-def compute_result_set_digest(
-    *,
-    row_count: int,
-    totals_by_currency: Mapping[str, str],
-    row_tuples: Sequence[tuple[str, str, str]] | None = None,
-) -> tuple[ResultSetMode, str]:
-    """Compute RFC-8785 domain-separated digest over SQL result row multisets or currency totals.
-
-    When `row_tuples` (`(pk, currency, exact_decimal_amount)`) is provided, hashes the canonically
-    sorted row multiset (`ROW_MULTISET_V1`) under `b"argus.sql.resultset.v1"` with zero PII so
-    `CanonicalLedger.build` blocks post-SQL truncation, mutation, or cross-case certificate replay.
-    """
-    norm_totals = dict(sorted((str(k).strip().upper(), str(v)) for k, v in totals_by_currency.items()))
-    if row_tuples is not None:
-        sorted_rows = sorted(
-            (str(pk).strip(), str(ccy).strip().upper(), str(amt))
-            for pk, ccy, amt in row_tuples
-        )
-        payload: dict[str, Any] = {
-            "mode": "ROW_MULTISET_V1",
-            "row_count": int(row_count),
-            "totals_by_currency": norm_totals,
-            "rows": [{"pk": r[0], "currency": r[1], "amount": r[2]} for r in sorted_rows],
-        }
-        return "ROW_MULTISET_V1", canonical_digest(payload, domain=SQL_RESULTSET_DIGEST_DOMAIN)
-    agg_payload: dict[str, Any] = {
-        "mode": "AGGREGATE_SUMMARY_V1",
-        "row_count": int(row_count),
-        "totals_by_currency": norm_totals,
-    }
-    return "AGGREGATE_SUMMARY_V1", canonical_digest(agg_payload, domain=SQL_RESULTSET_DIGEST_DOMAIN)
 
 
 def _empty_error_result_set_digest() -> tuple[ResultSetMode, str]:

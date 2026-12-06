@@ -43,6 +43,10 @@ from .claim_ir import (
     compile_claim_ir_to_proposal,
     compile_faq4_no_sar_clearance,
 )
+from .confidentiality import (
+    ConfidentialityViolationError,
+    assert_zero_privileged_material,
+)
 from .crypto import AnySigner, Ed25519Signer, Signer
 from .drift import (
     audit_forecast_registry,
@@ -102,18 +106,6 @@ MCP_SERVER_VERSION = "1.1.0"
 MAX_MCP_MESSAGE_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard JSON-RPC frame cap
 
 ToolProvider = Literal["mcp", "openai", "anthropic", "gemini"]
-
-_FORBIDDEN_PUBLIC_KEYS: frozenset[str] = frozenset({
-    "salts",
-    "salts_bytes",
-    "salts_json",
-    "salts_b64",
-    "salt_b64",
-    "private_key",
-    "private_key_pem",
-    "reviewer_private_key_pem",
-    "signing_key_pem",
-})
 
 
 class MCPProtocolError(ValueError):
@@ -184,24 +176,10 @@ def _reject_python_floats(obj: Any, path: str = "$") -> None:
 
 def _assert_zero_salts_and_keys(obj: Any, path: str = "$") -> None:
     """Enforce 31 U.S.C. § 5318(g)(2) zero-salt & zero-private-key boundary on every MCP response."""
-    if isinstance(obj, Mapping):
-        for k, v in obj.items():
-            k_low = str(k).strip().lower()
-            if k_low in _FORBIDDEN_PUBLIC_KEYS:
-                raise MCPProtocolError(
-                    -32603,
-                    f"31 U.S.C. 5318(g)(2) security guard blocked privileged key '{k}' at {path}",
-                )
-            _assert_zero_salts_and_keys(v, f"{path}.{k}")
-    elif isinstance(obj, (list, tuple)):
-        for idx, item in enumerate(obj):
-            _assert_zero_salts_and_keys(item, f"{path}[{idx}]")
-    elif isinstance(obj, str):
-        if "PRIVATE KEY-----" in obj:
-            raise MCPProtocolError(
-                -32603,
-                f"Security guard blocked private key material in MCP output at {path}",
-            )
+    try:
+        assert_zero_privileged_material(obj, path=path, context="MCP output")
+    except ConfidentialityViolationError as exc:
+        raise MCPProtocolError(-32603, str(exc)) from None
 
 
 def _mcp_tool_definitions() -> list[dict[str, Any]]:

@@ -33,6 +33,7 @@ from ..bundle import (
     verify_bundle_files,
 )
 from ..canonical import canonical_digest, decimal_string, parse_utc_timestamp, sha256_hex
+from ..confidentiality import assert_zero_privileged_material
 from ..federation import WitnessQuorumPolicy
 from ..ledger import CanonicalLedger, SourceFileMeta
 from ..policy import BankPolicyPack, evaluate_policy_pack_exact, extract_subject_policy_metrics
@@ -137,25 +138,13 @@ STATUTORY_ANCHOR_CATALOG: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
-_FORBIDDEN_SALT_KEYS: frozenset[str] = frozenset({"salts", "salts_bytes", "salt_hex", "claim_tree"})
-
-
 class BundleStoreSecurityError(ValueError):
     """Raised when a filesystem bundle-store lookup violates traversal or regular-file guards."""
 
 
 def _assert_zero_salts_in_public_mapping(obj: Any) -> None:
     """Recursively verify zero 31 U.S.C. § 5318(g)(2) salt keys or private PEMs exist in public view state."""
-    if isinstance(obj, Mapping):
-        for k, v in obj.items():
-            if str(k) in _FORBIDDEN_SALT_KEYS:
-                raise ValueError(f"31 U.S.C. § 5318(g)(2) violation: forbidden salt key {k!r} in public view model")
-            _assert_zero_salts_in_public_mapping(v)
-    elif isinstance(obj, (list, tuple)):
-        for item in obj:
-            _assert_zero_salts_in_public_mapping(item)
-    elif isinstance(obj, str) and "PRIVATE KEY" in obj:
-        raise ValueError("Cryptographic secret leak violation: PRIVATE KEY material forbidden in public view model")
+    assert_zero_privileged_material(obj, context="public view model")
 
 
 def derive_verdict_lattice(

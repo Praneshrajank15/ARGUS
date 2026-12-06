@@ -31,7 +31,19 @@ from .adapters.iso20022 import (
     parse_iso20022_pacs002,
     parse_iso20022_pacs004,
 )
-from .canonical import canonical_digest, decimal_string
+from .canonical import (
+    Z_95 as Z_95,
+)
+from .canonical import (
+    Z_99 as Z_99,
+)
+from .canonical import (
+    canonical_digest,
+    decimal_string,
+)
+from .canonical import (
+    wilson_score_interval as wilson_score_interval,
+)
 from .claim_ir import (
     AggregateMetricBinding,
     ClaimIR,
@@ -67,9 +79,6 @@ from .verifier import VerificationPolicy, verify_investigation
 CANARY_REPORT_VERSION = "argus-canary-telemetry-v1"
 CANARY_REPORT_DOMAIN = b"argus.canary.telemetry.v1"
 
-Z_95: float = 1.959963984540054
-Z_99: float = 2.5758293035489004
-
 ExpectedCanaryOutcome = Literal["ACCEPT_BENIGN", "REJECT_ADVERSARIAL"]
 CanarySlice = Literal[
     "DIACRITICS_AND_APOSTROPHES",
@@ -93,26 +102,6 @@ IngestionContractKind = Literal[
 def _fmt_4dp(value: float) -> str:
     clamped = min(1.0, max(0.0, value))
     return str(Decimal(str(clamped)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
-
-
-def wilson_score_interval(
-    successes: int,
-    total: int,
-    *,
-    z: float = Z_95,
-) -> tuple[str, str]:
-    """Compute exact closed-form Wilson score binomial confidence interval `(lower, upper)`."""
-    if total <= 0:
-        return "0.0000", "1.0000"
-    if successes < 0 or successes > total:
-        raise ValueError(f"Invalid binomial count successes={successes} for total={total}")
-    n = float(total)
-    p = float(successes) / n
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (p + z2 / (2.0 * n)) / denom
-    rad = (z * math.sqrt((p * (1.0 - p)) / n + z2 / (4.0 * n * n))) / denom
-    return _fmt_4dp(center - rad), _fmt_4dp(center + rad)
 
 
 def _compute_mcc(tp: int, tn: int, fp: int, fn: int) -> str:

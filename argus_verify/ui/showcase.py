@@ -31,6 +31,7 @@ from ..claim_ir import (
     TypedHole,
     compile_claim_ir_to_proposal,
 )
+from ..confidentiality import assert_zero_privileged_text
 from ..crypto import Ed25519Signer
 from ..ledger import CanonicalLedger
 from ..policy import us_bsa_institutional_policy_pack
@@ -915,11 +916,7 @@ def export_bundle_workpaper(
 
     # 31 U.S.C. § 5318(g)(2) defense-in-depth zero-salt & zero-private-key boundary guard
     for label, content in (("index.html", html_doc), ("index.md", md_doc), ("audit_report.json", audit_json)):
-        for forbidden in ("salts_bytes", "salt_hex", "PRIVATE KEY-----"):
-            if forbidden in content:
-                raise ValueError(
-                    f"31 U.S.C. 5318(g)(2) workpaper guard blocked forbidden marker {forbidden!r} in {label}"
-                )
+        assert_zero_privileged_text(content, label=label)
 
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)

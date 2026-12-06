@@ -5,15 +5,16 @@ Never uses binary floating-point arithmetic for monetary quantities.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation, localcontext
-from typing import Any
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
+from typing import Any, Literal
 
 import rfc8785
 
@@ -229,3 +230,70 @@ def uuid7_from_digest(timestamp: str | datetime | int, digest_hex: str) -> str:
         raise CanonicalError("digest_hex must be a 64-character hexadecimal SHA-256 digest")
     seed_bytes = bytes.fromhex(digest_hex)[:10]
     return _pack_uuid7(ts_ms, seed_bytes)
+
+
+# ── Exact Binomial Wilson Confidence Intervals & SQL Result-Set Multiset Digests ──
+
+Z_95: float = 1.959963984540054
+Z_99: float = 2.5758293035489004
+
+SQL_RESULTSET_DIGEST_DOMAIN: bytes = b"argus.sql.resultset.v1"
+ResultSetMode = Literal["ROW_MULTISET_V1", "AGGREGATE_SUMMARY_V1", "EMPTY_ERROR_V1"]
+
+
+def _fmt_4dp(value: float) -> str:
+    clamped = min(1.0, max(0.0, value))
+    return str(Decimal(str(clamped)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+
+
+def wilson_score_interval(
+    successes: int,
+    total: int,
+    *,
+    z: float = Z_95,
+) -> tuple[str, str]:
+    """Compute exact closed-form Wilson score binomial confidence interval `(lower, upper)`."""
+    if total <= 0:
+        return "0.0000", "1.0000"
+    if successes < 0 or successes > total:
+        raise ValueError(f"Invalid binomial count successes={successes} for total={total}")
+    n = float(total)
+    p = float(successes) / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    rad = (z * math.sqrt((p * (1.0 - p)) / n + z2 / (4.0 * n * n))) / denom
+    return _fmt_4dp(center - rad), _fmt_4dp(center + rad)
+
+
+def compute_result_set_digest(
+    *,
+    row_count: int,
+    totals_by_currency: Mapping[str, str],
+    row_tuples: Sequence[tuple[str, str, str]] | None = None,
+) -> tuple[ResultSetMode, str]:
+    """Compute RFC-8785 domain-separated digest over SQL result row multisets or currency totals.
+
+    When `row_tuples` (`(pk, currency, exact_decimal_amount)`) is provided, hashes the canonically
+    sorted row multiset (`ROW_MULTISET_V1`) under `b"argus.sql.resultset.v1"` with zero PII so
+    `CanonicalLedger.build` blocks post-SQL truncation, mutation, or cross-case certificate replay.
+    """
+    norm_totals = dict(sorted((str(k).strip().upper(), str(v)) for k, v in totals_by_currency.items()))
+    if row_tuples is not None:
+        sorted_rows = sorted(
+            (str(pk).strip(), str(ccy).strip().upper(), str(amt))
+            for pk, ccy, amt in row_tuples
+        )
+        payload: dict[str, Any] = {
+            "mode": "ROW_MULTISET_V1",
+            "row_count": int(row_count),
+            "totals_by_currency": norm_totals,
+            "rows": [{"pk": r[0], "currency": r[1], "amount": r[2]} for r in sorted_rows],
+        }
+        return "ROW_MULTISET_V1", canonical_digest(payload, domain=SQL_RESULTSET_DIGEST_DOMAIN)
+    agg_payload: dict[str, Any] = {
+        "mode": "AGGREGATE_SUMMARY_V1",
+        "row_count": int(row_count),
+        "totals_by_currency": norm_totals,
+    }
+    return "AGGREGATE_SUMMARY_V1", canonical_digest(agg_payload, domain=SQL_RESULTSET_DIGEST_DOMAIN)

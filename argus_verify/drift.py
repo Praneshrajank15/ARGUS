@@ -34,8 +34,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from .federation import FederatedDirectoryProof, WitnessQuorumPolicy
 
-from .canary import wilson_score_interval
-from .canonical import canonical_digest, decimal_string, parse_utc_timestamp
+from .canonical import canonical_digest, decimal_string, parse_utc_timestamp, wilson_score_interval
 from .completeness import DEFAULT_FX_RATES_TO_USD, convert_amount_to_usd_exact
 from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 from .ledger import CanonicalLedger

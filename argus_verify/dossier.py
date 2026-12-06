@@ -32,6 +32,10 @@ from .canonical import (
     sha256_hex,
     uuid7_from_digest,
 )
+from .confidentiality import (
+    FORBIDDEN_PRIVATE_KEY_BYTE_MARKERS,
+    find_restricted_audience_token_violations,
+)
 from .crypto import (
     AnySigner,
     serialize_signature_envelope,
@@ -81,21 +85,6 @@ RESTRICTED_TIPPING_OFF_AUDIENCES: frozenset[str] = frozenset({
     "SECTION_314B_PARTNER",
     "PUBLIC_SCITT_VERIFIER",
 })
-
-_FORBIDDEN_RESTRICTED_TOKENS: tuple[bytes, ...] = (
-    b"salts.json",
-    b"fincen_sar.xml",
-    b"narrative.txt",
-    b"SAR_ESCALATION_DRAFT",
-    b"EFilingBatchXML",
-    b"SuspiciousActivity",
-)
-_FORBIDDEN_PRIVATE_KEY_MARKERS: tuple[bytes, ...] = (
-    b"BEGIN PRIVATE KEY",
-    b"BEGIN EC PRIVATE KEY",
-    b"BEGIN RSA PRIVATE KEY",
-    b"BEGIN OPENSSH PRIVATE KEY",
-)
 
 
 class DossierError(ValueError):
@@ -276,7 +265,7 @@ def compile_mrm_examination_dossier(
 
     def _add_artifact(aid: str, kind: str, rel_path: str, raw: bytes, digest_ref: str | None = None) -> None:
         safe_rel = _safe_rel_artifact_path(rel_path)
-        for marker in _FORBIDDEN_PRIVATE_KEY_MARKERS:
+        for marker in FORBIDDEN_PRIVATE_KEY_BYTE_MARKERS:
             if marker in raw:
                 raise DossierError(f"Private key material forbidden in dossier artifact '{safe_rel}'")
         payloads[safe_rel] = raw
@@ -741,14 +730,7 @@ def export_mrm_examination_dossier(
 
 
 def _verify_restricted_bytes_clean(raw: bytes, label: str) -> list[str]:
-    errs: list[str] = []
-    for token in _FORBIDDEN_RESTRICTED_TOKENS:
-        if token in raw:
-            errs.append(
-                f"31 U.S.C. 5318(g)(2) tipping-off violation in restricted dossier artifact '{label}': "
-                f"forbidden token {token.decode('ascii', errors='replace')!r} detected"
-            )
-    return errs
+    return find_restricted_audience_token_violations(raw, label=label)
 
 
 def verify_mrm_examination_dossier(
@@ -877,7 +859,7 @@ def verify_mrm_examination_dossier(
             errors.append(f"Artifact integrity mismatch for '{safe_rel}': SHA-256 or size differs from manifest")
             continue
 
-        for pmarker in _FORBIDDEN_PRIVATE_KEY_MARKERS:
+        for pmarker in FORBIDDEN_PRIVATE_KEY_BYTE_MARKERS:
             if pmarker in raw_bytes:
                 errors.append(f"Private key material detected in dossier artifact '{safe_rel}'")
 

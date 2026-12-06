@@ -1032,3 +1032,50 @@ def validate_signature_envelope_structure(
         return True, None
 
     return False, f"Unsupported signature algorithm: {alg!r}"
+
+
+def verify_certificate_signature_envelope(
+    *,
+    certificate_label: str,
+    domain: bytes,
+    expected_digest: str,
+    signature_obj: Mapping[str, Any] | None,
+    public_key_pem: bytes | None = None,
+    allow_unkeyed_structural_only: bool = False,
+) -> tuple[bool, list[str]]:
+    """Canonical single-authority verifier for signed protocol certificates & attestations.
+
+    Enforces:
+      - Fail-closed rejection when `public_key_pem` is supplied on an unsigned certificate;
+      - Cryptographic Ed25519 / Hybrid PQC verification + anti-downgrade + `signed_digest`
+        equality when `public_key_pem` is supplied;
+      - Structural envelope validation (`validate_signature_envelope_structure`) when a
+        signed certificate is checked without `public_key_pem` (requiring explicit
+        `allow_unkeyed_structural_only=True` to pass without a pinned key).
+    """
+    errors: list[str] = []
+    if public_key_pem is not None:
+        if signature_obj is None:
+            errors.append(f"{certificate_label} is unsigned, but public_key_pem was provided")
+        else:
+            ok_sig, sig_err = verify_any_signature_envelope(
+                public_key_pem,
+                domain,
+                expected_digest,
+                signature_obj,
+            )
+            if not ok_sig or signature_obj.get("signed_digest") != expected_digest:
+                errors.append(
+                    f"{certificate_label} signature invalid: {sig_err or 'signed_digest mismatch'}"
+                )
+    elif signature_obj is not None:
+        ok_struct, struct_err = validate_signature_envelope_structure(
+            domain,
+            expected_digest,
+            signature_obj,
+        )
+        if not ok_struct:
+            errors.append(f"{certificate_label} signature structure invalid: {struct_err}")
+        elif not allow_unkeyed_structural_only:
+            errors.append(f"public_key_pem required to verify signed {certificate_label}")
+    return len(errors) == 0, errors

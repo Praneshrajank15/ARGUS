@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from importlib import resources
 from typing import TYPE_CHECKING, Any
 
+from ..confidentiality import assert_public_pem_has_no_private_key
 from .security import HTML_META_CSP, compute_sri_sha384, dumps_html_safe_json, escape_html_text
 from .view_model import InspectorViewModel
 
@@ -993,8 +994,7 @@ def render_replay_workpaper_html(
                 if isinstance(signer_public_key_pem, bytes)
                 else str(signer_public_key_pem)
             )
-            if "PRIVATE KEY" in pub_pem_str:
-                raise ValueError("PRIVATE KEY material is strictly forbidden in public BTL HTML workpapers")
+            assert_public_pem_has_no_private_key(pub_pem_str, context="public BTL HTML workpapers")
 
         gate_ok = report.btl_gate_passed
         banner_cls = "verdict-approved" if gate_ok else "verdict-tampered"

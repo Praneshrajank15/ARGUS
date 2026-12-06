@@ -21,12 +21,14 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from .canary import Z_95, Z_99, wilson_score_interval
 from .canonical import (
+    Z_95,
+    Z_99,
     canonical_digest,
     decimal_string,
     parse_utc_timestamp,
     uuid7_from_digest,
+    wilson_score_interval,
 )
 from .claim_ir import (
     AggregateMetricBinding,
