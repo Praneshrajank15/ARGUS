@@ -1090,7 +1090,7 @@ def test_v21_pure_4dep_subprocess_isolation() -> None:
         check=True,
     )
     out = json.loads(proc.stdout.strip())
-    assert out == {"total": 64, "fp": 0, "fn": 0}
+    assert out == {"total": 80, "fp": 0, "fn": 0}
 
 
 def test_pillar1_cross_namespace_post_anchor_and_as_of_claim_ir_isomorphism() -> None:

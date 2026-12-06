@@ -885,7 +885,7 @@ def test_agent_delegation_synthetic_principal_attenuation_expiry_and_self_approv
             )
         }
     )
-    with pytest.raises(BundleError, match="Expired AgentDelegation"):
+    with pytest.raises(BundleError, match="Expired AgentDelegation|AGENT_DELEGATION_EXPIRED"):
         compile_signed_bundle(expired, case.ledger, compiler, compiled_at_utc="2026-11-28T00:00:00Z")
 
     active = prop.model_copy(
