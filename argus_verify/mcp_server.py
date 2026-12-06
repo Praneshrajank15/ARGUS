@@ -25,6 +25,7 @@ import io
 import json
 import sys
 import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -652,7 +653,13 @@ class ArgusMCPServer:
         transparency_log: TransparencyLog | None = None,
         allow_filesystem_paths: bool = False,
         spotlight_output: bool = False,
+        max_session_traces: int = 256,
+        max_steps_per_session: int = 128,
     ) -> None:
+        if max_session_traces < 1:
+            raise ValueError("max_session_traces must be >= 1")
+        if max_steps_per_session < 1:
+            raise ValueError("max_steps_per_session must be >= 1")
         self._signer: AnySigner = signer if signer is not None else Ed25519Signer.generate()
         if transparency_log is not None:
             self._tlog = transparency_log
@@ -664,13 +671,19 @@ class ArgusMCPServer:
             self._tlog = TransparencyLog("argus-mcp-scitt-log", log_signer)
         self._allow_filesystem_paths = bool(allow_filesystem_paths)
         self._spotlight_output = bool(spotlight_output)
+        self._max_session_traces = int(max_session_traces)
+        self._max_steps_per_session = int(max_steps_per_session)
         self._trace_lock = threading.Lock()
-        self._session_traces: dict[str, AgentInvestigationTrace] = {}
+        self._session_traces: OrderedDict[str, AgentInvestigationTrace] = OrderedDict()
 
     def get_session_trace(self, session_id: str) -> AgentInvestigationTrace | None:
         """Return the current hash-chained AgentInvestigationTrace for `session_id`, if any."""
+        sid = session_id.strip()
         with self._trace_lock:
-            return self._session_traces.get(session_id.strip())
+            trace = self._session_traces.get(sid)
+            if trace is not None:
+                self._session_traces.move_to_end(sid)
+            return trace
 
     def record_session_step(
         self,
@@ -686,7 +699,7 @@ class ArgusMCPServer:
         violation_codes: Sequence[str] = (),
         provisional_hole_ids: Sequence[str] = (),
     ) -> AgentInvestigationTrace | None:
-        """Thread-safely append a monotonic observation step to `session_id`'s trace."""
+        """Thread-safely append a monotonic observation step to `session_id`'s bounded LRU trace."""
         sid = session_id.strip()
         if not sid:
             return None
@@ -698,6 +711,10 @@ class ArgusMCPServer:
                 if not cid or not sub:
                     return None
                 trace = AgentInvestigationTrace.start(sid, cid, sub)
+            if len(trace.steps) >= self._max_steps_per_session:
+                raise ValueError(
+                    f"MCP session '{sid}' exceeded max_steps_per_session step limit ({self._max_steps_per_session})"
+                )
             trace = trace.append_step(
                 kind,
                 status=status,
@@ -708,6 +725,9 @@ class ArgusMCPServer:
                 provisional_hole_ids=provisional_hole_ids,
             )
             self._session_traces[sid] = trace
+            self._session_traces.move_to_end(sid)
+            while len(self._session_traces) > self._max_session_traces:
+                self._session_traces.popitem(last=False)
             return trace
 
     @property

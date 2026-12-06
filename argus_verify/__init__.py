@@ -1979,173 +1979,7 @@ if TYPE_CHECKING:
     )
 
 
-# ── Primary <= 5-Line Ergonomic Python SDK Entrypoints (Lazy Internal Imports) ──
-
-
-def _coerce_ledger(
-    ledger: CanonicalLedger | Mapping[str, Any] | Path | str,
-    *,
-    namespace: str = "sdk_ledger",
-    intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
-    intake_signer: AnySigner | None = None,
-) -> CanonicalLedger:
-    import json
-    from pathlib import Path
-
-    from .adapters.csv_intake import load_canonical_csv_dir
-    from .ledger import CanonicalLedger
-    from .proposer import ProposedInvestigation
-
-    if isinstance(ledger, ProposedInvestigation):
-        raise TypeError(
-            "Expected CanonicalLedger as first argument (ledger, proposal); "
-            "got ProposedInvestigation instead"
-        )
-    if isinstance(ledger, CanonicalLedger):
-        return ledger
-    if intake_map is not None:
-        from .adapters.tms_intake import ingest_external_tms_export
-
-        if isinstance(ledger, (str, Path)):
-            return ingest_external_tms_export(
-                ledger,
-                spec_or_preset=intake_map,
-                namespace=namespace,
-                signer=intake_signer,
-            ).ledger
-        raw_json = json.dumps(dict(ledger)).encode("utf-8")
-        return ingest_external_tms_export(
-            raw_json,
-            spec_or_preset=intake_map,
-            namespace=namespace,
-            source_format="JSON",
-            signer=intake_signer,
-        ).ledger
-    if isinstance(ledger, (str, Path)):
-        p = Path(ledger)
-        if p.is_dir():
-            return load_canonical_csv_dir(p, namespace)
-        return CanonicalLedger.from_dict(json.loads(p.read_text(encoding="utf-8")))
-    return CanonicalLedger.from_dict(dict(ledger))
-
-
-def _coerce_proposal(
-    proposal: ProposedInvestigation | ClaimIRSubmission | ClaimIR | Mapping[str, Any] | Path | str,
-    *,
-    ledger: CanonicalLedger | None = None,
-) -> ProposedInvestigation:
-    import json
-    from pathlib import Path
-
-    from .claim_ir import (
-        ClaimIR,
-        compile_claim_ir_submission_to_proposal,
-        compile_claim_ir_to_proposal,
-    )
-    from .ledger import CanonicalLedger
-    from .proposer import ClaimIRSubmission, ProposedInvestigation
-
-    if isinstance(proposal, CanonicalLedger):
-        raise TypeError(
-            "Expected ProposedInvestigation, ClaimIRSubmission, or ClaimIR as second argument "
-            "(ledger, proposal); got CanonicalLedger instead"
-        )
-    if isinstance(proposal, ProposedInvestigation):
-        return proposal
-    if isinstance(proposal, ClaimIRSubmission):
-        if ledger is None:
-            raise TypeError("Compiling a ClaimIRSubmission requires a pinned CanonicalLedger")
-        compiled, _ = compile_claim_ir_submission_to_proposal(proposal, ledger)
-        return compiled
-    if isinstance(proposal, ClaimIR):
-        if ledger is None:
-            raise TypeError("Compiling a ClaimIR requires a pinned CanonicalLedger")
-        compiled, _ = compile_claim_ir_to_proposal(proposal, ledger)
-        return compiled
-
-    raw_obj: Any = (
-        json.loads(Path(proposal).read_text(encoding="utf-8"))
-        if isinstance(proposal, (str, Path))
-        else dict(proposal)
-    )
-    if isinstance(raw_obj, dict) and "sections" not in raw_obj:
-        if "claim_ir" in raw_obj:
-            if ledger is None:
-                raise TypeError("Compiling a ClaimIRSubmission payload requires a pinned CanonicalLedger")
-            sub = ClaimIRSubmission.model_validate(raw_obj)
-            compiled, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
-            return compiled
-        if "case_id" in raw_obj and "subject_id" in raw_obj and any(
-            k in raw_obj
-            for k in (
-                "aggregates",
-                "event_legs",
-                "ownerships",
-                "flow_chains",
-                "no_threshold_breaches",
-                "reversal_clearances",
-                "exclusions",
-                "methodology_note",
-            )
-        ):
-            if ledger is None:
-                raise TypeError("Compiling a ClaimIR payload requires a pinned CanonicalLedger")
-            ir = ClaimIR.model_validate(raw_obj)
-            compiled, _ = compile_claim_ir_to_proposal(ir, ledger)
-            return compiled
-    return ProposedInvestigation.model_validate(raw_obj)
-
-
-def _safe_existing_file(source: Path | str) -> Path | None:
-    """Safely check if a path string points to an existing file without ENAMETOOLONG/WinError 123."""
-    from pathlib import Path
-
-    if isinstance(source, Path):
-        return source if source.is_file() else None
-    if "\n" in source or "\r" in source or "\x00" in source or len(source) > 1024:
-        return None
-    p = Path(source)
-    try:
-        return p if p.is_file() else None
-    except OSError:
-        return None
-
-
-def _load_or_compile_policy_pack(source: Path | str) -> BankPolicyPack:
-    """Load either a compiled BankPolicyPack JSON or compile an SOP YAML/CSV/JSON policy file."""
-    from pathlib import Path
-
-    from .policy import BankPolicyPack
-    from .policy_compiler import compile_policy_from_json, compile_sop_policy
-
-    p = Path(source)
-    if p.suffix.lower() in (".yaml", ".yml", ".csv"):
-        return compile_sop_policy(p, require_smt_audit=False).pack
-    raw = p.read_text(encoding="utf-8")
-    try:
-        return BankPolicyPack.model_validate_json(raw)
-    except Exception:
-        return compile_policy_from_json(raw.encode("utf-8"), require_smt_audit=False).pack
-
-
-def _coerce_verification_policy(
-    policy: VerificationPolicy | BankPolicyPack | Path | str | None,
-) -> VerificationPolicy | None:
-    from pathlib import Path
-
-    from .policy import BankPolicyPack
-    from .verifier import VerificationPolicy
-
-    if policy is None:
-        return None
-    if isinstance(policy, VerificationPolicy):
-        return policy
-    if isinstance(policy, BankPolicyPack):
-        return VerificationPolicy(bank_policy_pack=policy)
-    if isinstance(policy, (str, Path)):
-        pack = _load_or_compile_policy_pack(policy)
-        return VerificationPolicy(bank_policy_pack=pack)
-    raise TypeError(f"Unsupported policy argument type: {type(policy).__name__}")
+# ── Primary <= 5-Line Ergonomic Python SDK Entrypoints (Lazy Delegation to Stratum-S4 Kernel) ──
 
 
 def verify(
@@ -2155,14 +1989,23 @@ def verify(
     policy: VerificationPolicy | BankPolicyPack | Path | str | None = None,
     namespace: str = "sdk_ledger",
     intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
+    agent_trace: AgentInvestigationTrace | Mapping[str, Any] | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
+    knowledge_cutoff_utc: str | None = None,
 ) -> VerificationResult:
     """Deterministically verify an untrusted proposal or structural ClaimIR against a pinned CanonicalLedger."""
-    from .verifier import verify_investigation
+    from .kernel import verify as _kernel_verify
 
-    led = _coerce_ledger(ledger, namespace=namespace, intake_map=intake_map)
-    prop = _coerce_proposal(proposal, ledger=led)
-    ver_pol = _coerce_verification_policy(policy)
-    return verify_investigation(prop, led, policy=ver_pol)
+    return _kernel_verify(
+        ledger,
+        proposal,
+        policy=policy,
+        namespace=namespace,
+        intake_map=intake_map,
+        agent_trace=agent_trace,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
+        knowledge_cutoff_utc=knowledge_cutoff_utc,
+    )
 
 
 def audit_sql(
@@ -2175,38 +2018,9 @@ def audit_sql(
     audited_at_utc: str | None = None,
 ) -> SQLCompletenessCertificate:
     """Audit an untrusted SQL query against a read-only warehouse, CSV file/dir, or CSV table mapping."""
-    from collections.abc import Mapping as _Mapping
-    from pathlib import Path
+    from .kernel import audit_sql as _kernel_audit_sql
 
-    from .sql_proof import audit_sql_query, load_csv_tables_to_readonly_sqlite
-
-    csv_mapping: Mapping[str, Path | bytes | str] | None = None
-    if isinstance(warehouse, _Mapping):
-        csv_mapping = warehouse
-    elif isinstance(warehouse, (str, Path)):
-        wh_path = Path(warehouse)
-        if wh_path.is_dir():
-            csv_mapping = {p.stem: p for p in sorted(wh_path.glob("*.csv"))}
-            if not csv_mapping:
-                raise ValueError(f"No .csv tables found in warehouse directory: {wh_path}")
-        elif wh_path.is_file() and wh_path.suffix.lower() == ".csv":
-            table_name = (config.base_table if config is not None and config.base_table else None) or wh_path.stem
-            csv_mapping = {table_name: wh_path}
-
-    if csv_mapping is not None:
-        conn = load_csv_tables_to_readonly_sqlite(csv_mapping)
-        try:
-            return audit_sql_query(
-                sql,
-                conn,
-                config=config,
-                params=params,
-                signer=signer,
-                audited_at_utc=audited_at_utc,
-            )
-        finally:
-            conn.close()
-    return audit_sql_query(
+    return _kernel_audit_sql(
         sql,
         warehouse,
         config=config,
@@ -2225,24 +2039,11 @@ def compile_policy(
     smt_config: SMTConfig | None = None,
 ) -> CompiledPolicyArtifact:
     """Compile a bank SOP policy (JSON/YAML/CSV/dict) into a verified BankPolicyPack artifact."""
-    from collections.abc import Mapping as _Mapping
+    from .kernel import compile_policy as _kernel_compile_policy
 
-    from .policy_compiler import compile_policy_from_json, compile_sop_policy
-
-    if isinstance(source, _Mapping):
-        import json
-
-        return compile_policy_from_json(
-            json.dumps(dict(source)).encode("utf-8"),
-            baseline_pack=baseline_pack,
-            require_smt_audit=require_smt_audit,
-            smt_config=smt_config,
-        )
-    fmt_lit: Any = source_format
-    resolved_file = _safe_existing_file(source) if isinstance(source, str) else None
-    return compile_sop_policy(
-        resolved_file if resolved_file is not None else source,
-        fmt=fmt_lit,
+    return _kernel_compile_policy(
+        source,
+        source_format=source_format,
         baseline_pack=baseline_pack,
         require_smt_audit=require_smt_audit,
         smt_config=smt_config,
@@ -2263,93 +2064,31 @@ def seal(
     compiled_at_utc: str | None = None,
     namespace: str = "sdk_ledger",
     intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
+    agent_trace: AgentInvestigationTrace | Mapping[str, Any] | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
+    knowledge_cutoff_utc: str | None = None,
+    witness_cosignatures: Sequence[WitnessCosignature | Mapping[str, Any]] | None = None,
 ) -> CompiledBundle:
     """Verify and compile a signed RFC-8785 / RFC-9942 Evidence Bundle (optionally writing `.zip`)."""
-    from pathlib import Path
+    from .kernel import seal as _kernel_seal
 
-    from .bundle import compile_signed_bundle, write_bundle_zip
-    from .crypto import Ed25519Signer
-
-    eff_signer = signer if signer is not None else Ed25519Signer.generate()
-    eff_intake_signer = intake_signer if intake_signer is not None else (eff_signer if intake_map is not None else None)
-    led = _coerce_ledger(
+    return _kernel_seal(
         ledger,
+        proposal,
+        signer=signer,
+        intake_signer=intake_signer,
+        policy=policy,
+        out_path=out_path,
+        transparency_log=transparency_log,
+        include_fincen_xml=include_fincen_xml,
+        filing_config=filing_config,
+        compiled_at_utc=compiled_at_utc,
         namespace=namespace,
         intake_map=intake_map,
-        intake_signer=eff_intake_signer,
-    )
-    prop = _coerce_proposal(proposal, ledger=led)
-    ver_pol = _coerce_verification_policy(policy)
-    inst_cfg: FilingInstitutionConfig | None = None
-    if filing_config is not None:
-        from .fincen_xml import load_filing_institution_config
-
-        inst_cfg = load_filing_institution_config(filing_config)
-    bundle = compile_signed_bundle(
-        prop,
-        led,
-        eff_signer,
-        policy=ver_pol,
-        include_fincen_xml=include_fincen_xml,
-        institution=inst_cfg,
-        transparency_log=transparency_log,
-        compiled_at_utc=compiled_at_utc,
-    )
-    if out_path is not None:
-        write_bundle_zip(bundle, Path(out_path))
-    return bundle
-
-
-def _replay_sdk(
-    cases: Sequence[HistoricalCohortCase] | Path | str | bytes,
-    *,
-    ledger: CanonicalLedger | Mapping[str, Any] | Path | str | None = None,
-    policy: BankPolicyPack | Path | str | None = None,
-    smt_config: SMTConfig | None = None,
-    replayed_at_utc: str | None = None,
-    namespace: str = "sdk_replay",
-    intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
-) -> CohortReplayReport:
-    """Shadow-audit a historical bank disposition cohort read-only against argus-verify."""
-    from pathlib import Path
-
-    from .policy import BankPolicyPack
-    from .replay import load_historical_cohort_csv, replay_historical_cohort
-
-    default_led: CanonicalLedger | None = None
-    if intake_map is not None and isinstance(cases, (Path, str, bytes)):
-        from .adapters.tms_intake import ingest_external_tms_export
-
-        ingested = ingest_external_tms_export(cases, spec_or_preset=intake_map, namespace=namespace)
-        cohort_cases = ingested.cohort_cases
-        default_led = (
-            _coerce_ledger(ledger, namespace=namespace, intake_map=intake_map)
-            if ledger is not None
-            else ingested.ledger
-        )
-    else:
-        cohort_cases = (
-            load_historical_cohort_csv(cases)
-            if isinstance(cases, (Path, str, bytes))
-            else list(cases)
-        )
-        default_led = (
-            _coerce_ledger(ledger, namespace=namespace, intake_map=intake_map)
-            if ledger is not None
-            else None
-        )
-    pack: BankPolicyPack | None = None
-    if isinstance(policy, BankPolicyPack):
-        pack = policy
-    elif isinstance(policy, (str, Path)):
-        pack = _load_or_compile_policy_pack(policy)
-    return replay_historical_cohort(
-        cohort_cases,
-        default_ledger=default_led,
-        policy_pack=pack,
-        smt_config=smt_config,
-        replayed_at_utc=replayed_at_utc,
-        allow_exact_policy_fallback=True,
+        agent_trace=agent_trace,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
+        knowledge_cutoff_utc=knowledge_cutoff_utc,
+        witness_cosignatures=witness_cosignatures,
     )
 
 
@@ -2364,7 +2103,9 @@ def replay(
     intake_map: TMSMappingSpec | Mapping[str, Any] | Path | str | None = None,
 ) -> CohortReplayReport:
     """Shadow-audit a historical bank disposition cohort read-only against argus-verify."""
-    return _replay_sdk(
+    from .kernel import replay as _kernel_replay
+
+    return _kernel_replay(
         cases,
         ledger=ledger,
         policy=policy,

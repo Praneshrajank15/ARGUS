@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Callable
 
 VISIBLE_VERBS: tuple[str, ...] = ("demo", "verify", "audit-sql", "replay", "serve")
 _VERB_HELP: dict[str, str] = {
@@ -459,110 +460,13 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
     raise ValueError(f"Unsupported positional target extension {sfx!r}; specify an explicit verification flag")
 
 
-def _cmd_verify(args: argparse.Namespace) -> int:
-    import json
-    from pathlib import Path
+class _VerifyModeHandlers:
+    """Declarative per-mode verification handlers dispatched by `_cmd_verify`."""
 
-    fmt: str = args.format
-    _resolve_positional_verify_target(args)
-    prove_settlement_mode = bool(getattr(args, "prove_settlement", None))
-    approve_bundle_mode = bool(getattr(args, "approve_out", None))
-    agent_mandate_mode = bool(getattr(args, "agent_mandate", None))
-    drift_check_mode = bool(getattr(args, "drift_check", False))
-    verify_tiles_mode = bool(getattr(args, "verify_tiles", None))
-    dossier_mode = bool(getattr(args, "dossier", None))
-    prove_queue_mode = bool(getattr(args, "prove_queue", None) or getattr(args, "queue_manifest", None))
-    queue_cert_mode = bool(getattr(args, "queue_cert", None))
-    ps01_mode = bool(getattr(args, "ps01_reserves", None))
-    ps01_cert_mode = bool(getattr(args, "ps01_attestation", None))
-    goaml_xml_mode = bool(getattr(args, "goaml_xml", None))
-    agent_trace_cert_mode = bool(getattr(args, "agent_trace_cert", None))
-    auto_clear_mode = bool(getattr(args, "auto_clear_no_sar", False))
-    ctr_only_mode = bool(getattr(args, "ctr_check", False)) and not bool(args.proposal or getattr(args, "claim_ir", None) or auto_clear_mode)
-    ledger_only_mode = (
-        bool(args.ledger)
-        and bool(getattr(args, "intake_map", None) or getattr(args, "intake_pub", None))
-        and not bool(args.proposal or getattr(args, "claim_ir", None))
-        and not bool(args.seal)
-        and not auto_clear_mode
-        and not prove_settlement_mode
-        and not agent_mandate_mode
-        and not drift_check_mode
-        and not ctr_only_mode
-    )
-    proposal_mode = (
-        bool(args.ledger or args.proposal or getattr(args, "claim_ir", None) or auto_clear_mode)
-        and not prove_settlement_mode
-        and not agent_mandate_mode
-        and not drift_check_mode
-        and not ctr_only_mode
-        and not ledger_only_mode
-    )
-    canary_mode = bool(getattr(args, "canary", False))
-    bundle_mode = bool(args.bundle) and not approve_bundle_mode
-    fincen_mode = bool(args.fincen_xml)
-    disclosure_mode = bool(args.disclosure_proof)
-    fbo_mode = bool(args.camt053 or args.owners) and not prove_settlement_mode and not ps01_mode
-    policy_mode = (
-        bool(args.policy_pack)
-        and not proposal_mode
-        and not bundle_mode
-        and not approve_bundle_mode
-        and not drift_check_mode
-    )
-    sql_cert_mode = bool(getattr(args, "sql_cert", None)) and not proposal_mode
-    settlement_cert_mode = bool(getattr(args, "settlement_anchor", None)) and not proposal_mode
-    fbo_attestation_mode = bool(getattr(args, "fbo_attestation", None))
-    override_fixture_mode = bool(getattr(args, "override_fixture", None))
-    travel_rule_mode = bool(getattr(args, "travel_rule", None))
-    exchange_314b_mode = bool(getattr(args, "exchange_314b", None))
-    federated_proof_mode = bool(getattr(args, "federated_proof", None))
+    @staticmethod
+    def dossier(args: argparse.Namespace, fmt: str) -> int:
+        from pathlib import Path
 
-    active_count = sum(
-        int(x)
-        for x in (
-            prove_settlement_mode,
-            approve_bundle_mode,
-            agent_mandate_mode,
-            drift_check_mode,
-            verify_tiles_mode,
-            dossier_mode,
-            prove_queue_mode,
-            queue_cert_mode,
-            ps01_mode,
-            ps01_cert_mode,
-            goaml_xml_mode,
-            agent_trace_cert_mode,
-            ctr_only_mode,
-            ledger_only_mode,
-            proposal_mode,
-            canary_mode,
-            bundle_mode,
-            fincen_mode,
-            disclosure_mode,
-            fbo_mode,
-            policy_mode,
-            sql_cert_mode,
-            settlement_cert_mode,
-            fbo_attestation_mode,
-            override_fixture_mode,
-            travel_rule_mode,
-            exchange_314b_mode,
-            federated_proof_mode,
-        )
-    )
-    if active_count != 1:
-        msg = (
-            "Specify exactly one verification target: <target-file>, (--ledger & --proposal|--claim-ir), "
-            "(--ledger & --prove-settlement), (--bundle & --approve-out), "
-            "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, --sql-cert, "
-            "--settlement-anchor, --fbo-attestation, --override-fixture, --travel-rule, --314b-exchange, "
-            "--federated-proof, --agent-mandate, --drift-check, --verify-tiles, or (--camt053 & --owners)"
-        )
-        _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
-        return 2
-
-    if dossier_mode:
         from .dossier import verify_mrm_examination_dossier
 
         d_pub = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
@@ -584,7 +488,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_dos else 1
 
-    if prove_queue_mode:
+    @staticmethod
+    def prove_queue(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .federation import WitnessQuorumPolicy
         from .queue_completeness import (
             QueueCaseProofEntry,
@@ -657,7 +565,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if qcert.status == "VERIFIED" else 1
 
-    if queue_cert_mode:
+    @staticmethod
+    def queue_cert(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .queue_completeness import verify_queue_completeness_certificate
 
         raw_qc = json.loads(Path(args.queue_cert).read_text(encoding="utf-8"))
@@ -680,7 +592,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_qf else 1
 
-    if ps01_mode:
+    @staticmethod
+    def ps01(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .adapters.iso20022 import parse_iso20022_camt053
         from .reconciliation import audit_occ_part15_ps01_reserves
 
@@ -733,7 +649,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if att_ps.status == "COMPLIANT" else 1
 
-    if ps01_cert_mode:
+    @staticmethod
+    def ps01_cert(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .reconciliation import verify_occ_ps01_attestation
 
         raw_ps = json.loads(Path(args.ps01_attestation).read_text(encoding="utf-8"))
@@ -757,7 +677,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_psf else 1
 
-    if goaml_xml_mode:
+    @staticmethod
+    def goaml_xml(args: argparse.Namespace, fmt: str) -> int:
+        from pathlib import Path
+
         from .goaml_xml import validate_goaml_str_xml
 
         res_ga = validate_goaml_str_xml(Path(args.goaml_xml).read_bytes())
@@ -772,7 +695,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if res_ga.valid else 1
 
-    if agent_trace_cert_mode:
+    @staticmethod
+    def agent_trace_cert(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .trajectory import verify_agent_trace_integrity
 
         raw_tr = json.loads(Path(args.agent_trace_cert).read_text(encoding="utf-8"))
@@ -792,7 +719,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_tr_i else 1
 
-    if ctr_only_mode:
+    @staticmethod
+    def ctr_only(args: argparse.Namespace, fmt: str) -> int:
         from .longitudinal import audit_ctr_cash_aggregation
 
         if not args.ledger or not getattr(args, "subject_id", None):
@@ -819,10 +747,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ctr_cert.status == "VERIFIED" else 1
 
-    if prove_settlement_mode:
+    @staticmethod
+    def prove_settlement(args: argparse.Namespace, fmt: str) -> int:
         return _run_prove_settlement(args, out_path=str(args.prove_settlement), fmt=fmt)
 
-    if approve_bundle_mode:
+    @staticmethod
+    def approve_bundle(args: argparse.Namespace, fmt: str) -> int:
         if not args.bundle:
             msg = "--approve-out requires --bundle <bundle.zip> (or a positional .zip target)"
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
@@ -833,7 +763,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             return 2
         return _run_bundle_approval(args, out_path=str(args.approve_out), fmt=fmt)
 
-    if canary_mode:
+    @staticmethod
+    def canary(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .canary import run_canary_evaluation
 
         rep = run_canary_evaluation()
@@ -850,8 +784,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         _emit(rep_dict, fmt=fmt, text_summary=summary)
         return 0 if rep.gate_passed else 1
 
-    if ledger_only_mode:
+    @staticmethod
+    def ledger_only(args: argparse.Namespace, fmt: str) -> int:
+        import json
         from decimal import Decimal
+        from pathlib import Path
 
         from .canonical import decimal_string, exact_sum
 
@@ -917,7 +854,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0
 
-    if proposal_mode:
+    @staticmethod
+    def proposal(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
+        auto_clear_mode = bool(getattr(args, "auto_clear_no_sar", False))
         claim_ir_arg = getattr(args, "claim_ir", None)
         if bool(args.proposal) and bool(claim_ir_arg):
             msg = "Specify either --proposal or --claim-ir, not both"
@@ -1174,7 +1116,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if passed_all else 1
 
-    if bundle_mode:
+    @staticmethod
+    def bundle(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .bundle import (
             BundleError,
             export_salt_redacted_bundle_zip,
@@ -1190,6 +1136,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         sql_pub = Path(args.sql_pub).read_bytes() if args.sql_pub else None
         settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
         intake_pub = Path(args.intake_pub).read_bytes() if getattr(args, "intake_pub", None) else None
+        trace_pub = Path(args.agent_trace_pub).read_bytes() if getattr(args, "agent_trace_pub", None) else None
         src_dir = Path(args.source_dir) if args.source_dir else None
         pack = _load_policy_pack(args.policy_pack)
         qpol_path = getattr(args, "quorum_policy", None)
@@ -1329,6 +1276,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 sql_public_key_pem=sql_pub,
                 settlement_public_key_pem=settle_pub,
                 intake_public_key_pem=intake_pub,
+                agent_trace_public_key_pem=trace_pub,
                 witness_quorum_policy=qpol_obj,
                 source_dir=src_dir,
                 policy_pack=pack,
@@ -1354,6 +1302,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 sql_public_key_pem=sql_pub,
                 settlement_public_key_pem=settle_pub,
                 intake_public_key_pem=intake_pub,
+                agent_trace_public_key_pem=trace_pub,
                 witness_quorum_policy=qpol_obj,
                 require_approval=args.require_approval,
                 require_scitt=args.require_scitt,
@@ -1372,7 +1321,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if report.verified else 1
 
-    if policy_mode:
+    @staticmethod
+    def policy(args: argparse.Namespace, fmt: str) -> int:
         from .smt_policy import (
             SMTConfig,
             SMTUnavailableError,
@@ -1399,7 +1349,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         _emit(out, fmt=fmt, text_summary=f"POLICY {'VERIFIED' if ok else 'FAILED'} (digest={audit.policy_digest[:16]}...)")
         return 0 if ok else 1
 
-    if fincen_mode:
+    @staticmethod
+    def fincen(args: argparse.Namespace, fmt: str) -> int:
+        from pathlib import Path
+
         from .fincen_xml import validate_fincen_sar_xml
 
         res_fx = validate_fincen_sar_xml(Path(args.fincen_xml).read_bytes())
@@ -1410,7 +1363,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if res_fx.valid else 1
 
-    if disclosure_mode:
+    @staticmethod
+    def disclosure(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .selective_disclosure import SelectiveDisclosureProof, verify_selective_disclosure
 
         proof = SelectiveDisclosureProof.from_dict(
@@ -1435,7 +1392,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         _emit(sd_payload, fmt=fmt, text_summary=f"DISCLOSURE {'VERIFIED' if ok_sd else 'FAILED'}")
         return 0 if ok_sd else 1
 
-    if sql_cert_mode:
+    @staticmethod
+    def sql_cert(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .sql_proof import SQLCompletenessCertificate, verify_sql_certificate_signature
 
         raw_sp = json.loads(Path(args.sql_cert).read_text(encoding="utf-8"))
@@ -1464,7 +1425,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_sp else 1
 
-    if settlement_cert_mode:
+    @staticmethod
+    def settlement_cert(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .settlement_anchor import SettlementAnchorCertificate, verify_settlement_anchor_signature
 
         raw_sa = json.loads(Path(args.settlement_anchor).read_text(encoding="utf-8"))
@@ -1492,7 +1457,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_sa else 1
 
-    if fbo_attestation_mode:
+    @staticmethod
+    def fbo_attestation(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .reconciliation import verify_fbo_attestation
 
         raw_att = json.loads(Path(args.fbo_attestation).read_text(encoding="utf-8"))
@@ -1520,7 +1489,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_fbo_cert else 1
 
-    if override_fixture_mode:
+    @staticmethod
+    def override_fixture(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .replay import verify_mlro_override_fixture
 
         raw_fx = json.loads(Path(args.override_fixture).read_text(encoding="utf-8"))
@@ -1543,7 +1516,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_fx else 1
 
-    if travel_rule_mode:
+    @staticmethod
+    def travel_rule(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .interbank import audit_travel_rule_ivms101, verify_travel_rule_certificate
 
         raw_tr = json.loads(Path(args.travel_rule).read_text(encoding="utf-8"))
@@ -1601,7 +1578,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if tr_cert.status == "VERIFIED" else 1
 
-    if exchange_314b_mode:
+    @staticmethod
+    def exchange_314b(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .interbank import verify_314b_exchange
 
         raw_ex = json.loads(Path(args.exchange_314b).read_text(encoding="utf-8"))
@@ -1626,7 +1607,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_314b else 1
 
-    if federated_proof_mode:
+    @staticmethod
+    def federated_proof(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .federation import (
             WitnessQuorumPolicy,
             verify_equivocation_proof,
@@ -1729,7 +1714,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_fp else 1
 
-    if agent_mandate_mode:
+    @staticmethod
+    def agent_mandate(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .interbank import audit_agent_payment_mandate, verify_agent_mandate_certificate
 
         raw_am = json.loads(_read_text_arg_or_stdin(str(args.agent_mandate)))
@@ -1783,8 +1772,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if am_cert.status == "VERIFIED" else 1
 
-    if drift_check_mode:
+    @staticmethod
+    def drift_check(args: argparse.Namespace, fmt: str) -> int:
+        import json
         from decimal import Decimal
+        from pathlib import Path
 
         from .drift import audit_forecast_registry, evaluate_operational_drift
 
@@ -1839,7 +1831,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if d_rep.status == "NOMINAL" else 1
 
-    if verify_tiles_mode:
+    @staticmethod
+    def verify_tiles(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
+
         from .canonical import canonical_json
         from .federation import WitnessQuorumPolicy, verify_c2sp_tile_inclusion
 
@@ -1878,50 +1874,225 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if ok_t else 1
 
-    # FBO / GENIUS Act 1:1 Reserve reconciliation mode
-    if not (args.camt053 and args.owners):
-        msg = "Custodial FBO / GENIUS reserve verification requires both --camt053 and --owners"
-        _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
-        return 2
-    from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
-    from .reconciliation import reconcile_custodial_fbo
-    from .transparency import JsonlFileLogStore, TransparencyLog
+    @staticmethod
+    def fbo(args: argparse.Namespace, fmt: str) -> int:
+        import json
+        from pathlib import Path
 
-    camt_path = Path(args.camt053)
-    stmt = parse_iso20022_camt053(camt_path.read_bytes(), filename=camt_path.name)
-    owners_raw = json.loads(Path(args.owners).read_text(encoding="utf-8"))
-    if isinstance(owners_raw, dict) and "owners" in owners_raw:
-        owners_raw = owners_raw["owners"]
-    wire_ledger = None
-    if args.pacs008:
-        p_path = Path(args.pacs008)
-        wire_ledger = parse_iso20022_pacs008(p_path.read_bytes(), filename=p_path.name)
-    signer_fbo = _load_signing_key(args.key) if args.key else None
-    tlog_fbo = None
-    if args.log_file:
-        if not args.log_key:
-            msg = "--log-key is required when --log-file is supplied"
+
+        # FBO / GENIUS Act 1:1 Reserve reconciliation mode
+        if not (args.camt053 and args.owners):
+            msg = "Custodial FBO / GENIUS reserve verification requires both --camt053 and --owners"
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
-        tlog_fbo = TransparencyLog(
-            args.log_id,
-            _load_log_signing_key(args.log_key),
-            store=JsonlFileLogStore(Path(args.log_file)),
+        from .adapters.iso20022 import parse_iso20022_camt053, parse_iso20022_pacs008
+        from .reconciliation import reconcile_custodial_fbo
+        from .transparency import JsonlFileLogStore, TransparencyLog
+
+        camt_path = Path(args.camt053)
+        stmt = parse_iso20022_camt053(camt_path.read_bytes(), filename=camt_path.name)
+        owners_raw = json.loads(Path(args.owners).read_text(encoding="utf-8"))
+        if isinstance(owners_raw, dict) and "owners" in owners_raw:
+            owners_raw = owners_raw["owners"]
+        wire_ledger = None
+        if args.pacs008:
+            p_path = Path(args.pacs008)
+            wire_ledger = parse_iso20022_pacs008(p_path.read_bytes(), filename=p_path.name)
+        signer_fbo = _load_signing_key(args.key) if args.key else None
+        tlog_fbo = None
+        if args.log_file:
+            if not args.log_key:
+                msg = "--log-key is required when --log-file is supplied"
+                _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+                return 2
+            tlog_fbo = TransparencyLog(
+                args.log_id,
+                _load_log_signing_key(args.log_key),
+                store=JsonlFileLogStore(Path(args.log_file)),
+            )
+        att = reconcile_custodial_fbo(
+            stmt,
+            owners_raw,
+            wire_ledger=wire_ledger,
+            regulatory_profile=args.regulatory_profile,
+            signer=signer_fbo,
+            transparency_log=tlog_fbo,
         )
-    att = reconcile_custodial_fbo(
-        stmt,
-        owners_raw,
-        wire_ledger=wire_ledger,
-        regulatory_profile=args.regulatory_profile,
-        signer=signer_fbo,
-        transparency_log=tlog_fbo,
+        att_dict = att.to_dict()
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(att_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _emit(att_dict, fmt=fmt, text_summary=f"RECONCILIATION {att.status} (breaks={len(att.breaks)})")
+        return 0 if att.status == "RECONCILED" else 1
+
+
+_VERIFY_MODE_DISPATCH: tuple[tuple[str, Callable[[argparse.Namespace, str], int]], ...] = (
+    ("dossier", _VerifyModeHandlers.dossier),
+    ("prove_queue", _VerifyModeHandlers.prove_queue),
+    ("queue_cert", _VerifyModeHandlers.queue_cert),
+    ("ps01", _VerifyModeHandlers.ps01),
+    ("ps01_cert", _VerifyModeHandlers.ps01_cert),
+    ("goaml_xml", _VerifyModeHandlers.goaml_xml),
+    ("agent_trace_cert", _VerifyModeHandlers.agent_trace_cert),
+    ("ctr_only", _VerifyModeHandlers.ctr_only),
+    ("prove_settlement", _VerifyModeHandlers.prove_settlement),
+    ("approve_bundle", _VerifyModeHandlers.approve_bundle),
+    ("canary", _VerifyModeHandlers.canary),
+    ("ledger_only", _VerifyModeHandlers.ledger_only),
+    ("proposal", _VerifyModeHandlers.proposal),
+    ("bundle", _VerifyModeHandlers.bundle),
+    ("policy", _VerifyModeHandlers.policy),
+    ("fincen", _VerifyModeHandlers.fincen),
+    ("disclosure", _VerifyModeHandlers.disclosure),
+    ("sql_cert", _VerifyModeHandlers.sql_cert),
+    ("settlement_cert", _VerifyModeHandlers.settlement_cert),
+    ("fbo_attestation", _VerifyModeHandlers.fbo_attestation),
+    ("override_fixture", _VerifyModeHandlers.override_fixture),
+    ("travel_rule", _VerifyModeHandlers.travel_rule),
+    ("exchange_314b", _VerifyModeHandlers.exchange_314b),
+    ("federated_proof", _VerifyModeHandlers.federated_proof),
+    ("agent_mandate", _VerifyModeHandlers.agent_mandate),
+    ("drift_check", _VerifyModeHandlers.drift_check),
+    ("verify_tiles", _VerifyModeHandlers.verify_tiles),
+    ("fbo", _VerifyModeHandlers.fbo),
+)
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+
+    fmt: str = args.format
+    _resolve_positional_verify_target(args)
+    prove_settlement_mode = bool(getattr(args, "prove_settlement", None))
+    approve_bundle_mode = bool(getattr(args, "approve_out", None))
+    agent_mandate_mode = bool(getattr(args, "agent_mandate", None))
+    drift_check_mode = bool(getattr(args, "drift_check", False))
+    verify_tiles_mode = bool(getattr(args, "verify_tiles", None))
+    dossier_mode = bool(getattr(args, "dossier", None))
+    prove_queue_mode = bool(getattr(args, "prove_queue", None) or getattr(args, "queue_manifest", None))
+    queue_cert_mode = bool(getattr(args, "queue_cert", None))
+    ps01_mode = bool(getattr(args, "ps01_reserves", None))
+    ps01_cert_mode = bool(getattr(args, "ps01_attestation", None))
+    goaml_xml_mode = bool(getattr(args, "goaml_xml", None))
+    agent_trace_cert_mode = bool(getattr(args, "agent_trace_cert", None))
+    auto_clear_mode = bool(getattr(args, "auto_clear_no_sar", False))
+    ctr_only_mode = bool(getattr(args, "ctr_check", False)) and not bool(args.proposal or getattr(args, "claim_ir", None) or auto_clear_mode)
+    ledger_only_mode = (
+        bool(args.ledger)
+        and bool(getattr(args, "intake_map", None) or getattr(args, "intake_pub", None))
+        and not bool(args.proposal or getattr(args, "claim_ir", None))
+        and not bool(args.seal)
+        and not auto_clear_mode
+        and not prove_settlement_mode
+        and not agent_mandate_mode
+        and not drift_check_mode
+        and not ctr_only_mode
     )
-    att_dict = att.to_dict()
-    if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(json.dumps(att_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    _emit(att_dict, fmt=fmt, text_summary=f"RECONCILIATION {att.status} (breaks={len(att.breaks)})")
-    return 0 if att.status == "RECONCILED" else 1
+    proposal_mode = (
+        bool(args.ledger or args.proposal or getattr(args, "claim_ir", None) or auto_clear_mode)
+        and not prove_settlement_mode
+        and not agent_mandate_mode
+        and not drift_check_mode
+        and not ctr_only_mode
+        and not ledger_only_mode
+    )
+    canary_mode = bool(getattr(args, "canary", False))
+    bundle_mode = bool(args.bundle) and not approve_bundle_mode
+    fincen_mode = bool(args.fincen_xml)
+    disclosure_mode = bool(args.disclosure_proof)
+    fbo_mode = bool(args.camt053 or args.owners) and not prove_settlement_mode and not ps01_mode
+    policy_mode = (
+        bool(args.policy_pack)
+        and not proposal_mode
+        and not bundle_mode
+        and not approve_bundle_mode
+        and not drift_check_mode
+    )
+    sql_cert_mode = bool(getattr(args, "sql_cert", None)) and not proposal_mode
+    settlement_cert_mode = bool(getattr(args, "settlement_anchor", None)) and not proposal_mode
+    fbo_attestation_mode = bool(getattr(args, "fbo_attestation", None))
+    override_fixture_mode = bool(getattr(args, "override_fixture", None))
+    travel_rule_mode = bool(getattr(args, "travel_rule", None))
+    exchange_314b_mode = bool(getattr(args, "exchange_314b", None))
+    federated_proof_mode = bool(getattr(args, "federated_proof", None))
+
+    active_count = sum(
+        int(x)
+        for x in (
+            prove_settlement_mode,
+            approve_bundle_mode,
+            agent_mandate_mode,
+            drift_check_mode,
+            verify_tiles_mode,
+            dossier_mode,
+            prove_queue_mode,
+            queue_cert_mode,
+            ps01_mode,
+            ps01_cert_mode,
+            goaml_xml_mode,
+            agent_trace_cert_mode,
+            ctr_only_mode,
+            ledger_only_mode,
+            proposal_mode,
+            canary_mode,
+            bundle_mode,
+            fincen_mode,
+            disclosure_mode,
+            fbo_mode,
+            policy_mode,
+            sql_cert_mode,
+            settlement_cert_mode,
+            fbo_attestation_mode,
+            override_fixture_mode,
+            travel_rule_mode,
+            exchange_314b_mode,
+            federated_proof_mode,
+        )
+    )
+    if active_count != 1:
+        msg = (
+            "Specify exactly one verification target: <target-file>, (--ledger & --proposal|--claim-ir), "
+            "(--ledger & --prove-settlement), (--bundle & --approve-out), "
+            "--canary, --bundle, --policy-pack, --fincen-xml, --disclosure-proof, --sql-cert, "
+            "--settlement-anchor, --fbo-attestation, --override-fixture, --travel-rule, --314b-exchange, "
+            "--federated-proof, --agent-mandate, --drift-check, --verify-tiles, or (--camt053 & --owners)"
+        )
+        _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+        return 2
+
+    mode_flags: dict[str, bool] = {
+        "dossier": dossier_mode,
+        "prove_queue": prove_queue_mode,
+        "queue_cert": queue_cert_mode,
+        "ps01": ps01_mode,
+        "ps01_cert": ps01_cert_mode,
+        "goaml_xml": goaml_xml_mode,
+        "agent_trace_cert": agent_trace_cert_mode,
+        "ctr_only": ctr_only_mode,
+        "prove_settlement": prove_settlement_mode,
+        "approve_bundle": approve_bundle_mode,
+        "canary": canary_mode,
+        "ledger_only": ledger_only_mode,
+        "proposal": proposal_mode,
+        "bundle": bundle_mode,
+        "policy": policy_mode,
+        "fincen": fincen_mode,
+        "disclosure": disclosure_mode,
+        "sql_cert": sql_cert_mode,
+        "settlement_cert": settlement_cert_mode,
+        "fbo_attestation": fbo_attestation_mode,
+        "override_fixture": override_fixture_mode,
+        "travel_rule": travel_rule_mode,
+        "exchange_314b": exchange_314b_mode,
+        "federated_proof": federated_proof_mode,
+        "agent_mandate": agent_mandate_mode,
+        "drift_check": drift_check_mode,
+        "verify_tiles": verify_tiles_mode,
+        "fbo": fbo_mode,
+    }
+    for mode_name, handler in _VERIFY_MODE_DISPATCH:
+        if mode_flags[mode_name]:
+            return handler(args, fmt)
+    raise RuntimeError("Unreachable: active_count == 1 did not match any verify mode")
 
 
 def _cmd_audit_sql(args: argparse.Namespace) -> int:
@@ -2603,6 +2774,8 @@ def _run_bundle_approval(args: argparse.Namespace, *, out_path: str, fmt: str) -
             log_pub = _load_log_signing_key(args.log_key).public_key_pem()
         sql_pub = Path(args.sql_pub).read_bytes() if getattr(args, "sql_pub", None) else None
         settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
+        intake_pub = Path(args.intake_pub).read_bytes() if getattr(args, "intake_pub", None) else None
+        trace_pub = Path(args.agent_trace_pub).read_bytes() if getattr(args, "agent_trace_pub", None) else None
         inst_cfg_res = None
         if getattr(args, "filing_config", None):
             from .fincen_xml import load_filing_institution_config
@@ -2623,6 +2796,8 @@ def _run_bundle_approval(args: argparse.Namespace, *, out_path: str, fmt: str) -
                 transparency_log=tlog,
                 sql_public_key_pem=sql_pub,
                 settlement_public_key_pem=settle_pub,
+                intake_public_key_pem=intake_pub,
+                agent_trace_public_key_pem=trace_pub,
             )
         except (BundleError, VerificationFailedError) as exc:
             _emit(

@@ -42,6 +42,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ._version import __version__
 from .adapters.iso20022 import (
     parse_iso20022_camt029,
     parse_iso20022_camt053,
@@ -453,6 +454,7 @@ class VerifyRequest(BaseModel):
     require_verified_settlement_anchor: bool = False
     require_verified_intake_mapping: bool = False
     agent_trace: dict[str, Any] | None = None
+    agent_trace_public_key_pem: str | None = None
     auto_clear_no_sar: bool = False
     case_id: str | None = None
     subject_id: str | None = None
@@ -492,6 +494,7 @@ class CompileRequest(BaseModel):
     require_verified_settlement_anchor: bool = False
     require_verified_intake_mapping: bool = False
     agent_trace: dict[str, Any] | None = None
+    agent_trace_public_key_pem: str | None = None
     auto_clear_no_sar: bool = False
     case_id: str | None = None
     subject_id: str | None = None
@@ -523,6 +526,8 @@ class ApproveBundleRequest(BaseModel):
     compiler_public_key_pem: str | None = None
     sql_public_key_pem: str | None = None
     settlement_public_key_pem: str | None = None
+    intake_public_key_pem: str | None = None
+    agent_trace_public_key_pem: str | None = None
     log_to_scitt: bool = True
     include_fincen_xml: bool = True
     institution: dict[str, Any] | None = None
@@ -573,6 +578,7 @@ class VerifyBundleRequest(BaseModel):
     scitt_receipt_b64: str | None = None
     scitt_cose_receipt_b64: str | None = None
     scitt_statement_b64: str | None = None
+    scitt_quorum_b64: str | None = None
     policy_pack_b64: str | None = None
     compiler_public_key_pem: str | None = None
     reviewer_public_key_pem: str | None = None
@@ -580,11 +586,14 @@ class VerifyBundleRequest(BaseModel):
     sql_public_key_pem: str | None = None
     settlement_public_key_pem: str | None = None
     intake_public_key_pem: str | None = None
+    agent_trace_public_key_pem: str | None = None
     expected_log_id: str | None = None
+    witness_quorum_policy: dict[str, Any] | None = None
     policy_pack: dict[str, Any] | None = None
     expected_policy_digest: str | None = None
     require_approval: bool = False
     require_scitt: bool = False
+    require_witness_quorum: bool = False
 
 
 class ReconcileFboRequest(BaseModel):
@@ -1028,6 +1037,7 @@ def create_sidecar_app(
     sql_public_key_pem: bytes | None = None,
     settlement_public_key_pem: bytes | None = None,
     intake_public_key_pem: bytes | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
     api_token: str | None = None,
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
     max_inspector_entries: int = 128,
@@ -1052,12 +1062,17 @@ def create_sidecar_app(
     default_intake_pub: bytes | None = intake_public_key_pem or _load_public_key_pem_from_env(
         "ARGUS_INTAKE_PUBLIC_KEY_PEM"
     )
+    default_trace_pub: bytes | None = agent_trace_public_key_pem or _load_public_key_pem_from_env(
+        "ARGUS_AGENT_TRACE_PUBLIC_KEY_PEM"
+    )
     if default_sql_pub is not None:
         parse_public_key_pem_bundle(default_sql_pub)
     if default_settle_pub is not None:
         parse_public_key_pem_bundle(default_settle_pub)
     if default_intake_pub is not None:
         parse_public_key_pem_bundle(default_intake_pub)
+    if default_trace_pub is not None:
+        parse_public_key_pem_bundle(default_trace_pub)
     if transparency_log is not None:
         tlog = transparency_log
     else:
@@ -1094,6 +1109,7 @@ def create_sidecar_app(
         sql_public_key_pem=default_sql_pub or signer.public_key_pem(),
         settlement_public_key_pem=default_settle_pub or signer.public_key_pem(),
         intake_public_key_pem=default_intake_pub or signer.public_key_pem(),
+        agent_trace_public_key_pem=default_trace_pub,
     )
 
     app = FastAPI(
@@ -1103,7 +1119,7 @@ def create_sidecar_app(
             "Z3 Formal Bank Policy SMT Verification, IETF SCITT Transparency, "
             "FDIC Part 375 FBO Reconciliation, FinCEN SAR XML 2.0 & Dual-Surface Glass Proof Inspector API"
         ),
-        version="1.1.0",
+        version=__version__,
         docs_url=None,
         redoc_url=None,
         openapi_url="/openapi.json",
@@ -1150,7 +1166,7 @@ def create_sidecar_app(
     def _health_payload() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "1.1.0",
+            "version": __version__,
             "verifier_version": VERIFIER_VERSION,
             "smt_available": is_smt_available(),
             "compiler_key_id": signer.key_id,
@@ -1160,55 +1176,30 @@ def create_sidecar_app(
             "scitt_tree_size": tlog.tree_size,
         }
 
+    def _discover_live_endpoints() -> list[str]:
+        discovered: set[str] = set()
+        for route in app.routes:
+            path = getattr(route, "path", None)
+            methods = getattr(route, "methods", None)
+            if not isinstance(path, str) or not methods or path in ("/", "/openapi.json"):
+                continue
+            for method in methods:
+                if method in ("GET", "POST"):
+                    discovered.add(f"{method} {path}")
+        return sorted(discovered)
+
     def _root_json_payload() -> dict[str, Any]:
         return {
             "service": "argus-verify Verification Sidecar",
             "protocol": "ARGUS-PC-SAR",
-            "version": "1.1.0",
+            "version": __version__,
             "verifier_version": VERIFIER_VERSION,
             "smt_available": is_smt_available(),
             "docs_url": "/docs",
             "openapi_url": "/openapi.json",
             "health_url": "/health",
             "inspector_url": "/inspector/demo",
-            "endpoints": [
-                "GET /health",
-                "GET /api/health",
-                "GET /docs",
-                "GET /llms.txt",
-                "GET /inspector",
-                "GET /inspector/canary",
-                "GET /inspector/canary/md",
-                "GET /inspector/replay/{report_id}",
-                "GET /inspector/replay/{report_id}/md",
-                "GET /inspector/{bundle_id}",
-                "GET /inspector/{bundle_id}/md",
-                "GET /inspector/assets/inspector.css",
-                "GET /inspector/assets/inspector.js",
-                "POST /mcp",
-                "GET /v1/public-key",
-                "POST /v1/intake/tms",
-                "POST /v1/claim-ir/compile",
-                "POST /v1/settlement/prove",
-                "GET /v1/telemetry/canary",
-                "POST /v1/policy/check",
-                "POST /v1/sql/audit",
-                "POST /v1/replay",
-                "POST /v1/verify",
-                "POST /v1/verify-disposition",
-                "POST /v1/compile",
-                "POST /v1/approve",
-                "POST /v1/verify-bundle",
-                "POST /v1/fincen-xml/validate",
-                "POST /v1/reconcile/fbo",
-                "POST /v1/transparency/append",
-                "GET /v1/transparency/sth",
-                "POST /v1/disclose",
-                "POST /v1/travel-rule/verify",
-                "POST /v1/interbank/314b/verify",
-                "POST /v1/federation/verify",
-                "POST /v1/witness/cosign",
-            ],
+            "endpoints": _discover_live_endpoints(),
         }
 
     @app.get("/", response_model=None)
@@ -1603,6 +1594,7 @@ def create_sidecar_app(
             )
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
+            trace_pub = req.agent_trace_public_key_pem.encode("utf-8") if req.agent_trace_public_key_pem else default_trace_pub
             if req.auto_clear_no_sar:
                 if not req.case_id or not req.subject_id:
                     raise ValueError("auto_clear_no_sar=True requires case_id and subject_id")
@@ -1615,6 +1607,7 @@ def create_sidecar_app(
                         smt_config=smt_cfg,
                         allow_exact_policy_fallback=True,
                         agent_trace=req.agent_trace,
+                        agent_trace_public_key_pem=trace_pub,
                         knowledge_cutoff_utc=req.knowledge_cutoff_utc,
                     )
                     out_c = res.to_dict()
@@ -1636,6 +1629,7 @@ def create_sidecar_app(
             smt_config=smt_cfg,
             knowledge_cutoff_utc=req.knowledge_cutoff_utc,
             agent_trace=req.agent_trace,
+            agent_trace_public_key_pem=trace_pub,
         )
         try:
             res = verify_investigation(proposal, ledger, policy=pol)
@@ -1661,6 +1655,7 @@ def create_sidecar_app(
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid ledger, proposal, ClaimIR, or policy pack schema: {exc}") from None
+        trace_pub_disp = req.agent_trace_public_key_pem.encode("utf-8") if req.agent_trace_public_key_pem else default_trace_pub
         pol = VerificationPolicy(
             strict_narrative_audit=req.strict_narrative_audit,
             strict_geography_audit=req.strict_geography_audit,
@@ -1668,6 +1663,8 @@ def create_sidecar_app(
             bank_policy_pack=pack,
             smt_config=smt_cfg,
             knowledge_cutoff_utc=req.knowledge_cutoff_utc,
+            agent_trace=req.agent_trace,
+            agent_trace_public_key_pem=trace_pub_disp,
         )
         try:
             res = verify_investigation(proposal, ledger, policy=pol)
@@ -1697,6 +1694,7 @@ def create_sidecar_app(
             inst = FilingInstitutionConfig(**req.institution) if req.institution else None
             pack = BankPolicyPack.model_validate(req.policy_pack) if req.policy_pack is not None else None
             smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
+            trace_pub_comp = req.agent_trace_public_key_pem.encode("utf-8") if req.agent_trace_public_key_pem else default_trace_pub
             if req.auto_clear_no_sar:
                 from .claim_ir import ClearanceRefutedError, compile_faq4_no_sar_clearance
 
@@ -1711,6 +1709,7 @@ def create_sidecar_app(
                         smt_config=smt_cfg,
                         allow_exact_policy_fallback=True,
                         agent_trace=req.agent_trace,
+                        agent_trace_public_key_pem=trace_pub_comp,
                         knowledge_cutoff_utc=req.knowledge_cutoff_utc,
                     )
                 except ClearanceRefutedError as exc:
@@ -1736,6 +1735,7 @@ def create_sidecar_app(
                 allow_exact_policy_fallback=req.auto_clear_no_sar,
                 knowledge_cutoff_utc=req.knowledge_cutoff_utc,
                 agent_trace=req.agent_trace,
+                agent_trace_public_key_pem=trace_pub_comp,
             )
             if (
                 pack is not None
@@ -1778,6 +1778,7 @@ def create_sidecar_app(
             sql_public_key_pem=verified_sql_pub,
             settlement_public_key_pem=verified_settle_pub,
             intake_public_key_pem=verified_intake_pub,
+            agent_trace_public_key_pem=trace_pub_comp if req.agent_trace is not None else None,
         )
 
         # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
@@ -2144,6 +2145,16 @@ def create_sidecar_app(
                         detail=f"hole_resolutions requires decision='APPROVED' (got {req.decision!r})",
                     )
                 try:
+                    eff_intake_pub = (
+                        req.intake_public_key_pem.encode("utf-8")
+                        if req.intake_public_key_pem
+                        else (src_artifact.intake_public_key_pem if src_artifact is not None else default_intake_pub)
+                    )
+                    eff_trace_pub = (
+                        req.agent_trace_public_key_pem.encode("utf-8")
+                        if req.agent_trace_public_key_pem
+                        else (src_artifact.agent_trace_public_key_pem if src_artifact is not None else default_trace_pub)
+                    )
                     resealed, approval = resolve_typed_holes_and_reseal(
                         src_zip,
                         dst_zip,
@@ -2155,6 +2166,8 @@ def create_sidecar_app(
                         log_public_key_pem=eff_log_pub,
                         sql_public_key_pem=eff_sql_pub,
                         settlement_public_key_pem=eff_settle_pub,
+                        intake_public_key_pem=eff_intake_pub,
+                        agent_trace_public_key_pem=eff_trace_pub,
                         review_note=req.review_note,
                         transparency_log=tlog if req.log_to_scitt else None,
                         institution=inst,
@@ -2186,6 +2199,8 @@ def create_sidecar_app(
                     log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
                     sql_public_key_pem=eff_sql_pub,
                     settlement_public_key_pem=eff_settle_pub,
+                    intake_public_key_pem=eff_intake_pub,
+                    agent_trace_public_key_pem=eff_trace_pub,
                     approval_bytes=resealed_approval_bytes,
                     reviewer_public_key_pem=rev_signer.public_key_pem(),
                 )
@@ -2310,6 +2325,12 @@ def create_sidecar_app(
             sql_pem = req.sql_public_key_pem.encode("utf-8") if req.sql_public_key_pem else None
             settle_pem = req.settlement_public_key_pem.encode("utf-8") if req.settlement_public_key_pem else None
             intake_pem = req.intake_public_key_pem.encode("utf-8") if req.intake_public_key_pem else None
+            trace_pem = req.agent_trace_public_key_pem.encode("utf-8") if req.agent_trace_public_key_pem else None
+            quorum_pol = (
+                WitnessQuorumPolicy.from_dict(req.witness_quorum_policy)
+                if req.witness_quorum_policy is not None
+                else None
+            )
             log_pem = (
                 req.log_public_key_pem.encode("utf-8")
                 if req.log_public_key_pem
@@ -2330,6 +2351,7 @@ def create_sidecar_app(
                 scitt_receipt_bytes=base64.b64decode(req.scitt_receipt_b64) if req.scitt_receipt_b64 else None,
                 scitt_cose_bytes=base64.b64decode(req.scitt_cose_receipt_b64) if req.scitt_cose_receipt_b64 else None,
                 scitt_statement_bytes=base64.b64decode(req.scitt_statement_b64) if req.scitt_statement_b64 else None,
+                scitt_quorum_bytes=base64.b64decode(req.scitt_quorum_b64) if req.scitt_quorum_b64 else None,
                 policy_pack_bytes=base64.b64decode(req.policy_pack_b64) if req.policy_pack_b64 else None,
                 compiler_public_key_pem=pub_pem,
                 reviewer_public_key_pem=rev_pem,
@@ -2337,11 +2359,14 @@ def create_sidecar_app(
                 sql_public_key_pem=sql_pem,
                 settlement_public_key_pem=settle_pem,
                 intake_public_key_pem=intake_pem,
+                agent_trace_public_key_pem=trace_pem,
                 expected_log_id=req.expected_log_id,
+                witness_quorum_policy=quorum_pol,
                 policy_pack=pack,
                 expected_policy_digest=req.expected_policy_digest,
                 require_approval=req.require_approval,
                 require_scitt=req.require_scitt,
+                require_witness_quorum=req.require_witness_quorum,
             )
         except SMTUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
