@@ -26,6 +26,7 @@ from argus_verify.adapters.tms_intake import (
     _cell_str,
     _infer_account_type,
     ingest_external_tms_export,
+    load_tms_mapping_spec,
 )
 from argus_verify.canonical import sha256_hex
 from argus_verify.crypto import HybridEd25519MLDSA65Signer, is_mldsa65_available
@@ -298,6 +299,8 @@ def test_tms_intake_all_format_direction_and_validation_edges(tmp_path: Path) ->
 
     with pytest.raises(TMSIntakeError, match="does not exist"):
         ingest_external_tms_export(tmp_path / "missing.csv")
+    with pytest.raises(TMSIntakeError, match="Unknown TMS preset"):
+        load_tms_mapping_spec("x" * 300)
 
     spec = TMSMappingSpec(
         spec_id="spec-cov",

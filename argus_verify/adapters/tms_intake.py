@@ -597,7 +597,11 @@ def load_tms_mapping_spec(spec_or_preset: TMSMappingSpec | Mapping[str, Any] | P
     else:
         path = spec_or_preset
 
-    if not path.is_file():
+    try:
+        is_existing_file = path.is_file()
+    except OSError:
+        is_existing_file = False
+    if not is_existing_file:
         raise TMSIntakeError(
             f"Unknown TMS preset or missing mapping spec file: {spec_or_preset!r} "
             f"(built-in presets: {list(TMS_PRESET_NAMES)}, or 'auto')"
@@ -881,8 +885,15 @@ def ingest_external_tms_export(
         raw_bytes = source
         filename = source_filename or "tms_export.csv"
     else:
-        maybe_path = Path(source)
-        if "\n" not in source and "\r" not in source and len(source) <= 512 and maybe_path.is_file():
+        is_file_path = False
+        maybe_path: Path | None = None
+        if "\n" not in source and "\r" not in source and "\x00" not in source and len(source) <= 512:
+            maybe_path = Path(source)
+            try:
+                is_file_path = maybe_path.is_file()
+            except OSError:
+                is_file_path = False
+        if is_file_path and maybe_path is not None:
             raw_bytes = maybe_path.read_bytes()
             filename = source_filename or maybe_path.name
         else:
