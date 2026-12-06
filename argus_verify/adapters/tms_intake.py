@@ -27,7 +27,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -393,6 +393,68 @@ TMS_PRESETS: Mapping[str, TMSMappingSpec] = {
         legacy_analyst_id_col="reviewer_id",
         legacy_notes_col="triage_notes",
     ),
+    "chainalysis": TMSMappingSpec(
+        spec_id="preset-chainalysis-kyt-v1",
+        vendor="Chainalysis KYT",
+        tx_id_col="transfer_reference",
+        amount_col="asset_amount",
+        currency_col="asset_symbol",
+        default_currency="USDC",
+        event_at_col="block_time_utc",
+        posted_at_col="confirmed_time_utc",
+        source_account_col="sending_address",
+        target_account_col="receiving_address",
+        source_entity_col="sending_cluster_id",
+        source_entity_name_col="sending_cluster_name",
+        source_entity_type_col="sending_cluster_category",
+        source_country_col="sending_jurisdiction",
+        target_entity_col="receiving_cluster_id",
+        target_entity_name_col="receiving_cluster_name",
+        target_entity_type_col="receiving_cluster_category",
+        target_country_col="receiving_jurisdiction",
+        event_type_col="transfer_type",
+        status_col="confirmation_status",
+        payment_format_col="network_rail",
+        default_payment_format="USDC",
+        related_event_id_col="parent_transfer_reference",
+        external_ref_col="tx_hash_hex",
+        case_id_col="kyt_alert_id",
+        subject_id_col="external_user_id",
+        legacy_disposition_col="kyt_alert_status",
+        legacy_analyst_id_col="assigned_analyst",
+        legacy_notes_col="kyt_notes",
+    ),
+    "stripe_treasury": TMSMappingSpec(
+        spec_id="preset-stripe-treasury-v1",
+        vendor="Stripe Treasury BaaS",
+        tx_id_col="treasury_entry_id",
+        amount_col="gross_amount_decimal",
+        currency_col="iso_currency",
+        default_currency="USD",
+        event_at_col="transacted_at_utc",
+        posted_at_col="settled_at_utc",
+        source_account_col="financial_account_from",
+        target_account_col="financial_account_to",
+        source_entity_col="connected_account_from",
+        source_entity_name_col="originator_legal_name",
+        source_entity_type_col="originator_entity_kind",
+        source_country_col="originator_country_iso",
+        target_entity_col="connected_account_to",
+        target_entity_name_col="beneficiary_legal_name",
+        target_entity_type_col="beneficiary_entity_kind",
+        target_country_col="beneficiary_country_iso",
+        event_type_col="flow_type",
+        status_col="flow_status",
+        payment_format_col="rail_network",
+        default_payment_format="ACH",
+        related_event_id_col="reversed_entry_id",
+        external_ref_col="network_trace_id",
+        case_id_col="compliance_case_id",
+        subject_id_col="platform_subject_id",
+        legacy_disposition_col="review_outcome",
+        legacy_analyst_id_col="reviewer_email",
+        legacy_notes_col="review_summary",
+    ),
 }
 
 TMS_PRESET_NAMES: tuple[str, ...] = tuple(sorted(TMS_PRESETS))
@@ -712,9 +774,13 @@ def _normalize_timestamp(raw_val: str, *, mode: TimestampMode, assume_naive_utc:
                 f"Row {row_num} column {col!r}: expected integer {mode} timestamp, got {raw_val!r}"
             )
         ival = int(s)
-        sec = ival / 1000.0 if mode == "EPOCH_MILLISECONDS" else float(ival)
         try:
-            dt = datetime.fromtimestamp(sec, tz=UTC)
+            epoch_zero = datetime(1970, 1, 1, tzinfo=UTC)
+            dt = (
+                epoch_zero + timedelta(milliseconds=ival)
+                if mode == "EPOCH_MILLISECONDS"
+                else epoch_zero + timedelta(seconds=ival)
+            )
         except (OverflowError, OSError, ValueError) as exc:
             raise TMSIntakeError(f"Row {row_num} column {col!r}: invalid epoch timestamp {raw_val!r}: {exc}") from None
         return dt.isoformat().replace("+00:00", "Z")

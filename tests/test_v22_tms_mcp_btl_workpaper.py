@@ -190,7 +190,15 @@ def _make_btl_policy_packs() -> tuple[BankPolicyPack, BankPolicyPack, BankPolicy
 
 def test_tms_intake_all_5_vendor_presets_auto_detect_and_custom_yaml(tmp_path: Path) -> None:
     """Verify all 5 built-in presets, unambiguous auto detection, custom YAML spec, and exact conservation."""
-    assert set(TMS_PRESET_NAMES) == {"actimize", "hummingbird", "ppsi_stablecoin", "sardine", "unit21"}
+    assert set(TMS_PRESET_NAMES) == {
+        "actimize",
+        "chainalysis",
+        "hummingbird",
+        "ppsi_stablecoin",
+        "sardine",
+        "stripe_treasury",
+        "unit21",
+    }
 
     # 1. Unit21 auto-detect + cohort extraction + dynamic valid_from
     u21 = ingest_external_tms_export(UNIT21_SAMPLE_CSV, spec_or_preset="auto", source_filename="u21.csv")

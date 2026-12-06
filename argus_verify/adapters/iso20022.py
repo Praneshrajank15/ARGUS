@@ -1,15 +1,15 @@
-"""ISO 20022 Financial Messaging Adapters (`pacs.008` & `camt.053`).
+"""ISO 20022 Financial Messaging Adapters (`pacs.008`, `pacs.004`, `pacs.002`, `camt.053`, `camt.056`, `camt.029`).
 
-Supports the 2025-2026 Fedwire Funds Service (migrated July 2025) and SWIFT CBPR+
-(migrated November 2025) XML message schemas with zero external XML dependencies:
-  - `parse_iso20022_pacs008`: parses FI-to-FI Customer Credit Transfer (`pacs.008.001.*`)
-    directly into a pinned `CanonicalLedger` with exact `Decimal` amounts, UETR/TxId
-    tracking, BIC/institution metadata, and `<PstlAdr><Ctry>` geography provenance.
-  - `parse_iso20022_camt053`: parses Bank-to-Customer Statement (`camt.053.001.*`)
-    into a `Camt053Statement` and verifies exact internal balance conservation
-    (`OPBD + sum(BOOK CRDT) - sum(BOOK DBIT) == CLBD`).
+Supports the 2025-2026 Fedwire Funds Service (migrated July 2025), SWIFT CBPR+
+(migrated November 2025), and 24/7/365 FedNow / TCH RTP instant rails with zero external XML deps:
+  - `parse_iso20022_pacs008`: FI-to-FI Customer Credit Transfer (`pacs.008.001.*`) -> `CanonicalLedger`.
+  - `parse_iso20022_camt053`: Bank-to-Customer Statement (`camt.053.001.*`) with `OPBD+CRDT-DBIT==CLBD`.
+  - `parse_iso20022_pacs004`: Settled Payment Return (`pacs.004.001.*`).
+  - `parse_iso20022_camt056`: FI-to-FI Payment Cancellation / Fraud Recall Request (`camt.056.001.*`).
+  - `parse_iso20022_camt029`: Resolution of Investigation (`camt.029.001.*`: `RJCR`/`CNCL`/`PDCR`).
+  - `parse_iso20022_pacs002`: FI-to-FI Payment Status Report (`pacs.002.001.*`: `ACSC`/`RJCT`/`PDNG`).
 
-Both parsers enforce strict XXE protection (rejecting `<!DOCTYPE` / `<!ENTITY`).
+All parsers enforce strict XXE protection (rejecting `<!DOCTYPE` / `<!ENTITY`).
 """
 from __future__ import annotations
 
@@ -665,5 +665,358 @@ def parse_iso20022_camt053(
         booked_debits_total=decimal_string(db_total),
         entries=entries,
         statement_sha256=sha256_hex(xml_bytes),
+        filename=filename,
+    )
+
+
+# ── Instant-Rail ISO 20022 Recall & Finality Lifecycle (camt.056 / camt.029 / pacs.002) ──
+
+
+@dataclass(frozen=True)
+class Camt056RecallRequest:
+    """Single ISO 20022 `camt.056` (`FIToFIPmtCxlReq`) administrative recall / fraud cancellation request."""
+
+    request_index: int
+    cancellation_id: str
+    original_reference_id: str
+    original_uetr: str | None
+    original_tx_id: str | None
+    original_end_to_end_id: str | None
+    original_amount: str | None
+    currency: str | None
+    reason_code: str | None
+    additional_info: str | None
+    requested_at_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_index": self.request_index,
+            "cancellation_id": self.cancellation_id,
+            "original_reference_id": self.original_reference_id,
+            "original_uetr": self.original_uetr,
+            "original_tx_id": self.original_tx_id,
+            "original_end_to_end_id": self.original_end_to_end_id,
+            "original_amount": self.original_amount,
+            "currency": self.currency,
+            "reason_code": self.reason_code,
+            "additional_info": self.additional_info,
+            "requested_at_utc": self.requested_at_utc,
+        }
+
+
+@dataclass(frozen=True)
+class Camt056RecallBatch:
+    """Parsed ISO 20022 `camt.056.001.*` FI-to-FI Payment Cancellation Request batch (moves ZERO funds itself)."""
+
+    assignment_id: str
+    creation_datetime_utc: str
+    requests: list[Camt056RecallRequest]
+    message_sha256: str
+    filename: str = "camt056.xml"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "assignment_id": self.assignment_id,
+            "creation_datetime_utc": self.creation_datetime_utc,
+            "requests": [r.to_dict() for r in self.requests],
+            "message_sha256": self.message_sha256,
+            "filename": self.filename,
+        }
+
+
+def parse_iso20022_camt056(
+    xml_bytes: bytes,
+    *,
+    filename: str = "camt056.xml",
+) -> Camt056RecallBatch:
+    """Parse an ISO 20022 `camt.056.001.*` (`<FIToFIPmtCxlReq>`) recall/cancellation request (XXE-safe)."""
+    root = _parse_safe_xml(xml_bytes)
+    body = root if _local(root.tag) == "FIToFIPmtCxlReq" else _find(root, "FIToFIPmtCxlReq")
+    if body is None:
+        raise ISO20022Error("Expected ISO 20022 <FIToFIPmtCxlReq> root element for camt.056")
+
+    assgn = _find(body, "Assgnmt")
+    assgn_id = _text(assgn, "Id") or "CAMT056-ASSGN"
+    assgn_cre_dt = _text(assgn, "CreDtTm")
+
+    tx_nodes: list[ET.Element] = []
+    for undrlyg in _findall(body, "Undrlyg"):
+        tx_nodes.extend(_findall(undrlyg, "TxInf"))
+    if not tx_nodes:
+        raise ISO20022Error("camt.056 message contains zero <Undrlyg>/<TxInf> recall entries")
+
+    requests: list[Camt056RecallRequest] = []
+    for idx, node in enumerate(tx_nodes, 1):
+        cxl_id = _text(node, "CxlId") or _text(node, "Case", "Id") or f"{assgn_id}-CXL-{idx:04d}"
+        org_uetr = _text(node, "OrgnlUETR")
+        org_tx_id = _text(node, "OrgnlTxId")
+        org_e2e = _text(node, "OrgnlEndToEndId")
+        org_ref = org_uetr or org_tx_id or org_e2e
+        if not org_ref:
+            raise ISO20022Error(
+                f"camt.056 recall #{idx} ({cxl_id}) missing <OrgnlUETR>, <OrgnlTxId>, or <OrgnlEndToEndId>"
+            )
+
+        amt_str: str | None = None
+        ccy_str: str | None = None
+        amt_node = _find(node, "OrgnlIntrBkSttlmAmt")
+        if amt_node is not None and amt_node.text and amt_node.text.strip():
+            amt_str = decimal_string(parse_positive_money(amt_node.text.strip()))
+            ccy_str = (amt_node.attrib.get("Ccy") or "").strip().upper() or None
+
+        rsn_cd = _text(node, "CxlRsnInf", "Rsn", "Cd") or _text(node, "CxlRsnInf", "Rsn", "Prtry")
+        if rsn_cd is not None:
+            rsn_cd = rsn_cd.strip().upper()
+        addtl_inf = _text(node, "CxlRsnInf", "AddtlInf")
+        req_dt_raw = assgn_cre_dt or _text(node, "OrgnlIntrBkSttlmDt")
+        req_utc = _normalize_iso_dt(req_dt_raw)
+
+        requests.append(
+            Camt056RecallRequest(
+                request_index=idx,
+                cancellation_id=cxl_id,
+                original_reference_id=org_ref,
+                original_uetr=org_uetr,
+                original_tx_id=org_tx_id,
+                original_end_to_end_id=org_e2e,
+                original_amount=amt_str,
+                currency=ccy_str,
+                reason_code=rsn_cd,
+                additional_info=addtl_inf,
+                requested_at_utc=req_utc,
+            )
+        )
+
+    cre_dt = _normalize_iso_dt(assgn_cre_dt or requests[0].requested_at_utc)
+    return Camt056RecallBatch(
+        assignment_id=assgn_id,
+        creation_datetime_utc=cre_dt,
+        requests=requests,
+        message_sha256=sha256_hex(xml_bytes),
+        filename=filename,
+    )
+
+
+@dataclass(frozen=True)
+class Camt029Resolution:
+    """Single ISO 20022 `camt.029` (`RsltnOfInvstgtn`) resolution for an instant-rail recall investigation."""
+
+    resolution_index: int
+    resolution_id: str
+    original_reference_id: str
+    original_uetr: str | None
+    original_tx_id: str | None
+    original_end_to_end_id: str | None
+    investigation_status: str  # e.g. RJCR (Rejected), CNCL (Accepted), PDCR (Pending)
+    status_reason_code: str | None
+    resolved_at_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resolution_index": self.resolution_index,
+            "resolution_id": self.resolution_id,
+            "original_reference_id": self.original_reference_id,
+            "original_uetr": self.original_uetr,
+            "original_tx_id": self.original_tx_id,
+            "original_end_to_end_id": self.original_end_to_end_id,
+            "investigation_status": self.investigation_status,
+            "status_reason_code": self.status_reason_code,
+            "resolved_at_utc": self.resolved_at_utc,
+        }
+
+
+@dataclass(frozen=True)
+class Camt029ResolutionBatch:
+    """Parsed ISO 20022 `camt.029.001.*` Resolution of Investigation batch."""
+
+    assignment_id: str
+    creation_datetime_utc: str
+    resolutions: list[Camt029Resolution]
+    message_sha256: str
+    filename: str = "camt029.xml"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "assignment_id": self.assignment_id,
+            "creation_datetime_utc": self.creation_datetime_utc,
+            "resolutions": [r.to_dict() for r in self.resolutions],
+            "message_sha256": self.message_sha256,
+            "filename": self.filename,
+        }
+
+
+def parse_iso20022_camt029(
+    xml_bytes: bytes,
+    *,
+    filename: str = "camt029.xml",
+) -> Camt029ResolutionBatch:
+    """Parse an ISO 20022 `camt.029.001.*` (`<RsltnOfInvstgtn>`) recall resolution message (XXE-safe)."""
+    root = _parse_safe_xml(xml_bytes)
+    body = root if _local(root.tag) == "RsltnOfInvstgtn" else _find(root, "RsltnOfInvstgtn")
+    if body is None:
+        raise ISO20022Error("Expected ISO 20022 <RsltnOfInvstgtn> root element for camt.029")
+
+    assgn = _find(body, "Assgnmt")
+    assgn_id = _text(assgn, "Id") or "CAMT029-ASSGN"
+    assgn_cre_dt = _text(assgn, "CreDtTm")
+    top_sts = (_text(body, "Sts", "Conf") or "").upper() or None
+
+    tx_nodes: list[ET.Element] = []
+    for cxl_dtls in _findall(body, "CxlDtls"):
+        tx_nodes.extend(_findall(cxl_dtls, "TxInfAndSts"))
+    if not tx_nodes:
+        raise ISO20022Error("camt.029 message contains zero <CxlDtls>/<TxInfAndSts> resolution entries")
+
+    resolutions: list[Camt029Resolution] = []
+    for idx, node in enumerate(tx_nodes, 1):
+        res_id = _text(node, "CxlStsId") or f"{assgn_id}-RES-{idx:04d}"
+        org_uetr = _text(node, "OrgnlUETR")
+        org_tx_id = _text(node, "OrgnlTxId")
+        org_e2e = _text(node, "OrgnlEndToEndId")
+        org_ref = org_uetr or org_tx_id or org_e2e
+        if not org_ref:
+            raise ISO20022Error(
+                f"camt.029 resolution #{idx} ({res_id}) missing <OrgnlUETR>, <OrgnlTxId>, or <OrgnlEndToEndId>"
+            )
+        inv_sts = (_text(node, "TxCxlSts") or top_sts or "").upper()
+        if not inv_sts:
+            raise ISO20022Error(
+                f"camt.029 resolution #{idx} ({res_id}) missing <TxCxlSts> and top-level <Sts>/<Conf>"
+            )
+        rsn_cd = _text(node, "CxlStsRsnInf", "Rsn", "Cd") or _text(node, "CxlStsRsnInf", "Rsn", "Prtry")
+        if rsn_cd is not None:
+            rsn_cd = rsn_cd.strip().upper()
+        res_utc = _normalize_iso_dt(assgn_cre_dt or _text(node, "OrgnlIntrBkSttlmDt"))
+
+        resolutions.append(
+            Camt029Resolution(
+                resolution_index=idx,
+                resolution_id=res_id,
+                original_reference_id=org_ref,
+                original_uetr=org_uetr,
+                original_tx_id=org_tx_id,
+                original_end_to_end_id=org_e2e,
+                investigation_status=inv_sts,
+                status_reason_code=rsn_cd,
+                resolved_at_utc=res_utc,
+            )
+        )
+
+    cre_dt = _normalize_iso_dt(assgn_cre_dt or resolutions[0].resolved_at_utc)
+    return Camt029ResolutionBatch(
+        assignment_id=assgn_id,
+        creation_datetime_utc=cre_dt,
+        resolutions=resolutions,
+        message_sha256=sha256_hex(xml_bytes),
+        filename=filename,
+    )
+
+
+@dataclass(frozen=True)
+class Pacs002StatusEntry:
+    """Single ISO 20022 `pacs.002` (`FIToFIPmtStsRpt`) settlement status notification."""
+
+    status_index: int
+    status_id: str
+    original_reference_id: str
+    original_uetr: str | None
+    original_tx_id: str | None
+    original_end_to_end_id: str | None
+    transaction_status: str  # ACSC / ACCC / ACCP / RJCT / PDNG
+    status_reason_code: str | None
+    reported_at_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status_index": self.status_index,
+            "status_id": self.status_id,
+            "original_reference_id": self.original_reference_id,
+            "original_uetr": self.original_uetr,
+            "original_tx_id": self.original_tx_id,
+            "original_end_to_end_id": self.original_end_to_end_id,
+            "transaction_status": self.transaction_status,
+            "status_reason_code": self.status_reason_code,
+            "reported_at_utc": self.reported_at_utc,
+        }
+
+
+@dataclass(frozen=True)
+class Pacs002StatusBatch:
+    """Parsed ISO 20022 `pacs.002.001.*` FI-to-FI Payment Status Report batch."""
+
+    message_id: str
+    creation_datetime_utc: str
+    entries: list[Pacs002StatusEntry]
+    message_sha256: str
+    filename: str = "pacs002.xml"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "message_id": self.message_id,
+            "creation_datetime_utc": self.creation_datetime_utc,
+            "entries": [e.to_dict() for e in self.entries],
+            "message_sha256": self.message_sha256,
+            "filename": self.filename,
+        }
+
+
+def parse_iso20022_pacs002(
+    xml_bytes: bytes,
+    *,
+    filename: str = "pacs002.xml",
+) -> Pacs002StatusBatch:
+    """Parse an ISO 20022 `pacs.002.001.*` (`<FIToFIPmtStsRpt>`) payment status report (XXE-safe)."""
+    root = _parse_safe_xml(xml_bytes)
+    body = root if _local(root.tag) == "FIToFIPmtStsRpt" else _find(root, "FIToFIPmtStsRpt")
+    if body is None:
+        raise ISO20022Error("Expected ISO 20022 <FIToFIPmtStsRpt> root element for pacs.002")
+
+    grp_hdr = _find(body, "GrpHdr")
+    msg_id = _text(grp_hdr, "MsgId") or "PACS002-MSG"
+    hdr_cre_dt = _text(grp_hdr, "CreDtTm")
+
+    tx_nodes = _findall(body, "TxInfAndSts")
+    if not tx_nodes:
+        raise ISO20022Error("pacs.002 message contains zero <TxInfAndSts> payment status entries")
+
+    entries: list[Pacs002StatusEntry] = []
+    for idx, node in enumerate(tx_nodes, 1):
+        sts_id = _text(node, "StsId") or f"{msg_id}-STS-{idx:04d}"
+        org_uetr = _text(node, "OrgnlUETR")
+        org_tx_id = _text(node, "OrgnlTxId")
+        org_e2e = _text(node, "OrgnlEndToEndId")
+        org_ref = org_uetr or org_tx_id or org_e2e
+        if not org_ref:
+            raise ISO20022Error(
+                f"pacs.002 entry #{idx} ({sts_id}) missing <OrgnlUETR>, <OrgnlTxId>, or <OrgnlEndToEndId>"
+            )
+        tx_sts = (_text(node, "TxSts") or "").upper()
+        if not tx_sts:
+            raise ISO20022Error(f"pacs.002 entry #{idx} ({sts_id}) missing required <TxSts>")
+        rsn_cd = _text(node, "StsRsnInf", "Rsn", "Cd") or _text(node, "StsRsnInf", "Rsn", "Prtry")
+        if rsn_cd is not None:
+            rsn_cd = rsn_cd.strip().upper()
+        rep_utc = _normalize_iso_dt(_text(node, "AccptncDtTm") or hdr_cre_dt)
+
+        entries.append(
+            Pacs002StatusEntry(
+                status_index=idx,
+                status_id=sts_id,
+                original_reference_id=org_ref,
+                original_uetr=org_uetr,
+                original_tx_id=org_tx_id,
+                original_end_to_end_id=org_e2e,
+                transaction_status=tx_sts,
+                status_reason_code=rsn_cd,
+                reported_at_utc=rep_utc,
+            )
+        )
+
+    cre_dt = _normalize_iso_dt(hdr_cre_dt or entries[0].reported_at_utc)
+    return Pacs002StatusBatch(
+        message_id=msg_id,
+        creation_datetime_utc=cre_dt,
+        entries=entries,
+        message_sha256=sha256_hex(xml_bytes),
         filename=filename,
     )

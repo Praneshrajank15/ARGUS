@@ -28,7 +28,13 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from .adapters.iso20022 import Camt053Statement, Pacs004Batch
+from .adapters.iso20022 import (
+    Camt029ResolutionBatch,
+    Camt053Statement,
+    Camt056RecallBatch,
+    Pacs002StatusBatch,
+    Pacs004Batch,
+)
 from .canonical import (
     canonical_digest,
     decimal_string,
@@ -1081,9 +1087,10 @@ class SettlementAnchorCertificate:
     violations: tuple[SettlementViolation, ...]
     anchor_digest: str
     signature: dict[str, str] | None = None
+    instant_rail_recalls: tuple[dict[str, Any], ...] = ()
 
     def body_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "certificate_version": self.certificate_version,
             "certificate_id": self.certificate_id,
             "anchored_at_utc": self.anchored_at_utc,
@@ -1098,6 +1105,9 @@ class SettlementAnchorCertificate:
             "evm_verified_receipts": [dict(r) for r in self.evm_verified_receipts],
             "violations": [v.to_dict() for v in self.violations],
         }
+        if self.instant_rail_recalls:
+            out["instant_rail_recalls"] = [dict(x) for x in self.instant_rail_recalls]
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         out = self.body_dict()
@@ -1143,6 +1153,7 @@ class SettlementAnchorCertificate:
             violations=viols,
             anchor_digest=str(data["anchor_digest"]),
             signature={str(k): str(v) for k, v in raw_sig.items()} if isinstance(raw_sig, Mapping) else None,
+            instant_rail_recalls=tuple(dict(x) for x in (data.get("instant_rail_recalls") or ())),
         )
 
 
@@ -1238,6 +1249,9 @@ def prove_upstream_settlement_completeness(
     camt053_statements: Sequence[Camt053Statement] = (),
     pacs008_ledgers: Sequence[CanonicalLedger] = (),
     pacs004_batches: Sequence[Pacs004Batch] = (),
+    camt056_batches: Sequence[Camt056RecallBatch] = (),
+    camt029_batches: Sequence[Camt029ResolutionBatch] = (),
+    pacs002_batches: Sequence[Pacs002StatusBatch] = (),
     fedwire_imads: Sequence[str] = (),
     fedwire_expected_windows: Sequence[FedwireSequenceWindow] = (),
     evm_anchors: Sequence[tuple[EvmBlockAnchor, EvmReceiptInclusionProof]] = (),
@@ -1245,6 +1259,7 @@ def prove_upstream_settlement_completeness(
     warehouse_table: str = "transactions",
     max_clock_skew_seconds: int = 86_400,
     require_no_unanchored_ledger_rows: bool = False,
+    require_fraud_recall_escalation: bool = False,
     check_relationship_valid_from: bool = True,
     signer: AnySigner | None = None,
     anchored_at_utc: str | None = None,
@@ -1254,6 +1269,9 @@ def prove_upstream_settlement_completeness(
         not camt053_statements
         and not pacs008_ledgers
         and not pacs004_batches
+        and not camt056_batches
+        and not camt029_batches
+        and not pacs002_batches
         and not fedwire_imads
         and not fedwire_expected_windows
         and not evm_anchors
@@ -1756,8 +1774,177 @@ def prove_upstream_settlement_completeness(
                 parse_utc_timestamp(verified.block_timestamp_utc),
             )
 
+    # 5b. Instant-Rail ISO 20022 camt.056 / camt.029 Recall & Finality Conservation (FedNow / TCH RTP)
+    instant_rail_recalls: list[dict[str, Any]] = []
+    settled_pacs004_refs: set[str] = set()
+    for p4_batch in pacs004_batches:
+        for p4_ret in p4_batch.returns:
+            settled_pacs004_refs.add(p4_ret.return_id)
+            for opt_ref in (
+                p4_ret.original_reference_id,
+                p4_ret.original_uetr,
+                p4_ret.original_tx_id,
+                p4_ret.original_end_to_end_id,
+            ):
+                if opt_ref:
+                    settled_pacs004_refs.add(opt_ref)
+
+    camt029_by_ref: dict[str, tuple[str, str | None]] = {}
+    if camt029_batches:
+        rails_verified.append("ISO20022_CAMT029")
+        for c29_batch in camt029_batches:
+            for c29_res in c29_batch.resolutions:
+                for opt_ref in (
+                    c29_res.original_reference_id,
+                    c29_res.original_uetr,
+                    c29_res.original_tx_id,
+                    c29_res.original_end_to_end_id,
+                ):
+                    if opt_ref:
+                        camt029_by_ref[opt_ref] = (c29_res.investigation_status, c29_res.status_reason_code)
+
+    fraud_recall_codes: frozenset[str] = frozenset({"FRAD", "UPAY", "FOCR"})
+    if camt056_batches:
+        rails_verified.append("ISO20022_CAMT056")
+        for c56_batch in camt056_batches:
+            for req in c56_batch.requests:
+                cand_refs = {
+                    ref
+                    for ref in (
+                        req.original_reference_id,
+                        req.original_uetr,
+                        req.original_tx_id,
+                        req.original_end_to_end_id,
+                    )
+                    if ref
+                }
+                has_settled_return = any(ref in settled_pacs004_refs for ref in cand_refs)
+                res_status: str | None = None
+                res_reason: str | None = None
+                for ref in cand_refs:
+                    if ref in camt029_by_ref:
+                        res_status, res_reason = camt029_by_ref[ref]
+                        break
+                recall_rejected_or_pending = res_status in ("RJCR", "PDCR")
+                is_fraud = (req.reason_code or "") in fraud_recall_codes
+
+                # Block ETLs that book an administrative camt.056 recall (or camt.029 RJCR) as a REVERSAL without a settled pacs.004 (M258 target)
+                for l_tx_id, l_tx in sorted(ledger.transactions.items()):
+                    if l_tx.event_type != "REVERSAL":
+                        continue
+                    matches_recall = (l_tx_id == req.cancellation_id) or (
+                        l_tx.related_event_id is not None and l_tx.related_event_id in cand_refs
+                    )
+                    if matches_recall and (not has_settled_return or recall_rejected_or_pending):
+                        violations.append(
+                            SettlementViolation(
+                                code="CAMT056_UNEXECUTED_RECALL_MISLABELED_AS_REVERSAL",
+                                rail="ISO20022_CAMT056",
+                                reference_id=req.original_reference_id,
+                                message=(
+                                    f"Administrative camt.056 recall '{req.cancellation_id}' (reason={req.reason_code}, "
+                                    f"camt.029={res_status or 'NONE'}) booked as ledger REVERSAL '{l_tx_id}' without a "
+                                    "settled pacs.004 return; instant-rail recall requests move zero funds"
+                                ),
+                                expected="Settled pacs.004 return before posting REVERSAL",
+                                observed=f"REVERSAL({l_tx_id}) with has_settled_pacs004={has_settled_return}, camt029={res_status}",
+                            )
+                        )
+
+                if require_fraud_recall_escalation and is_fraud and not has_settled_return:
+                    violations.append(
+                        SettlementViolation(
+                            code="INSTANT_RAIL_FRAUD_RECALL_UNRESOLVED",
+                            rail="ISO20022_CAMT056",
+                            reference_id=req.original_reference_id,
+                            message=(
+                                f"Unreturned instant-rail fraud recall ({req.reason_code}) on '{req.original_reference_id}' "
+                                f"(camt.029={res_status or 'PENDING'}) requires human escalation"
+                            ),
+                            expected="Settled pacs.004 recovery or SAR escalation",
+                            observed=f"reason={req.reason_code}, camt029={res_status or 'PENDING'}",
+                        )
+                    )
+
+                instant_rail_recalls.append({
+                    "cancellation_id": req.cancellation_id,
+                    "original_reference_id": req.original_reference_id,
+                    "reason_code": req.reason_code,
+                    "is_fraud_recall": is_fraud,
+                    "has_settled_pacs004": has_settled_return,
+                    "camt029_status": res_status,
+                    "camt029_reason": res_reason,
+                })
+
+    # 5c. Instant-Rail ISO 20022 pacs.002 Payment Status Report Finality (ACSC/ACCC vs RJCT)
+    if pacs002_batches:
+        rails_verified.append("ISO20022_PACS002")
+        for p2_batch in pacs002_batches:
+            for sts_entry in p2_batch.entries:
+                l_tx = None
+                matched_id: str | None = None
+                for cand_id in (
+                    sts_entry.original_reference_id,
+                    sts_entry.original_uetr,
+                    sts_entry.original_tx_id,
+                    sts_entry.original_end_to_end_id,
+                ):
+                    if cand_id and cand_id in ledger.transactions:
+                        l_tx = ledger.transactions[cand_id]
+                        matched_id = cand_id
+                        break
+                if sts_entry.transaction_status == "RJCT":
+                    # Catch rejected instant payments misbooked as POSTED in CanonicalLedger (M259 target)
+                    if l_tx is not None and l_tx.status == "POSTED":
+                        violations.append(
+                            SettlementViolation(
+                                code="PACS002_REJECTED_PAYMENT_BOOKED_AS_POSTED",
+                                rail="ISO20022_PACS002",
+                                reference_id=matched_id or sts_entry.original_reference_id,
+                                message=(
+                                    f"pacs.002 reported transaction '{sts_entry.original_reference_id}' as RJCT "
+                                    f"(reason={sts_entry.status_reason_code}), but ledger booked status='POSTED'"
+                                ),
+                                expected="CANCELLED or absent",
+                                observed="POSTED",
+                            )
+                        )
+                elif sts_entry.transaction_status in ("ACSC", "ACCC"):
+                    if l_tx is None:
+                        violations.append(
+                            SettlementViolation(
+                                code="PACS002_SETTLED_PAYMENT_DROPPED",
+                                rail="ISO20022_PACS002",
+                                reference_id=sts_entry.original_reference_id,
+                                message=(
+                                    f"pacs.002 settled payment '{sts_entry.original_reference_id}' "
+                                    f"({sts_entry.transaction_status}) missing from CanonicalLedger"
+                                ),
+                                expected="POSTED in CanonicalLedger",
+                                observed="MISSING_IN_LEDGER",
+                            )
+                        )
+                    elif l_tx.status != "POSTED":
+                        violations.append(
+                            SettlementViolation(
+                                code="UPSTREAM_EVENT_TYPE_MISLABELED",
+                                rail="ISO20022_PACS002",
+                                reference_id=matched_id or sts_entry.original_reference_id,
+                                message=(
+                                    f"pacs.002 settled payment '{sts_entry.original_reference_id}' "
+                                    f"({sts_entry.transaction_status}) booked with non-POSTED status '{l_tx.status}'"
+                                ),
+                                expected="POSTED",
+                                observed=l_tx.status,
+                            )
+                        )
+                    else:
+                        anchored_tx_ids.add(matched_id or sts_entry.original_reference_id)
+
     # 6. Optional strict completeness: reject phantom unanchored ledger rows
-    if require_no_unanchored_ledger_rows and (camt053_statements or pacs008_ledgers or pacs004_batches or evm_anchors):
+    if require_no_unanchored_ledger_rows and (
+        camt053_statements or pacs008_ledgers or pacs004_batches or pacs002_batches or evm_anchors
+    ):
         for tx_id in sorted(ledger.transactions):
             if tx_id not in anchored_tx_ids:
                 tx = ledger.transactions[tx_id]
@@ -1807,6 +1994,7 @@ def prove_upstream_settlement_completeness(
         violations=tuple(violations),
         anchor_digest="",
         signature=None,
+        instant_rail_recalls=tuple(instant_rail_recalls),
     )
     anchor_digest = canonical_digest(body_cert.body_dict(), domain=SETTLEMENT_ANCHOR_DIGEST_DOMAIN)
     sig_dict = (
@@ -1830,4 +2018,5 @@ def prove_upstream_settlement_completeness(
         violations=body_cert.violations,
         anchor_digest=anchor_digest,
         signature=sig_dict,
+        instant_rail_recalls=body_cert.instant_rail_recalls,
     )
