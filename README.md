@@ -1,9 +1,9 @@
-# `argus-verify` v2.4 — Proof-Carrying Financial Compliance Verification Protocol
+# `argus-verify` v2.5 — Proof-Carrying Financial Compliance Verification Protocol
 
-**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_INTAKE -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> C2SP k-of-n Witness Quorum -> Dual-Surface WebCrypto + CaMeL`), federated C2SP `tlog-checkpoint`/`cosignature/v1`/`tlog-witness` anti-equivocation counter-signing (`SCITTWitness` atomic `0o600` monotonic state + cryptographic `EquivocationProof` + SPKI-disjoint `FIPS 204` quorums) & 100% offline zero-PII head-leaf-authenticated interbank directory (`FederatedComplianceDirectory` for `31 CFR § 1010.540(b)(3)` Section `314(b)` revocation enforcement & `STATUTORY_FLOOR` drift gating), zero-extra-dep sovereign Cloud KMS/HSM & Split-Custody `FIPS 204` Hybrid signing (`AWSKMSSigner` SigV4 `ML_DSA_65`, `AzureKeyVaultSigner` v7.4, `HttpEnclaveSigner`, `SplitCustodyHybridSigner`), audience-scoped `31 U.S.C. § 5318(g)(2)` tipping-off firewall, post-quantum (`Q=2` HMAC + `Q=3` FIPS 204) FinCEN Section `314(b)` collaborative risk exchange, `31 CFR § 1010.410(f)` / `FATF Rec. 16` `IVMS101` + `GENIUS Act` Travel Rule prover, signed Below-the-Line (`BTL`) counterfactual policy governance with Z3 Symbolic-to-Concrete Witness Synthesis & `[80%, 100%)` Near-Miss Margin Bands, zero-dep air-gapped `MCP 2025-06-18` verification firewall (`9` annotated tools + `Origin`/`Host` DNS-rebinding `403` guard), 64-case zero-false-rejection Canary CI Gate (`FP == 0 & FN == 0`), anti-Goodhart `FinBench-AML-Verify` RLVR, FinCEN SAR XML 2.0, AST-locked CycloneDX `1.6` `SBOM + CBOM` (`6` locked primitives, `41` AST domains), self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `20/20` E2E journeys, `240/240` compliance mutants).**
+**Air-gapped, zero-LLM-runtime formal AML verification kernel (`pi_INTAKE -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE -> RFC 9964 ML-DSA-65 COSE & C2SP k-of-n Witness Quorum + Static tlog-tiles -> 6-Domain WebCrypto + CaMeL`), federated C2SP `tlog-checkpoint`/`cosignature/v1`/`tlog-witness` anti-equivocation counter-signing & 100% offline zero-PII interbank directory (`FederatedComplianceDirectory`), Know-Your-Agent (`KYA`) signed `AgentPaymentMandate` prover (`x402`/`AP2`/`GENIUS PPSI` micro-smurfing detection) & signed/expiring `AgentDelegation` enforcement, lossless 42-char EVM/CVC `<ElectronicAddress>` + `<ActivityIPAddress>` + `<CyberEventIndicators>` FinCEN SAR XML 2.0, post-`2025-07-14` Fedwire ISO 20022 cutover enforcement, deterministic epistemic drift & stablecoin de-peg sensor (`drift.py` + `FORECASTS.md` horizon registry + `SECURITY.md` CBOM parity guard), zero-extra-dep sovereign Cloud KMS/HSM & Split-Custody `FIPS 204` Hybrid signing, audience-scoped `31 U.S.C. § 5318(g)(2)` tipping-off firewall, post-quantum FinCEN Section `314(b)` exchange, `31 CFR § 1010.410(f)` / `FATF Rec. 16` `IVMS101` + `GENIUS Act` Travel Rule prover, signed Below-the-Line (`BTL`) counterfactual policy governance with Z3 Concrete Witness Synthesis, zero-dep air-gapped `MCP 2025-06-18` verification firewall (`10` annotated tools + `Origin`/`Host` DNS-rebinding `403` guard), 64-case zero-false-rejection Canary CI Gate (`FP == 0 & FN == 0`), anti-Goodhart `FinBench-AML-Verify` RLVR, AST-locked CycloneDX `1.6` `SBOM + CBOM` (`6` locked primitives, `51` AST domains), self-referential `RFC 9943` SCITT + SLSA v1.0 provenance, and `$0.00/mo` Azure Always Free deployment — in a 4-dependency pure-Python core wheel (`mypy --strict = 0`, `23/23` E2E journeys, `252/252` compliance mutants).**
 
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](#installation)
-[![Release Architecture](https://img.shields.io/badge/architecture-v2.4%20(Federated%20SCITT%20Quorum%20%2B%206--Morphism%20%2B%20KMS)-indigo.svg)](CHANGELOG.md)
+[![Release Architecture](https://img.shields.io/badge/architecture-v2.5%20(RFC%209964%20PQC%20%2B%20C2SP%20Tiles%20%2B%20KYA%20%2B%20Drift)-indigo.svg)](CHANGELOG.md)
 [![Wire Protocol](https://img.shields.io/badge/wire%20semver-1.1.0%20(argus--pc--sar--v1.1)-emerald.svg)](SPEC.md)
 [![SBOM + CBOM](https://img.shields.io/badge/CycloneDX-1.6%20SBOM%2BCBOM-0f766e.svg)](sbom.cdx.json)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-lightgrey.svg)](LICENSE)
@@ -61,7 +61,7 @@ pip install -e ".[smt]"   # or `pip install -e .` for strict 4-dependency pure-P
 argus demo                # runs live pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE + tamper rejection in <= 2.0s
 argus demo --format json  # machine-verifiable JSON output for agents and CI
 
-# One-command 20-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
+# One-command 23-journey End-to-End Proof (crosses every actor boundary + proves each check goes red on fault):
 python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail
 ```
 
@@ -100,11 +100,14 @@ argus verify --ledger ./ledger.json --proposal - --seal ./out.zip --kms-uri "spl
 argus verify --travel-rule ./ivms101.json --travel-rule-profile US_FINCEN_31_CFR_1010_410F_3000 --key ./k.pem
 argus verify --314b-exchange ./exchange_314b.json
 argus verify --federated-proof ./fed_314b.json --quorum-policy ./quorum.json --log-pub ./dir_log.pub.pem
+argus verify --verify-tiles ./tiles_dir --tile-leaf ./leaf.json --tile-leaf-index 0 --log-pub ./log.pub.pem
+argus verify --agent-mandate ./mandate.json --ledger ./ledger.json --delegator-pub ./delegator.pub.pem
+argus verify --drift-check --ledger ./ledger.json --forecast-registry ./FORECASTS.md
 argus verify --policy-pack ./bank_sop.yaml --diff-against ./baseline_sop.json    # Z3 static audit & regression diff
 argus audit-sql --sql "SELECT * FROM transactions" --warehouse ./warehouse.db    # anti-LIMIT / fan-out / float proof
 argus replay --cohort ./unit21.csv --intake-map unit21 --baseline-policy ./base.json --policy-pack ./cand.json --key ./k.pem --export-workpaper ./btl_wp
-argus serve --mcp-stdio                                                          # air-gapped 0-extra-dep 9-tool MCP 2025-06-18 verification firewall
-argus serve --host 127.0.0.1 --port 8080 --kms-uri "awskms://..."                # hardened FastAPI sidecar (+ POST /mcp, /v1/federation/verify, /v1/witness/cosign)
+argus serve --mcp-stdio                                                          # air-gapped 0-extra-dep 10-tool MCP 2025-06-18 verification firewall
+argus serve --host 127.0.0.1 --port 8080 --kms-uri "awskms://..."                # hardened FastAPI sidecar (+ POST /mcp, /v1/agent-mandate/verify, /v1/telemetry/drift)
 ```
 
 *(All 14 legacy `argus-verify` subcommands — `keygen`, `policy-check`, `verify-proposal`, `compile`, `approve`, `verify-bundle`, `validate-fincen`, `log-append`, `log-verify-consistency`, `disclose`, `verify-disclosure`, `ingest-iso20022`, `reconcile-fbo`, `benchmark` — remain supported as hidden 400-day backward-compatible aliases.)*
@@ -258,7 +261,7 @@ python -B scripts/verify_deployment.py --url https://happy-bush-0a59ea60f.5.azur
 
 ## Repository Structure & Licensing
 
-See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–7 module map, [DESIGN.md](DESIGN.md) for the machine-enforced Swiss-Ledger UI specification, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, [SECURITY.md](SECURITY.md) for the threat model & post-quantum cryptographic roadmap, [CHANGELOG.md](CHANGELOG.md) for the Layers 0–7 release ledger, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
+See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–7 module map, [DESIGN.md](DESIGN.md) for the machine-enforced Swiss-Ledger UI specification, [SPEC.md](SPEC.md) for the protocol specification & Clause-to-Proof Statutory Matrix, [SECURITY.md](SECURITY.md) for the threat model & post-quantum cryptographic roadmap, [FORECASTS.md](FORECASTS.md) for the dated falsifiable architectural forecast registry, [CHANGELOG.md](CHANGELOG.md) for the release ledger, and [CLAUDE.md](CLAUDE.md) for agent/contributor guardrails.
 
 - **Open-Source Core:** Licensed under [Apache License 2.0](LICENSE) (free forever for self-hosted verification, offline auditor/examiner inspection, and academic/RLVR benchmarking — zero runtime license keys).
 - **Enterprise Commercial Boundary:** See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for managed multi-tenant SaaS, white-label OEM/trademark licensing, HSM/KMS enclaves, and institutional MRM validation packages.
@@ -268,7 +271,7 @@ See [FEATURE_MAP.md](FEATURE_MAP.md) for the complete Layer 0–7 module map, [D
 
 ## Verification
 
-> **Local vs. CI/CD Policy:** Run only lightweight targeted checks locally (changed-file `ruff`/`mypy`, targeted single-test `pytest <file>::<test> -q`, and fast static `--check`/`--audit-iac` commands) to respect local laptop hardware limits (`14 GB RAM / RTX 3050`). Offload all heavy suites—full `pytest --cov`, full `220/220` `mutation_gate.py`, Docker/Harbor builds, full `FinBench` sweeps, and release/deploy pipelines—to **GitHub Actions** (`.github/workflows/`).
+> **Local vs. CI/CD Policy:** Run only lightweight targeted checks locally (changed-file `ruff`/`mypy`, targeted single-test `pytest <file>::<test> -q`, and fast static `--check`/`--audit-iac` commands) to respect local laptop hardware limits (`14 GB RAM / RTX 3050`). Offload all heavy suites—full `pytest --cov`, full `252/252` `mutation_gate.py`, Docker/Harbor builds, full `FinBench` sweeps, and release/deploy pipelines—to **GitHub Actions** (`.github/workflows/`).
 
 ```bash
 # Lightweight local checks (targeted files / tests)

@@ -1388,7 +1388,7 @@ def _journey_j12_supply_chain_and_live_loopback_deploy(
     assert audit_bicep_zero_burn_policy((REPO_ROOT / "infra" / "azure" / "main.bicep").read_text(encoding="utf-8")) == []
 
     effects = [
-        "CycloneDX 1.6 SBOM+CBOM (4 core deps, 29 AST domains) verified",
+        "CycloneDX 1.6 SBOM+CBOM (4 core deps, 51 AST domains + SECURITY.md parity) verified",
         "Zero-burn Azure Bicep + Dockerfile IaC audit passed",
         "Live loopback Uvicorn HTTP server passed all 15 security/CSP/SRI/401/403/413 checks",
         "Unreachable target returned structured failure report without traceback",
@@ -1563,7 +1563,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         assert init_r["result"]["serverInfo"]["name"] == "argus-verify"
 
         tools_r = _rpc_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8"))
-        assert len(tools_r["result"]["tools"]) == 9
+        assert len(tools_r["result"]["tools"]) == 10
 
         if inject_fault:
             # Smuggle IEEE-754 float literal -> firewall rejects with -32602 (breaks expected "result")
@@ -1651,7 +1651,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         headers={"Authorization": "Bearer j14-secret"},
         json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
     )
-    assert r_ok.status_code == 200 and len(r_ok.json()["result"]["tools"]) == 9
+    assert r_ok.status_code == 200 and len(r_ok.json()["result"]["tools"]) == 10
 
     return (
         ("Real OS subprocess argus serve --mcp-stdio", "JSON-RPC 2.0 NDJSON pipes", "FastAPI Sidecar ASGI POST /mcp"),
@@ -1659,7 +1659,7 @@ def _journey_j14_mcp_zero_dep_agent_firewall(
         (
             "Subprocess MCP server ran ingest -> seal loop with zero salts/private keys (rc=0)",
             "Float smuggling rejected fail-closed with JSON-RPC -32602",
-            "Sidecar POST /mcp enforced Bearer auth and returned all 9 MCP tools",
+            "Sidecar POST /mcp enforced Bearer auth and returned all 10 MCP tools",
         ),
     )
 
@@ -2513,13 +2513,476 @@ def _journey_j20_federated_314b_revocation_and_statutory_floor_gate(
     )
 
 
+def _journey_j21_rfc9964_pqc_cose_quorum_bundle_and_c2sp_tiles(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from argus_verify.bundle import compile_signed_bundle, write_bundle_zip
+    from argus_verify.canonical import canonical_json
+    from argus_verify.claim_ir import (
+        AggregateMetricBinding,
+        ClaimIR,
+        EventLegBinding,
+        TemporalOwnershipBinding,
+        compile_claim_ir_to_proposal,
+    )
+    from argus_verify.cose_scitt import COSE_ALG_ML_DSA_65, inspect_cose_algorithm
+    from argus_verify.crypto import Ed25519Signer, HybridEd25519MLDSA65Signer, is_mldsa65_available
+    from argus_verify.federation import (
+        SCITTWitness,
+        WitnessQuorumPolicy,
+        collect_quorum_cosignatures,
+        export_c2sp_tiles,
+    )
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.transparency import JsonlFileLogStore, TransparencyLog
+    from argus_verify.ui.view_model import build_inspector_view_model_from_zip
+
+    use_pq = is_mldsa65_available()
+    compiler = HybridEd25519MLDSA65Signer.generate() if use_pq else Ed25519Signer.generate()
+    log_signer = HybridEd25519MLDSA65Signer.generate() if use_pq else Ed25519Signer.generate()
+    tlog = TransparencyLog("argus.j21.example/pqc-log", log_signer, store=JsonlFileLogStore(tmp / "j21.jsonl"))
+
+    w1 = SCITTWitness("j21-w1", Ed25519Signer.generate())
+    w2 = SCITTWitness("j21-w2", Ed25519Signer.generate())
+    qpol = WitnessQuorumPolicy("j21-2of2", 2, (w1.descriptor(), w2.descriptor()))
+
+    ledger = CanonicalLedger.build(
+        namespace="j21_pqc",
+        entities=[
+            {"id": "ENT-J21-1", "name": "Quantum Clearing LLC", "entity_type": "BUSINESS", "country": "US"},
+            {"id": "ENT-J21-2", "name": "Offshore Vault Ltd", "entity_type": "BUSINESS", "country": "KY"},
+        ],
+        accounts=[
+            {"id": "ACCT-J21-A", "bank_id": "BANK_A", "currency": "USD"},
+            {"id": "ACCT-J21-B", "bank_id": "BANK_B", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "REL-J21-1", "entity_id": "ENT-J21-1", "account_id": "ACCT-J21-A", "role": "OWNER", "valid_from": "2026-01-01T00:00:00Z", "valid_to": None},
+            {"id": "REL-J21-2", "entity_id": "ENT-J21-2", "account_id": "ACCT-J21-B", "role": "OWNER", "valid_from": "2026-01-01T00:00:00Z", "valid_to": None},
+        ],
+        transactions=[
+            {
+                "id": "TX-J21-01",
+                "event_type": "TRANSFER",
+                "event_at": "2026-06-15T10:00:00Z",
+                "posted_at": "2026-06-15T10:01:00Z",
+                "source_account_id": "ACCT-J21-A",
+                "target_account_id": "ACCT-J21-B",
+                "amount": "9500.00",
+                "currency": "USD",
+                "payment_format": "ISO20022_PACS008",
+            },
+            {
+                "id": "TX-J21-02",
+                "event_type": "TRANSFER",
+                "event_at": "2026-06-15T11:00:00Z",
+                "posted_at": "2026-06-15T11:01:00Z",
+                "source_account_id": "ACCT-J21-A",
+                "target_account_id": "ACCT-J21-B",
+                "amount": "9500.00",
+                "currency": "USD",
+                "payment_format": "ISO20022_PACS008",
+            },
+        ],
+    )
+    ir = ClaimIR(
+        case_id="CASE-J21-PQC",
+        subject_id="ENT-J21-1",
+        event_legs=(EventLegBinding(binding_id="L1", event_id="TX-J21-01"), EventLegBinding(binding_id="L2", event_id="TX-J21-02")),
+        aggregates=(AggregateMetricBinding(binding_id="A1", metric="SUM_BY_CURRENCY", currency="USD", event_ids=("TX-J21-01", "TX-J21-02")),),
+        ownerships=(TemporalOwnershipBinding(binding_id="O1", account_id="ACCT-J21-A", entity_id="ENT-J21-1", event_id="TX-J21-01"),),
+    )
+    prop, _ = compile_claim_ir_to_proposal(
+        ir,
+        ledger,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        proposer_model="j21-proposer",
+        contributors=["j21-agent"],
+    )
+    bundle = compile_signed_bundle(prop, ledger, compiler, transparency_log=tlog)
+    assert bundle.scitt_inclusion_proof is not None and bundle.scitt_cose_bytes is not None
+    if use_pq:
+        assert inspect_cose_algorithm(bundle.scitt_cose_bytes) == COSE_ALG_ML_DSA_65
+
+    cosigs = collect_quorum_cosignatures(tlog, bundle.scitt_inclusion_proof.sth, [w1, w2], cosigned_at_unix=1_781_525_000)
+    zip_p = tmp / "j21_quorum.zip"
+    write_bundle_zip(bundle, zip_p, witness_cosignatures=cosigs)
+
+    comp_pub_p = tmp / "j21_comp.pub.pem"
+    log_pub_p = tmp / "j21_log.pub.pem"
+    qpol_p = tmp / "j21_qpol.json"
+    comp_pub_p.write_bytes(compiler.public_key_pem())
+    log_pub_p.write_bytes(log_signer.public_key_pem())
+    qpol_p.write_text(json.dumps(qpol.to_dict()), encoding="utf-8")
+
+    rc_b, out_b, err_b = _run_cli([
+        "verify",
+        "--bundle",
+        str(zip_p),
+        "--compiler-pub",
+        str(comp_pub_p),
+        "--log-pub",
+        str(log_pub_p),
+        "--quorum-policy",
+        str(qpol_p),
+        "--require-scitt",
+        "--require-witness-quorum",
+        "--format",
+        "json",
+    ])
+    assert rc_b == 0 and json.loads(out_b)["witness_quorum_status"] == "VERIFIED", f"CLI quorum bundle failed: {out_b} {err_b}"
+
+    vm = build_inspector_view_model_from_zip(
+        zip_p,
+        compiler_public_key_pem=compiler.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+        witness_quorum_policy=qpol,
+        require_scitt=True,
+        require_witness_quorum=True,
+    )
+    assert vm.panel_crypto_cose.witness_quorum_status == "VERIFIED"
+    assert len(vm.webcrypto_envelope.witness_cosignatures) == 2
+
+    # Export static C2SP tlog-tiles and verify leaf 0 in O(log N) via CLI
+    tile_dir = tmp / "j21_tiles"
+    export_c2sp_tiles(tlog, tile_dir, tile_height=2, cosignatures=cosigs)
+    if inject_fault:
+        t0 = tile_dir / "tile" / "0" / "000.p" / "1"
+        raw_t = bytearray(t0.read_bytes())
+        raw_t[0] ^= 0xFF
+        t0.write_bytes(bytes(raw_t))
+    leaf_p = tmp / "j21_leaf.json"
+    leaf_p.write_bytes(canonical_json(bundle.audit_receipt))
+    rc_t, out_t, err_t = _run_cli([
+        "verify",
+        "--verify-tiles",
+        str(tile_dir),
+        "--tile-leaf",
+        str(leaf_p),
+        "--tile-leaf-index",
+        "0",
+        "--log-pub",
+        str(log_pub_p),
+        "--quorum-policy",
+        str(qpol_p),
+        "--format",
+        "json",
+    ])
+    assert rc_t == 0 and json.loads(out_t)["verified"] is True, f"CLI C2SP tile verify failed: {out_t} {err_t}"
+
+    return (
+        ("RFC 9964 COSE ML-DSA-65 (-49)", "Disk ZIP scitt_quorum.json", "6th-domain WebCrypto VM", "Static C2SP tlog-tiles CLI"),
+        (),
+        (
+            f"Hybrid PQ COSE receipt emitted (RFC 9964 alg=-49={use_pq}) and verified with 2-of-2 bundle witness quorum",
+            "6th-domain WebCrypto Inspector VM verified 2 witness cosignatures offline",
+            "Static C2SP tlog-tiles O(log N) CLI verification passed and catches injected tile bit-flip with rc=1",
+        ),
+    )
+
+
+def _journey_j22_kya_agent_mandate_fedwire_cutover_and_lossless_fincen(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from fastapi.testclient import TestClient
+
+    from argus_verify.claim_ir import (
+        AggregateMetricBinding,
+        ClaimIR,
+        EventLegBinding,
+        TemporalOwnershipBinding,
+        compile_claim_ir_to_proposal,
+    )
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.fincen_xml import (
+        FilingInstitutionConfig,
+        FinCENCyberEventIndicator,
+        FinCENIPAddressIndicator,
+        compile_fincen_sar_xml,
+    )
+    from argus_verify.interbank import audit_travel_rule_ivms101, create_agent_payment_mandate
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.server import create_sidecar_app
+
+    delegator = Ed25519Signer.generate()
+    mandate = create_agent_payment_mandate(
+        protocol_profile="X402_STABLECOIN_CAP",
+        agent_id="j22-agent-paybot",
+        human_principal_id="j22-cfo-human",
+        agent_account_ids=["ACCT-J22-BOT"],
+        allowed_rails=["x402"],
+        allowed_currencies=["USDC"],
+        allowed_counterparties=["ACCT-J22-MERCH"],
+        max_single_tx_usd="500.00",
+        max_window_cumulative_usd="2000.00",
+        rolling_window_seconds=3600,
+        max_tx_count_in_window=15,
+        valid_from_utc="2026-06-15T00:00:00Z",
+        expires_at_utc="2026-06-16T00:00:00Z",
+        delegator_signer=delegator,
+    )
+    tx_count = 10 if inject_fault else 3
+    tx_amt = "499.990000" if inject_fault else "400.000000"
+    kya_ledger = CanonicalLedger.build(
+        namespace="j22_kya",
+        entities=[
+            {"id": "ENT-J22-BOT", "name": "Agent PayBot", "entity_type": "BUSINESS", "country": "US"},
+            {"id": "ENT-J22-MERCH", "name": "Cloud Compute API", "entity_type": "BUSINESS", "country": "US"},
+        ],
+        accounts=[
+            {"id": "ACCT-J22-BOT", "bank_id": "PPSI_ISSUER", "currency": "USDC"},
+            {"id": "ACCT-J22-MERCH", "bank_id": "MERCH_BANK", "currency": "USDC"},
+        ],
+        relationships=[
+            {"id": "REL-J22-1", "entity_id": "ENT-J22-BOT", "account_id": "ACCT-J22-BOT", "role": "OWNER", "valid_from": "2026-01-01T00:00:00Z", "valid_to": None},
+            {"id": "REL-J22-2", "entity_id": "ENT-J22-MERCH", "account_id": "ACCT-J22-MERCH", "role": "OWNER", "valid_from": "2026-01-01T00:00:00Z", "valid_to": None},
+        ],
+        transactions=[
+            {
+                "id": f"TX-J22-{i}",
+                "event_type": "TRANSFER",
+                "event_at": f"2026-06-15T10:{i * 3:02d}:00Z",
+                "posted_at": f"2026-06-15T10:{i * 3:02d}:05Z",
+                "source_account_id": "ACCT-J22-BOT",
+                "target_account_id": "ACCT-J22-MERCH",
+                "amount": tx_amt,
+                "currency": "USDC",
+                "payment_format": "x402",
+            }
+            for i in range(tx_count)
+        ],
+    )
+    m_p = tmp / "j22_mandate.json"
+    l_p = tmp / "j22_ledger.json"
+    d_p = tmp / "j22_delegator.pub.pem"
+    m_p.write_text(json.dumps(mandate.to_dict()), encoding="utf-8")
+    l_p.write_text(json.dumps(kya_ledger.to_dict()), encoding="utf-8")
+    d_p.write_bytes(delegator.public_key_pem())
+
+    rc, out, err = _run_cli([
+        "verify",
+        "--agent-mandate",
+        str(m_p),
+        "--ledger",
+        str(l_p),
+        "--delegator-pub",
+        str(d_p),
+        "--format",
+        "json",
+    ])
+    assert rc == 0 and json.loads(out)["status"] == "VERIFIED", f"CLI KYA mandate failed: {out} {err}"
+
+    # Sidecar + 10th MCP tool parity
+    client = TestClient(create_sidecar_app())
+    r_sc = client.post(
+        "/v1/agent-mandate/verify",
+        json={
+            "mandate": mandate.to_dict(),
+            "ledger": kya_ledger.to_dict(),
+            "delegator_public_key_pem": delegator.public_key_pem().decode(),
+        },
+    )
+    assert r_sc.status_code == 200 and r_sc.json()["verified"] is True
+
+    mcp = ArgusMCPServer()
+    m_res, m_err = mcp.call_tool(
+        "argus_audit_agent_mandate_and_drift",
+        {
+            "agent_mandate": mandate.to_dict(),
+            "ledger": kya_ledger.to_dict(),
+            "delegator_public_key_pem": delegator.public_key_pem().decode(),
+        },
+    )
+    assert not m_err and m_res["verified"] is True
+
+    # Post-2025-07-14 FEDWIRE_LEGACY retired rail blocked fail-closed
+    fw_cert = audit_travel_rule_ivms101([
+        {
+            "tx_id": "TX-J22-FW",
+            "rail": "FEDWIRE_LEGACY",
+            "amount": "5000.00",
+            "currency": "USD",
+            "execution_date_utc": "2026-06-15T10:00:00Z",
+            "originator_name": "Legacy Corp",
+            "originator_account_or_wallet": "US-1001",
+            "originator_fi_id": "021000021",
+            "beneficiary_name": "Recv LLC",
+            "beneficiary_fi_id": "026009593",
+        }
+    ])
+    assert fw_cert.status == "FAILED"
+    assert any(v.code == "TRAVEL_RULE_RETIRED_FEDWIRE_LEGACY_RAIL" for v in fw_cert.violations)
+
+    # Lossless 42-char EVM wallet + IP/Cyber FinCEN SAR XML 2.0 validated via CLI
+    evm_addr = "0xabcdef0123456789abcdef0123456789abcdef01"
+    fx_led = CanonicalLedger.build(
+        namespace="j22_fincen",
+        entities=[
+            {"id": "ENT-CVC-1", "name": "CVC Sender LLC", "entity_type": "BUSINESS", "country": "US"},
+            {"id": "ENT-CVC-2", "name": "Offshore Exchange", "entity_type": "BUSINESS", "country": "KY"},
+        ],
+        accounts=[
+            {"id": evm_addr, "bank_id": "ETH_MAINNET", "currency": "USD"},
+            {"id": "ACCT-CVC-DST", "bank_id": "OFFSHORE_EX", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "REL-CVC-1", "entity_id": "ENT-CVC-1", "account_id": evm_addr, "role": "OWNER", "valid_from": "2026-01-01T00:00:00Z", "valid_to": None},
+            {"id": "REL-CVC-2", "entity_id": "ENT-CVC-2", "account_id": "ACCT-CVC-DST", "role": "OWNER", "valid_from": "2026-01-01T00:00:00Z", "valid_to": None},
+        ],
+        transactions=[
+            {
+                "id": "TX-CVC-01",
+                "event_type": "TRANSFER",
+                "event_at": "2026-06-15T10:00:00Z",
+                "posted_at": "2026-06-15T10:01:00Z",
+                "source_account_id": evm_addr,
+                "target_account_id": "ACCT-CVC-DST",
+                "amount": "15000.00",
+                "currency": "USD",
+            }
+        ],
+    )
+    ir = ClaimIR(
+        case_id="CASE-J22-CVC",
+        subject_id="ENT-CVC-1",
+        event_legs=(EventLegBinding(binding_id="L1", event_id="TX-CVC-01"),),
+        aggregates=(AggregateMetricBinding(binding_id="A1", metric="SUM_BY_CURRENCY", currency="USD", event_ids=("TX-CVC-01",)),),
+        ownerships=(TemporalOwnershipBinding(binding_id="O1", account_id=evm_addr, entity_id="ENT-CVC-1", event_id="TX-CVC-01"),),
+    )
+    prop, _ = compile_claim_ir_to_proposal(
+        ir,
+        fx_led,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        proposer_model="j22-proposer",
+        contributors=["j22-agent"],
+    )
+    comp = compile_fincen_sar_xml(
+        prop,
+        fx_led,
+        "Lossless 42-char EVM CVC wallet and Cyber/IP SAR.",
+        {"USD": "15000.00"},
+        institution=FilingInstitutionConfig(
+            activity_ip_addresses=(FinCENIPAddressIndicator(ip_address="203.0.113.10", timestamp_utc="2026-06-15T10:00:00Z"),),
+            cyber_event_indicators=(FinCENCyberEventIndicator(event_type_code="5", event_value_text=evm_addr),),
+        ),
+    )
+    xml_p = tmp / "j22_fincen.xml"
+    xml_p.write_bytes(comp.xml_bytes)
+    rc_x, out_x, err_x = _run_cli(["verify", "--fincen-xml", str(xml_p), "--format", "json"])
+    assert rc_x == 0 and json.loads(out_x)["valid"] is True, f"CLI FinCEN XML failed: {out_x} {err_x}"
+    assert evm_addr in comp.xml_bytes.decode("utf-8")
+
+    return (
+        ("CLI argus verify --agent-mandate", "Sidecar /v1/agent-mandate/verify", "MCP 10th tool", "CLI FinCEN SAR XML 2.0"),
+        (),
+        (
+            "KYA AgentPaymentMandate verified across CLI/Sidecar/MCP and blocks 10x$499.99 x402 micro-smurfing (rc=1)",
+            "Post-2025-07-14 FEDWIRE_LEGACY rejected fail-closed with TRAVEL_RULE_RETIRED_FEDWIRE_LEGACY_RAIL",
+            "Lossless 42-char 0x EVM wallet + ActivityIPAddress + CyberEventIndicators validated via CLI",
+        ),
+    )
+
+
+def _journey_j23_operational_drift_depeg_and_forecasts_horizon(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    from fastapi.testclient import TestClient
+
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.server import create_sidecar_app
+
+    usd_out = "9400.00" if inject_fault else "9995.00"
+    led = CanonicalLedger.build(
+        namespace="j23_drift",
+        entities=[{"id": "ENT-J23", "name": "Stablecoin Treasury", "entity_type": "BUSINESS", "country": "US"}],
+        accounts=[
+            {"id": "A-J23-USDC", "bank_id": "PPSI_ISSUER", "currency": "USDC"},
+            {"id": "A-J23-USD", "bank_id": "FED_BANK", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "REL-J23-1", "entity_id": "ENT-J23", "account_id": "A-J23-USDC", "role": "OWNER", "valid_from": "2026-01-01T00:00:00Z", "valid_to": None},
+            {"id": "REL-J23-2", "entity_id": "ENT-J23", "account_id": "A-J23-USD", "role": "OWNER", "valid_from": "2026-01-01T00:00:00Z", "valid_to": None},
+        ],
+        transactions=[
+            {
+                "id": "TX-J23-FX",
+                "event_type": "FX_CONVERSION",
+                "event_at": "2026-06-15T10:00:00Z",
+                "posted_at": "2026-06-15T10:01:00Z",
+                "source_account_id": "A-J23-USDC",
+                "target_account_id": "A-J23-USD",
+                "amount": "10000.000000",
+                "currency": "USDC",
+                "fx_counter_amount": usd_out,
+                "fx_counter_currency": "USD",
+            }
+        ],
+    )
+    led_p = tmp / "j23_ledger.json"
+    led_p.write_text(json.dumps(led.to_dict()), encoding="utf-8")
+    fc_path = REPO_ROOT / "FORECASTS.md"
+
+    rc, out, err = _run_cli([
+        "verify",
+        "--drift-check",
+        "--ledger",
+        str(led_p),
+        "--forecast-registry",
+        str(fc_path),
+        "--reference-utc",
+        "2026-06-15T12:00:00Z",
+        "--format",
+        "json",
+    ])
+    assert rc == 0 and json.loads(out)["status"] == "NOMINAL", f"CLI drift check failed: {out} {err}"
+
+    client = TestClient(create_sidecar_app())
+    r_dr = client.post(
+        "/v1/telemetry/drift",
+        json={
+            "ledger": led.to_dict(),
+            "forecast_registry_markdown": fc_path.read_text(encoding="utf-8"),
+            "evaluated_at_utc": "2026-06-15T12:00:00Z",
+        },
+    )
+    assert r_dr.status_code == 200 and r_dr.json()["verified"] is True
+
+    mcp = ArgusMCPServer()
+    m_res, m_err = mcp.call_tool(
+        "argus_audit_agent_mandate_and_drift",
+        {
+            "drift_check": {
+                "ledger": led.to_dict(),
+                "forecast_registry_markdown": fc_path.read_text(encoding="utf-8"),
+                "evaluated_at_utc": "2026-06-15T12:00:00Z",
+            }
+        },
+    )
+    assert not m_err and m_res["verified"] is True
+
+    return (
+        ("CLI argus verify --drift-check", "Sidecar POST /v1/telemetry/drift", "MCP 10th tool", "Disk FORECASTS.md"),
+        (),
+        (
+            "Clean USDC/USD conversion + repo FORECASTS.md passed NOMINAL across CLI, Sidecar & MCP",
+            "Injected SVB-style USDC $0.94 de-peg triggers FX_IMPLIED_DEPEG_OR_STALE_RATE (rc=1)",
+        ),
+    )
+
+
 def run_all_journeys(
     *,
     prove_checks_can_fail: bool = False,
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 20 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 23 ranked actor journeys, optionally proving each check fails on injected fault."""
     specs: list[
         tuple[
             str,
@@ -2558,6 +3021,9 @@ def run_all_journeys(
         ("J18", "GENIUS Act & MRM Officer: IVMS101 Travel Rule & Z3 Concrete Witness BTL Workpaper", "Rung 2 (E2E real CLI + Sidecar + Z3 Concrete Witness)", lambda p, f: _journey_j18_travel_rule_genius_and_z3_concrete_btl_witness(p, inject_fault=f)),
         ("J19", "Consortium Witness Operator: Loopback C2SP 2-of-3 Quorum, Disk Reload & EquivocationProof", "Rung 3 (E2E real loopback TCP witnesses + disk + CLI)", lambda p, f: _journey_j19_c2sp_loopback_witness_quorum_and_equivocation(p, inject_fault=f)),
         ("J20", "Interbank BSA Officer: Offline Quorum 314(b) Revocation Firewall & STATUTORY_FLOOR Drift Gate", "Rung 3 (E2E real CLI + Sidecar + MCP + disk JSONL)", lambda p, f: _journey_j20_federated_314b_revocation_and_statutory_floor_gate(p, inject_fault=f)),
+        ("J21", "PQC & Consortium Auditor: RFC 9964 COSE ML-DSA-65 (-49), Bundle Quorum, 6th WebCrypto & Static C2SP Tiles", "Rung 3 (E2E real OpenSSL ML-DSA-65 + CLI + disk ZIP/tiles)", lambda p, f: _journey_j21_rfc9964_pqc_cose_quorum_bundle_and_c2sp_tiles(p, inject_fault=f)),
+        ("J22", "Agentic Commerce & FinCEN Officer: KYA AgentPaymentMandate (x402), Fedwire Cutover & Lossless EVM SAR XML 2.0", "Rung 3 (E2E real CLI + ASGI Sidecar + 10th MCP + FinCEN XML)", lambda p, f: _journey_j22_kya_agent_mandate_fedwire_cutover_and_lossless_fincen(p, inject_fault=f)),
+        ("J23", "Operational Risk Officer: USDC De-Peg Detection, Near-Miss PSI Drift & FORECASTS.md Horizon Audit", "Rung 3 (E2E real CLI + ASGI Sidecar + 10th MCP + FORECASTS.md)", lambda p, f: _journey_j23_operational_drift_depeg_and_forecasts_horizon(p, inject_fault=f)),
     ]
 
     results: list[JourneyResult] = []
@@ -2605,7 +3071,7 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 20 ranked argus-verify v2.4 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 23 ranked argus-verify v2.5 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -2657,7 +3123,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"argus-verify v2.4 E2E Journey Verification "
+            f"argus-verify v2.5 E2E Journey Verification "
             f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
             f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
         )
@@ -2673,7 +3139,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 20 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL 23 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 

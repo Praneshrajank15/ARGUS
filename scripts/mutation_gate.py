@@ -1,10 +1,10 @@
 """In-Memory Source-Level Compliance Mutation Gate (`argus-verify` Layers 0–7).
 
 Enforces Maude Lemaire's Falsification Law ("a check never seen to fail proves nothing"):
-applies 232 surgical source-level compliance mutations strictly in memory (zero disk writes,
+applies 252 surgical source-level compliance mutations strictly in memory (zero disk writes,
 zero `.pyc` bytecode cache writes, direct `MetaPathFinder` module loading without recursion),
 verifies every mutant compiles & imports cleanly (zero incompetent mutants), and requires
-`232 / 232` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
+`252 / 252` (`100.0%`) KILLED via real `pytest` assertion failure (`rc == 1`).
 
 Usage:
     python scripts/mutation_gate.py
@@ -2619,6 +2619,117 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
             "            )"
         ),
         fast_tests=("tests/test_v24_federated_scitt_witness_quorum.py::test_federated_interbank_directory_314b_revocation_and_statutory_floor_drift",),
+    ),
+    # ── v2.5 Forward-Thinking Frontier Mutants: RFC 9964 ML-DSA-65 COSE, C2SP Tiles, KYA & Drift (M241–M252) ──
+    ComplianceMutant(
+        mutant_id="M241",
+        module="argus_verify.cose_scitt",
+        description="v2.5 RFC 9964 COSE anti-downgrade regression: accept classical alg=-8 EdDSA under ML-DSA-65 public key",
+        target="    if not allow_pqc_downgrade and _cr.has_mldsa65_public_key(public_key_pem):",
+        replacement="    if False and not allow_pqc_downgrade and _cr.has_mldsa65_public_key(public_key_pem):",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_rfc9964_cose_mldsa65_and_anysigner_sth_antidowngrade",),
+    ),
+    ComplianceMutant(
+        mutant_id="M242",
+        module="argus_verify.transparency",
+        description="v2.5 STH PQC anti-downgrade regression: accept unsigned-envelope classical STH under hybrid/ML-DSA-65 log key",
+        target="    if has_mldsa65_public_key(log_public_key_pem):",
+        replacement="    if False and has_mldsa65_public_key(log_public_key_pem):",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_rfc9964_cose_mldsa65_and_anysigner_sth_antidowngrade",),
+    ),
+    ComplianceMutant(
+        mutant_id="M243",
+        module="argus_verify.federation",
+        description="v2.5 C2SP tlog-tiles regression: bypass O(log N) Merkle root reconstruction equality against SignedTreeHead",
+        target="    if reconstructed_root is None or reconstructed_root.hex() != manifest.sth.root_hash:",
+        replacement="    if False and (reconstructed_root is None or reconstructed_root.hex() != manifest.sth.root_hash):",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_bundle_witness_quorum_6domain_webcrypto_and_c2sp_tiles",),
+    ),
+    ComplianceMutant(
+        mutant_id="M244",
+        module="argus_verify.bundle",
+        description="v2.5 Bundle witness quorum split-brain regression: skip STH parity check between scitt_quorum.json and scitt_receipt.json",
+        target=(
+            "            if verified_scitt_sth is not None and (\n"
+            "                q_sth.log_id != verified_scitt_sth.log_id\n"
+            "                or q_sth.tree_size != verified_scitt_sth.tree_size\n"
+            "                or q_sth.root_hash != verified_scitt_sth.root_hash\n"
+            "            ):"
+        ),
+        replacement="            if False and verified_scitt_sth is not None:",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_bundle_witness_quorum_6domain_webcrypto_and_c2sp_tiles",),
+    ),
+    ComplianceMutant(
+        mutant_id="M245",
+        module="argus_verify.ui.view_model",
+        description="v2.5 Verdict Lattice regression: ignore FAILED/MISSING witness_quorum_status allowing green badge on unquorumed bundle",
+        target=(
+            '        or audit.scitt_log_status in ("FAILED", "MISSING")\n'
+            '        or audit.witness_quorum_status in ("FAILED", "MISSING")\n'
+            '        or audit.fincen_xml_status in ("FAILED", "INVALID")'
+        ),
+        replacement=(
+            '        or audit.scitt_log_status in ("FAILED", "MISSING")\n'
+            "        or False\n"
+            '        or audit.fincen_xml_status in ("FAILED", "INVALID")'
+        ),
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_bundle_witness_quorum_6domain_webcrypto_and_c2sp_tiles",),
+    ),
+    ComplianceMutant(
+        mutant_id="M246",
+        module="argus_verify.fincen_xml",
+        description="v2.5 FinCEN SAR XML 2.0 CVC regression: bypass TRUNCATED_EVM_WALLET_ADDRESS detection in <AccountNumberText>",
+        target="                elif _TRUNCATED_EVM_WALLET_RE.fullmatch(acct_num_txt):",
+        replacement="                elif False and _TRUNCATED_EVM_WALLET_RE.fullmatch(acct_num_txt):",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_fincen_xml_lossless_cvc_wallet_ip_and_cyber_indicators",),
+    ),
+    ComplianceMutant(
+        mutant_id="M247",
+        module="argus_verify.fincen_xml",
+        description="v2.5 FinCEN SAR XML 2.0 IPv4 XSD regression: permit prohibited 0.x.x.x first-octet IPv4 address",
+        target="    if isinstance(addr, ipaddress.IPv4Address) and int(addr.packed[0]) == 0:",
+        replacement="    if False and isinstance(addr, ipaddress.IPv4Address) and int(addr.packed[0]) == 0:",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_fincen_xml_lossless_cvc_wallet_ip_and_cyber_indicators",),
+    ),
+    ComplianceMutant(
+        mutant_id="M248",
+        module="argus_verify.interbank",
+        description="v2.5 Federal Reserve Fedwire cutover regression: allow retired FEDWIRE_LEGACY rail after 2025-07-14",
+        target="        if retired_fedwire_legacy:",
+        replacement="        if False and retired_fedwire_legacy:",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_fedwire_cutover_signed_delegation_and_kya_x402_mandate",),
+    ),
+    ComplianceMutant(
+        mutant_id="M249",
+        module="argus_verify.verifier",
+        description="v2.5 Signed AgentDelegation expiry regression: bypass AGENT_DELEGATION_EXPIRED check in verify_investigation",
+        target="            if ref_dt_candidate is not None and ref_dt_candidate > exp_dt:",
+        replacement="            if False and ref_dt_candidate is not None and ref_dt_candidate > exp_dt:",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_fedwire_cutover_signed_delegation_and_kya_x402_mandate",),
+    ),
+    ComplianceMutant(
+        mutant_id="M250",
+        module="argus_verify.interbank",
+        description="v2.5 KYA AgentPaymentMandate regression: bypass rolling-window cumulative cap check allowing x402 micro-smurfing",
+        target="        if win_sum > max_cum_dec and not reported_cap_breach:",
+        replacement="        if False and win_sum > max_cum_dec and not reported_cap_breach:",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_fedwire_cutover_signed_delegation_and_kya_x402_mandate",),
+    ),
+    ComplianceMutant(
+        mutant_id="M251",
+        module="argus_verify.drift",
+        description="v2.5 Operational Drift sensor regression: bypass FX_IMPLIED_DEPEG_OR_STALE_RATE stablecoin de-peg check",
+        target="        if rel_div > bound:",
+        replacement="        if False and rel_div > bound:",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_drift_depeg_near_miss_psi_forecasts_and_security_md_parity",),
+    ),
+    ComplianceMutant(
+        mutant_id="M252",
+        module="scripts.generate_sbom",
+        description="v2.5 Governance parity regression: disable _validate_security_md_parity allowing stale SECURITY.md AST counts",
+        target="        errors.extend(_validate_security_md_parity(repo_root))",
+        replacement="        pass",
+        fast_tests=("tests/test_v25_pqc_cose_kya_drift_tiles.py::test_v25_drift_depeg_near_miss_psi_forecasts_and_security_md_parity",),
     ),
 )
 

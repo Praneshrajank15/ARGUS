@@ -1168,6 +1168,13 @@ def create_agent_payment_mandate(
     cps = tuple(sorted({str(cp).strip() for cp in allowed_counterparties if str(cp).strip()}))
     if not accts or not rails or not ccys:
         raise InterbankProtocolError("agent_account_ids, allowed_rails, and allowed_currencies must be non-empty")
+    if protocol_profile not in (
+        "AP2_INTENT_MANDATE",
+        "X402_STABLECOIN_CAP",
+        "CARD_AGENTIC_TOKEN",
+        "GENIUS_PPSI_AGENT",
+    ):
+        raise InterbankProtocolError(f"Unsupported AgentPaymentMandate protocol_profile: {protocol_profile!r}")
     if isinstance(max_single_tx_usd, (float, bool)) or isinstance(max_window_cumulative_usd, (float, bool)):
         raise InterbankProtocolError("Monetary caps must be exact plain decimal strings, not floats")
     single_dec = parse_positive_money(str(max_single_tx_usd))
