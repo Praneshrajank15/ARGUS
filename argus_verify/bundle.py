@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ._version import BUNDLE_SPEC_VERSION as BUNDLE_SPEC_VERSION
 from .adapters.csv_intake import MAX_ROWS_PER_FILE, REQUIRED_HEADERS
 from .canonical import (
     canonical_digest,
@@ -102,11 +103,10 @@ from .proposer import (
 )
 from .selective_disclosure import SaltedClaimTree, verify_salted_claim_tree
 from .smt_policy import SMTConfig, is_smt_available
-from .trajectory import AgentInvestigationTrace
+from .trajectory import AgentInvestigationTrace, verify_agent_trace_integrity
 from .transparency import InclusionProof, SignedTreeHead, TransparencyLog, verify_inclusion_proof
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
-BUNDLE_SPEC_VERSION = "argus-pc-sar-v1.1"
 PAYLOAD_DIGEST_DOMAIN = b"argus.bundle.payload.v1"
 APPROVAL_DIGEST_DOMAIN = b"argus.approval.envelope.v1"
 RECEIPT_DIGEST_DOMAIN = b"argus.audit.receipt.v1"
@@ -228,6 +228,8 @@ class OfflineAuditReport:
     ingestion_contract: str = "LEGACY_UNTRUSTED_PROSE_V1"
     claim_ir_digest: str | None = None
     claim_ir_status: str = "NOT_PINNED"
+    agent_trace_digest: str | None = None
+    agent_trace_status: str = "NOT_PINNED"
     witness_quorum_status: str = "NOT_PINNED"
     witness_cosignature_count: int = 0
 
@@ -247,6 +249,8 @@ class OfflineAuditReport:
             "ingestion_contract": self.ingestion_contract,
             "claim_ir_digest": self.claim_ir_digest,
             "claim_ir_status": self.claim_ir_status,
+            "agent_trace_digest": self.agent_trace_digest,
+            "agent_trace_status": self.agent_trace_status,
             "witness_quorum_status": self.witness_quorum_status,
             "witness_cosignature_count": self.witness_cosignature_count,
             "field_merkle_root": self.field_merkle_root,
@@ -615,6 +619,7 @@ def compile_signed_bundle(
         manifest["claim_ir_proof"] = sealed_ir_proof.model_dump(mode="json")
     if proposal.span_proofs:
         manifest["span_proofs"] = list(proposal.span_proofs)
+    agent_trace_digest_val: str | None = None
     if effective_trace is not None:
         trace_obj = (
             effective_trace
@@ -622,6 +627,7 @@ def compile_signed_bundle(
             else AgentInvestigationTrace.from_dict(effective_trace)
         )
         manifest["case"]["agent_trace"] = trace_obj.to_dict()
+        agent_trace_digest_val = trace_obj.trace_digest
 
     manifest_bytes = canonical_json(manifest)
     manifest_hash = sha256_hex(manifest_bytes)
@@ -704,6 +710,8 @@ def compile_signed_bundle(
         signatures["settlement_anchor_digest"] = settlement_digest_val
     if intake_digest_val is not None:
         signatures["intake_mapping_digest"] = intake_digest_val
+    if agent_trace_digest_val is not None:
+        signatures["agent_trace_digest"] = agent_trace_digest_val
     signatures_bytes = canonical_json(signatures)
 
     # Tipping-Off Safe Audit Receipt (31 U.S.C. § 5318(g)(2)):
@@ -736,6 +744,9 @@ def compile_signed_bundle(
     if intake_digest_val is not None:
         receipt_body["intake_mapping_digest"] = intake_digest_val
         receipt_body["intake_mapping_status"] = intake_status_val
+    if agent_trace_digest_val is not None:
+        receipt_body["agent_trace_digest"] = agent_trace_digest_val
+        receipt_body["agent_trace_status"] = "VERIFIED"
     custody_mode = getattr(compiler_signer, "custody_mode", None)
     if isinstance(custody_mode, str) and custody_mode.strip():
         receipt_body["signer_custody_mode"] = custody_mode.strip()
@@ -1406,6 +1417,10 @@ def resolve_typed_holes_and_reseal(
     log_public_key_pem: bytes | None = None,
     sql_public_key_pem: bytes | None = None,
     settlement_public_key_pem: bytes | None = None,
+    intake_public_key_pem: bytes | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
+    witness_quorum_policy: WitnessQuorumPolicy | None = None,
+    witness_cosignatures: Sequence[WitnessCosignature | Mapping[str, Any]] | None = None,
     review_note: str = "",
     policy_pack: BankPolicyPack | None = None,
     transparency_log: TransparencyLog | None = None,
@@ -1418,9 +1433,10 @@ def resolve_typed_holes_and_reseal(
     """Independently resolve open MLRO TypedHoles on an `MLRO_HOLE_OPEN` bundle and re-seal as `rev + 1`.
 
     Preserves audit-trail immutability: verifies the source archive, enforces EU AI Act Art. 14
-    contributor & signing-key independence, binds MLRO resolutions onto the open holes, increments
-    `revision_number + 1`, pins `parent_bundle_digest`, re-verifies all claims and prose grounding,
-    releases `fincen_sar.xml` (for `SAR_ESCALATION_DRAFT`), and attaches `SignedApproval`.
+    contributor & signing-key independence, preserves embedded `pi_TRACE` monotonic session state,
+    binds MLRO resolutions onto the open holes, increments `revision_number + 1`, pins
+    `parent_bundle_digest`, re-verifies all claims and prose grounding, releases `fincen_sar.xml`
+    (for `SAR_ESCALATION_DRAFT`), and attaches `SignedApproval`.
     """
     if not reviewer_id or not reviewer_id.strip():
         raise BundleError("reviewer_id is required to resolve TypedHoles")
@@ -1440,12 +1456,16 @@ def resolve_typed_holes_and_reseal(
         scitt_receipt_bytes=members.get("scitt_receipt.json"),
         scitt_cose_bytes=members.get("scitt_receipt.cose"),
         scitt_statement_bytes=members.get("scitt_statement.cose"),
+        scitt_quorum_bytes=members.get("scitt_quorum.json"),
         policy_pack_bytes=members.get("policy_pack.json"),
         salts_bytes=members.get("salts.json"),
         compiler_public_key_pem=eff_comp_pub,
         log_public_key_pem=log_public_key_pem,
         sql_public_key_pem=sql_public_key_pem,
         settlement_public_key_pem=settlement_public_key_pem,
+        intake_public_key_pem=intake_public_key_pem,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
+        witness_quorum_policy=witness_quorum_policy,
         policy_pack=policy_pack,
         require_approval=False,
         require_scitt=False,
@@ -1549,13 +1569,22 @@ def resolve_typed_holes_and_reseal(
                 f"BankPolicyPack digest mismatch during TypedHole re-sealing "
                 f"({eff_pack.policy_digest()} != {pinned_p_digest})"
             )
+    raw_agent_trace = case_meta.get("agent_trace")
+    embedded_trace: AgentInvestigationTrace | None = None
+    if raw_agent_trace is not None:
+        if not isinstance(raw_agent_trace, Mapping):
+            raise BundleError("Malformed source bundle manifest.case.agent_trace during TypedHole re-sealing")
+        embedded_trace = AgentInvestigationTrace.from_dict(raw_agent_trace)
+
     cutoff_utc = ledger_hdr.get("knowledge_cutoff_utc") if isinstance(ledger_hdr, dict) else None
     ver_policy = (
         VerificationPolicy(
             bank_policy_pack=eff_pack,
             knowledge_cutoff_utc=str(cutoff_utc) if cutoff_utc is not None else None,
+            agent_trace=embedded_trace,
+            agent_trace_public_key_pem=agent_trace_public_key_pem,
         )
-        if (eff_pack is not None or cutoff_utc is not None)
+        if (eff_pack is not None or cutoff_utc is not None or embedded_trace is not None)
         else None
     )
 
@@ -1628,9 +1657,11 @@ def resolve_typed_holes_and_reseal(
         embedded_ledger,
         compiler_signer,
         policy=ver_policy,
+        agent_trace=embedded_trace,
         include_fincen_xml=include_fincen_xml,
         institution=institution,
         transparency_log=transparency_log,
+        witness_cosignatures=witness_cosignatures,
         compiled_at_utc=compiled_at_utc,
     )
     eff_note = review_note.strip() or (
@@ -2298,6 +2329,8 @@ def verify_bundle_files(
     verified_ingestion_contract = "LEGACY_UNTRUSTED_PROSE_V1"
     verified_claim_ir_digest: str | None = None
     claim_ir_status = "NOT_PINNED"
+    agent_trace_digest: str | None = None
+    agent_trace_status = "NOT_PINNED"
     try:
         ledger_hdr = manifest.get("ledger") or {}
         snap = ledger_hdr.get("snapshot") if isinstance(ledger_hdr, dict) else None
@@ -2454,6 +2487,74 @@ def verify_bundle_files(
         rechecked_totals = dict(recheck.computed_totals_by_currency) if recheck.passed else None
         verified_ingestion_contract = recheck.ingestion_contract
         verified_claim_ir_digest = recheck.claim_ir_digest
+        # Verify embedded pi_TRACE agent investigation trajectory if present (or expected)
+        sig_at_digest = signatures.get("agent_trace_digest")
+        receipt_at_digest = (
+            receipt_doc_parsed.get("agent_trace_digest") if receipt_doc_parsed is not None else None
+        )
+        _trace_viol_codes = frozenset({
+            "TRACE_HASH_CHAIN_BROKEN",
+            "TRACE_SIGNATURE_INVALID",
+            "TRACE_SUBJECT_OR_LEDGER_SWAP",
+            "AGENT_RATIONALIZATION_SUPPRESSED_RED_FLAG",
+            "TRACE_TYPED_HOLE_DROPPED",
+            "TRACE_WINDOW_SHRINK_EVASION",
+        })
+        recheck_trace_failed = any(v.code in _trace_viol_codes for v in recheck.violations)
+        if isinstance(raw_case_trace, Mapping):
+            try:
+                at_obj = AgentInvestigationTrace.from_dict(raw_case_trace)
+                agent_trace_digest = at_obj.trace_digest
+                ok_at, at_errs = verify_agent_trace_integrity(
+                    at_obj,
+                    public_key_pem=agent_trace_public_key_pem,
+                )
+                at_local_errs: list[str] = []
+                if sig_at_digest is not None and sig_at_digest != at_obj.trace_digest:
+                    at_local_errs.append(
+                        "signatures.json agent_trace_digest does not match manifest case.agent_trace"
+                    )
+                if receipt_doc_parsed is not None and (
+                    "agent_trace_digest" in receipt_doc_parsed
+                    or "agent_trace_status" in receipt_doc_parsed
+                ):
+                    if receipt_doc_parsed.get("agent_trace_digest") != at_obj.trace_digest:
+                        at_local_errs.append(
+                            "audit_receipt.json agent_trace_digest does not match manifest case.agent_trace"
+                        )
+                    if (
+                        receipt_doc_parsed.get("agent_trace_status") is not None
+                        and receipt_doc_parsed.get("agent_trace_status") != "VERIFIED"
+                    ):
+                        at_local_errs.append(
+                            "audit_receipt.json agent_trace_status is not VERIFIED"
+                        )
+                if ok_at and not at_local_errs and not recheck_trace_failed:
+                    agent_trace_status = (
+                        "VERIFIED"
+                        if (agent_trace_public_key_pem is not None or at_obj.signature is None)
+                        else "PINNED_NOT_RECHECKED"
+                    )
+                else:
+                    agent_trace_status = "FAILED"
+                    for ae in at_local_errs:
+                        errors.append(f"Agent trajectory verification failed: {ae}")
+                    if not ok_at and not recheck_trace_failed:
+                        for ae in at_errs:
+                            errors.append(f"Agent trajectory verification failed: {ae}")
+            except Exception as exc:
+                agent_trace_status = "FAILED"
+                if not recheck_trace_failed:
+                    errors.append(f"Malformed embedded manifest.case.agent_trace: {exc}")
+        elif (
+            raw_case_trace is not None
+            or sig_at_digest is not None
+            or receipt_at_digest is not None
+            or agent_trace_public_key_pem is not None
+        ):
+            agent_trace_status = "FAILED"
+            if raw_case_trace is None and agent_trace_public_key_pem is None:
+                errors.append("Expected embedded manifest.case.agent_trace is missing")
         has_ir_in_manifest = manifest.get("claim_ir") is not None or manifest.get("claim_ir_proof") is not None
         if has_ir_in_manifest:
             claim_ir_failed = any(v.code == "CLAIM_IR_COMPILATION_MISMATCH" for v in recheck.violations)
@@ -2734,6 +2835,8 @@ def verify_bundle_files(
         ingestion_contract=verified_ingestion_contract,
         claim_ir_digest=verified_claim_ir_digest,
         claim_ir_status=claim_ir_status,
+        agent_trace_digest=agent_trace_digest,
+        agent_trace_status=agent_trace_status,
         witness_quorum_status=witness_quorum_status,
         witness_cosignature_count=witness_cosignature_count,
     )

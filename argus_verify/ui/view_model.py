@@ -166,6 +166,7 @@ def derive_verdict_lattice(
         or audit.settlement_anchor_status == "FAILED"
         or audit.claim_ir_status == "FAILED"
         or audit.intake_mapping_status == "FAILED"
+        or audit.agent_trace_status == "FAILED"
         or audit.scitt_log_status in ("FAILED", "MISSING")
         or audit.witness_quorum_status in ("FAILED", "MISSING")
         or audit.fincen_xml_status in ("FAILED", "INVALID")
@@ -223,6 +224,7 @@ class SealedInspectorArtifact:
     sql_public_key_pem: bytes | None = None
     settlement_public_key_pem: bytes | None = None
     intake_public_key_pem: bytes | None = None
+    agent_trace_public_key_pem: bytes | None = None
     witness_quorum_policy: WitnessQuorumPolicy | None = None
     require_approval: bool = False
     require_scitt: bool = False
@@ -243,6 +245,7 @@ class SealedInspectorArtifact:
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
         intake_public_key_pem: bytes | None = None,
+        agent_trace_public_key_pem: bytes | None = None,
         witness_quorum_policy: WitnessQuorumPolicy | None = None,
         require_approval: bool = False,
         require_scitt: bool = False,
@@ -281,6 +284,7 @@ class SealedInspectorArtifact:
             sql_public_key_pem=sql_public_key_pem,
             settlement_public_key_pem=settlement_public_key_pem,
             intake_public_key_pem=intake_public_key_pem,
+            agent_trace_public_key_pem=agent_trace_public_key_pem,
             witness_quorum_policy=witness_quorum_policy,
             require_approval=require_approval,
             require_scitt=require_scitt,
@@ -536,7 +540,7 @@ class MorphismStepVM:
 
 @dataclass(frozen=True)
 class WebCryptoEnvelopeVM:
-    """Strictly PUBLIC detached Ed25519 verification envelope enabling zero-trust 7-domain browser `SubtleCrypto` re-audit."""
+    """Strictly PUBLIC detached Ed25519 verification envelope enabling zero-trust 8-domain browser `SubtleCrypto` re-audit."""
 
     expected_payload_digest: str
     compiler_public_key_pem: str | None
@@ -558,6 +562,9 @@ class WebCryptoEnvelopeVM:
     intake_public_key_pem: str | None = None
     intake_mapping_digest: str | None = None
     intake_mapping_signature: dict[str, str] | None = None
+    agent_trace_public_key_pem: str | None = None
+    agent_trace_digest: str | None = None
+    agent_trace_signature: dict[str, str] | None = None
     witness_cosignatures: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -586,6 +593,11 @@ class WebCryptoEnvelopeVM:
             "intake_mapping_digest": self.intake_mapping_digest,
             "intake_mapping_signature": (
                 dict(self.intake_mapping_signature) if self.intake_mapping_signature else None
+            ),
+            "agent_trace_public_key_pem": self.agent_trace_public_key_pem,
+            "agent_trace_digest": self.agent_trace_digest,
+            "agent_trace_signature": (
+                dict(self.agent_trace_signature) if self.agent_trace_signature else None
             ),
             "witness_cosignatures": [dict(item) for item in self.witness_cosignatures],
             "archive_security_error": self.archive_security_error,
@@ -641,6 +653,8 @@ class InspectorViewModel:
             "ingestion_contract": self.panel_governance.ingestion_contract,
             "claim_ir_status": self.panel_governance.claim_ir_status,
             "claim_ir_digest": self.panel_governance.claim_ir_digest,
+            "agent_trace_status": self.audit_report.agent_trace_status,
+            "agent_trace_digest": self.audit_report.agent_trace_digest,
             "settlement_anchor_status": self.panel_sql_ledger.settlement_anchor_status,
             "settlement_anchor_digest": self.panel_sql_ledger.settlement_anchor_digest,
             "witness_quorum_status": self.panel_crypto_cose.witness_quorum_status,
@@ -830,6 +844,27 @@ def _derive_morphism_chain(
         "CLAIM_IR" if audit.ingestion_contract == "STRUCTURAL_CLAIM_IR_V1" else "LEGACY_PROSE"
     )
 
+    trace_steps: list[MorphismStepVM] = []
+    if audit.agent_trace_status != "NOT_PINNED":
+        if audit.agent_trace_status == "FAILED":
+            tr_st, tr_geom, tr_cls = "FAILED", "double", "verdict-tampered"
+        elif audit.agent_trace_status == "VERIFIED":
+            tr_st, tr_geom, tr_cls = "VERIFIED", "solid", "verdict-approved"
+        else:
+            tr_st, tr_geom, tr_cls = audit.agent_trace_status, "dotted", "verdict-pending"
+        trace_steps.append(
+            MorphismStepVM(
+                morphism_id="pi_TRACE",
+                symbol="T -> P",
+                title="Anti-Rationalization Session Trace",
+                status=tr_st,
+                border_geometry=tr_geom,
+                css_class=tr_cls,
+                target_panel_id="panel-3-governance",
+                detail=f"trace={audit.agent_trace_status} | digest={(audit.agent_trace_digest or '')[:12] or 'NONE'}",
+            )
+        )
+
     return (
         *prefix_steps,
         MorphismStepVM(
@@ -872,6 +907,7 @@ def _derive_morphism_chain(
             target_panel_id="panel-4-defractor",
             detail=f"contract={contract_short} | spans={bound_span_count} | holes={unresolved_count} | xml={audit.fincen_xml_status}",
         ),
+        *trace_steps,
         MorphismStepVM(
             morphism_id="pi_COSE",
             symbol="N -> R",
@@ -917,6 +953,8 @@ def _compute_trusted_verdict_commitment(
             "ingestion_contract": audit.ingestion_contract,
             "claim_ir_status": audit.claim_ir_status,
             "claim_ir_digest": audit.claim_ir_digest,
+            "agent_trace_status": audit.agent_trace_status,
+            "agent_trace_digest": audit.agent_trace_digest,
             "policy_status": audit.policy_status,
             "fincen_xml_status": audit.fincen_xml_status,
         },
@@ -1048,6 +1086,7 @@ def build_inspector_view_model(
             sql_public_key_pem=artifact.sql_public_key_pem,
             settlement_public_key_pem=artifact.settlement_public_key_pem,
             intake_public_key_pem=artifact.intake_public_key_pem,
+            agent_trace_public_key_pem=artifact.agent_trace_public_key_pem,
             witness_quorum_policy=artifact.witness_quorum_policy,
             require_approval=artifact.require_approval,
             require_scitt=artifact.require_scitt,
@@ -1632,6 +1671,13 @@ def build_inspector_view_model(
     intake_digest_raw = (
         str(intake_meta["certificate_digest"]) if intake_meta.get("certificate_digest") else None
     )
+    agent_trace_meta: dict[str, Any] = _as_dict(case_meta.get("agent_trace"))
+    agent_trace_sig_raw = _extract_public_sig_dict(agent_trace_meta.get("signature"))
+    agent_trace_digest_raw = (
+        str(agent_trace_meta["trace_digest"])
+        if agent_trace_meta.get("trace_digest")
+        else audit.agent_trace_digest
+    )
     witness_policy_pems: dict[str, str | None] = (
         {
             w.witness_id: _safe_public_pem_str(w.public_key_pem.encode("utf-8"))
@@ -1681,6 +1727,9 @@ def build_inspector_view_model(
         intake_public_key_pem=_safe_public_pem_str(artifact.intake_public_key_pem),
         intake_mapping_digest=intake_digest_raw,
         intake_mapping_signature=intake_sig_raw,
+        agent_trace_public_key_pem=_safe_public_pem_str(artifact.agent_trace_public_key_pem),
+        agent_trace_digest=agent_trace_digest_raw,
+        agent_trace_signature=agent_trace_sig_raw,
         witness_cosignatures=tuple(witness_wc_entries),
     )
     morphism_chain = _derive_morphism_chain(
@@ -1728,6 +1777,7 @@ def build_inspector_view_model_from_zip(
     sql_public_key_pem: bytes | None = None,
     settlement_public_key_pem: bytes | None = None,
     intake_public_key_pem: bytes | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
     witness_quorum_policy: WitnessQuorumPolicy | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
@@ -1778,6 +1828,7 @@ def build_inspector_view_model_from_zip(
         sql_public_key_pem=sql_public_key_pem,
         settlement_public_key_pem=settlement_public_key_pem,
         intake_public_key_pem=intake_public_key_pem,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
         witness_quorum_policy=witness_quorum_policy,
         require_approval=require_approval,
         require_scitt=require_scitt,
@@ -1826,6 +1877,7 @@ class InspectorBundleStore:
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
         intake_public_key_pem: bytes | None = None,
+        agent_trace_public_key_pem: bytes | None = None,
         showcase_loader: Callable[[], dict[str, SealedInspectorArtifact]] | None = None,
     ) -> None:
         if max_entries < 1:
@@ -1838,6 +1890,7 @@ class InspectorBundleStore:
         self._sql_pub = sql_public_key_pem
         self._settlement_pub = settlement_public_key_pem
         self._intake_pub = intake_public_key_pem
+        self._agent_trace_pub = agent_trace_public_key_pem
         self._showcase_loader = showcase_loader
         self._showcase_cache: dict[str, SealedInspectorArtifact] | None = None
         self._artifacts: OrderedDict[str, SealedInspectorArtifact] = OrderedDict()
@@ -1865,6 +1918,7 @@ class InspectorBundleStore:
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
         intake_public_key_pem: bytes | None = None,
+        agent_trace_public_key_pem: bytes | None = None,
         approval_bytes: bytes | None = None,
         reviewer_public_key_pem: bytes | None = None,
     ) -> SealedInspectorArtifact:
@@ -1878,6 +1932,7 @@ class InspectorBundleStore:
             sql_public_key_pem=sql_public_key_pem,
             settlement_public_key_pem=settlement_public_key_pem,
             intake_public_key_pem=intake_public_key_pem,
+            agent_trace_public_key_pem=agent_trace_public_key_pem,
         )
         return self.put_artifact(artifact)
 
@@ -1981,11 +2036,18 @@ class InspectorBundleStore:
                 sql_pub: bytes | None = None
                 settle_pub: bytes | None = None
                 intake_pub: bytes | None = None
-                if self._sql_pub is not None or self._settlement_pub is not None or self._intake_pub is not None:
+                trace_pub: bytes | None = None
+                if (
+                    self._sql_pub is not None
+                    or self._settlement_pub is not None
+                    or self._intake_pub is not None
+                    or self._agent_trace_pub is not None
+                ):
                     try:
                         probe_members = read_hardened_bundle_zip(zip_file)
                         probe_manifest = _safe_json_loads_dict(probe_members.get("manifest.json"))
                         probe_recon = _as_dict(_as_dict(probe_manifest.get("ledger")).get("reconciliation"))
+                        probe_case = _as_dict(probe_manifest.get("case"))
                         if self._sql_pub is not None and isinstance(probe_recon.get("sql_proof"), Mapping):
                             sql_pub = self._sql_pub
                         if self._settlement_pub is not None and isinstance(
@@ -1996,10 +2058,15 @@ class InspectorBundleStore:
                             probe_recon.get("intake_mapping"), Mapping
                         ):
                             intake_pub = self._intake_pub
+                        if self._agent_trace_pub is not None and isinstance(
+                            probe_case.get("agent_trace"), Mapping
+                        ):
+                            trace_pub = self._agent_trace_pub
                     except BundleError:
                         sql_pub = None
                         settle_pub = None
                         intake_pub = None
+                        trace_pub = None
                 return build_inspector_view_model_from_zip(
                     zip_file,
                     compiler_public_key_pem=self._compiler_pub,
@@ -2007,6 +2074,7 @@ class InspectorBundleStore:
                     sql_public_key_pem=sql_pub,
                     settlement_public_key_pem=settle_pub,
                     intake_public_key_pem=intake_pub,
+                    agent_trace_public_key_pem=trace_pub,
                 )
         return None
 

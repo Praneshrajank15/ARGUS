@@ -284,6 +284,7 @@
     var sqlState = "NOT_ATTACHED";
     var settleState = "NOT_ATTACHED";
     var intakeState = "NOT_ATTACHED";
+    var traceState = "NOT_ATTACHED";
     var witnessState = "NOT_ATTACHED";
 
     try {
@@ -444,6 +445,29 @@
         }
       }
 
+      // 3d-ii. Anti-Rationalization Agent Session Trajectory signature (Domain 8: argus.agent.trace.sig.v1)
+      if (wc.agent_trace_signature) {
+        if (!wc.agent_trace_public_key_pem) {
+          traceState = "KEY_NOT_SUPPLIED";
+        } else if (
+          !wc.agent_trace_digest ||
+          wc.agent_trace_digest !== wc.agent_trace_signature.signed_digest
+        ) {
+          traceState = "TRACE_DIGEST_MISMATCH";
+          failures.push("TRACE_DIGEST_MISMATCH");
+        } else {
+          var trRes = await verifyArgusEd25519Signature(
+            wc.agent_trace_public_key_pem,
+            wc.agent_trace_signature,
+            "argus.agent.trace.sig.v1"
+          );
+          traceState = trRes.reason;
+          if (!trRes.ok) {
+            failures.push("TRACE_" + trRes.reason);
+          }
+        }
+      }
+
       // 3e. Federated C2SP Witness Quorum cosignatures (Domain 6: argus.scitt.witness.sig.v1)
       if (Array.isArray(wc.witness_cosignatures) && wc.witness_cosignatures.length > 0) {
         var verifiedWitnesses = 0;
@@ -543,7 +567,8 @@
       settleState +
       " | WITNESS_QUORUM=" +
       witnessState +
-      (intakeState !== "NOT_ATTACHED" ? " | INTAKE_ED25519=" + intakeState : "");
+      (intakeState !== "NOT_ATTACHED" ? " | INTAKE_ED25519=" + intakeState : "") +
+      (traceState !== "NOT_ATTACHED" ? " | TRACE_ED25519=" + traceState : "");
   }
 
   function initDeclarativeFilters() {
