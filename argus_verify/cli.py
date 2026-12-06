@@ -761,16 +761,26 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                     proposal, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
                 else:
                     proposal = ProposedInvestigation.model_validate(raw_prop_obj)
-        except (ClaimIRError, ValueError) as exc:
+        except ClaimIRError as exc:
             clean_err = _clean_cli_error(str(exc))
             hint = "Run `argus --schema claim-ir` (or `argus --schema verify`) for exact ClaimIR/Proposal schema fields."
             _emit(
-                {"error": clean_err, "error_type": type(exc).__name__, "hint": hint, "verified": False},
+                {"error": clean_err, "error_type": type(exc).__name__, "hint": hint, "exit_code": 1, "verified": False},
                 fmt=fmt,
                 text_summary=f"CLAIM-IR ERROR: {clean_err}\nHINT: {hint}",
                 err=True,
             )
             return 1
+        except ValueError as exc:
+            clean_err = _clean_cli_error(str(exc))
+            hint = "Run `argus --schema claim-ir` (or `argus --schema verify`) for exact ClaimIR/Proposal schema fields."
+            _emit(
+                {"error": clean_err, "error_type": type(exc).__name__, "hint": hint, "exit_code": 2, "verified": False},
+                fmt=fmt,
+                text_summary=f"INPUT SCHEMA ERROR ({type(exc).__name__}): {clean_err}\nHINT: {hint}",
+                err=True,
+            )
+            return 2
         pack = _load_policy_pack(args.policy_pack)
         req_ir = bool(getattr(args, "require_claim_ir", False))
         pol = (

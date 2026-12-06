@@ -634,13 +634,13 @@ def test_v27_stage3_demo_workspace_schema_topics_diagnostics_and_surface_parity(
     with pytest.raises(TMSIntakeError, match="Closest presets:.*receiver_account_id"):
         detect_tms_preset(["txn_id", "txn_amount", "txn_timestamp", "sender_account_id"])
 
-    # 4. Air-gapped Pydantic error hygiene (zero external errors.pydantic.dev links)
+    # 4. Air-gapped Pydantic error hygiene (zero external errors.pydantic.dev links, semantic rc=2 on schema error)
     bad_ir = tmp_path / "bad_ir.json"
     bad_ir.write_text('{"case_id": "ONLY-ID"}\n', encoding="utf-8")
     assert cli_main([
         "verify", "--ledger", str(ws_dir / "unit21_alert.csv"), "--intake-map", "unit21",
         "--claim-ir", str(bad_ir), "--format", "text",
-    ]) == 1
+    ]) == 2
     bad_ir_err = capsys.readouterr().err
     assert "errors.pydantic.dev" not in bad_ir_err
     assert "argus --schema claim-ir" in bad_ir_err
