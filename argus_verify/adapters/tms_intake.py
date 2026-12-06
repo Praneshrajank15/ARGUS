@@ -754,9 +754,17 @@ def detect_tms_preset(headers: Sequence[str]) -> tuple[str, TMSMappingSpec]:
     if len(matches) == 1:
         return matches[0]
     if not matches:
+        ranked_missing: list[tuple[int, str, list[str]]] = []
+        for name in TMS_PRESET_NAMES:
+            spec = TMS_PRESETS[name]
+            missing = [c for c in spec.required_columns() if c not in header_set]
+            ranked_missing.append((len(missing), name, missing))
+        ranked_missing.sort(key=lambda t: (t[0], t[1]))
+        hints = "; ".join(f"{nm} needs {miss}" for _, nm, miss in ranked_missing[:3])
         raise TMSIntakeError(
             f"Could not match headers {sorted(header_set)[:12]} to any built-in TMS preset "
-            f"({list(TMS_PRESET_NAMES)}); provide an explicit --intake-map JSON/YAML spec"
+            f"({list(TMS_PRESET_NAMES)}). Closest presets: {hints}. "
+            "Run `argus --schema presets` for full column specs or provide an explicit --intake-map JSON/YAML spec"
         )
     raise TMSIntakeError(
         f"Ambiguous TMS headers matched multiple presets {[m[0] for m in matches]}; "

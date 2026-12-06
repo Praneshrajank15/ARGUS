@@ -1,11 +1,11 @@
 """Production CLI for `argus` / `argus-verify` (Layer-4 Granola 5-Verb Prune).
 
 Five MECE top-level verbs (zero eager heavy imports -> `--help` < 150 ms):
-  argus demo       <=2.0s zero-key live 5-Morphism proof showcase (pi_SETTLE, pi_SQL, pi_Z3/IR, pi_COSE)
-  argus verify     Unified deterministic verifier (proposal/seal, bundle, certificates, policy, FinCEN, disclosure, FBO)
+  argus demo       <=2.0s zero-key live 6-Morphism showcase (pi_INTAKE, pi_SETTLE, pi_SQL, pi_Z3/IR, pi_COSE) + --workspace
+  argus verify     Unified deterministic verifier (intake/proposal/seal, bundle/export, settlement, policy, FinCEN, FBO)
   argus audit-sql  Layer-2 anti-LIMIT/join-fanout/float-drift/"Clean Too Good" SQL completeness prover
   argus replay     Layer-3 <2-hr read-only historical cohort shadow auditor & MLRO override regression gate
-  argus serve      Hardened FastAPI verification sidecar
+  argus serve      Hardened FastAPI verification sidecar or zero-dep MCP stdio firewall (--mcp-stdio)
 
 400-day backward-compatible legacy aliases remain invokable without cluttering `--help`:
   keygen, policy-check, verify-proposal, compile, approve, verify-bundle, validate-fincen,
@@ -22,11 +22,11 @@ if TYPE_CHECKING:
 
 VISIBLE_VERBS: tuple[str, ...] = ("demo", "verify", "audit-sql", "replay", "serve")
 _VERB_HELP: dict[str, str] = {
-    "demo": "Run <=2.0s zero-key live 5-Morphism showcase (pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE)",
-    "verify": "Verify proposals (+ --seal), bundles (+ MLRO sign-off), settlement rails, certificates, policies, FinCEN XML, disclosures, or FBO reserves",
+    "demo": "Run <=2.0s zero-key live 6-Morphism showcase (pi_INTAKE + pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE) or --workspace",
+    "verify": "Verify intake CSVs, proposals (+ --seal), bundles (+ MLRO sign-off/export), settlement rails, policies, FinCEN XML, or FBO reserves",
     "audit-sql": "Prove SQL-to-ledger completeness (anti-LIMIT, join chasm/fan-out, float drift, Clean Too Good)",
     "replay": "Shadow-audit historical bank disposition cohorts or run signed MLRO override regression fixtures",
-    "serve": "Start the hardened FastAPI verification sidecar",
+    "serve": "Start the hardened FastAPI verification sidecar or zero-dep MCP stdio server (--mcp-stdio)",
 }
 LEGACY_ALIASES: tuple[str, ...] = (
     "keygen",
@@ -44,6 +44,17 @@ LEGACY_ALIASES: tuple[str, ...] = (
     "reconcile-fbo",
     "benchmark",
 )
+
+
+def _clean_cli_error(text: str) -> str:
+    """Strip external internet documentation URLs (e.g. errors.pydantic.dev) for air-gapped terminals."""
+    cleaned_lines = [
+        line
+        for line in text.splitlines()
+        if "https://errors.pydantic.dev/" not in line and "http://errors.pydantic.dev/" not in line
+    ]
+    cleaned = "\n".join(cleaned_lines).strip()
+    return cleaned if cleaned else text
 
 
 def _emit(payload: dict[str, Any], *, fmt: str = "json", text_summary: str | None = None, err: bool = False) -> None:
@@ -225,7 +236,7 @@ def _load_policy_pack(pack_path: str | None) -> Any:
 def _cmd_demo(args: argparse.Namespace) -> int:
     from pathlib import Path
 
-    from .demo import DemoIntegrityError, run_demo
+    from .demo import DemoIntegrityError, materialize_starter_workspace, run_demo
 
     out_bundle = Path(args.out_bundle) if args.out_bundle else None
     try:
@@ -241,6 +252,13 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         ui_summary = export_static_inspector_bundle(Path(args.export_ui))
         payload["ui_export"] = ui_summary
         text_out = f"{text_out}\nUI EXPORTED: {ui_summary['out_dir']} ({len(ui_summary['files'])} files)"
+    if getattr(args, "workspace", None):
+        ws_summary = materialize_starter_workspace(Path(args.workspace))
+        payload["workspace"] = ws_summary
+        text_out = (
+            f"{text_out}\nWORKSPACE WRITTEN: {ws_summary['workspace_dir']} "
+            f"({len(ws_summary['files'])} editable starter files, 0 private keys; see QUICKSTART.txt)"
+        )
     _emit(payload, fmt=args.format, text_summary=text_out)
     return 0 if report.all_morphisms_passed else 1
 
@@ -308,7 +326,57 @@ def _resolve_positional_verify_target(args: argparse.Namespace) -> None:
             )
         args.fincen_xml = target
         return
-    if sfx in (".yaml", ".yml", ".csv"):
+    if sfx in (".yaml", ".yml"):
+        if args.policy_pack:
+            raise ValueError("Specify either positional policy file or --policy-pack, not both")
+        args.policy_pack = target
+        return
+    if sfx == ".csv":
+        import csv
+
+        with tp.open("r", encoding="utf-8-sig", newline="") as fh:
+            header_row = next(csv.reader(fh), [])
+        headers_clean = [h.strip() for h in header_row if h.strip()]
+        headers_lower = {h.lower() for h in headers_clean}
+        if not {"rule_id", "effect", "description"}.issubset(headers_lower):
+            from .adapters.tms_intake import TMSIntakeError, detect_tms_preset
+
+            matched_preset: str | None = None
+            try:
+                matched_preset, _ = detect_tms_preset(headers_clean)
+            except TMSIntakeError:
+                matched_preset = None
+            if matched_preset is not None:
+                raise ValueError(
+                    f"Transaction/TMS CSV detected (matched preset {matched_preset!r}); run "
+                    f"`argus verify --ledger {tp} --intake-map {matched_preset}` "
+                    f"(or add `--claim-ir <claim_ir.json> --seal <out.zip> --key <key.pem>`). "
+                    "Run `argus --schema presets` to inspect built-in TMS preset columns."
+                )
+            tx_markers = {
+                "amount",
+                "txn_amount",
+                "tx_amount",
+                "transaction_id",
+                "txn_id",
+                "tx_id",
+                "sender_account_id",
+                "receiver_account_id",
+                "source_account_id",
+                "target_account_id",
+                "currency",
+                "currency_code",
+                "event_at",
+                "txn_timestamp",
+                "created_at",
+            }
+            if headers_lower & tx_markers:
+                raise ValueError(
+                    f"Transaction CSV detected ({tp.name}) rather than a policy SOP CSV "
+                    "(policy SOP CSVs require columns rule_id, effect, description). "
+                    f"To ingest transactions, run `argus verify --ledger {tp} --intake-map auto` "
+                    "(or pass a custom mapping spec). Run `argus --schema presets` to list the 7 built-in TMS presets."
+                )
         if args.policy_pack:
             raise ValueError("Specify either positional policy file or --policy-pack, not both")
         args.policy_pack = target
@@ -394,6 +462,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     ctr_only_mode = bool(getattr(args, "ctr_check", False)) and not bool(args.proposal or getattr(args, "claim_ir", None))
     ledger_only_mode = (
         bool(args.ledger)
+        and bool(getattr(args, "intake_map", None) or getattr(args, "intake_pub", None))
         and not bool(args.proposal or getattr(args, "claim_ir", None))
         and not bool(args.seal)
         and not prove_settlement_mode
@@ -621,7 +690,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
         if not (args.ledger and (args.proposal or claim_ir_arg)):
-            msg = "Proposal verification requires --ledger and either --proposal or --claim-ir"
+            msg = (
+                "Proposal verification requires --ledger and either --proposal or --claim-ir "
+                "(or pass --intake-map / --intake-pub with --ledger for standalone TMS intake audit)"
+            )
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
         from .claim_ir import (
@@ -690,7 +762,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 else:
                     proposal = ProposedInvestigation.model_validate(raw_prop_obj)
         except (ClaimIRError, ValueError) as exc:
-            _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=f"CLAIM-IR ERROR: {exc}", err=True)
+            clean_err = _clean_cli_error(str(exc))
+            hint = "Run `argus --schema claim-ir` (or `argus --schema verify`) for exact ClaimIR/Proposal schema fields."
+            _emit(
+                {"error": clean_err, "error_type": type(exc).__name__, "hint": hint, "verified": False},
+                fmt=fmt,
+                text_summary=f"CLAIM-IR ERROR: {clean_err}\nHINT: {hint}",
+                err=True,
+            )
             return 1
         pack = _load_policy_pack(args.policy_pack)
         req_ir = bool(getattr(args, "require_claim_ir", False))
@@ -2581,10 +2660,10 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 def _format_top_level_help() -> str:
     verb_list = ",".join(VISIBLE_VERBS)
     lines = [
-        f"usage: argus [-h] [-V] [--schema] {{{verb_list}}} ...",
+        f"usage: argus [-h] [-V] [--schema [TOPIC]] {{{verb_list}}} ...",
         "",
-        "argus-verify v2.1 - 5-Morphism Proof-Carrying AML Verification, Settlement Anchors,",
-        "Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI",
+        "argus-verify v2.7 - 6-Morphism Proof-Carrying AML Verification, Signed TMS Intake,",
+        "Settlement Anchors, Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI",
         "",
         "positional arguments:",
         f"  {{{verb_list}}}",
@@ -2597,17 +2676,102 @@ def _format_top_level_help() -> str:
         "options:",
         "  -h, --help            show this help message and exit",
         "  -V, --version         show argus-verify version and exit",
-        "  --schema              emit machine-readable JSON CLI & proposal schema for agents",
+        "  --schema [TOPIC]      emit JSON schema (topics: presets, claim-ir, policy, mcp, or any verb)",
+        "",
+        "quick start:",
+        "  argus demo --workspace ./pilot               # run 6-Morphism demo & write 9 editable starter files",
+        "  argus verify --ledger raw.csv --intake-map auto   # deterministic TMS intake conservation audit",
+        "  argus verify case.zip --export-workpaper ./wp     # offline 7-domain HTML/md proof inspector",
     ])
     return "\n".join(lines)
 
 
-def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
-    """Emit machine-readable JSON introspection contract for the 5 visible MECE verbs."""
+_SCHEMA_TOPICS: tuple[str, ...] = ("presets", "claim-ir", "policy", "mcp")
+
+
+def _build_tms_preset_specs_dict() -> dict[str, Any]:
+    """Return concise structured column specs for all 7 built-in TMS/vendor intake presets."""
+    from .adapters.tms_intake import TMS_PRESETS
+
+    specs_out: dict[str, Any] = {}
+    for preset_name, spec in TMS_PRESETS.items():
+        dumped = spec.model_dump(mode="json")
+        optional_cols = {
+            k: v
+            for k, v in dumped.items()
+            if k.endswith("_col") and v is not None and v not in spec.required_columns()
+        }
+        specs_out[preset_name] = {
+            "spec_id": spec.spec_id,
+            "vendor": spec.vendor,
+            "required_columns": list(spec.required_columns()),
+            "optional_columns": optional_cols,
+            "default_currency": spec.default_currency,
+            "timestamp_mode": spec.timestamp_mode,
+            "allow_signed_amounts": spec.allow_signed_amounts,
+        }
+    return specs_out
+
+
+def _build_cli_schema(verb: str | None = None, *, topic: str | None = None) -> dict[str, Any]:
+    """Emit machine-readable JSON introspection contract for the 5 visible MECE verbs or focused topic."""
     import argparse
 
     from . import __version__
     from .proposer import ProposedInvestigation
+
+    if topic is not None:
+        if topic == "presets":
+            from .adapters.tms_intake import TMS_PRESET_NAMES
+
+            return {
+                "cli_schema_version": "argus-cli-schema-v2.0",
+                "package": "argus-verify",
+                "version": __version__,
+                "topic": "presets",
+                "intake_presets": list(TMS_PRESET_NAMES),
+                "intake_preset_specs": _build_tms_preset_specs_dict(),
+                "usage": "argus verify --ledger <export.csv|jsonl|json> --intake-map <preset|auto|spec.yaml>",
+            }
+        if topic == "claim-ir":
+            from .claim_ir import build_claim_ir_json_schema
+
+            return {
+                "cli_schema_version": "argus-cli-schema-v2.0",
+                "package": "argus-verify",
+                "version": __version__,
+                "topic": "claim-ir",
+                "claim_ir_submission_json_schema": build_claim_ir_json_schema(),
+                "proposed_investigation_json_schema": ProposedInvestigation.model_json_schema(),
+                "starter_workspace_command": "argus demo --workspace ./pilot",
+            }
+        if topic == "policy":
+            from .policy import BankPolicyPack
+
+            return {
+                "cli_schema_version": "argus-cli-schema-v2.0",
+                "package": "argus-verify",
+                "version": __version__,
+                "topic": "policy",
+                "supported_formats": [".yaml", ".yml", ".csv", ".json"],
+                "bank_policy_pack_json_schema": BankPolicyPack.model_json_schema(),
+                "csv_required_columns": ["rule_id", "effect", "description"],
+                "starter_workspace_command": "argus demo --workspace ./pilot",
+            }
+        if topic == "mcp":
+            from .mcp_server import export_agent_tool_schemas
+
+            return {
+                "cli_schema_version": "argus-cli-schema-v2.0",
+                "package": "argus-verify",
+                "version": __version__,
+                "topic": "mcp",
+                "stdio_command": "argus serve --mcp-stdio",
+                "mcp_tools": export_agent_tool_schemas("mcp"),
+            }
+        raise ValueError(
+            f"Unknown --schema topic {topic!r}; choose from {', '.join((*_SCHEMA_TOPICS, *VISIBLE_VERBS))}"
+        )
 
     parser = build_parser()
     subparsers_map: dict[str, argparse.ArgumentParser] = {}
@@ -2645,6 +2809,7 @@ def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
         "package": "argus-verify",
         "version": __version__,
         "visible_verbs": list(VISIBLE_VERBS),
+        "schema_topics": list(_SCHEMA_TOPICS) + list(VISIBLE_VERBS),
         "semantic_exit_codes": {
             "0": "VERIFIED_OR_SUCCESS",
             "1": "DOMAIN_VERIFICATION_OR_AUDIT_FAILED",
@@ -2672,6 +2837,7 @@ def _build_cli_schema(verb: str | None = None) -> dict[str, Any]:
         from .selective_disclosure import AUDIENCE_ALLOWED_FIELDS
 
         schema_doc["intake_presets"] = list(TMS_PRESET_NAMES)
+        schema_doc["intake_preset_specs"] = _build_tms_preset_specs_dict()
         schema_doc["btl_report_version"] = BTL_REPORT_VERSION
         schema_doc["federation_protocol_version"] = FEDERATION_PROTOCOL_VERSION
         schema_doc["agent_mandate_version"] = AGENT_MANDATE_VERSION
@@ -2689,8 +2855,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argus",
         description=(
-            "argus-verify v2.1 - 5-Morphism Proof-Carrying AML Verification, Settlement Anchors, "
-            "Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI"
+            "argus-verify v2.7 - 6-Morphism Proof-Carrying AML Verification, Signed TMS Intake, "
+            "Settlement Anchors, Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI"
         ),
     )
     sub = parser.add_subparsers(
@@ -2708,11 +2874,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional directory to export zero-build static Dual-Surface Glass Proof Inspector showcase",
     )
+    p_demo.add_argument(
+        "--workspace",
+        default=None,
+        help="Optional directory to materialize 9 editable starter files (CSV, SOP YAML, ClaimIR, FilingConfig, bundle, QUICKSTART.txt; 0 private keys)",
+    )
     p_demo.set_defaults(func=_cmd_demo)
 
     p_ver = sub.add_parser(
         "verify",
         help=_VERB_HELP["verify"],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "common workflows:\n"
+            "  1. Audit raw TMS CSV intake:    argus verify --ledger raw.csv --intake-map auto\n"
+            "  2. Verify & seal SAR bundle:    argus verify --ledger raw.csv --intake-map unit21 --claim-ir ir.json --filing-config inst.json --seal case.zip --key c.pem\n"
+            "  3. MLRO workpaper & sign-off:   argus verify case.zip --export-workpaper ./wp\n"
+            "                                  argus verify case.zip --approve-out signed.zip --reviewer-id mlro-1 --key m.pem\n"
+            "  4. Safe FinCEN XML & archive:   argus verify signed.zip --extract-fincen-xml sar.xml\n"
+            "                                  argus verify signed.zip --export-redacted-bundle external.zip\n"
+            "  5. Inspect schemas offline:     argus --schema presets | claim-ir | policy | mcp\n"
+        ),
     )
     p_ver.add_argument(
         "target",
@@ -2721,102 +2903,95 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional file to auto-detect (.zip bundle, .xml FinCEN SAR, .yaml/.yml/.csv policy SOP, or .json cert/disclosure/policy)",
     )
     p_ver.add_argument("--format", choices=("json", "text"), default="json", help="Output format")
-    p_ver.add_argument("--ledger", default=None, help="Canonical ledger JSON, CSV directory, or external TMS export (with --intake-map)")
-    p_ver.add_argument(
-        "--intake-map",
-        default=None,
-        help="External TMS/vendor intake preset ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', 'ppsi_stablecoin') or custom JSON/YAML mapping spec",
-    )
-    p_ver.add_argument("--proposal", default=None, help="Untrusted proposal or ClaimIRSubmission JSON path (or '-' for stdin)")
-    p_ver.add_argument("--claim-ir", default=None, help="Structural ClaimIRSubmission or ClaimIR JSON path (or '-' for stdin)")
-    p_ver.add_argument(
+
+    g_core = p_ver.add_argument_group("1. Core Investigation, ClaimIR & Bundle Sealing")
+    g_core.add_argument("--ledger", default=None, help="Canonical ledger JSON, CSV directory, or external TMS export (with --intake-map)")
+    g_core.add_argument("--proposal", default=None, help="Untrusted proposal or ClaimIRSubmission JSON path (or '-' for stdin)")
+    g_core.add_argument("--claim-ir", default=None, help="Structural ClaimIRSubmission or ClaimIR JSON path (or '-' for stdin)")
+    g_core.add_argument(
         "--require-claim-ir",
         action="store_true",
         help="Reject free-form proposals lacking a verified ClaimIR AST and ClaimIRCompilationProof",
     )
-    p_ver.add_argument(
+    g_core.add_argument(
         "--canary",
         action="store_true",
-        help="Run the 64-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
+        help="Run the 72-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
     )
-    p_ver.add_argument("--namespace", default="cli_ledger")
-    p_ver.add_argument("--seal", default=None, help="Compile & sign hardened .zip bundle if proposal verifies")
-    p_ver.add_argument("--ephemeral-key", action="store_true", help="Generate ephemeral key when using --seal")
-    p_ver.add_argument("--hybrid", action="store_true", help="Use Hybrid Ed25519 + ML-DSA-65 with --ephemeral-key")
-    p_ver.add_argument("--no-fincen-xml", action="store_true", help="Omit FinCEN SAR XML 2.0 when using --seal")
-    p_ver.add_argument(
+    g_core.add_argument("--namespace", default="cli_ledger")
+    g_core.add_argument("--seal", default=None, help="Compile & sign hardened .zip bundle if proposal verifies")
+    g_core.add_argument("--ephemeral-key", action="store_true", help="Generate ephemeral key when using --seal")
+    g_core.add_argument("--hybrid", action="store_true", help="Use Hybrid Ed25519 + ML-DSA-65 with --ephemeral-key")
+    g_core.add_argument("--no-fincen-xml", action="store_true", help="Omit FinCEN SAR XML 2.0 when using --seal")
+    g_core.add_argument(
         "--filing-config",
         default=None,
         help="Optional FilingInstitutionConfig JSON (Party 35/37/30/34 names, 9-digit TINs, continuing-SAR & IP/cyber metadata) for --seal / --resolve-hole",
     )
-    p_ver.add_argument(
+
+    g_bundle = p_ver.add_argument_group("2. Bundle Audit, MLRO Sign-Off & Fail-Closed Export")
+    g_bundle.add_argument("--bundle", default=None, help="Hardened .zip Evidence Bundle for offline verification")
+    g_bundle.add_argument("--source-dir", default=None, help="Optional original CSV source directory")
+    g_bundle.add_argument("--require-approval", action="store_true")
+    g_bundle.add_argument("--require-scitt", action="store_true")
+    g_bundle.add_argument(
+        "--require-witness-quorum",
+        action="store_true",
+        help="Require sealed scitt_quorum.json k-of-n witness cosignatures when verifying a .zip bundle",
+    )
+    g_bundle.add_argument(
         "--export-workpaper",
         default=None,
         help="Export air-gapped 4-dep Swiss-Ledger HTML + CaMeL /md Proof Inspector workpaper directory for a verified .zip bundle",
     )
-    p_ver.add_argument(
+    g_bundle.add_argument(
         "--extract-fincen-xml",
         default=None,
         help="Fail-closed extraction of verified FinCEN SAR XML 2.0 from a .zip bundle (requires MLRO approval & non-placeholder TINs by default)",
     )
-    p_ver.add_argument(
+    g_bundle.add_argument(
         "--allow-draft-tin",
         action="store_true",
         help="Allow --extract-fincen-xml on draft bundles carrying 000000000 placeholder TINs (non-filing review only)",
     )
-    p_ver.add_argument(
+    g_bundle.add_argument(
         "--allow-unapproved-draft",
         action="store_true",
         help="Allow --extract-fincen-xml without an independent MLRO approval envelope (non-filing review only)",
     )
-    p_ver.add_argument(
+    g_bundle.add_argument(
         "--export-redacted-bundle",
         default=None,
         help="Export a verified 31 U.S.C. 5318(g)(2) salt-redacted .zip archive (strips salts.json) for external audit or archival",
     )
-    p_ver.add_argument("--bundle", default=None, help="Hardened .zip Evidence Bundle for offline verification")
-    p_ver.add_argument("--compiler-pub", default=None, help="Compiler Ed25519 or Hybrid public key PEM")
-    p_ver.add_argument("--reviewer-pub", default=None, help="Independent reviewer Ed25519 or Hybrid public key PEM")
-    p_ver.add_argument("--log-pub", default=None, help="SCITT transparency log Ed25519 public key PEM")
-    p_ver.add_argument("--sql-pub", default=None, help="SQL completeness certificate public key PEM")
-    p_ver.add_argument("--settlement-pub", default=None, help="Settlement anchor certificate public key PEM")
-    p_ver.add_argument("--intake-pub", default=None, help="Signed IntakeMappingCertificate public key PEM")
-    p_ver.add_argument(
-        "--intake-key",
+    g_bundle.add_argument(
+        "--approve-out",
         default=None,
-        help="Optional separate Ed25519 or Hybrid private key PEM to sign IntakeMappingCertificate (defaults to --key/--kms-uri when using --seal)",
+        help="Write independently signed (or TypedHole-resolved rev+1) bundle .zip (requires --bundle, --reviewer-id, --key)",
     )
-    p_ver.add_argument("--sql-cert", default=None, help="SQLCompletenessCertificate JSON (verify standalone or bind to --ledger)")
-    p_ver.add_argument("--settlement-anchor", default=None, help="SettlementAnchorCertificate JSON (verify standalone or bind to --ledger)")
-    p_ver.add_argument("--fbo-attestation", default=None, help="Standalone FboReconciliationAttestation JSON to verify")
-    p_ver.add_argument("--fbo-pub", default=None, help="Public key PEM for standalone FBO attestation verification")
-    p_ver.add_argument("--override-fixture", default=None, help="Standalone MLROOverrideFixture JSON to verify")
-    p_ver.add_argument("--mlro-pub", default=None, help="MLRO public key PEM for standalone override fixture verification")
-    p_ver.add_argument("--travel-rule", default=None, help="IVMS101 transmittals JSON or TravelRuleComplianceCertificate JSON")
-    p_ver.add_argument(
-        "--travel-rule-profile",
-        default="US_FINCEN_31_CFR_1010_410F_3000",
-        choices=("US_FINCEN_31_CFR_1010_410F_3000", "FATF_REC16_1000"),
-        help="Travel Rule statutory profile (31 CFR 1010.410(f) $3k or FATF Rec. 16 $1k)",
+    g_bundle.add_argument("--reviewer-id", default=None, help="Independent MLRO/BSA reviewer ID (for --approve-out)")
+    g_bundle.add_argument(
+        "--decision",
+        default="APPROVED",
+        choices=("APPROVED", "CHANGES_REQUESTED"),
+        help="Independent MLRO review decision (for --approve-out)",
     )
-    p_ver.add_argument("--314b-exchange", dest="exchange_314b", default=None, help="Signed Section 314(b) interbank exchange JSON")
-    p_ver.add_argument(
-        "--federated-proof",
+    g_bundle.add_argument("--note", default="", help="Independent MLRO review rationale note (for --approve-out)")
+    g_bundle.add_argument(
+        "--resolve-hole",
+        action="append",
         default=None,
-        help="FederatedDirectoryProof, federated 314(b) bundle, statutory-floor bundle, or EquivocationProof JSON (or '-' for stdin)",
+        help="Resolve open MLRO TypedHole as HOLE_ID=RATIONALE (repeatable; requires --approve-out and --compiler-key)",
     )
-    p_ver.add_argument(
-        "--quorum-policy",
+    g_bundle.add_argument(
+        "--compiler-key",
         default=None,
-        help="Pinned WitnessQuorumPolicy JSON for offline federated verification",
+        help="Compiler Ed25519 or Hybrid private key PEM (required with --resolve-hole to re-seal rev+1)",
     )
-    p_ver.add_argument(
-        "--min-tree-size",
-        type=int,
-        default=0,
-        help="Minimum persisted transparency-log tree_size watermark for anti-rollback federated verification",
-    )
-    p_ver.add_argument(
+    g_bundle.add_argument("--fincen-xml", default=None, help="FinCEN SAR XML Schema 2.0 document to validate")
+    g_bundle.add_argument("--disclosure-proof", default=None, help="Salted Merkle SelectiveDisclosureProof JSON")
+    g_bundle.add_argument("--expected-root", default=None, help="Expected field_merkle_root hex")
+    g_bundle.add_argument(
         "--audience",
         default=None,
         choices=(
@@ -2826,128 +3001,150 @@ def build_parser() -> argparse.ArgumentParser:
             "INTERNAL_MRM_VALIDATOR",
             "SOVEREIGN_EXAMINER",
         ),
-        help="Expected 31 U.S.C. 5318(g)(2) statutory audience when verifying --disclosure-proof",
+        help="Expected 31 U.S.C. 5318(g)(2) statutory audience when verifying --disclosure-proof or --dossier",
     )
-    p_ver.add_argument("--source-dir", default=None, help="Optional original CSV source directory")
-    p_ver.add_argument("--require-approval", action="store_true")
-    p_ver.add_argument("--require-scitt", action="store_true")
-    p_ver.add_argument(
-        "--require-witness-quorum",
-        action="store_true",
-        help="Require sealed scitt_quorum.json k-of-n witness cosignatures when verifying a .zip bundle",
-    )
-    p_ver.add_argument(
-        "--agent-mandate",
+
+    g_intake = p_ver.add_argument_group("3. Upstream TMS Intake, SQL Proofs, Settlement Rails & FBO Reserves")
+    g_intake.add_argument(
+        "--intake-map",
         default=None,
-        help="Signed KYA AgentPaymentMandate JSON (with --ledger & --delegator-pub) or AgentMandateAuditCertificate JSON",
+        help=(
+            "External TMS/vendor intake preset ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', "
+            "'ppsi_stablecoin', 'chainalysis', 'stripe_treasury') or custom JSON/YAML mapping spec"
+        ),
     )
-    p_ver.add_argument("--delegator-pub", default=None, help="Human/institutional delegator public key PEM for --agent-mandate")
-    p_ver.add_argument(
-        "--drift-check",
-        action="store_true",
-        help="Evaluate deterministic FX de-peg, adversarial near-miss PSI clustering, and FORECASTS.md horizon audit",
-    )
-    p_ver.add_argument("--baseline-ledger", default=None, help="Baseline CanonicalLedger JSON for PSI/JSD drift comparison")
-    p_ver.add_argument("--drift-threshold-usd", default="10000", help="Exact USD statutory threshold for near-miss drift binning")
-    p_ver.add_argument("--forecast-registry", default=None, help="Path to FORECASTS.md horizon registry to audit")
-    p_ver.add_argument("--reference-utc", default=None, help="Explicit ISO-8601 UTC timestamp for deterministic audit")
-    p_ver.add_argument("--verify-tiles", default=None, help="Static C2SP tlog-tiles directory to audit offline in O(log N) reads")
-    p_ver.add_argument("--tile-leaf", default=None, help="JSON leaf file to verify against --verify-tiles")
-    p_ver.add_argument("--tile-leaf-index", type=int, default=None, help="Zero-based leaf index for --verify-tiles")
-    p_ver.add_argument("--policy-pack", default=None, help="BankPolicyPack JSON/YAML/CSV SOP file")
-    p_ver.add_argument("--diff-against", default=None, help="Baseline BankPolicyPack for Z3 regression diff")
-    p_ver.add_argument("--rlimit", type=int, default=2_000_000, help="Deterministic Z3 resource limit")
-    p_ver.add_argument("--timeout-ms", type=int, default=2_000, help="Wall-clock Z3 solver timeout in ms")
-    p_ver.add_argument("--fincen-xml", default=None, help="FinCEN SAR XML Schema 2.0 document to validate")
-    p_ver.add_argument("--disclosure-proof", default=None, help="Salted Merkle SelectiveDisclosureProof JSON")
-    p_ver.add_argument("--expected-root", default=None, help="Expected field_merkle_root hex")
-    p_ver.add_argument("--camt053", default=None, help="ISO 20022 camt.053 bank statement XML")
-    p_ver.add_argument("--owners", default=None, help="Beneficial owner / token holder balances JSON")
-    p_ver.add_argument("--pacs008", default=None, help="Optional ISO 20022 pacs.008 settled wire XML")
-    p_ver.add_argument("--pacs004", default=None, help="Optional ISO 20022 pacs.004 payment return XML (for --prove-settlement)")
-    p_ver.add_argument("--camt056", default=None, help="Optional ISO 20022 camt.056 instant-rail recall request XML (for --prove-settlement)")
-    p_ver.add_argument("--camt029", default=None, help="Optional ISO 20022 camt.029 recall resolution XML (for --prove-settlement)")
-    p_ver.add_argument("--pacs002", default=None, help="Optional ISO 20022 pacs.002 payment status report XML (for --prove-settlement)")
-    p_ver.add_argument("--dossier", default=None, help="MRM Examination Dossier directory or dossier_manifest.json to verify offline")
-    p_ver.add_argument("--prior-cases", default=None, help="JSON list of PriorCaseAnchor records for longitudinal continuity & anti-splitting proof")
-    p_ver.add_argument("--ctr-check", action="store_true", help="Audit 31 CFR 1010.311/1010.313 DST-aware local business-day CTR cash aggregation")
-    p_ver.add_argument("--ctr-tz", default="America/New_York", help="IANA timezone for statutory CTR business-day aggregation (default America/New_York)")
-    p_ver.add_argument("--subject-id", default=None, help="Target subject_id for standalone --ctr-check")
-    p_ver.add_argument(
+    g_intake.add_argument("--sql-cert", default=None, help="SQLCompletenessCertificate JSON (verify standalone or bind to --ledger)")
+    g_intake.add_argument("--settlement-anchor", default=None, help="SettlementAnchorCertificate JSON (verify standalone or bind to --ledger)")
+    g_intake.add_argument("--fbo-attestation", default=None, help="Standalone FboReconciliationAttestation JSON to verify")
+    g_intake.add_argument("--camt053", default=None, help="ISO 20022 camt.053 bank statement XML")
+    g_intake.add_argument("--owners", default=None, help="Beneficial owner / token holder balances JSON")
+    g_intake.add_argument("--pacs008", default=None, help="Optional ISO 20022 pacs.008 settled wire XML")
+    g_intake.add_argument("--pacs004", default=None, help="Optional ISO 20022 pacs.004 payment return XML (for --prove-settlement)")
+    g_intake.add_argument("--camt056", default=None, help="Optional ISO 20022 camt.056 instant-rail recall request XML (for --prove-settlement)")
+    g_intake.add_argument("--camt029", default=None, help="Optional ISO 20022 camt.029 recall resolution XML (for --prove-settlement)")
+    g_intake.add_argument("--pacs002", default=None, help="Optional ISO 20022 pacs.002 payment status report XML (for --prove-settlement)")
+    g_intake.add_argument(
         "--fedwire-imads",
         default=None,
         help="Optional JSON file of Fedwire 22-char IMAD strings or expected windows (for --prove-settlement)",
     )
-    p_ver.add_argument(
+    g_intake.add_argument(
         "--evm-anchors",
         default=None,
         help="Optional JSON file of EVM block anchors and EIP-2718 receipt MPT proofs (for --prove-settlement)",
     )
-    p_ver.add_argument(
+    g_intake.add_argument(
         "--warehouse",
         default=None,
         help="Optional SQLite DB, CSV file, or CSV directory for 4-way ETL warehouse reconciliation (for --prove-settlement)",
     )
-    p_ver.add_argument(
+    g_intake.add_argument(
         "--prove-settlement",
         default=None,
         help="Prove upstream multi-rail settlement completeness and write signed SettlementAnchorCertificate JSON (or '-' for stdout)",
     )
-    p_ver.add_argument(
+    g_intake.add_argument(
         "--require-all-anchored",
         action="store_true",
         help="Reject unanchored phantom ledger rows during --prove-settlement",
     )
-    p_ver.add_argument(
+    g_intake.add_argument(
         "--max-clock-skew-seconds",
         type=int,
         default=86_400,
         help="Max allowed clock skew in seconds between settlement rails and ledger during --prove-settlement",
     )
-    p_ver.add_argument(
-        "--approve-out",
-        default=None,
-        help="Write independently signed (or TypedHole-resolved rev+1) bundle .zip (requires --bundle, --reviewer-id, --key)",
-    )
-    p_ver.add_argument("--reviewer-id", default=None, help="Independent MLRO/BSA reviewer ID (for --approve-out)")
-    p_ver.add_argument(
-        "--decision",
-        default="APPROVED",
-        choices=("APPROVED", "CHANGES_REQUESTED"),
-        help="Independent MLRO review decision (for --approve-out)",
-    )
-    p_ver.add_argument("--note", default="", help="Independent MLRO review rationale note (for --approve-out)")
-    p_ver.add_argument(
-        "--resolve-hole",
-        action="append",
-        default=None,
-        help="Resolve open MLRO TypedHole as HOLE_ID=RATIONALE (repeatable; requires --approve-out and --compiler-key)",
-    )
-    p_ver.add_argument(
-        "--compiler-key",
-        default=None,
-        help="Compiler Ed25519 or Hybrid private key PEM (required with --resolve-hole to re-seal rev+1)",
-    )
-    p_ver.add_argument(
+    g_intake.add_argument(
         "--regulatory-profile",
         default="PROPOSED_FDIC_12_CFR_PART_375_FBO",
         choices=("PROPOSED_FDIC_12_CFR_PART_375_FBO", "GENIUS_ACT_PUB_L_119_27_1_TO_1_RESERVE"),
     )
-    p_ver.add_argument("--key", default=None, help="Ed25519 or Hybrid private key PEM (for --seal, --approve-out, --prove-settlement, --travel-rule, or FBO)")
-    p_ver.add_argument(
+
+    g_gov = p_ver.add_argument_group("4. Policy SMT Audit, Longitudinal Continuity, CTR, Dossiers & Drift")
+    g_gov.add_argument("--policy-pack", default=None, help="BankPolicyPack JSON/YAML/CSV SOP file")
+    g_gov.add_argument("--diff-against", default=None, help="Baseline BankPolicyPack for Z3 regression diff")
+    g_gov.add_argument("--rlimit", type=int, default=2_000_000, help="Deterministic Z3 resource limit")
+    g_gov.add_argument("--timeout-ms", type=int, default=2_000, help="Wall-clock Z3 solver timeout in ms")
+    g_gov.add_argument("--override-fixture", default=None, help="Standalone MLROOverrideFixture JSON to verify")
+    g_gov.add_argument("--dossier", default=None, help="MRM Examination Dossier directory or dossier_manifest.json to verify offline")
+    g_gov.add_argument("--prior-cases", default=None, help="JSON list of PriorCaseAnchor records for longitudinal continuity & anti-splitting proof")
+    g_gov.add_argument("--ctr-check", action="store_true", help="Audit 31 CFR 1010.311/1010.313 DST-aware local business-day CTR cash aggregation")
+    g_gov.add_argument("--ctr-tz", default="America/New_York", help="IANA timezone for statutory CTR business-day aggregation (default America/New_York)")
+    g_gov.add_argument("--subject-id", default=None, help="Target subject_id for standalone --ctr-check")
+    g_gov.add_argument(
+        "--drift-check",
+        action="store_true",
+        help="Evaluate deterministic FX de-peg, adversarial near-miss PSI clustering, and FORECASTS.md horizon audit",
+    )
+    g_gov.add_argument("--baseline-ledger", default=None, help="Baseline CanonicalLedger JSON for PSI/JSD drift comparison")
+    g_gov.add_argument("--drift-threshold-usd", default="10000", help="Exact USD statutory threshold for near-miss drift binning")
+    g_gov.add_argument("--forecast-registry", default=None, help="Path to FORECASTS.md horizon registry to audit")
+    g_gov.add_argument("--reference-utc", default=None, help="Explicit ISO-8601 UTC timestamp for deterministic audit")
+
+    g_fed = p_ver.add_argument_group("5. Interbank 314(b), Travel Rule, KYA Mandates & Federated SCITT")
+    g_fed.add_argument("--travel-rule", default=None, help="IVMS101 transmittals JSON or TravelRuleComplianceCertificate JSON")
+    g_fed.add_argument(
+        "--travel-rule-profile",
+        default="US_FINCEN_31_CFR_1010_410F_3000",
+        choices=("US_FINCEN_31_CFR_1010_410F_3000", "FATF_REC16_1000"),
+        help="Travel Rule statutory profile (31 CFR 1010.410(f) $3k or FATF Rec. 16 $1k)",
+    )
+    g_fed.add_argument("--314b-exchange", dest="exchange_314b", default=None, help="Signed Section 314(b) interbank exchange JSON")
+    g_fed.add_argument(
+        "--federated-proof",
+        default=None,
+        help="FederatedDirectoryProof, federated 314(b) bundle, statutory-floor bundle, or EquivocationProof JSON (or '-' for stdin)",
+    )
+    g_fed.add_argument(
+        "--quorum-policy",
+        default=None,
+        help="Pinned WitnessQuorumPolicy JSON for offline federated verification",
+    )
+    g_fed.add_argument(
+        "--min-tree-size",
+        type=int,
+        default=0,
+        help="Minimum persisted transparency-log tree_size watermark for anti-rollback federated verification",
+    )
+    g_fed.add_argument(
+        "--agent-mandate",
+        default=None,
+        help="Signed KYA AgentPaymentMandate JSON (with --ledger & --delegator-pub) or AgentMandateAuditCertificate JSON",
+    )
+    g_fed.add_argument("--verify-tiles", default=None, help="Static C2SP tlog-tiles directory to audit offline in O(log N) reads")
+    g_fed.add_argument("--tile-leaf", default=None, help="JSON leaf file to verify against --verify-tiles")
+    g_fed.add_argument("--tile-leaf-index", type=int, default=None, help="Zero-based leaf index for --verify-tiles")
+
+    g_keys = p_ver.add_argument_group("6. Cryptographic Keys, Sovereign KMS, Transparency Log & Output")
+    g_keys.add_argument("--key", default=None, help="Ed25519 or Hybrid private key PEM (for --seal, --approve-out, --prove-settlement, --travel-rule, or FBO)")
+    g_keys.add_argument(
+        "--intake-key",
+        default=None,
+        help="Optional separate Ed25519 or Hybrid private key PEM to sign IntakeMappingCertificate (defaults to --key/--kms-uri when using --seal)",
+    )
+    g_keys.add_argument("--compiler-pub", default=None, help="Compiler Ed25519 or Hybrid public key PEM")
+    g_keys.add_argument("--reviewer-pub", default=None, help="Independent reviewer Ed25519 or Hybrid public key PEM")
+    g_keys.add_argument("--log-pub", default=None, help="SCITT transparency log Ed25519 public key PEM")
+    g_keys.add_argument("--sql-pub", default=None, help="SQL completeness certificate public key PEM")
+    g_keys.add_argument("--settlement-pub", default=None, help="Settlement anchor certificate public key PEM")
+    g_keys.add_argument("--intake-pub", default=None, help="Signed IntakeMappingCertificate public key PEM")
+    g_keys.add_argument("--fbo-pub", default=None, help="Public key PEM for standalone FBO attestation verification")
+    g_keys.add_argument("--mlro-pub", default=None, help="MLRO public key PEM for standalone override fixture verification")
+    g_keys.add_argument("--delegator-pub", default=None, help="Human/institutional delegator public key PEM for --agent-mandate")
+    g_keys.add_argument(
         "--kms-uri",
         default=None,
         help="Sovereign KMS/HSM/Split-Custody URI (awskms://, azkv://, enclave+https://, split://, file://)",
     )
-    p_ver.add_argument(
+    g_keys.add_argument(
         "--allow-insecure-loopback-http",
         action="store_true",
         help="Allow plaintext HTTP strictly on 127.0.0.1/::1/localhost KMS/enclave emulators (non-production testing only)",
     )
-    p_ver.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
-    p_ver.add_argument("--log-key", default=None, help="Ed25519 private key PEM for SCITT log")
-    p_ver.add_argument("--log-id", default="argus-local-log")
-    p_ver.add_argument("--out", default=None, help="Optional output path for reconciliation attestation JSON")
+    g_keys.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
+    g_keys.add_argument("--log-key", default=None, help="Ed25519 private key PEM for SCITT log")
+    g_keys.add_argument("--log-id", default="argus-local-log")
+    g_keys.add_argument("--out", default=None, help="Optional output path for ledger, canary, or reconciliation JSON")
     p_ver.set_defaults(func=_cmd_verify)
 
     p_sql = sub.add_parser(
@@ -2983,7 +3180,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument(
         "--intake-map",
         default=None,
-        help="External TMS/vendor intake preset ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', 'ppsi_stablecoin') or custom JSON/YAML mapping spec",
+        help=(
+            "External TMS/vendor intake preset ('auto', 'unit21', 'sardine', 'hummingbird', 'actimize', "
+            "'ppsi_stablecoin', 'chainalysis', 'stripe_treasury') or custom JSON/YAML mapping spec"
+        ),
     )
     p_rep.add_argument("--namespace", default="cli_replay")
     p_rep.add_argument("--policy-pack", default=None, help="Candidate BankPolicyPack JSON/YAML/CSV SOP")
@@ -3023,7 +3223,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument(
         "--canary",
         action="store_true",
-        help="Run the 64-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
+        help="Run the 72-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
     )
     p_rep.set_defaults(func=_cmd_replay)
 
@@ -3228,6 +3428,23 @@ def main(argv: list[str] | None = None) -> int:
     if raw_argv == ["--schema"]:
         _emit(_build_cli_schema(None), fmt="json")
         return 0
+    if len(raw_argv) == 2 and raw_argv[0] == "--schema":
+        schema_arg = raw_argv[1].strip().lower()
+        if schema_arg in VISIBLE_VERBS:
+            _emit(_build_cli_schema(schema_arg), fmt="json")
+            return 0
+        if schema_arg in _SCHEMA_TOPICS:
+            _emit(_build_cli_schema(None, topic=schema_arg), fmt="json")
+            return 0
+        allowed_topics = list(_SCHEMA_TOPICS) + list(VISIBLE_VERBS)
+        msg = f"Unknown --schema topic {raw_argv[1]!r}; choose from {{{','.join(allowed_topics)}}}"
+        _emit(
+            {"error": msg, "error_type": "UnknownSchemaTopicError", "exit_code": 2, "allowed_topics": allowed_topics},
+            fmt="json",
+            text_summary=f"argus: error: {msg}",
+            err=True,
+        )
+        return 2
     if len(raw_argv) == 2 and raw_argv[0] in VISIBLE_VERBS and raw_argv[1] == "--schema":
         _emit(_build_cli_schema(raw_argv[0]), fmt="json")
         return 0
@@ -3256,6 +3473,21 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except (OSError, ValueError, KeyError, UnicodeDecodeError) as exc:
         err_fmt = str(getattr(args, "format", "json"))
+        clean_msg = _clean_cli_error(str(exc))
+        if clean_msg != str(exc):
+            err_type = type(exc).__name__
+            _emit(
+                {
+                    "error": clean_msg,
+                    "error_type": err_type,
+                    "exit_code": 2,
+                    "verified": False,
+                },
+                fmt=err_fmt,
+                text_summary=f"ERROR ({err_type}): {clean_msg}",
+                err=True,
+            )
+            return 2
         _emit(
             {
                 "error": str(exc),

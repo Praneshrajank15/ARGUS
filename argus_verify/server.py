@@ -1545,7 +1545,7 @@ def create_sidecar_app(
 
     @app.get("/v1/telemetry/canary")
     def canary_telemetry_endpoint() -> dict[str, Any]:
-        """Execute the deterministic 64-case Benign Messy KYC + Paired Adversarial Canary Gate."""
+        """Execute the deterministic 72-case Benign Messy KYC + Paired Adversarial Canary Gate."""
         return run_canary_evaluation().to_dict()
 
     @app.post("/v1/verify")

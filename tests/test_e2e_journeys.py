@@ -217,15 +217,19 @@ def test_rc4_hybrid_pqc_anti_downgrade_and_all_certificate_families(tmp_path: Pa
     assert ok_fx and not errs_fx
 
 
-def test_rc5_demo_executes_all_5_morphisms_including_pi_settle() -> None:
-    """RC5: `run_demo()` executes live pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE and catches ETL drop fault."""
+def test_rc5_demo_executes_all_6_morphisms_including_pi_intake_and_pi_settle() -> None:
+    """RC5: `run_demo()` executes live pi_INTAKE + pi_SETTLE + pi_SQL + pi_Z3/IR + pi_COSE and catches ETL drop fault."""
     rep = run_demo()
     assert rep.all_morphisms_passed is True
+    assert rep.intake_stage["status"] == "VERIFIED"
+    assert rep.intake_stage["preset"] == "unit21"
+    assert rep.intake_stage["signed"] is True
     assert rep.settlement_stage["etl_drop_status"] == "FAILED"
     assert "UPSTREAM_ETL_ROW_DROPPED" in rep.settlement_stage["etl_drop_violation_codes"]
     assert rep.settlement_stage["clean_status"] == "VERIFIED"
     assert rep.cose_stage["settlement_anchor_status"] == "VERIFIED"
-    assert "ALL 5 MORPHISMS VERIFIED LIVE" in rep.render_text()
+    assert rep.cose_stage["intake_mapping_status"] == "VERIFIED"
+    assert "ALL 6 MORPHISMS VERIFIED LIVE" in rep.render_text()
 
     with pytest.raises(DemoIntegrityError, match="pi_SETTLE"):
         run_demo(inject_etl_drop=False)

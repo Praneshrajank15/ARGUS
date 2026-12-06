@@ -550,6 +550,9 @@ if TYPE_CHECKING:
         DemoReport as DemoReport,
     )
     from .demo import (
+        materialize_starter_workspace as materialize_starter_workspace,
+    )
+    from .demo import (
         run_demo as run_demo,
     )
     from .dossier import (
@@ -2403,6 +2406,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ".demo": (
         "DemoIntegrityError",
         "DemoReport",
+        "materialize_starter_workspace",
         "run_demo",
     ),
     ".dossier": (

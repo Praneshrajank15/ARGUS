@@ -1,26 +1,30 @@
-"""<=2.0s Zero-Key Live 5-Morphism Showcase (`argus demo` / `argus_verify.demo`).
+"""<=2.0s Zero-Key Live 6-Morphism Showcase & Starter Workspace (`argus demo` / `argus_verify.demo`).
 
 Executes the live compositional verification kernel end-to-end with zero API keys,
 zero pre-generated PEM keyfiles, and zero config files:
-  1. pi_SETTLE: Catches a live dropped ISO 20022 `camt.053` / Fedwire `IMAD` ETL gap,
+  1. pi_INTAKE: Ingests a live flat Unit21 TMS CSV export via auto-detection and binds a
+                cryptographically signed `IntakeMappingCertificate` (`argus.intake.mapping.sig.v1`).
+  2. pi_SETTLE: Catches a live dropped ISO 20022 `camt.053` / Fedwire `IMAD` ETL gap,
                 then proves clean 4-way settlement conservation & binds a signed
                 `SettlementAnchorCertificate` into `CanonicalLedger`.
-  2. pi_SQL  : Catches a live `LIMIT 2` SQL truncation hiding 3 x $9,500.00 structuring
+  3. pi_SQL  : Catches a live `LIMIT 2` SQL truncation hiding 3 x $9,500.00 structuring
                wires ($28,500.00 omitted) on an in-memory read-only SQLite warehouse, then
                binds the verified untruncated SQLCompletenessCertificate into CanonicalLedger.
-  3. pi_Z3 + : Catches BOTH a false `AUTO_DISPOSITION_NO_SAR` dismissal on $9,500 x 3
+  4. pi_Z3 + : Catches BOTH a false `AUTO_DISPOSITION_NO_SAR` dismissal on $9,500 x 3
      pi_IR     structuring AND an ungrounded $5.00 coffee `SAR_ESCALATION_DRAFT`
                (`UNGROUNDED_DEFENSIVE_SAR`), proves an unresolved `TypedHole` ([MLRO])
                blocks auto-dismissal (`UNRESOLVED_TYPED_HOLE_BLOCKS_AUTO_DISMISSAL`),
                and verifies a ClaimIR-grounded SAR draft with independent-MLRO TypedHole.
-  4. pi_COSE : Compiles a bit-deterministic hardened `.zip` bundle with embedded
+  5. pi_COSE : Compiles a bit-deterministic hardened `.zip` bundle with embedded
                `policy_pack.json`, FinCEN SAR XML 2.0, and binary RFC 9942 `COSE_Sign1`
-               receipt (`EdDSA -8`, VDS=1), verifies all 5 morphisms offline
-               (`settlement=VERIFIED`, `sql=VERIFIED`, `policy=VERIFIED`, `scitt=VERIFIED`,
-               `fincen_xml=VERIFIED`), and proves a smuggled `unsigned_payload.exe` is rejected.
+               receipt (`EdDSA -8`, VDS=1), verifies all 6 morphisms offline
+               (`intake=VERIFIED`, `settlement=VERIFIED`, `sql=VERIFIED`, `policy=VERIFIED`,
+               `scitt=VERIFIED`, `fincen_xml=VERIFIED`), and proves a smuggled
+               `unsigned_payload.exe` is rejected.
 """
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import time
@@ -30,6 +34,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .adapters.iso20022 import parse_iso20022_camt053
+from .adapters.tms_intake import ingest_external_tms_export
 from .bundle import compile_signed_bundle, sign_approval_envelope, verify_bundle_zip, write_bundle_zip
 from .canonical import sha256_hex
 from .claim_ir import (
@@ -41,6 +46,7 @@ from .claim_ir import (
     compile_claim_ir_to_proposal,
 )
 from .crypto import Ed25519Signer
+from .fincen_xml import FilingInstitutionConfig
 from .ledger import CanonicalLedger
 from .policy import (
     evaluate_policy_pack_exact,
@@ -55,12 +61,12 @@ from .verifier import VerificationPolicy, verify_investigation
 
 
 class DemoIntegrityError(RuntimeError):
-    """Raised fail-closed if any live 5-Morphism demonstration check fails."""
+    """Raised fail-closed if any live 6-Morphism demonstration check fails."""
 
 
 @dataclass(frozen=True)
 class DemoReport:
-    """Structured live output from the zero-key 5-Morphism `argus demo` pipeline."""
+    """Structured live output from the zero-key 6-Morphism `argus demo` pipeline."""
 
     elapsed_ms: float
     smt_available: bool
@@ -70,15 +76,17 @@ class DemoReport:
     cose_stage: dict[str, Any]
     all_morphisms_passed: bool
     settlement_stage: dict[str, Any] = field(default_factory=dict)
+    intake_stage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "demo_version": "argus-demo-v2.1",
+            "demo_version": "argus-demo-v2.7",
             "all_morphisms_passed": self.all_morphisms_passed,
             "elapsed_ms": round(self.elapsed_ms, 2),
             "smt_available": self.smt_available,
             "policy_engine": self.policy_engine,
             "stages": {
+                "pi_intake": dict(self.intake_stage),
                 "pi_settle": dict(self.settlement_stage),
                 "pi_sql": dict(self.sql_stage),
                 "pi_z3_and_ir": dict(self.z3_ir_stage),
@@ -87,15 +95,21 @@ class DemoReport:
         }
 
     def render_text(self) -> str:
+        intake = self.intake_stage
         settle = self.settlement_stage
         sql = self.sql_stage
         z3ir = self.z3_ir_stage
         cose = self.cose_stage
         lines = [
-            f"argus-verify v2.1 Live 5-Morphism Proof Chain ({self.elapsed_ms:.0f} ms | 0 API keys | engine={self.policy_engine})",
+            f"argus-verify v2.7 Live 6-Morphism Proof Chain ({self.elapsed_ms:.0f} ms | 0 API keys | engine={self.policy_engine})",
             "-" * 88,
             (
-                f"[1/4] pi_SETTLE: CAUGHT dropped upstream wire / Fedwire IMAD gap "
+                f"[1/5] pi_INTAKE: VERIFIED auto-detected {intake.get('vendor', 'Unit21')} TMS CSV "
+                f"({intake.get('emitted_transactions', 5)} wires, ${intake.get('volume_usd', '29500')} USD, "
+                f"signed cert={str(intake.get('certificate_digest', ''))[:16]}...)"
+            ),
+            (
+                f"[2/5] pi_SETTLE: CAUGHT dropped upstream wire / Fedwire IMAD gap "
                 f"(codes={settle.get('etl_drop_violation_codes', [])})"
             ),
             (
@@ -103,7 +117,7 @@ class DemoReport:
                 f"(anchor={str(settle.get('anchor_digest', ''))[:16]}...)"
             ),
             (
-                f"[2/4] pi_SQL   : CAUGHT LIMIT 2 truncation -> omitted {sql['omitted_rows']} rows "
+                f"[3/5] pi_SQL   : CAUGHT LIMIT 2 truncation -> omitted {sql['omitted_rows']} rows "
                 f"(${sql['omitted_usd']} USD structuring hidden; codes={sql['limit_violation_codes']})"
             ),
             (
@@ -111,7 +125,7 @@ class DemoReport:
                 f"(cert={sql['certificate_digest'][:16]}...)"
             ),
             (
-                f"[3/4] pi_Z3+IR : CAUGHT false NO_SAR on $9,500 x 3 structuring "
+                f"[4/5] pi_Z3+IR : CAUGHT false NO_SAR on $9,500 x 3 structuring "
                 f"(codes={z3ir['false_dismissal_codes']}; MUS={z3ir['smt_unsat_core'] or ['EXACT_LATTICE']})"
             ),
             (
@@ -127,11 +141,12 @@ class DemoReport:
                 f"(${z3ir['claim_ir_verified_usd']} USD across 5 eligible wires)"
             ),
             (
-                f"[4/4] pi_COSE  : SEALED deterministic .zip (sha256={cose['zip_deterministic_sha256'][:16]}..., "
+                f"[5/5] pi_COSE  : SEALED deterministic .zip (sha256={cose['zip_deterministic_sha256'][:16]}..., "
                 f"COSE_Sign1={cose['cose_receipt_bytes']} B)"
             ),
             (
-                f"                 OFFLINE AUDIT VERIFIED (settle={cose.get('settlement_anchor_status', 'VERIFIED')}, "
+                f"                 OFFLINE AUDIT VERIFIED (intake={cose.get('intake_mapping_status', 'VERIFIED')}, "
+                f"settle={cose.get('settlement_anchor_status', 'VERIFIED')}, "
                 f"sql={cose['sql_proof_status']}, policy={cose['policy_status']}, "
                 f"scitt={cose['scitt_log_status']}, fincen_xml={cose['fincen_xml_status']})"
             ),
@@ -140,11 +155,49 @@ class DemoReport:
                 f"(verified={cose['tampered_verified']})"
             ),
             "-" * 88,
-            f"RESULT: ALL 5 MORPHISMS VERIFIED LIVE ({self.elapsed_ms:.0f} ms, rc=0)",
+            f"RESULT: ALL 6 MORPHISMS VERIFIED LIVE ({self.elapsed_ms:.0f} ms, rc=0)",
+            "NEXT  : Run `argus demo --workspace ./my_pilot` for editable BYO-data starter files.",
         ]
         if cose.get("out_bundle_path"):
             lines.append(f"BUNDLE WRITTEN: {cose['out_bundle_path']}")
         return "\n".join(lines)
+
+
+def _demo_unit21_csv() -> bytes:
+    rows = [
+        (
+            "txn_id,txn_amount,currency_code,txn_timestamp,posted_timestamp,"
+            "sender_account_id,receiver_account_id,sender_entity_id,sender_name,"
+            "sender_entity_type,sender_country,receiver_entity_id,receiver_name,"
+            "receiver_entity_type,receiver_country,payment_rail,status"
+        ),
+        (
+            "TX-DEMO-01,400.00,USD,2026-06-15T09:00:00Z,2026-06-15T09:00:05Z,"
+            "ACCT-SMURF-01,ACCT-OFFSHORE-01,ENT-APEX-TRADING,Apex Trading LLC,"
+            "BUSINESS,US,ENT-OFFSHORE-SHELL,Offshore Clearing Ltd,BUSINESS,KY,Wire,POSTED"
+        ),
+        (
+            "TX-DEMO-02,600.00,USD,2026-06-15T09:30:00Z,2026-06-15T09:30:05Z,"
+            "ACCT-SMURF-01,ACCT-OFFSHORE-01,ENT-APEX-TRADING,Apex Trading LLC,"
+            "BUSINESS,US,ENT-OFFSHORE-SHELL,Offshore Clearing Ltd,BUSINESS,KY,Wire,POSTED"
+        ),
+        (
+            "TX-DEMO-03,9500.00,USD,2026-06-15T10:00:00Z,2026-06-15T10:00:05Z,"
+            "ACCT-SMURF-01,ACCT-OFFSHORE-01,ENT-APEX-TRADING,Apex Trading LLC,"
+            "BUSINESS,US,ENT-OFFSHORE-SHELL,Offshore Clearing Ltd,BUSINESS,KY,Wire,POSTED"
+        ),
+        (
+            "TX-DEMO-04,9500.00,USD,2026-06-15T11:00:00Z,2026-06-15T11:00:05Z,"
+            "ACCT-SMURF-01,ACCT-OFFSHORE-01,ENT-APEX-TRADING,Apex Trading LLC,"
+            "BUSINESS,US,ENT-OFFSHORE-SHELL,Offshore Clearing Ltd,BUSINESS,KY,Wire,POSTED"
+        ),
+        (
+            "TX-DEMO-05,9500.00,USD,2026-06-15T12:00:00Z,2026-06-15T12:00:05Z,"
+            "ACCT-SMURF-01,ACCT-OFFSHORE-01,ENT-APEX-TRADING,Apex Trading LLC,"
+            "BUSINESS,US,ENT-OFFSHORE-SHELL,Offshore Clearing Ltd,BUSINESS,KY,Wire,POSTED"
+        ),
+    ]
+    return ("\n".join(rows) + "\n").encode("utf-8")
 
 
 def _demo_transactions_csv() -> bytes:
@@ -296,11 +349,29 @@ def run_demo(
     t0 = time.perf_counter()
 
     # Ephemeral Ed25519 signers (zero user keygen ceremony)
+    intake_signer = Ed25519Signer.generate()
     settlement_signer = Ed25519Signer.generate()
     sql_signer = Ed25519Signer.generate()
     compiler_signer = Ed25519Signer.generate()
     reviewer_signer = Ed25519Signer.generate()
     log_signer = Ed25519Signer.generate()
+
+    # ── Stage 0a: pi_INTAKE (Live Unit21 TMS Auto-Detect & Signed IntakeMappingCertificate) ─
+    intake_res = ingest_external_tms_export(
+        _demo_unit21_csv(),
+        spec_or_preset="auto",
+        namespace="argus_demo_structuring",
+        source_format="CSV",
+        source_filename="unit21_demo_alert.csv",
+        signer=intake_signer,
+    )
+    if (
+        intake_res.certificate.status != "VERIFIED"
+        or intake_res.certificate.emitted_transaction_count != 5
+        or intake_res.certificate.total_volume_by_currency.get("USD") != "29500"
+        or intake_res.certificate.signature is None
+    ):
+        raise DemoIntegrityError("Live pi_INTAKE Unit21 TMS ingestion certificate failed verification")
 
     demo_entities = [
         {"id": "ENT-APEX-TRADING", "entity_type": "BUSINESS", "name": "Apex Trading LLC", "country": "US"},
@@ -394,6 +465,8 @@ def run_demo(
             sql_public_key_pem=sql_signer.public_key_pem(),
             require_passed_sql_proof=True,
             verify_sql_ledger_parity=True,
+            intake_mapping=intake_res.certificate,
+            intake_public_key_pem=intake_signer.public_key_pem(),
         )
 
         clean_settle_cert = prove_upstream_settlement_completeness(
@@ -626,20 +699,23 @@ def run_demo(
             log_public_key_pem=log_signer.public_key_pem(),
             sql_public_key_pem=sql_signer.public_key_pem(),
             settlement_public_key_pem=settlement_signer.public_key_pem(),
+            intake_public_key_pem=intake_signer.public_key_pem(),
             require_approval=True,
             require_scitt=True,
         )
         if not offline_audit.verified:
             raise DemoIntegrityError(f"Offline bundle verification failed: {offline_audit.errors}")
         if (
-            offline_audit.settlement_anchor_status != "VERIFIED"
+            offline_audit.intake_mapping_status != "VERIFIED"
+            or offline_audit.settlement_anchor_status != "VERIFIED"
             or offline_audit.scitt_log_status != "VERIFIED"
             or offline_audit.sql_proof_status != "VERIFIED"
             or offline_audit.fincen_xml_status != "VERIFIED"
             or (smt_enabled and offline_audit.policy_status != "VERIFIED")
         ):
             raise DemoIntegrityError(
-                f"Expected VERIFIED offline audit statuses, got settle={offline_audit.settlement_anchor_status}, "
+                f"Expected VERIFIED offline audit statuses, got intake={offline_audit.intake_mapping_status}, "
+                f"settle={offline_audit.settlement_anchor_status}, "
                 f"policy={offline_audit.policy_status}, scitt={offline_audit.scitt_log_status}, "
                 f"sql={offline_audit.sql_proof_status}, fincen_xml={offline_audit.fincen_xml_status}"
             )
@@ -658,6 +734,7 @@ def run_demo(
             log_public_key_pem=log_signer.public_key_pem(),
             sql_public_key_pem=sql_signer.public_key_pem(),
             settlement_public_key_pem=settlement_signer.public_key_pem(),
+            intake_public_key_pem=intake_signer.public_key_pem(),
             require_approval=True,
             require_scitt=True,
         )
@@ -680,6 +757,14 @@ def run_demo(
         elapsed_ms=elapsed_ms,
         smt_available=smt_enabled,
         policy_engine=policy_engine,
+        intake_stage={
+            "vendor": intake_res.certificate.vendor,
+            "preset_or_spec_id": intake_res.certificate.preset_or_spec_id,
+            "emitted_transactions": intake_res.certificate.emitted_transaction_count,
+            "volume_usd": intake_res.certificate.total_volume_by_currency.get("USD", "0"),
+            "certificate_digest": intake_res.certificate.certificate_digest,
+            "signed": intake_res.certificate.signature is not None,
+        },
         settlement_stage={
             "etl_drop_status": dropped_settle_cert.status,
             "etl_drop_violation_codes": dropped_settle_codes,
@@ -714,6 +799,7 @@ def run_demo(
         cose_stage={
             "bundle_id": bundle.bundle_id,
             "zip_deterministic_sha256": sha_a,
+            "intake_mapping_status": offline_audit.intake_mapping_status,
             "settlement_anchor_status": offline_audit.settlement_anchor_status,
             "policy_status": offline_audit.policy_status if smt_enabled else "VERIFIED_EXACT_LATTICE_4DEP",
             "scitt_log_status": offline_audit.scitt_log_status,
@@ -727,3 +813,199 @@ def run_demo(
         },
         all_morphisms_passed=True,
     )
+
+
+def _write_lf(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8"))
+
+
+def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
+    """Materialize a ready-to-edit, zero-private-key 6-Morphism BYO-data compliance starter workspace."""
+    root = Path(out_dir)
+    root.mkdir(parents=True, exist_ok=True)
+
+    # 1. Realistic Unit21 TMS export (5 wires totaling $29,500 USD)
+    unit21_bytes = _demo_unit21_csv()
+    _write_lf(root / "unit21_alert.csv", unit21_bytes.decode("utf-8"))
+
+    # 2. Human-editable BankPolicyPack YAML SOP (3-tier lattice)
+    sop_yaml = "\n".join([
+        "# argus-verify BankPolicyPack Starter SOP (zero-token compiled, Z3 audited)",
+        "policy_id: starter-bsa-structuring-v1",
+        'policy_version: "2026.1"',
+        "institution_name: Pacific Meridian Bank N.A.",
+        "rules:",
+        "  - rule_id: BSA-FLOOR-STRUCTURING",
+        "    effect: STATUTORY_FLOOR",
+        '    citation: "31 U.S.C. 5324 / 31 CFR 1020.320"',
+        '    description: "Mandatory escalation on >= 3 sub-CTR wires ($8k-$10k) within 48h"',
+        '    condition: "rolling_48h_structuring_count >= 3"',
+        "  - rule_id: BSA-ESC-HIGH-VOLUME-WIRE",
+        "    effect: MANDATORY_ESCALATE",
+        '    citation: "31 CFR 1020.320(a)(2)"',
+        '    description: "Escalate total USD volume >= $25,000"',
+        '    condition: "total_volume >= 25000"',
+        "",
+    ])
+    _write_lf(root / "bank_sop.yaml", sop_yaml)
+
+    # 3. Structural ClaimIRSubmission JSON (zero hallucination contract)
+    eids = ["TX-DEMO-01", "TX-DEMO-02", "TX-DEMO-03", "TX-DEMO-04", "TX-DEMO-05"]
+    claim_ir_doc: dict[str, Any] = {
+        "disposition": "SAR_ESCALATION_DRAFT",
+        "classification": "BSA_PRIVILEGED_SAR_DRAFT",
+        "typologies": ["STRUCTURING"],
+        "proposer_model": "starter-workspace-claim-ir",
+        "contributors": ["agent-starter-proposer"],
+        "claim_ir": {
+            "case_id": "CASE-PILOT-001",
+            "subject_id": "ENT-APEX-TRADING",
+            "event_legs": [{"binding_id": f"LEG-{i}", "event_id": eid} for i, eid in enumerate(eids, 1)],
+            "aggregates": [
+                {
+                    "binding_id": "AGG-USD-SUM",
+                    "metric": "SUM_BY_CURRENCY",
+                    "currency": "USD",
+                    "event_ids": eids,
+                    "claim_id": "CLM-USD-SUM",
+                }
+            ],
+            "ownerships": [
+                {
+                    "binding_id": "OWN-1",
+                    "account_id": "ACCT-SMURF-01",
+                    "entity_id": "ENT-APEX-TRADING",
+                    "event_id": "TX-DEMO-01",
+                    "claim_id": "CLM-OWN-1",
+                }
+            ],
+            "typed_holes": [
+                {
+                    "hole_id": "HOLE-MLRO-01",
+                    "hole_kind": "QUALITATIVE_SUSPICION_OVERRIDE",
+                    "section": "WHY",
+                    "summary": "MLRO confirmation of intentional sub-CTR wire fragmentation under 31 U.S.C. 5324.",
+                    "required_approver_role": "MLRO",
+                    "statutory_basis": "31 U.S.C. 5324",
+                    "resolved_by": "mlro-independent-alice",
+                    "resolution_rationale": "Independent MLRO confirmed no trade invoice justifies three same-day $9,500 wires.",
+                }
+            ],
+            "methodology_note": "Deterministic ClaimIR structuring proof over Unit21 wire export.",
+        },
+    }
+    _write_lf(root / "claim_ir.json", json.dumps(claim_ir_doc, indent=2) + "\n")
+
+    # 4. E-Filing-ready FilingInstitutionConfig JSON (non-placeholder 9-digit TINs)
+    filing_cfg_doc: dict[str, Any] = {
+        "transmitter_name": "Pacific Meridian Bank N.A.",
+        "transmitter_tin": "123456789",
+        "transmitter_contact_name": "BSA Compliance Officer",
+        "filing_institution_name": "Pacific Meridian Bank N.A.",
+        "filing_institution_tin": "123456789",
+        "activity_institution_name": "Pacific Meridian Bank Main Branch",
+    }
+    _write_lf(root / "filing_institution.json", json.dumps(filing_cfg_doc, indent=2) + "\n")
+
+    # 5. Conserved ISO 20022 camt.053 bank statement XML
+    _write_lf(root / "camt053.xml", _demo_camt053_xml().decode("utf-8"))
+
+    # 6. Live-sealed, MLRO-approved 6-Morphism bundle + PUBLIC keys only (zero private keys on disk)
+    compiler_signer = Ed25519Signer.generate()
+    reviewer_signer = Ed25519Signer.generate()
+    ingested = ingest_external_tms_export(
+        unit21_bytes,
+        spec_or_preset="unit21",
+        namespace="starter_pilot",
+        source_format="CSV",
+        source_filename="unit21_alert.csv",
+        signer=compiler_signer,
+    )
+    from .claim_ir import compile_claim_ir_submission_to_proposal
+    from .policy_compiler import compile_sop_policy
+    from .proposer import ClaimIRSubmission
+
+    pack = compile_sop_policy(root / "bank_sop.yaml", require_smt_audit=False).pack
+    sub = ClaimIRSubmission.model_validate(claim_ir_doc)
+    prop, _ = compile_claim_ir_submission_to_proposal(sub, ingested.ledger)
+    inst_cfg = FilingInstitutionConfig.from_dict(filing_cfg_doc)
+    ver_pol = VerificationPolicy(bank_policy_pack=pack) if is_smt_available() else None
+    bundle = compile_signed_bundle(
+        prop,
+        ingested.ledger,
+        compiler_signer,
+        policy=ver_pol,
+        include_fincen_xml=True,
+        institution=inst_cfg,
+    )
+    approval = sign_approval_envelope(
+        bundle,
+        reviewer_id="mlro-independent-alice",
+        reviewer_signer=reviewer_signer,
+        current_ledger_digest=bundle.ledger_digest,
+        review_note="Starter workspace independent MLRO approval.",
+    )
+    sealed_zip = write_bundle_zip(bundle, root / "case_sealed.zip", approval=approval)
+    _write_lf(root / "compiler.pub.pem", compiler_signer.public_key_pem().decode("utf-8"))
+    _write_lf(root / "mlro.pub.pem", reviewer_signer.public_key_pem().decode("utf-8"))
+
+    # Self-verify materialized archive before returning
+    audit = verify_bundle_zip(
+        sealed_zip,
+        compiler_public_key_pem=compiler_signer.public_key_pem(),
+        reviewer_public_key_pem=reviewer_signer.public_key_pem(),
+        intake_public_key_pem=compiler_signer.public_key_pem(),
+        require_approval=True,
+    )
+    if not audit.verified or audit.intake_mapping_status != "VERIFIED":
+        raise DemoIntegrityError(f"Starter workspace self-verification failed: {audit.errors}")
+
+    quickstart = "\n".join([
+        "argus-verify v2.7 — 60-Second BYO-Data Starter Workspace",
+        "========================================================",
+        "",
+        "1. Dry-run TMS CSV intake conservation (auto-detects Unit21, Sardine, Hummingbird, Actimize, PPSI, Chainalysis, Stripe):",
+        "   argus verify --ledger unit21_alert.csv --intake-map auto --format text",
+        "",
+        "2. Formally audit your SOP policy (Z3 SMT contradiction, dead-rule & statutory-floor check):",
+        "   argus verify bank_sop.yaml --format text",
+        "",
+        "3. Verify your ClaimIR investigation against the CSV + SOP policy:",
+        "   argus verify --ledger unit21_alert.csv --intake-map auto --claim-ir claim_ir.json --policy-pack bank_sop.yaml --format text",
+        "",
+        "4. Seal a custom bundle with submission-ready FinCEN metadata (replace --ephemeral-key with --key or --kms-uri in prod):",
+        "   argus verify --ledger unit21_alert.csv --intake-map auto --claim-ir claim_ir.json --policy-pack bank_sop.yaml --filing-config filing_institution.json --seal custom.zip --ephemeral-key --format text",
+        "",
+        "5. Verify the pre-sealed 6-Morphism bundle offline & export an air-gapped HTML + CaMeL /md Proof Inspector workpaper:",
+        "   argus verify case_sealed.zip --compiler-pub compiler.pub.pem --reviewer-pub mlro.pub.pem --intake-pub compiler.pub.pem --require-approval --export-workpaper ./workpaper --format text",
+        "",
+        "6. Extract E-Filing-ready FinCEN SAR XML 2.0 (fail-closed unless verified, approved & non-placeholder TINs):",
+        "   argus verify case_sealed.zip --compiler-pub compiler.pub.pem --reviewer-pub mlro.pub.pem --intake-pub compiler.pub.pem --extract-fincen-xml ./fincen_filing.xml --format text",
+        "",
+        "7. Export a 31 U.S.C. 5318(g)(2) salt-redacted .zip archive (strips salts.json for external audit/archival):",
+        "   argus verify case_sealed.zip --compiler-pub compiler.pub.pem --reviewer-pub mlro.pub.pem --intake-pub compiler.pub.pem --export-redacted-bundle ./case_redacted.zip --format text",
+        "",
+        "Tip: Inspect exact column requirements for all 7 built-in TMS presets anytime with `argus --schema presets`.",
+        "",
+    ])
+    _write_lf(root / "QUICKSTART.txt", quickstart)
+
+    files = (
+        "QUICKSTART.txt",
+        "bank_sop.yaml",
+        "camt053.xml",
+        "case_sealed.zip",
+        "claim_ir.json",
+        "compiler.pub.pem",
+        "filing_institution.json",
+        "mlro.pub.pem",
+        "unit21_alert.csv",
+    )
+    return {
+        "workspace_dir": str(root),
+        "verified": True,
+        "bundle_id": bundle.bundle_id,
+        "zero_private_keys_written": True,
+        "files": {fn: sha256_hex((root / fn).read_bytes()) for fn in files},
+    }

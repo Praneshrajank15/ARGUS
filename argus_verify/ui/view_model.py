@@ -88,7 +88,7 @@ VERDICT_METADATA: dict[InspectorVerdict, dict[str, str]] = {
         "border_geometry": "solid",
         "css_class": "verdict-approved",
         "guidance": (
-            "All 5 proof morphisms (pi_SETTLE, pi_SQL, pi_Z3, pi_IR, pi_COSE) and independent MLRO Ed25519 "
+            "All 6 proof morphisms (pi_INTAKE, pi_SETTLE, pi_SQL, pi_Z3, pi_IR, pi_COSE) and independent MLRO Ed25519 "
             "approval verified offline with zero unresolved TypedHoles. Filing remains an institutional act."
         ),
     },
@@ -518,7 +518,7 @@ class CryptoCosePanelVM:
 
 @dataclass(frozen=True)
 class MorphismStepVM:
-    """One verified link in the 5-Morphism compositional chain (`pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`)."""
+    """One verified link in the 6-Morphism compositional chain (`pi_INTAKE -> pi_SETTLE -> pi_SQL -> pi_Z3 -> pi_IR -> pi_COSE`)."""
 
     morphism_id: str
     symbol: str
