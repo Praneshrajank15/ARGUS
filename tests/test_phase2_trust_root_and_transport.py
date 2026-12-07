@@ -8,22 +8,30 @@ Zero mocks, deterministic offline cryptography, strict LF. Covers:
 from __future__ import annotations
 
 import copy
+import dataclasses
+import io
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
+from argus_verify.adapters.tms_intake import ingest_external_tms_export
 from argus_verify.bundle import (
+    RECEIPT_DIGEST_DOMAIN,
+    BundleSecurityError,
+    build_bundle_quorum_bytes,
     compile_signed_bundle,
     export_salt_redacted_bundle_zip,
     extract_verified_fincen_xml,
+    read_hardened_bundle_zip,
     resolve_typed_holes_and_reseal,
     sign_approval_envelope,
     verify_bundle_files,
     verify_bundle_zip,
     write_bundle_zip,
 )
-from argus_verify.canonical import sha256_hex
+from argus_verify.canonical import canonical_digest, canonical_json, sha256_hex
 from argus_verify.claim_ir import (
     AggregateMetricBinding,
     ClaimIR,
@@ -31,25 +39,43 @@ from argus_verify.claim_ir import (
     TypedHole,
     compile_claim_ir_to_proposal,
 )
+from argus_verify.cli import main as cli_main
 from argus_verify.crypto import (
     APPROVAL_SIG_DOMAIN,
     BUNDLE_SIG_DOMAIN,
+    RECEIPT_SIG_DOMAIN,
+    CryptoError,
     Ed25519Signer,
     HybridEd25519MLDSA65Signer,
     compute_any_public_key_id,
     is_mldsa65_available,
     serialize_signature_envelope,
 )
-from argus_verify.dossier import compile_mrm_examination_dossier, verify_mrm_examination_dossier
+from argus_verify.dossier import (
+    MRM_DOSSIER_DOMAIN,
+    DossierError,
+    compile_mrm_examination_dossier,
+    export_mrm_examination_dossier,
+    verify_mrm_examination_dossier,
+)
+from argus_verify.federation import (
+    SCITTWitness,
+    WitnessDescriptor,
+    WitnessQuorumPolicy,
+)
+from argus_verify.kernel import coerce_policy_pack, coerce_surface_proposal
 from argus_verify.ledger import CanonicalLedger
 from argus_verify.policy import us_bsa_institutional_policy_pack
+from argus_verify.proof_envelopes import SQLCompletenessCertificate
 from argus_verify.proposer import ProposedInvestigation
 from argus_verify.queue_completeness import (
     AlertQueueEntry,
     AlertQueueManifest,
+    QueueCompletenessError,
     build_queue_case_proof_from_bundle_zip,
     prove_alert_queue_completeness,
 )
+from argus_verify.settlement_anchor import prove_upstream_settlement_completeness
 from argus_verify.sql_proof import (
     SQLAuditConfig,
     audit_sql_query,
@@ -1170,4 +1196,805 @@ def test_trust_root_validation_temporal_and_loader_edge_cases(tmp_path: Path) ->
     assert load_institutional_trust_root(str(p_tr)).trust_root_digest == tr.trust_root_digest
 
 
+def test_bundle_trust_root_full_7morphism_positive_and_fail_closed(tmp_path: Path) -> None:
+    """Verify full 7-morphism bundle under InstitutionalTrustRoot (BytesIO, quorum, SQL/SETTLE/INTAKE/TRACE, SoD)."""
+    gov_key = Ed25519Signer.generate()
+    comp_key = Ed25519Signer.generate()
+    mlro_key = Ed25519Signer.generate()
+    log_key = Ed25519Signer.generate()
+    sql_key = Ed25519Signer.generate()
+    settle_key = Ed25519Signer.generate()
+    intake_key = Ed25519Signer.generate()
+    trace_key = Ed25519Signer.generate()
+    witness_key = Ed25519Signer.generate()
+    rogue_key = Ed25519Signer.generate()
+
+    trust_root = InstitutionalTrustRoot.build(
+        "BANK-7M-AUDIT",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="svc:compiler-2025",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+                valid_until_utc="2025-12-31T23:59:59Z",
+                revoked_at_utc="2026-06-01T00:00:00Z",
+                revocation_reason="Planned annual rotation",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="mlro:carol",
+                allowed_roles=("MLRO_REVIEWER",),
+                public_key_pem=mlro_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:scitt-log",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=log_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:sql-prover",
+                allowed_roles=("SQL_PROVER",),
+                public_key_pem=sql_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:settle-prover",
+                allowed_roles=("SETTLEMENT_PROVER",),
+                public_key_pem=settle_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:intake-prover",
+                allowed_roles=("INTAKE_PROVER",),
+                public_key_pem=intake_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:trace-signer",
+                allowed_roles=("AGENT_TRACE_SIGNER",),
+                public_key_pem=trace_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-02T00:00:00Z",
+        root_signer=gov_key,
+    )
+
+    # Unique unkeyed role resolution (trust_root.py:636)
+    rec_log, ver_log = trust_root.resolve_key_for_role("SCITT_LOG", key_id=None)
+    assert rec_log is not None and ver_log.verified and rec_log.key_id == log_key.key_id
+
+    # 1. Build 7-morphism ledger: pi_INTAKE + pi_SQL + pi_SETTLE + pi_TRACE + SCITT + C2SP Witness Quorum
+    tms_csv = (
+        "txn_id,txn_amount,currency_code,txn_timestamp,posted_timestamp,"
+        "sender_account_id,receiver_account_id,sender_entity_id,sender_name,"
+        "sender_entity_type,sender_country,receiver_entity_id,receiver_name,"
+        "receiver_entity_type,receiver_country,txn_type,txn_status,payment_rail\n"
+        "TX-P2-1,9500.00,USD,2025-06-15T10:00:00Z,2025-06-15T10:00:05Z,"
+        "ACCT-S1,ACCT-S2,ENT-S1,Apex Shell LLC,BUSINESS,US,ENT-S2,Harbor Export Ltd,BUSINESS,US,WIRE,POSTED,WIRE\n"
+        "TX-P2-2,9500.00,USD,2025-06-15T12:00:00Z,2025-06-15T12:00:05Z,"
+        "ACCT-S1,ACCT-S2,ENT-S1,Apex Shell LLC,BUSINESS,US,ENT-S2,Harbor Export Ltd,BUSINESS,US,WIRE,POSTED,WIRE\n"
+        "TX-P2-3,9500.00,USD,2025-06-15T14:00:00Z,2025-06-15T14:00:05Z,"
+        "ACCT-S1,ACCT-S2,ENT-S1,Apex Shell LLC,BUSINESS,US,ENT-S2,Harbor Export Ltd,BUSINESS,US,WIRE,POSTED,WIRE\n"
+    )
+    intake_res = ingest_external_tms_export(
+        tms_csv,
+        spec_or_preset="unit21",
+        namespace="phase2_7m",
+        signer=intake_key,
+    )
+    led = intake_res.ledger
+
+    conn = load_csv_tables_to_readonly_sqlite(
+        {
+            "txs": (
+                "id,amount,currency,event_at\n"
+                "TX-P2-1,9500.00,USD,2025-06-15T10:00:00Z\n"
+                "TX-P2-2,9500.00,USD,2025-06-15T12:00:00Z\n"
+                "TX-P2-3,9500.00,USD,2025-06-15T14:00:00Z\n"
+            )
+        }
+    )
+    try:
+        sql_cert = audit_sql_query(
+            "SELECT id, amount, currency, event_at FROM txs",
+            conn,
+            config=SQLAuditConfig(base_table="txs"),
+            signer=sql_key,
+            audited_at_utc="2025-06-16T08:00:00Z",
+        )
+    finally:
+        conn.close()
+    assert sql_cert.status == "VERIFIED"
+    led.reconciliation["sql_proof"] = {
+        "certificate_digest": sql_cert.certificate_digest(),
+        "status": sql_cert.status,
+        "certificate": sql_cert.to_dict(),
+    }
+
+    settle_cert = prove_upstream_settlement_completeness(
+        led,
+        pacs008_ledgers=[led],
+        signer=settle_key,
+        anchored_at_utc="2025-06-16T09:00:00Z",
+    )
+    assert settle_cert.status == "VERIFIED"
+    led.reconciliation["settlement_anchor"] = settle_cert.to_dict()
+
+    trace = sign_agent_trace(
+        AgentInvestigationTrace.start(
+            "sess-7m-1",
+            "CASE-7M-01",
+            "ENT-S1",
+            created_at_utc="2025-06-16T09:30:00Z",
+        ).append_step(
+            "SQL_AUDIT",
+            status="PASSED",
+            summary="Verified SQL extraction for 3 split wires",
+            artifact_digest=sql_cert.certificate_digest(),
+        ),
+        trace_key,
+    )
+
+    pack = us_bsa_institutional_policy_pack()
+    _, prop = _make_phase2_sar_proposal(led, case_id="CASE-7M-01", resolved_by="mlro-carol")
+    tlog = TransparencyLog("p2-7m-log", log_key)
+    compiled = compile_signed_bundle(
+        prop,
+        led,
+        comp_key,
+        policy=VerificationPolicy(
+            bank_policy_pack=pack,
+            allow_exact_policy_fallback=True,
+            agent_trace=trace,
+        ),
+        transparency_log=tlog,
+        include_fincen_xml=False,
+        compiled_at_utc="2025-06-16T10:00:00Z",
+    )
+    assert compiled.scitt_inclusion_proof is not None
+
+    approval = sign_approval_envelope(
+        compiled,
+        "mlro-carol",
+        mlro_key,
+        reviewed_at_utc="2025-06-16T10:15:00Z",
+    )
+    approval_doc_bytes = canonical_json(
+        {
+            "envelope": approval.envelope,
+            "envelope_digest": approval.envelope_digest,
+            "signature": approval.signature,
+        }
+    )
+    witness = SCITTWitness("w-7m-1", witness_key)
+    cosig = witness.cosign_sth(
+        compiled.scitt_inclusion_proof.sth,
+        log_public_key_pem=log_key.public_key_pem(),
+        cosigned_at_unix=1_750_068_100,
+    )
+    quorum_bytes = build_bundle_quorum_bytes(
+        compiled.bundle_id,
+        compiled.payload_digest,
+        compiled.scitt_inclusion_proof.sth,
+        [cosig],
+    )
+    qpol = WitnessQuorumPolicy(
+        policy_id="qpol-7m",
+        threshold=1,
+        witnesses=(
+            WitnessDescriptor(
+                witness_id="w-7m-1",
+                public_key_pem=witness_key.public_key_pem().decode("ascii"),
+            ),
+        ),
+    )
+
+    z_path = tmp_path / "full_7m.zip"
+    write_bundle_zip(compiled, z_path, approval=approval, scitt_quorum_bytes=quorum_bytes)
+    z_bytes = z_path.read_bytes()
+
+    # 2. Positive 2031 offline audit via io.BytesIO using ONLY trust_root (zero raw PEMs!)
+    rep_ok = verify_bundle_zip(
+        io.BytesIO(z_bytes),
+        trust_root=trust_root,
+        expected_policy_digest=pack.policy_digest(),
+        witness_quorum_policy=qpol,
+        allow_exact_policy_fallback=True,
+        require_approval=True,
+        require_scitt=True,
+        require_witness_quorum=True,
+        trust_evaluation_time_utc="2031-06-16T00:00:00Z",
+    )
+    assert rep_ok.verified, rep_ok.errors
+    assert rep_ok.policy_status == "VERIFIED"
+    assert rep_ok.sql_proof_status == "VERIFIED"
+    assert rep_ok.settlement_anchor_status == "VERIFIED"
+    assert rep_ok.intake_mapping_status == "VERIFIED"
+    assert rep_ok.agent_trace_status == "VERIFIED"
+    assert rep_ok.witness_quorum_status == "VERIFIED"
+
+    # 3. Hardened ZIP bomb size caps for bytes & io.BytesIO inputs
+    with pytest.raises(BundleSecurityError, match="exceeds maximum"):
+        read_hardened_bundle_zip(z_bytes, max_uncompressed_bytes=64)
+    with pytest.raises(BundleSecurityError, match="exceeds maximum"):
+        read_hardened_bundle_zip(io.BytesIO(z_bytes), max_uncompressed_bytes=64)
+
+    # 4. Quorum branches: unkeyed PINNED_NOT_RECHECKED, unkeyed failure, and T_SCITT fallback from quorum STH
+    scitt_json_bytes = canonical_json(compiled.scitt_inclusion_proof.to_dict())
+    rep_pinned_q = verify_bundle_files(
+        narrative_bytes=compiled.narrative_bytes,
+        manifest_bytes=compiled.manifest_bytes,
+        signatures_bytes=compiled.signatures_bytes,
+        audit_receipt_bytes=compiled.audit_receipt_bytes,
+        salts_bytes=compiled.salts_bytes,
+        policy_pack_bytes=compiled.policy_pack_bytes,
+        approval_bytes=approval_doc_bytes,
+        scitt_receipt_bytes=scitt_json_bytes,
+        scitt_quorum_bytes=quorum_bytes,
+        trust_root=trust_root,
+        allow_exact_policy_fallback=True,
+        trust_evaluation_time_utc="2031-06-16T00:00:00Z",
+    )
+    assert rep_pinned_q.verified and rep_pinned_q.witness_quorum_status == "PINNED_NOT_RECHECKED"
+
+    # Quorum-only T_SCITT fallback (no scitt_receipt.json, only scitt_quorum.json + qpol)
+    rep_q_fallback = verify_bundle_files(
+        narrative_bytes=compiled.narrative_bytes,
+        manifest_bytes=compiled.manifest_bytes,
+        signatures_bytes=compiled.signatures_bytes,
+        audit_receipt_bytes=compiled.audit_receipt_bytes,
+        salts_bytes=compiled.salts_bytes,
+        policy_pack_bytes=compiled.policy_pack_bytes,
+        approval_bytes=approval_doc_bytes,
+        scitt_quorum_bytes=quorum_bytes,
+        witness_quorum_policy=qpol,
+        trust_root=trust_root,
+        allow_exact_policy_fallback=True,
+        trust_evaluation_time_utc="2031-06-16T00:00:00Z",
+    )
+    assert rep_q_fallback.verified and rep_q_fallback.witness_quorum_status == "VERIFIED"
+
+    # Unkeyed tampered quorum digest fails closed even without witness_quorum_policy
+    bad_q_doc = json.loads(quorum_bytes.decode("utf-8"))
+    bad_q_doc["quorum_digest"] = "0" * 64
+    rep_bad_q = verify_bundle_files(
+        narrative_bytes=compiled.narrative_bytes,
+        manifest_bytes=compiled.manifest_bytes,
+        signatures_bytes=compiled.signatures_bytes,
+        audit_receipt_bytes=compiled.audit_receipt_bytes,
+        salts_bytes=compiled.salts_bytes,
+        policy_pack_bytes=compiled.policy_pack_bytes,
+        scitt_quorum_bytes=canonical_json(bad_q_doc),
+        trust_root=trust_root,
+        allow_exact_policy_fallback=True,
+        trust_evaluation_time_utc="2025-06-16T12:00:00Z",
+    )
+    assert not rep_bad_q.verified and rep_bad_q.witness_quorum_status == "FAILED"
+
+    # 5. Unauthorized / rogue trust_root rejects ALL 7 morphism role signatures fail-closed
+    rogue_tr = InstitutionalTrustRoot.build(
+        "BANK-ROGUE",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="svc:rogue-only",
+                allowed_roles=("COMPILER", "SQL_PROVER", "SETTLEMENT_PROVER", "INTAKE_PROVER", "AGENT_TRACE_SIGNER"),
+                public_key_pem=rogue_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ],
+    )
+    rep_rogue = verify_bundle_files(
+        narrative_bytes=compiled.narrative_bytes,
+        manifest_bytes=compiled.manifest_bytes,
+        signatures_bytes=compiled.signatures_bytes,
+        audit_receipt_bytes=compiled.audit_receipt_bytes,
+        salts_bytes=compiled.salts_bytes,
+        policy_pack_bytes=compiled.policy_pack_bytes,
+        approval_bytes=approval_doc_bytes,
+        scitt_receipt_bytes=scitt_json_bytes,
+        trust_root=rogue_tr,
+        allow_exact_policy_fallback=True,
+        trust_evaluation_time_utc="2025-06-16T12:00:00Z",
+    )
+    assert not rep_rogue.verified
+    err_blob = "\n".join(rep_rogue.errors)
+    assert "rejected SCITT_LOG key" in err_blob
+    assert "Compiler signature failed trust-root verification" in err_blob
+    assert "audit_receipt.json failed trust-root verification" in err_blob
+    assert "SQL_PROVER check" in err_blob
+    assert "AGENT_TRACE_SIGNER check failed" in err_blob
+    assert "SETTLEMENT_PROVER check failed" in err_blob
+    assert "INTAKE_PROVER check failed" in err_blob
+
+    # 6. Cross-principal SoD defense-in-depth when enforce_separation_of_duties=False
+    tr_shared_principal = InstitutionalTrustRoot.build(
+        "BANK-SHARED-PRINCIPAL",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="shared:bob",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="shared:bob",
+                allowed_roles=("MLRO_REVIEWER",),
+                public_key_pem=mlro_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:scitt-log",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=log_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ],
+        enforce_separation_of_duties=False,
+    )
+    rep_sod = verify_bundle_files(
+        narrative_bytes=compiled.narrative_bytes,
+        manifest_bytes=compiled.manifest_bytes,
+        signatures_bytes=compiled.signatures_bytes,
+        audit_receipt_bytes=compiled.audit_receipt_bytes,
+        salts_bytes=compiled.salts_bytes,
+        policy_pack_bytes=compiled.policy_pack_bytes,
+        approval_bytes=approval_doc_bytes,
+        scitt_receipt_bytes=scitt_json_bytes,
+        trust_root=tr_shared_principal,
+        allow_exact_policy_fallback=True,
+    )
+    assert not rep_sod.verified
+    assert any("SOD_PRINCIPAL_CONFLICT" in e for e in rep_sod.errors)
+
+    # 7. Tampered manifest/signatures/receipt edge paths (holes, SQL, trace, settlement, intake mismatches)
+    def _verify_tampered(
+        man: dict[str, object],
+        sigs: dict[str, object],
+        rcpt: dict[str, object],
+        *,
+        sql_certificate: dict[str, object] | None = None,
+        expected_settlement_anchor_digest: str | None = None,
+        expected_intake_mapping_digest: str | None = None,
+    ) -> list[str]:
+        rep = verify_bundle_files(
+            narrative_bytes=compiled.narrative_bytes,
+            manifest_bytes=canonical_json(man),
+            signatures_bytes=canonical_json(sigs),
+            audit_receipt_bytes=canonical_json(rcpt),
+            salts_bytes=compiled.salts_bytes,
+            policy_pack_bytes=compiled.policy_pack_bytes,
+            compiler_public_key_pem=comp_key.public_key_pem(),
+            allow_exact_policy_fallback=True,
+            sql_certificate=sql_certificate,
+            expected_settlement_anchor_digest=expected_settlement_anchor_digest,
+            expected_intake_mapping_digest=expected_intake_mapping_digest,
+        )
+        assert not rep.verified
+        return rep.errors
+
+    # 7a. Malformed unresolved_typed_hole_count + malformed embedded agent_trace + expected digest mismatches
+    man_bad_hole = copy.deepcopy(compiled.manifest)
+    man_bad_hole["case"]["unresolved_typed_hole_count"] = -1
+    man_bad_hole["case"]["agent_trace"] = {"corrupt": True}
+    sigs_bad_dig = copy.deepcopy(compiled.signatures)
+    sigs_bad_dig["settlement_anchor_digest"] = "1" * 64
+    sigs_bad_dig["intake_mapping_digest"] = "2" * 64
+    rcpt_bad_dig = copy.deepcopy(compiled.audit_receipt)
+    rcpt_bad_dig["settlement_anchor_digest"] = "1" * 64
+    rcpt_bad_dig["intake_mapping_digest"] = "2" * 64
+    rcpt_bad_dig["intake_mapping_status"] = "FAILED"
+    errs_7a = _verify_tampered(
+        man_bad_hole,
+        sigs_bad_dig,
+        rcpt_bad_dig,
+        expected_settlement_anchor_digest="3" * 64,
+        expected_intake_mapping_digest="4" * 64,
+    )
+    blob_7a = "\n".join(errs_7a)
+    assert "unresolved_typed_hole_count must be a non-negative integer" in blob_7a
+    assert "AgentInvestigationTrace rejected fail-closed" in blob_7a
+    assert "signatures.json settlement_anchor_digest" in blob_7a
+    assert "audit_receipt.json settlement_anchor_digest" in blob_7a
+    assert "expected_settlement_anchor_digest" in blob_7a
+    assert "signatures.json intake_mapping_digest" in blob_7a
+    assert "audit_receipt.json intake_mapping_digest" in blob_7a
+    assert "audit_receipt.json intake_mapping_status" in blob_7a
+    assert "expected_intake_mapping_digest" in blob_7a
+
+    # 7b. Missing agent_trace when signatures.json pins agent_trace_digest + SQL cert digest/status mismatches
+    man_no_trace = copy.deepcopy(compiled.manifest)
+    man_no_trace["case"].pop("agent_trace", None)
+    man_no_trace["ledger"]["reconciliation"]["sql_proof"]["certificate"]["status"] = "FAILED"
+    errs_7b = _verify_tampered(man_no_trace, copy.deepcopy(compiled.signatures), copy.deepcopy(compiled.audit_receipt))
+    blob_7b = "\n".join(errs_7b)
+    assert "Expected embedded manifest.case.agent_trace is missing" in blob_7b
+    assert "Embedded manifest SQLCompletenessCertificate digest" in blob_7b
+
+    # 7c. Embedded SQL cert with valid recomputed FAILED status + matching pinned FAILED status
+    failed_sql_dict = sql_cert.to_dict()
+    failed_sql_dict["status"] = "FAILED"
+    failed_sql_dict["violations"] = [{"code": "SQL_LIMIT_TRUNCATION", "message": "Truncated query"}]
+    failed_sql_dict["signature"] = None
+    failed_sql_obj = SQLCompletenessCertificate.from_dict(failed_sql_dict)
+    failed_sql_dig = failed_sql_obj.certificate_digest()
+    failed_sql_dict["certificate_digest"] = failed_sql_dig
+    man_sql_status_mm = copy.deepcopy(compiled.manifest)
+    man_sql_status_mm["ledger"]["reconciliation"]["sql_proof"] = {
+        "certificate_digest": failed_sql_dig,
+        "status": "VERIFIED",
+        "certificate": copy.deepcopy(failed_sql_dict),
+    }
+    errs_7c1 = _verify_tampered(man_sql_status_mm, copy.deepcopy(compiled.signatures), copy.deepcopy(compiled.audit_receipt))
+    assert any("status does not match pinned status" in e for e in errs_7c1)
+
+    man_sql_failed = copy.deepcopy(compiled.manifest)
+    man_sql_failed["ledger"]["reconciliation"]["sql_proof"] = {
+        "certificate_digest": failed_sql_dig,
+        "status": "FAILED",
+        "certificate": copy.deepcopy(failed_sql_dict),
+    }
+    errs_7c2 = _verify_tampered(
+        man_sql_failed,
+        copy.deepcopy(compiled.signatures),
+        copy.deepcopy(compiled.audit_receipt),
+        sql_certificate=copy.deepcopy(failed_sql_dict),
+    )
+    blob_7c2 = "\n".join(errs_7c2)
+    assert "Embedded SQLCompletenessCertificate status is FAILED" in blob_7c2
+    assert "Supplied SQLCompletenessCertificate status is FAILED" in blob_7c2
+
+    # 7d. Embedded SQL cert with corrupted signature envelope (unkeyed structural verification fail)
+    man_sql_badsig = copy.deepcopy(compiled.manifest)
+    man_sql_badsig["ledger"]["reconciliation"]["sql_proof"]["certificate"]["signature"]["signed_digest"] = "0" * 64
+    errs_7d = _verify_tampered(man_sql_badsig, copy.deepcopy(compiled.signatures), copy.deepcopy(compiled.audit_receipt))
+    assert any("Embedded SQLCompletenessCertificate verification failed" in e for e in errs_7d)
+
+
+def test_queue_completeness_and_dossier_trust_root_fail_closed_matrix(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise fail-closed trust_root branches across pi_QUEUE, MRMExaminationDossier, and CLI --quorum-policy."""
+    gov_key = Ed25519Signer.generate()
+    wrong_gov_key = Ed25519Signer.generate()
+    comp_key = Ed25519Signer.generate()
+    mlro_key = Ed25519Signer.generate()
+    log_key = Ed25519Signer.generate()
+    mrm_key = Ed25519Signer.generate()
+    queue_auditor_key = Ed25519Signer.generate()
+    witness_key = Ed25519Signer.generate()
+    rogue_key = Ed25519Signer.generate()
+
+    tr = InstitutionalTrustRoot.build(
+        "BANK-QD-01",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="svc:compiler",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="mlro:carol",
+                allowed_roles=("MLRO_REVIEWER",),
+                public_key_pem=mlro_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:scitt-log",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=log_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="mrm:signer",
+                allowed_roles=("MRM_DOSSIER_SIGNER",),
+                public_key_pem=mrm_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="audit:queue",
+                allowed_roles=("QUEUE_AUDITOR",),
+                public_key_pem=queue_auditor_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2025-06-01T00:00:00Z",
+        root_signer=gov_key,
+    )
+
+    pack = us_bsa_institutional_policy_pack()
+    led = _make_phase2_structuring_ledger()
+    _, prop = _make_phase2_sar_proposal(led, case_id="CASE-QD-01", resolved_by="mlro-carol")
+    tlog = TransparencyLog("p2-qd-log", log_key)
+    compiled = compile_signed_bundle(
+        prop,
+        led,
+        comp_key,
+        policy=VerificationPolicy(bank_policy_pack=pack, allow_exact_policy_fallback=True),
+        transparency_log=tlog,
+        include_fincen_xml=False,
+        compiled_at_utc="2025-06-16T10:00:00Z",
+    )
+    assert compiled.scitt_inclusion_proof is not None
+    approval = sign_approval_envelope(compiled, "mlro-carol", mlro_key, reviewed_at_utc="2025-06-16T10:15:00Z")
+
+    witness = SCITTWitness("w-qd-1", witness_key)
+    cosig = witness.cosign_sth(
+        compiled.scitt_inclusion_proof.sth,
+        log_public_key_pem=log_key.public_key_pem(),
+        cosigned_at_unix=1_750_068_200,
+    )
+    qpol = WitnessQuorumPolicy(
+        policy_id="qpol-qd",
+        threshold=1,
+        witnesses=(
+            WitnessDescriptor(
+                witness_id="w-qd-1",
+                public_key_pem=witness_key.public_key_pem().decode("ascii"),
+            ),
+        ),
+    )
+    quorum_bytes = build_bundle_quorum_bytes(
+        compiled.bundle_id,
+        compiled.payload_digest,
+        compiled.scitt_inclusion_proof.sth,
+        [cosig],
+    )
+    z_case = tmp_path / "qd_case.zip"
+    write_bundle_zip(compiled, z_case, approval=approval, scitt_quorum_bytes=quorum_bytes)
+
+    qman = AlertQueueManifest(
+        queue_id="Q-QD-01",
+        window_start_utc="2025-06-01T00:00:00Z",
+        window_end_utc="2025-06-30T23:59:59Z",
+        alerts=(
+            AlertQueueEntry(
+                case_id="CASE-QD-01",
+                alerted_at_utc="2025-06-15T15:00:00Z",
+                expected_ledger_digest=led.ledger_digest(),
+            ),
+        ),
+    )
+    p_case = build_queue_case_proof_from_bundle_zip(z_case)
+
+    # 1. pi_QUEUE requires log_public_key_pem or trust_root
+    with pytest.raises(QueueCompletenessError, match="log_public_key_pem or trust_root is required"):
+        prove_alert_queue_completeness(qman, [p_case], log_public_key_pem=None, trust_root=None)
+
+    # 2. pi_QUEUE positive with trust_root + witness quorum + distinct QUEUE_AUDITOR signer
+    qcert_ok = prove_alert_queue_completeness(
+        qman,
+        [p_case],
+        trust_root=tr,
+        authorized_policy_digests=[pack.policy_digest()],
+        witness_quorum_policy=qpol,
+        witness_cosignatures=[cosig],
+        signer=queue_auditor_key,
+        audited_at_utc="2025-06-16T12:00:00Z",
+    )
+    assert qcert_ok.status == "VERIFIED" and qcert_ok.witness_quorum_verified is True
+
+    # 3. pi_QUEUE rejects unauthorized SCITT_LOG and unauthorized COMPILER in trust_root
+    tr_bad_log = InstitutionalTrustRoot.build(
+        "BANK-BAD-LOG",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="svc:rogue-log",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=rogue_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            )
+        ],
+    )
+    qc_bad_log = prove_alert_queue_completeness(qman, [p_case], trust_root=tr_bad_log)
+    assert qc_bad_log.status == "FAILED"
+    assert any(v.code == "QUEUE_PROOF_CRYPTO_INVALID" for v in qc_bad_log.violations)
+
+    tr_bad_comp = InstitutionalTrustRoot.build(
+        "BANK-BAD-COMP",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="svc:scitt-log",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=log_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:rogue-comp",
+                allowed_roles=("COMPILER",),
+                public_key_pem=rogue_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ],
+    )
+    qc_bad_comp = prove_alert_queue_completeness(qman, [p_case], trust_root=tr_bad_comp)
+    assert qc_bad_comp.status == "FAILED"
+    assert any(v.code == "QUEUE_RECEIPT_SIGNATURE_INVALID" for v in qc_bad_comp.violations)
+
+    # 4. Legacy receipt omitting unresolved_typed_hole_count: rejected by default, allowed with opt-in flag
+    legacy_body = {
+        k: v
+        for k, v in compiled.audit_receipt.items()
+        if k not in ("unresolved_typed_hole_count", "receipt_digest", "receipt_signature")
+    }
+    legacy_dig = canonical_digest(legacy_body, domain=RECEIPT_DIGEST_DOMAIN)
+    legacy_rcpt = {
+        **legacy_body,
+        "receipt_digest": legacy_dig,
+        "receipt_signature": serialize_signature_envelope(comp_key, RECEIPT_SIG_DOMAIN, legacy_dig),
+    }
+    legacy_log = TransparencyLog("p2-legacy-log", log_key)
+    _, legacy_inc = legacy_log.append_digest_leaf(legacy_rcpt, timestamp_utc="2025-06-16T10:00:00Z")
+    legacy_sd = dataclasses.replace(
+        p_case.disclosure_proof,
+        scitt_leaf_payload=legacy_rcpt,
+        scitt_inclusion_proof=legacy_inc,
+        scitt_cose_receipt_b64=None,
+    )
+    qc_leg_deny = prove_alert_queue_completeness(qman, [legacy_sd], trust_root=tr)
+    assert qc_leg_deny.status == "FAILED"
+    assert any(v.code == "QUEUE_DECISION_UNRESOLVED_TYPED_HOLE" and v.observed == "MISSING" for v in qc_leg_deny.violations)
+
+    qc_leg_allow = prove_alert_queue_completeness(
+        qman,
+        [legacy_sd],
+        trust_root=tr,
+        allow_legacy_unfinalized_receipts=True,
+    )
+    assert qc_leg_allow.status == "VERIFIED"
+
+    # 5. MRMExaminationDossier compile rejects invalid trust_root governance signature
+    with pytest.raises(DossierError, match="Invalid InstitutionalTrustRoot"):
+        compile_mrm_examination_dossier(
+            institution_id="BANK-QD-01",
+            policy_pack=pack,
+            trust_root=tr,
+            governance_root_public_key_pem=wrong_gov_key.public_key_pem(),
+        )
+
+    # 6. Compile & export full dossier with embedded trust_root + QUEUE_AUDITOR signed qcert + witness quorum bundle
+    dossier = compile_mrm_examination_dossier(
+        institution_id="BANK-QD-01",
+        policy_pack=pack,
+        audience="SOVEREIGN_EXAMINER",
+        bundle_zip_paths=[z_case],
+        queue_completeness_cert=qcert_ok,
+        witness_quorum_policy=qpol,
+        trust_root=tr,
+        governance_root_public_key_pem=gov_key.public_key_pem(),
+        signer=mrm_key,
+        compiled_at_utc="2025-06-16T12:30:00Z",
+    )
+    dossier_dir = tmp_path / "dossier_qd"
+    export_mrm_examination_dossier(dossier, dossier_dir)
+
+    ok_d, errs_d, _ = verify_mrm_examination_dossier(
+        dossier_dir,
+        trust_root=tr,
+        governance_root_public_key_pem=gov_key.public_key_pem(),
+        witness_quorum_policy=qpol,
+    )
+    assert ok_d, errs_d
+
+    # 7. CLI `argus verify --dossier --quorum-policy --trust-root` (cli.py:486, 488)
+    tr_path = tmp_path / "tr_qd.json"
+    tr_path.write_text(json.dumps(tr.to_dict()), encoding="utf-8")
+    gov_pub_path = tmp_path / "gov_qd.pub.pem"
+    gov_pub_path.write_bytes(gov_key.public_key_pem())
+    qpol_path = tmp_path / "qpol_qd.json"
+    qpol_path.write_text(json.dumps(qpol.to_dict()), encoding="utf-8")
+    rc_cli = cli_main([
+        "verify",
+        "--dossier",
+        str(dossier_dir),
+        "--trust-root",
+        str(tr_path),
+        "--governance-root-pub",
+        str(gov_pub_path),
+        "--quorum-policy",
+        str(qpol_path),
+    ])
+    capsys.readouterr()
+    assert rc_cli == 0
+
+    # 8. Dossier verification fail-closed: wrong MRM_DOSSIER_SIGNER, wrong gov key, mismatched trust_root digest, malformed trust_root.json
+    tr_other = InstitutionalTrustRoot.build(
+        "BANK-OTHER",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="mrm:rogue",
+                allowed_roles=("MRM_DOSSIER_SIGNER",),
+                public_key_pem=rogue_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            )
+        ],
+        issued_at_utc="2025-06-01T00:00:00Z",
+        root_signer=wrong_gov_key,
+    )
+    ok_bad_d, errs_bad_d, _ = verify_mrm_examination_dossier(
+        dossier_dir,
+        trust_root=tr_other,
+        governance_root_public_key_pem=wrong_gov_key.public_key_pem(),
+    )
+    assert not ok_bad_d
+    bad_d_blob = "\n".join(errs_bad_d)
+    assert "MRM_DOSSIER_SIGNER check failed" in bad_d_blob
+    assert "InstitutionalTrustRoot artifact:" in bad_d_blob
+    assert "mismatches supplied trust_root" in bad_d_blob
+
+    # Malformed embedded artifacts/trust_root.json with matching SHA-256 in manifest (hits dossier.py:1068-1069)
+    bad_dir = tmp_path / "dossier_malformed_tr"
+    shutil.copytree(dossier_dir, bad_dir)
+    corrupt_tr_bytes = b"{not-valid-json"
+    (bad_dir / "artifacts" / "trust_root.json").write_bytes(corrupt_tr_bytes)
+    mf_path = bad_dir / "dossier_manifest.json"
+    mf_doc = json.loads(mf_path.read_text(encoding="utf-8"))
+    for art_rec in mf_doc["artifacts"]:
+        if art_rec["kind"] == "INSTITUTIONAL_TRUST_ROOT":
+            art_rec["sha256"] = sha256_hex(corrupt_tr_bytes)
+            art_rec["size_bytes"] = len(corrupt_tr_bytes)
+    mf_body = {k: v for k, v in mf_doc.items() if k not in ("dossier_id", "dossier_digest", "signature")}
+    mf_doc["dossier_digest"] = canonical_digest(mf_body, domain=MRM_DOSSIER_DOMAIN)
+    mf_doc.pop("signature", None)
+    mf_path.write_text(json.dumps(mf_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    ok_malf_tr, errs_malf_tr, _ = verify_mrm_examination_dossier(bad_dir)
+    assert not ok_malf_tr
+    assert any("Invalid embedded trust_root.json" in e for e in errs_malf_tr)
+
+
+def test_kernel_coercion_and_crypto_key_id_edge_cases(tmp_path: Path) -> None:
+    """Exercise shared kernel coercion edge paths plus pure ML-DSA-65 & invalid PEM key_id derivation."""
+    led = _make_phase2_structuring_ledger()
+    ir, prop = _make_phase2_sar_proposal(led, case_id="CASE-KRN-01", resolved_by="mlro-carol")
+    pack = us_bsa_institutional_policy_pack()
+
+    # coerce_surface_proposal edge cases (kernel.py:159-185)
+    with pytest.raises(ValueError, match="not both"):
+        coerce_surface_proposal(led, proposal_input=prop, claim_ir_input=ir)
+    with pytest.raises(ValueError, match="Provide either"):
+        coerce_surface_proposal(led)
+
+    p_from_ir = coerce_surface_proposal(led, claim_ir_input=ir)
+    assert p_from_ir.case_id == "CASE-KRN-01"
+
+    ir_json_str = json.dumps(ir.model_dump(mode="json"))
+    ir_file = tmp_path / "claim_ir.json"
+    ir_file.write_text(ir_json_str, encoding="utf-8")
+    assert coerce_surface_proposal(led, claim_ir_input=ir_file).case_id == "CASE-KRN-01"
+    assert coerce_surface_proposal(led, claim_ir_input=ir_json_str).case_id == "CASE-KRN-01"
+
+    with pytest.raises(FileNotFoundError, match="ClaimIR file not found"):
+        coerce_surface_proposal(led, claim_ir_input=str(tmp_path / "missing_claim_ir.json"))
+
+    bad_ir_list = tmp_path / "bad_ir_list.json"
+    bad_ir_list.write_text("[1, 2, 3]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        coerce_surface_proposal(led, claim_ir_input=bad_ir_list)
+
+    # coerce_policy_pack edge cases (kernel.py:197-200)
+    assert coerce_policy_pack(policy_pack=pack) is pack
+    pack_file = tmp_path / "policy_pack.json"
+    pack_file.write_text(json.dumps(pack.model_dump(mode="json")), encoding="utf-8")
+    loaded_pack = coerce_policy_pack(policy_pack=pack_file)
+    assert loaded_pack is not None and loaded_pack.policy_digest() == pack.policy_digest()
+
+    # crypto.py:310-312 & trust_root.py:188 (pure ML-DSA-65 key_id, matchable_key_ids, invalid PEM error)
+    with pytest.raises(CryptoError):
+        compute_any_public_key_id(b"not-a-valid-public-key-pem")
+
+    if is_mldsa65_available():
+        hyb = HybridEd25519MLDSA65Signer.generate()
+        assert compute_any_public_key_id(hyb.mldsa65_public_key_pem()) == hyb.mldsa65_key_id
+        rec_pqc = KeyGovernanceRecord.create(
+            principal_id="svc:pqc-key",
+            allowed_roles=("COMPILER",),
+            public_key_pem=hyb.public_key_pem(),
+            valid_from_utc="2025-01-01T00:00:00Z",
+        )
+        kids = rec_pqc.matchable_key_ids()
+        assert hyb.key_id in kids and hyb.ed25519_key_id in kids and hyb.mldsa65_key_id in kids
 
