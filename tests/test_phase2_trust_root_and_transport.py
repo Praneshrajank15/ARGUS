@@ -1010,3 +1010,164 @@ def test_four_surface_trust_root_cli_sidecar_and_mcp_parity(
     assert cli_q_out["verified"] is True
 
 
+def test_trust_root_validation_temporal_and_loader_edge_cases(tmp_path: Path) -> None:
+    """Exercise all defensive branches of Stratum-S0 argus_verify/trust_root.py (>=95% branch coverage)."""
+    k1 = Ed25519Signer.generate()
+    k2 = Ed25519Signer.generate()
+    gov = Ed25519Signer.generate()
+    wrong_gov = Ed25519Signer.generate()
+
+    # Record validation edge cases
+    with pytest.raises(TrustRootError, match="non-empty PEM"):
+        KeyGovernanceRecord.create(
+            principal_id="svc:1", allowed_roles=("COMPILER",), public_key_pem="   ", valid_from_utc="2025-01-01T00:00:00Z"
+        )
+    with pytest.raises(TrustRootError, match="Invalid UTC"):
+        KeyGovernanceRecord.create(
+            principal_id="svc:1", allowed_roles=("COMPILER",), public_key_pem=k1.public_key_pem(), valid_from_utc="not-a-ts"
+        )
+    with pytest.raises(TrustRootError, match="principal_id"):
+        KeyGovernanceRecord(
+            key_id=k1.key_id, principal_id=" ", allowed_roles=("COMPILER",),
+            public_key_pem=k1.public_key_pem().decode("utf-8"), valid_from_utc="2025-01-01T00:00:00Z",
+        )
+    with pytest.raises(TrustRootError, match="at least one KeyRole"):
+        KeyGovernanceRecord(
+            key_id=k1.key_id, principal_id="svc:1", allowed_roles=(),
+            public_key_pem=k1.public_key_pem().decode("utf-8"), valid_from_utc="2025-01-01T00:00:00Z",
+        )
+    with pytest.raises(TrustRootError, match="Unsupported KeyRole"):
+        KeyGovernanceRecord(
+            key_id=k1.key_id, principal_id="svc:1", allowed_roles=("NOT_A_ROLE",),  # type: ignore[arg-type]
+            public_key_pem=k1.public_key_pem().decode("utf-8"), valid_from_utc="2025-01-01T00:00:00Z",
+        )
+    with pytest.raises(TrustRootError, match="Invalid public_key_pem"):
+        KeyGovernanceRecord(
+            key_id=k1.key_id, principal_id="svc:1", allowed_roles=("COMPILER",),
+            public_key_pem="NOT A VALID PEM", valid_from_utc="2025-01-01T00:00:00Z",
+        )
+    with pytest.raises(TrustRootError, match="does not match public_key_pem"):
+        KeyGovernanceRecord(
+            key_id="deadbeef", principal_id="svc:1", allowed_roles=("COMPILER",),
+            public_key_pem=k1.public_key_pem().decode("utf-8"), valid_from_utc="2025-01-01T00:00:00Z",
+        )
+    with pytest.raises(TrustRootError, match="precedes valid_from_utc"):
+        KeyGovernanceRecord.create(
+            principal_id="svc:1", allowed_roles=("COMPILER",), public_key_pem=k1.public_key_pem(),
+            valid_from_utc="2026-01-01T00:00:00Z", valid_until_utc="2025-01-01T00:00:00Z",
+        )
+    with pytest.raises(TrustRootError, match="allowed_roles"):
+        KeyGovernanceRecord.from_dict({"key_id": k1.key_id, "principal_id": "p", "allowed_roles": []})
+
+    # Same single key holding incompatible SoD roles
+    with pytest.raises(TrustRootError, match="SOD_PRINCIPAL_CONFLICT"):
+        InstitutionalTrustRoot.build(
+            "BANK-1",
+            [
+                KeyGovernanceRecord.create(
+                    principal_id="svc:dual",
+                    allowed_roles=("COMPILER", "MLRO_REVIEWER"),
+                    public_key_pem=k1.public_key_pem(),
+                    valid_from_utc="2025-01-01T00:00:00Z",
+                )
+            ],
+        )
+    with pytest.raises(TrustRootError, match="institution_id"):
+        InstitutionalTrustRoot.build(" ", [])
+    with pytest.raises(TrustRootError, match="at least one"):
+        InstitutionalTrustRoot.build("BANK-1", [])
+    r1 = KeyGovernanceRecord.create(
+        principal_id="svc:c1", allowed_roles=("COMPILER",), public_key_pem=k1.public_key_pem(),
+        valid_from_utc="2025-02-01T00:00:00Z", valid_until_utc="2025-11-30T23:59:59Z",
+    )
+    r2 = KeyGovernanceRecord.create(
+        principal_id="svc:c2", allowed_roles=("COMPILER",), public_key_pem=k2.public_key_pem(),
+        valid_from_utc="2025-02-01T00:00:00Z", valid_until_utc="2025-11-30T23:59:59Z",
+        revoked_at_utc="2025-12-15T00:00:00Z",
+    )
+    with pytest.raises(TrustRootError, match="Duplicate key_id"):
+        InstitutionalTrustRoot.build("BANK-1", [r1, r1])
+    with pytest.raises(TrustRootError, match="non-empty records"):
+        InstitutionalTrustRoot.from_dict({"records": []})
+
+    tr = InstitutionalTrustRoot.build("BANK-1", [r1, r2], issued_at_utc="2025-02-01T00:00:00Z", root_signer=gov)
+    assert tr.record_for_key_id(" ") is None
+    assert tr.record_for_key_id("unknown-kid") is None
+    assert len(tr.records_for_role("COMPILER")) == 2
+
+    # Unkeyed ambiguous role resolution vs unknown key_id
+    rec_amb, v_amb = tr.resolve_key_for_role("COMPILER", key_id=None)
+    assert rec_amb is None and v_amb.code == "TRUST_KEY_UNKNOWN"
+    assert v_amb.to_dict()["code"] == "TRUST_KEY_UNKNOWN"
+    rec_unk, v_unk = tr.resolve_key_for_role("COMPILER", key_id="missing-kid")
+    assert rec_unk is None and v_unk.code == "TRUST_KEY_UNKNOWN"
+
+    # Temporal branches: revoked SCITT before valid_from / after valid_until, non-revoked SCITT bounds, unanchored bounds
+    _, v_rev_early = tr.resolve_key_for_role("COMPILER", key_id=k2.key_id, trusted_scitt_timestamp_utc="2025-01-15T00:00:00Z")
+    assert not v_rev_early.verified and v_rev_early.code == "TRUST_KEY_NOT_YET_VALID"
+    _, v_rev_late = tr.resolve_key_for_role("COMPILER", key_id=k2.key_id, trusted_scitt_timestamp_utc="2025-12-05T00:00:00Z")
+    assert not v_rev_late.verified and v_rev_late.code == "TRUST_KEY_EXPIRED_AT_SCITT"
+
+    _, v_sc_early = tr.resolve_key_for_role("COMPILER", key_id=k1.key_id, trusted_scitt_timestamp_utc="2025-01-15T00:00:00Z")
+    assert not v_sc_early.verified and v_sc_early.code == "TRUST_KEY_NOT_YET_VALID"
+    _, v_sc_late = tr.resolve_key_for_role("COMPILER", key_id=k1.key_id, trusted_scitt_timestamp_utc="2025-12-05T00:00:00Z")
+    assert not v_sc_late.verified and v_sc_late.code == "TRUST_KEY_EXPIRED_AT_SCITT"
+
+    _, v_un_eval_early = tr.resolve_key_for_role("COMPILER", key_id=k1.key_id, evaluation_time_utc="2025-01-10T00:00:00Z")
+    assert not v_un_eval_early.verified and v_un_eval_early.code == "TRUST_KEY_NOT_YET_VALID"
+    _, v_un_self_early = tr.resolve_key_for_role("COMPILER", key_id=k1.key_id, self_asserted_timestamp_utc="2025-01-10T00:00:00Z")
+    assert not v_un_self_early.verified and v_un_self_early.code == "TRUST_KEY_NOT_YET_VALID"
+    _, v_un_self_late = tr.resolve_key_for_role("COMPILER", key_id=k1.key_id, self_asserted_timestamp_utc="2026-01-10T00:00:00Z")
+    assert not v_un_self_late.verified and v_un_self_late.code == "TRUST_KEY_EXPIRED_UNANCHORED"
+    rec_un_ok, v_un_ok = tr.resolve_key_for_role("COMPILER", key_id=k1.key_id, evaluation_time_utc="2025-06-01T00:00:00Z")
+    assert rec_un_ok is not None and v_un_ok.verified and v_un_ok.anchored_by_scitt is False
+
+    # verify_role_signature error paths (non-mapping, missing key_id, bad signature)
+    dig = sha256_hex(b"edge-case")
+    assert tr.verify_role_signature(None, required_role="COMPILER", domain=BUNDLE_SIG_DOMAIN, signed_digest=dig).code == "TRUST_KEY_SIGNATURE_INVALID"
+    assert tr.verify_role_signature({}, required_role="COMPILER", domain=BUNDLE_SIG_DOMAIN, signed_digest=dig).code == "TRUST_KEY_UNKNOWN"
+    bad_sig = serialize_signature_envelope(k1, BUNDLE_SIG_DOMAIN, dig)
+    bad_sig["signed_digest"] = "0" * 64
+    v_badsig = tr.verify_role_signature(bad_sig, required_role="COMPILER", domain=BUNDLE_SIG_DOMAIN, signed_digest=dig, evaluation_time_utc="2025-06-01T00:00:00Z")
+    assert not v_badsig.verified and v_badsig.code == "TRUST_KEY_SIGNATURE_INVALID"
+
+    # verify_institutional_trust_root negative branches
+    ok_malf, _ = verify_institutional_trust_root({"bad": True})
+    assert not ok_malf
+    ok_nogov, e_nogov = verify_institutional_trust_root(tr)
+    assert not ok_nogov and any("governance_root_public_key_pem required" in e for e in e_nogov)
+    ok_wgov, e_wgov = verify_institutional_trust_root(tr, governance_root_public_key_pem=wrong_gov.public_key_pem())
+    assert not ok_wgov and any("signature invalid" in e for e in e_wgov)
+
+    d_ver = tr.to_dict()
+    d_ver.pop("signature", None)
+    d_ver["trust_root_version"] = "bad-version"
+    d_ver["records"].append(d_ver["records"][0])
+    ok_v, e_v = verify_institutional_trust_root(d_ver, governance_root_public_key_pem=gov.public_key_pem())
+    assert not ok_v
+    assert any("Unsupported trust_root_version" in e for e in e_v)
+    assert any("digest mismatch" in e for e in e_v)
+    assert any("Duplicate key_id" in e for e in e_v)
+    assert any("unsigned" in e for e in e_v)
+
+    # enforce_separation_of_duties=False branch + resolve_key_for_role SoD conflict branch
+    tr_no_sod = InstitutionalTrustRoot.build("BANK-NS", [r1], enforce_separation_of_duties=False)
+    assert tr_no_sod.check_separation_of_duties() == []
+    d_sod = tr.to_dict()
+    d_sod["records"][0]["allowed_roles"] = ["COMPILER", "MLRO_REVIEWER"]
+    tr_sod_bad = InstitutionalTrustRoot.from_dict(d_sod)
+    _, v_sod_res = tr_sod_bad.resolve_key_for_role("COMPILER", key_id=k1.key_id)
+    assert not v_sod_res.verified and v_sod_res.code == "SOD_PRINCIPAL_CONFLICT"
+
+    # load_institutional_trust_root polymorphic inputs (object, dict, Path, JSON str, str file path)
+    p_tr = tmp_path / "loader_tr.json"
+    tr_json = json.dumps(tr.to_dict())
+    p_tr.write_text(tr_json, encoding="utf-8")
+    assert load_institutional_trust_root(tr).trust_root_digest == tr.trust_root_digest
+    assert load_institutional_trust_root(tr.to_dict()).trust_root_digest == tr.trust_root_digest
+    assert load_institutional_trust_root(p_tr).trust_root_digest == tr.trust_root_digest
+    assert load_institutional_trust_root(tr_json).trust_root_digest == tr.trust_root_digest
+    assert load_institutional_trust_root(str(p_tr)).trust_root_digest == tr.trust_root_digest
+
+
+

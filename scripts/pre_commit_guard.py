@@ -111,6 +111,18 @@ REQUIRED_CORE_DEPS: tuple[str, ...] = (
 )
 
 CLAUDE_MD_MAX_LINES: int = 79
+MAX_FUNCTION_LOC: int = 800
+KERNEL_SURFACES: tuple[str, ...] = (
+    "argus_verify",
+    "argus_verify.cli",
+    "argus_verify.server",
+    "argus_verify.mcp_server",
+)
+FORBIDDEN_SURFACE_COERCION_HELPERS: frozenset[str] = frozenset({
+    "_resolve_proposal",
+    "_resolve_sidecar_proposal",
+    "_resolve_pack",
+})
 
 TEXT_SUFFIXES: frozenset[str] = frozenset({
     ".py",
@@ -557,9 +569,33 @@ def check_architecture_invariants(repo_root: Path = REPO_ROOT) -> list[str]:
             violations.append(
                 f"SINGLE_CONFIDENTIALITY_AUTHORITY_VIOLATION: ad-hoc salt/key guard table in {py_file}"
             )
+        # ADR-014: AST Complexity Ceiling (MAX_FUNCTION_LOC = 800, zero exemptions across argus_verify)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno is not None:
+                fn_loc = node.end_lineno - node.lineno + 1
+                if fn_loc >= MAX_FUNCTION_LOC:
+                    violations.append(
+                        f"AST_FUNCTION_LOC_CEILING_EXCEEDED: {me}::{node.name} is {fn_loc} LOC (must be < {MAX_FUNCTION_LOC})"
+                    )
+                if me in ("argus_verify.server", "argus_verify.mcp_server") and node.name in FORBIDDEN_SURFACE_COERCION_HELPERS:
+                    violations.append(
+                        f"HEXAGONAL_KERNEL_COERCION_CLONE_FORBIDDEN: {me}::{node.name} must delegate to argus_verify.kernel"
+                    )
+        # ADR-014: Single-owner TRAJECTORY_VIOLATION_CODES in trajectory.py (no duplicate literal in bundle.py)
+        if me == "argus_verify.bundle" and "_trace_viol_codes" in src:
+            violations.append(
+                "SINGLE_OWNER_TRAJECTORY_CODES_VIOLATION: argus_verify.bundle must import TRAJECTORY_VIOLATION_CODES from .trajectory"
+            )
 
     for bp in bypasses:
         violations.append(f"AST_DAG_BYPASS_FORBIDDEN: {bp}")
+
+    # ADR-013: All 4 delivery surfaces MUST depend on Stratum-S4 argus_verify.kernel
+    for surf in KERNEL_SURFACES:
+        if surf in adj and "argus_verify.kernel" not in adj[surf]:
+            violations.append(
+                f"FOUR_SURFACE_KERNEL_ADOPTION_VIOLATION: {surf} does not import argus_verify.kernel"
+            )
 
     unclassified = sorted(m for m in adj if m not in MODULE_STRATA)
     if unclassified:

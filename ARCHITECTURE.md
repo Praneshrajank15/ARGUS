@@ -1,6 +1,6 @@
 # Architecture Decision Records (`ARCHITECTURE.md`) — `argus-verify`
 
-> Canonical architectural record of the structural invariants, stratified module DAG (`S0..S6`), single-authority boundaries, and revisit conditions governing `argus-verify`. All structural rules recorded here are machine-enforced on every commit by `scripts/pre_commit_guard.py` (`Exit Code 2`), `tests/test_architecture_invariants.py`, and `scripts/mutation_gate.py` (`288/288`).
+> Canonical architectural record of the structural invariants, stratified module DAG (`S0..S6`), single-authority boundaries, and revisit conditions governing `argus-verify`. All structural rules recorded here are machine-enforced on every commit by `scripts/pre_commit_guard.py` (`Exit Code 2`), `tests/test_architecture_invariants.py`, and `scripts/mutation_gate.py` (`295/295`).
 
 ---
 
@@ -22,7 +22,7 @@ S2 Core Verification  argus_verify/ir_types.py -> proposer.py -> completeness.py
          │
 S1 Ledger & Intake    argus_verify/cohort_types.py, ledger.py, adapters/{csv_intake,iso20022,tms_intake,amlworld}.py, sql_proof.py, settlement_anchor.py, reconciliation.py, interbank.py
          │
-S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py, crypto.py, kms.py, cose_scitt.py, transparency.py, selective_disclosure.py, proof_envelopes.py
+S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py, crypto.py, trust_root.py, kms.py, cose_scitt.py, transparency.py, selective_disclosure.py, proof_envelopes.py
 ```
 
 ---
@@ -90,9 +90,9 @@ S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py
 
 - **Status:** Accepted & Enforced (`tests/test_architecture_invariants.py::test_all_compliance_mutants_statically_competent`, `AGENTS.md`, `.github/workflows/test.yml`)
 - **Context & Evidence:** Baseline inspection caught pre-existing incompetent mutant `M160` in `HEAD` (broken after a variable rename in `bundle.py` went undetected locally because full `mutation_gate.py` is too heavy for a 14 GB RAM laptop).
-- **Decision:** Enforce a `< 0.3s` static competence test over all `288` `MUTANTS` (`count == 1` + valid `ast.parse` on mutated source) inside `pytest`, run only targeted lightweight checks locally (`ruff`, `mypy --strict`, targeted `pytest`, `pre_commit_guard.py`, 1–3 `--workers 1 --only MXX` spot checks), and execute the full `pytest --cov`, `288/288` mutation gate, `30/30` E2E journeys, and container/wheel builds in GitHub Actions CI/CD.
+- **Decision:** Enforce a `< 0.3s` static competence test over all `295` `MUTANTS` (`count == 1` + valid `ast.parse` on mutated source) inside `pytest`, run only targeted lightweight checks locally (`ruff`, `mypy --strict`, targeted `pytest`, `pre_commit_guard.py`, 1–3 `--workers 1 --only MXX` spot checks), and execute the full `pytest --cov`, `295/295` mutation gate, `30/30` E2E journeys, and container/wheel builds in GitHub Actions CI/CD.
 - **Rejected Alternatives:** Skipping mutant checks locally altogether (allows silent target drift like `M160`) or running full mutation sweeps locally (overloads 14 GB RAM workstation).
-- **Sacrifice:** Static competence verifies unique target match and AST validity locally, while dynamic kill proof (`rc == 1`) for all 288 mutants completes asynchronously in GitHub Actions (with local single-worker `--only` spot checks for newly added/edited mutants).
+- **Sacrifice:** Static competence verifies unique target match and AST validity locally, while dynamic kill proof (`rc == 1`) for all 295 mutants completes asynchronously in GitHub Actions (with local single-worker `--only` spot checks for newly added/edited mutants).
 - **Condition for Revisiting:** Revisit if a dedicated CI runner or higher-memory workstation replaces the 14 GB laptop constraint.
 
 ---
@@ -125,7 +125,7 @@ S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py
 
 - **Status:** Accepted & Enforced (`M287`, `M288`, `scripts/verify_deployment.py`, `scripts/pre_commit_guard.py`, `scripts/check_diff_coverage.py`)
 - **Context & Evidence:** Unchecked embedded `python -c` assertions in `Dockerfile:80` hid a vacuous `assert verify_hybrid_ed25519_mldsa65_signature(...)` tuple-truthiness check outside `mypy --strict`, while `ArgusMCPServer` had no RFC-8785 cryptographic pin defending `tools/list` against OWASP `MCP03:2025` Tool Poisoning / Rug-Pull proxy mutations, and aggregate-only coverage allowed localized cold-spot drift.
-- **Decision:** (1) Enforce AST parsing of embedded `python -c` blocks in `Dockerfile` and `.github/workflows/*.yml` (plus `.py` modules) rejecting bare truthiness checks on any `tuple[bool, ...]` verifier, paired with a contrastive positive + negative FIPS 204 ML-DSA-65 check in `Dockerfile` and a pre-push `--read-only` container loopback gate (`verify_only` input) + tag-gated `publish-github-release` job in `release-and-deploy.yml`; (2) Pin all 10 MCP tools via RFC-8785 `b"argus.mcp.tools.manifest.v1"` + signed `b"argus.mcp.tools.manifest.sig.v1"` (`compute_mcp_tool_manifest_digest`, `build_signed_mcp_tool_manifest`, `verify_mcp_tool_manifest`) across `initialize`, `argus://manifest/tools`, `argus --schema mcp`, and pure-stdlib `verify_deployment.py` `POST /mcp` probes; (3) Enforce `>= 90.0%` differential patch coverage + strict `>= 90.0%` per-module coverage floor across all `58/58` modules (`scripts/check_diff_coverage.py`) and PEP 669 `COVERAGE_CORE=sysmon` on Python `3.12+`.
+- **Decision:** (1) Enforce AST parsing of embedded `python -c` blocks in `Dockerfile` and `.github/workflows/*.yml` (plus `.py` modules) rejecting bare truthiness checks on any `tuple[bool, ...]` verifier, paired with a contrastive positive + negative FIPS 204 ML-DSA-65 check in `Dockerfile` and a pre-push `--read-only` container loopback gate (`verify_only` input) + tag-gated `publish-github-release` job in `release-and-deploy.yml`; (2) Pin all 10 MCP tools via RFC-8785 `b"argus.mcp.tools.manifest.v1"` + signed `b"argus.mcp.tools.manifest.sig.v1"` (`compute_mcp_tool_manifest_digest`, `build_signed_mcp_tool_manifest`, `verify_mcp_tool_manifest`) across `initialize`, `argus://manifest/tools`, `argus --schema mcp`, and pure-stdlib `verify_deployment.py` `POST /mcp` probes; (3) Enforce `>= 90.0%` differential patch coverage + strict `>= 90.0%` per-module coverage floor across all `59/59` modules (`scripts/check_diff_coverage.py`) and PEP 669 `COVERAGE_CORE=sysmon` on Python `3.12+`.
 - **Rejected Alternatives:** Relying solely on static code review for `Dockerfile` shell assertions or pinning only MCP tool names without descriptions/annotations/`inputSchema`.
 - **Sacrifice:** Any intentional change to an MCP tool schema deterministically changes `toolManifestDigest`, requiring pinned gateways to update their expected digest on release upgrades.
 - **Condition for Revisiting:** Revisit if MCP standardizes a native server-signed tool-manifest protocol header replacing `serverInfo.toolManifestDigest` + `argus://manifest/tools`.
@@ -140,3 +140,47 @@ S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py
 - **Rejected Alternatives:** Sleeping an arbitrary fixed duration (`sleep 60`) after `az containerapp update` (flaky under cold pulls and incapable of proving which revision served the probes) or registering per-tag Entra ID FICs manually on every release.
 - **Sacrifice:** `/health` adds two non-secret deployment identifier keys (`revision`, `build_sha`), sanitized to `[A-Za-z0-9._:@/-]{1,128}` (`None` if unset/invalid).
 - **Condition for Revisiting:** Revisit only if Azure Container Apps introduces a native synchronous `--wait-for-traffic-cutover` flag guaranteeing data-plane Envoy cutover before CLI exit.
+
+---
+
+## ADR-011: Stratum-`S0` Sovereign Offline Temporal Key-Authority & SCITT Anti-Backdating (`trust_root.py`)
+
+- **Status:** Accepted & Enforced (`M289`, `M290`, `M291`, `tests/test_phase2_trust_root_and_transport.py`, `FORECASTS.md` `FC-16`)
+- **Context & Evidence:** Regulated financial archives (`31 CFR § 1020.320(d)`, `EU AMLR` Art. 76, `EU AI Act` Art. 12, `SR 11-7`/`SR 26-2`) must verify `100%` offline across 5–10 years spanning annual HSM/KMS key rotations, PQC upgrades, and emergency revocations. Raw per-role PEM parameters (`compiler_public_key_pem`, `reviewer_public_key_pem`, etc.) lacked role-capability binding (allowing lateral key escalation), lacked structural 1st/2nd-line Separation of Duties across roles, and lacked Sigstore/SCITT temporal anti-backdating.
+- **Decision:** Introduce Stratum-`S0` `argus_verify/trust_root.py` (`InstitutionalTrustRoot`, `KeyGovernanceRecord`, `11` explicit `KeyRole`s, `TrustVerificationVerdict`, `verify_institutional_trust_root`, `load_institutional_trust_root`) and `compute_any_public_key_id` in `crypto.py` (Ed25519 + pure/Hybrid FIPS 204 ML-DSA-65). Enforce: (1) strict role-capability authorization (`TRUST_KEY_ROLE_UNAUTHORIZED`); (2) 1st/2nd-line Separation of Duties (`SOD_PRINCIPAL_CONFLICT` forbidding any `principal_id` or `key_id` from holding `COMPILER` + `MLRO_REVIEWER` or `COMPILER` + `MRM_DOSSIER_SIGNER`); and (3) Sigstore/SCITT anti-backdating (`TRUST_KEY_REVOKED_OR_UNANCHORED`, `TRUST_KEY_EXPIRED_UNANCHORED`) requiring an independent SCITT timestamp `T_SCITT` strictly inside `[valid_from_utc, min(valid_until, revoked_at))` to validate rotated or revoked historical keys. Wire `trust_root` across `bundle.py`, `queue_completeness.py`, `dossier.py`, `kernel.py`, `cli.py` (`--trust-root`), `server.py`, and `mcp_server.py` while keeping all raw-PEM legacy paths 100% backward-compatible.
+- **Rejected Alternatives:** Embedding an X.509 PKIX certificate chain parser with online OCSP/CRL checks (breaks air-gapped offline determinism, expands ASN.1 attack surface, and fails when CAs expire after 10 years).
+- **Sacrifice:** Adds `2` new AST-locked SHA-256 domains (`argus.trust.root.v1`, `argus.trust.root.sig.v1`, bringing total to `74`) and requires institutions using `--trust-root` to publish an updated signed `InstitutionalTrustRoot` JSON alongside annual HSM rotations or emergency revocations.
+- **Condition for Revisiting:** Revisit if IETF SCITT standardizes a formal CBOR/COSE `TrustedRoot` wire schema superseding RFC-8785 JSON trust roots.
+
+---
+
+## ADR-012: Zero-Tipping-Off `pi_QUEUE` Finalization, `pi_TRACE` Verification Transport & In-Memory `pi_DOSSIER` Verification
+
+- **Status:** Accepted & Enforced (`M292`, `M293`, `M294`, `M295`, `tests/test_phase2_trust_root_and_transport.py`)
+- **Context & Evidence:** End-to-end compositional proof inspection uncovered 3 remaining cross-morphism seams: (1) `pi_QUEUE` verified `verification_status == "PASSED"` on `audit_receipt.json` without checking whether MLRO `TypedHole`s remained open, allowing alerts to be parked indefinitely in rev-1 `MLRO_HOLE_OPEN` drafts to evade the 30-day `31 CFR § 1020.320(b)(3)` clock; (2) `pi_TRACE` (`trajectory.py`) checked step hash chains and ledger digests without enforcing PCAA Verification Transport between `SQL_AUDIT` / `INTAKE_INGEST` / `SETTLEMENT_PROVE` `artifact_digest`s and `ledger.reconciliation`; and (3) `verify_mrm_examination_dossier` verified `VERIFIED_BUNDLE_ZIP` artifacts only when `dossier_root is not None`, silently skipping cryptographic bundle audit on in-memory dossiers, while `export_salt_redacted_bundle_zip` / `extract_verified_fincen_xml` / `extract_verified_goaml_xml` omitted `agent_trace_public_key_pem`.
+- **Decision:** (1) Seal zero-tipping-off integer `"unresolved_typed_hole_count"` (`0` SAR bits, leaving 14-leaf `SaltedClaimTree` untouched) into `audit_receipt.json`, cross-verify it against `manifest.json` in `bundle.py` (`M295`), and enforce `require_finalized_decisions=True` in `queue_completeness.py` (`QUEUE_DECISION_UNRESOLVED_TYPED_HOLE`, `M292`); (2) Enforce PCAA Verification Transport (`TRACE_UPSTREAM_PROOF_SWAP`, `M293`) in `trajectory.py` binding trace `artifact_digest`s to `ledger.reconciliation`; (3) Extend `read_hardened_bundle_zip` and `verify_bundle_zip` to accept `Path | bytes | bytearray | BytesIO`, verify `VERIFIED_BUNDLE_ZIP` both on-disk AND in-memory in `dossier.py` (`M294`), and forward `agent_trace_public_key_pem` + `trust_root` across all bundle extractors and CLI/Sidecar handlers.
+- **Rejected Alternatives:** Exposing `disposition` or `SAR_ESCALATION_DRAFT` inside `audit_receipt.json` (strictly forbidden by `31 U.S.C. § 5318(g)(2)` tipping-off law).
+- **Sacrifice:** Legacy receipts created before `v2.8` omitting `unresolved_typed_hole_count` require opting into `allow_legacy_unfinalized_receipts=True` when audited under `pi_QUEUE`.
+- **Condition for Revisiting:** Revisit if a future wire version (`argus-pc-sar-v2.0`) moves finalization state into a dedicated COSE SCITT receipt header.
+
+---
+
+## ADR-013: 4-Surface Hexagonal Kernel Unification (`SDK`, `CLI`, `Sidecar`, `MCP`)
+
+- **Status:** Accepted & Enforced (`scripts/pre_commit_guard.py::FOUR_SURFACE_KERNEL_ADOPTION_VIOLATION`, `HEXAGONAL_KERNEL_COERCION_CLONE_FORBIDDEN`, `tests/test_architecture_invariants.py`)
+- **Context & Evidence:** Direct inspection of all 4 delivery surfaces revealed diverging proposal and policy-pack coercion logic: `kernel.py::coerce_proposal` accepted `ProposedInvestigation`, `ClaimIRSubmission`, and bare `ClaimIR`, whereas `server.py::_resolve_sidecar_proposal` rejected bare `ClaimIR` inside `proposal`, `mcp_server.py::_resolve_proposal` rejected both `ClaimIRSubmission` and bare `ClaimIR` inside `proposal`, and `cli.py` duplicated inline coercion. Meanwhile `server.py::create_sidecar_app` had grown to `2,048 LOC` with a single `496-LOC` approval handler.
+- **Decision:** Consolidate `coerce_surface_proposal`, `coerce_policy_pack`, and `load_optional_trust_root` in Stratum-`S4` `argus_verify/kernel.py` (`< 500` LOC); delete private `_resolve_proposal`, `_resolve_sidecar_proposal`, and `_resolve_pack` clones; rewire all 4 delivery surfaces (`__init__.py`, `cli.py`, `server.py`, `mcp_server.py`) through `.kernel`; expose `trust_root` and `trust_evaluation_time_utc` uniformly across CLI, Sidecar, and MCP; and decompose `server.py::create_sidecar_app` (`2,048` -> `~125` LOC) via explicit `_SidecarRuntime`, 3 approval pipeline helpers, and 5 modular route-group registrars.
+- **Rejected Alternatives:** Keeping per-surface coercion helpers synchronized by convention or splitting `server.py` into 6 tiny FastAPI sub-modules (preserving single-file `server.py` avoids packaging/import churn while cutting max function LOC from `2,048` to `360`).
+- **Sacrifice:** Every new delivery surface added in the future MUST depend on Stratum-`S4` `argus_verify.kernel` and is statically forbidden from defining private proposal/policy coercion clones.
+- **Condition for Revisiting:** Revisit splitting `server.py` into FastAPI `APIRouter` sub-modules if HTTP route count exceeds 50 endpoints.
+
+---
+
+## ADR-014: AST Function Complexity Ceiling (`MAX_FUNCTION_LOC = 800`, 0 Exemptions) & Single-Owner `TRAJECTORY_VIOLATION_CODES`
+
+- **Status:** Accepted & Enforced (`scripts/pre_commit_guard.py::AST_FUNCTION_LOC_CEILING_EXCEEDED`, `SINGLE_OWNER_TRAJECTORY_CODES_VIOLATION`, `tests/test_architecture_invariants.py`)
+- **Context & Evidence:** Five core functions had accreted past `1,100 LOC` (`server.py::create_sidecar_app` `2,048`, `canary.py::_build_all_canary_results` `1,275`, `sql_proof.py::audit_sql_query` `1,181`, `bundle.py::verify_bundle_files` `1,161`, `verifier.py::verify_investigation` `1,147`), and `bundle.py` duplicated `trajectory.py`'s violation code set as a local `_trace_viol_codes` literal, risking silent drift whenever new trajectory violations (`TRACE_UPSTREAM_PROOF_SWAP`) were added.
+- **Decision:** Decompose all 5 mega-functions in-place into cohesive stage helpers with typed state containers (`_BundleAuditState`, `_SQLAuditContext`, `_SidecarRuntime`), export canonical `TRAJECTORY_VIOLATION_CODES` from `trajectory.py` (imported by `bundle.py` and `__init__.py`), and enforce a strict AST fitness ceiling of **`MAX_FUNCTION_LOC = 800`** (`0` exemptions) across `100%` of `argus_verify/**/*.py` in both `scripts/pre_commit_guard.py` and `tests/test_architecture_invariants.py`.
+- **Rejected Alternatives:** Setting a soft lint warning or exempting legacy mega-functions (allowlists permanently normalize complexity erosion).
+- **Sacrifice:** New multi-stage verification logic must be factored into cohesive typed helper stages (`< 800` LOC each) rather than appended onto existing orchestrators.
+- **Condition for Revisiting:** Consider tightening `MAX_FUNCTION_LOC` further (e.g., to `600` LOC) once `settlement_anchor.py::prove_upstream_settlement_completeness` (`777` LOC) and `ui/view_model.py::build_inspector_view_model` (`732` LOC) are decomposed.

@@ -33,7 +33,7 @@ def test_zero_runtime_import_cycles_and_strict_strata_dag() -> None:
     """Prove 0 Tarjan SCCs > 1 (top-level + lazy) and 0 upward stratum imports across argus_verify."""
     violations = check_architecture_invariants(REPO_ROOT)
     assert violations == [], f"Architectural DAG/bijection violations: {violations}"
-    assert len(MODULE_STRATA) >= 57
+    assert len(MODULE_STRATA) >= 59
 
 
 def test_sdk_lazy_export_and_type_checking_bijection() -> None:
@@ -363,6 +363,14 @@ def test_surface_parity_kernel_budget_dynamic_routes_and_mcp_bounded_sessions() 
     vb_props = openapi["components"]["schemas"]["VerifyBundleRequest"]["properties"]
     assert "scitt_quorum_b64" in vb_props
     assert "agent_trace_public_key_pem" in vb_props
+    assert "trust_root" in vb_props
+    assert "trust_evaluation_time_utc" in vb_props
+    pq_props = openapi["components"]["schemas"]["ProveQueueRequest"]["properties"]
+    assert "trust_root" in pq_props
+    assert "trust_evaluation_time_utc" in pq_props
+    dv_props = openapi["components"]["schemas"]["DossierVerifyRequest"]["properties"]
+    assert "trust_root" in dv_props
+    assert "governance_root_public_key_pem" in dv_props
     v_props = openapi["components"]["schemas"]["VerifyRequest"]["properties"]
     assert "agent_trace" in v_props
     assert "agent_trace_public_key_pem" in v_props
@@ -433,7 +441,39 @@ def test_all_compliance_mutants_statically_competent() -> None:
             failures.append(f"{m.mutant_id} ({m.module}): mutated source SyntaxError: {exc}")
 
     assert failures == [], "Incompetent compliance mutants detected:\n" + "\n".join(failures)
-    assert len(MUTANTS) >= 285
+    assert len(MUTANTS) >= 295
+
+
+def test_phase2_complexity_ceiling_kernel_adoption_and_single_owner_trace_codes() -> None:
+    """Enforce ADR-013 & ADR-014: 0 functions >= 800 LOC, 4-surface kernel.py, single-owner trace codes."""
+    from scripts.pre_commit_guard import FORBIDDEN_SURFACE_COERCION_HELPERS, MAX_FUNCTION_LOC
+
+    over_limit: list[str] = []
+    for py_file in sorted(PKG_ROOT.rglob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno is not None:
+                loc = node.end_lineno - node.lineno + 1
+                if loc >= MAX_FUNCTION_LOC:
+                    over_limit.append(f"{py_file.relative_to(REPO_ROOT).as_posix()}::{node.name}={loc}")
+    assert over_limit == [], f"Functions exceeding {MAX_FUNCTION_LOC}-LOC ceiling: {over_limit}"
+
+    for surf_file in ("server.py", "mcp_server.py"):
+        surf_tree = ast.parse((PKG_ROOT / surf_file).read_text(encoding="utf-8"))
+        defined = {
+            n.name for n in ast.walk(surf_tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        clones = sorted(defined & FORBIDDEN_SURFACE_COERCION_HELPERS)
+        assert clones == [], f"Forbidden private coercion clones in {surf_file}: {clones}"
+
+    for surf_file in ("__init__.py", "cli.py", "server.py", "mcp_server.py"):
+        surf_src = (PKG_ROOT / surf_file).read_text(encoding="utf-8")
+        assert ".kernel" in surf_src, f"Surface {surf_file} does not import argus_verify.kernel"
+
+    bundle_src = (PKG_ROOT / "bundle.py").read_text(encoding="utf-8")
+    assert "TRAJECTORY_VIOLATION_CODES" in bundle_src
+    assert "_trace_viol_codes" not in bundle_src
 
 
 def test_governance_docs_and_ci_metric_parity() -> None:
@@ -453,7 +493,22 @@ def test_governance_docs_and_ci_metric_parity() -> None:
     arch_md = REPO_ROOT / "ARCHITECTURE.md"
     assert arch_md.is_file(), "ARCHITECTURE.md ADR registry missing"
     arch_text = arch_md.read_text(encoding="utf-8")
-    for adr in ("ADR-001", "ADR-002", "ADR-003", "ADR-004", "ADR-005", "ADR-006"):
+    for adr in (
+        "ADR-001",
+        "ADR-002",
+        "ADR-003",
+        "ADR-004",
+        "ADR-005",
+        "ADR-006",
+        "ADR-007",
+        "ADR-008",
+        "ADR-009",
+        "ADR-010",
+        "ADR-011",
+        "ADR-012",
+        "ADR-013",
+        "ADR-014",
+    ):
         assert adr in arch_text, f"{adr} missing from ARCHITECTURE.md"
 
     claude_text = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
