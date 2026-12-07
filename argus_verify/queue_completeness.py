@@ -47,6 +47,7 @@ from .selective_disclosure import (
     verify_selective_disclosure,
 )
 from .transparency import InclusionProof, SignedTreeHead
+from .trust_root import InstitutionalTrustRoot
 
 QUEUE_COMPLETENESS_VERSION = "argus-queue-completeness-v1"
 QUEUE_MANIFEST_DOMAIN = b"argus.queue.manifest.v1"
@@ -303,7 +304,7 @@ def prove_alert_queue_completeness(
     queue_manifest: AlertQueueManifest | Mapping[str, Any] | Path | str,
     case_proofs: Sequence[QueueCaseProofEntry | SelectiveDisclosureProof | Mapping[str, Any]],
     *,
-    log_public_key_pem: bytes,
+    log_public_key_pem: bytes | None = None,
     authorized_policy_digests: Sequence[str] | None = None,
     compiler_public_key_pem: bytes | None = None,
     expected_log_id: str | None = None,
@@ -311,12 +312,18 @@ def prove_alert_queue_completeness(
     witness_cosignatures: Sequence[WitnessCosignature | Mapping[str, Any]] = (),
     max_decision_latency_hours: int = DEFAULT_MAX_DECISION_LATENCY_HOURS,
     require_ledger_digest_binding: bool = True,
+    require_finalized_decisions: bool = True,
+    allow_legacy_unfinalized_receipts: bool = False,
+    trust_root: InstitutionalTrustRoot | None = None,
+    evaluation_time_utc: str | None = None,
     signer: AnySigner | None = None,
     audited_at_utc: str | None = None,
 ) -> QueueCompletenessCertificate:
     """Prove 100% alert queue coverage against SCITT without revealing SAR existence (`pi_QUEUE`)."""
     if max_decision_latency_hours < 1:
         raise QueueCompletenessError("max_decision_latency_hours must be >= 1")
+    if log_public_key_pem is None and trust_root is None:
+        raise QueueCompletenessError("log_public_key_pem or trust_root is required for pi_QUEUE verification")
     manifest = (
         queue_manifest
         if isinstance(queue_manifest, AlertQueueManifest)
@@ -404,9 +411,30 @@ def prove_alert_queue_completeness(
             )
             continue
 
+        eff_log_pub_for_proof = log_public_key_pem
+        if eff_log_pub_for_proof is None and trust_root is not None:
+            log_rec, log_verdict = trust_root.resolve_key_for_role(
+                "SCITT_LOG",
+                key_id=proof.scitt_inclusion_proof.sth.key_id,
+                evaluation_time_utc=evaluation_time_utc,
+            )
+            if not log_verdict.verified or log_rec is None:
+                violations.append(
+                    QueueViolation(
+                        code="QUEUE_PROOF_CRYPTO_INVALID",
+                        case_id=label_case,
+                        message=(
+                            f"Trust root rejected SCITT_LOG key ({log_verdict.code}): "
+                            f"{log_verdict.detail or 'unauthorized'}"
+                        ),
+                    )
+                )
+                continue
+            eff_log_pub_for_proof = log_rec.public_key_bytes()
+
         ok_sd, sd_errs = verify_selective_disclosure(
             proof,
-            log_public_key_pem=log_public_key_pem,
+            log_public_key_pem=eff_log_pub_for_proof,
             expected_log_id=expected_log_id,
         )
         if not ok_sd:
@@ -419,9 +447,9 @@ def prove_alert_queue_completeness(
             )
             continue
 
-        # Verify receipt signature if compiler_public_key_pem is supplied
+        # Verify receipt signature via InstitutionalTrustRoot or explicit compiler_public_key_pem
         receipt = proof.scitt_leaf_payload
-        if compiler_public_key_pem is not None:
+        if compiler_public_key_pem is not None or trust_root is not None:
             rec_body = {k: v for k, v in receipt.items() if k not in ("receipt_digest", "receipt_signature")}
             rec_digest = canonical_digest(rec_body, domain=RECEIPT_DIGEST_DOMAIN)
             rec_sig = receipt.get("receipt_signature")
@@ -434,21 +462,44 @@ def prove_alert_queue_completeness(
                     )
                 )
                 continue
-            ok_rs, err_rs = verify_any_signature_envelope(
-                compiler_public_key_pem,
-                RECEIPT_SIG_DOMAIN,
-                rec_digest,
-                {str(k): str(v) for k, v in rec_sig.items()},
-            )
-            if not ok_rs:
-                violations.append(
-                    QueueViolation(
-                        code="QUEUE_RECEIPT_SIGNATURE_INVALID",
-                        case_id=label_case,
-                        message=f"Audit receipt compiler signature invalid: {err_rs}",
-                    )
+            sig_dict = {str(k): str(v) for k, v in rec_sig.items()}
+            if trust_root is not None:
+                t_ver = trust_root.verify_role_signature(
+                    sig_dict,
+                    required_role="COMPILER",
+                    domain=RECEIPT_SIG_DOMAIN,
+                    signed_digest=rec_digest,
+                    trusted_scitt_timestamp_utc=proof.scitt_inclusion_proof.sth.timestamp_utc,
+                    evaluation_time_utc=evaluation_time_utc,
                 )
-                continue
+                if not t_ver.verified:
+                    violations.append(
+                        QueueViolation(
+                            code="QUEUE_RECEIPT_SIGNATURE_INVALID",
+                            case_id=label_case,
+                            message=(
+                                f"Audit receipt trust-root COMPILER check failed [{t_ver.code}]: "
+                                f"{t_ver.detail or 'invalid'}"
+                            ),
+                        )
+                    )
+                    continue
+            if compiler_public_key_pem is not None:
+                ok_rs, err_rs = verify_any_signature_envelope(
+                    compiler_public_key_pem,
+                    RECEIPT_SIG_DOMAIN,
+                    rec_digest,
+                    sig_dict,
+                )
+                if not ok_rs:
+                    violations.append(
+                        QueueViolation(
+                            code="QUEUE_RECEIPT_SIGNATURE_INVALID",
+                            case_id=label_case,
+                            message=f"Audit receipt compiler signature invalid: {err_rs}",
+                        )
+                    )
+                    continue
 
         # Cross-bind disclosed fields to SCITT-logged audit_receipt fields
         inc = proof.scitt_inclusion_proof
@@ -510,6 +561,40 @@ def prove_alert_queue_completeness(
             )
             continue
 
+        # Zero-tipping-off MLRO TypedHole finalization check (M289 target): blocks parking alerts in
+        # perpetual rev-1 MLRO_HOLE_OPEN drafts to game the 30-day 31 CFR 1020.320(b)(3) SLA.
+        if require_finalized_decisions:
+            raw_hole_cnt = receipt.get("unresolved_typed_hole_count")
+            if raw_hole_cnt is None:
+                if not allow_legacy_unfinalized_receipts:
+                    violations.append(
+                        QueueViolation(
+                            code="QUEUE_DECISION_UNRESOLVED_TYPED_HOLE",
+                            case_id=case_id,
+                            message=(
+                                f"Audit receipt for case '{case_id}' omits unresolved_typed_hole_count; "
+                                "cannot prove decision finalization without MLRO hole-parking bypass"
+                            ),
+                            expected="0",
+                            observed="MISSING",
+                        )
+                    )
+                    continue
+            elif isinstance(raw_hole_cnt, bool) or not isinstance(raw_hole_cnt, int) or raw_hole_cnt != 0:
+                violations.append(
+                    QueueViolation(
+                        code="QUEUE_DECISION_UNRESOLVED_TYPED_HOLE",
+                        case_id=case_id,
+                        message=(
+                            f"Case '{case_id}' still carries {raw_hole_cnt!r} unresolved MLRO TypedHole(s); "
+                            "unapproved rev-1 drafts cannot satisfy 30-day BSA queue completeness"
+                        ),
+                        expected="0",
+                        observed=str(raw_hole_cnt),
+                    )
+                )
+                continue
+
         if disclosed_policy_digest is not None:
             observed_policies.add(disclosed_policy_digest)
 
@@ -563,12 +648,25 @@ def prove_alert_queue_completeness(
                 c if isinstance(c, WitnessCosignature) else WitnessCosignature.from_dict(dict(c))
                 for c in witness_cosignatures
             ]
-            q_ok, _verified_wids, q_errs = verify_witness_quorum(
-                latest_sth,
-                parsed_cosigs,
-                witness_quorum_policy,
-                log_public_key_pem=log_public_key_pem,
-            )
+            eff_quorum_log_pub = log_public_key_pem
+            if eff_quorum_log_pub is None and trust_root is not None:
+                q_log_rec, q_log_ver = trust_root.resolve_key_for_role(
+                    "SCITT_LOG",
+                    key_id=latest_sth.key_id,
+                    evaluation_time_utc=evaluation_time_utc,
+                )
+                if q_log_ver.verified and q_log_rec is not None:
+                    eff_quorum_log_pub = q_log_rec.public_key_bytes()
+            if eff_quorum_log_pub is None:
+                q_ok = False
+                q_errs = ["Unable to resolve authorized SCITT_LOG public key for witness quorum verification"]
+            else:
+                q_ok, _verified_wids, q_errs = verify_witness_quorum(
+                    latest_sth,
+                    parsed_cosigs,
+                    witness_quorum_policy,
+                    log_public_key_pem=eff_quorum_log_pub,
+                )
             quorum_ok = q_ok
             if not q_ok:
                 violations.append(

@@ -7,9 +7,30 @@ Zero mocks, deterministic offline cryptography, strict LF. Covers:
 """
 from __future__ import annotations
 
+import copy
+import json
+from pathlib import Path
+
 import pytest
 
+from argus_verify.bundle import (
+    compile_signed_bundle,
+    export_salt_redacted_bundle_zip,
+    extract_verified_fincen_xml,
+    resolve_typed_holes_and_reseal,
+    sign_approval_envelope,
+    verify_bundle_files,
+    verify_bundle_zip,
+    write_bundle_zip,
+)
 from argus_verify.canonical import sha256_hex
+from argus_verify.claim_ir import (
+    AggregateMetricBinding,
+    ClaimIR,
+    TemporalOwnershipBinding,
+    TypedHole,
+    compile_claim_ir_to_proposal,
+)
 from argus_verify.crypto import (
     APPROVAL_SIG_DOMAIN,
     BUNDLE_SIG_DOMAIN,
@@ -19,6 +40,27 @@ from argus_verify.crypto import (
     is_mldsa65_available,
     serialize_signature_envelope,
 )
+from argus_verify.dossier import compile_mrm_examination_dossier, verify_mrm_examination_dossier
+from argus_verify.ledger import CanonicalLedger
+from argus_verify.policy import us_bsa_institutional_policy_pack
+from argus_verify.proposer import ProposedInvestigation
+from argus_verify.queue_completeness import (
+    AlertQueueEntry,
+    AlertQueueManifest,
+    build_queue_case_proof_from_bundle_zip,
+    prove_alert_queue_completeness,
+)
+from argus_verify.sql_proof import (
+    SQLAuditConfig,
+    audit_sql_query,
+    load_csv_tables_to_readonly_sqlite,
+)
+from argus_verify.trajectory import (
+    AgentInvestigationTrace,
+    audit_proposal_against_trajectory,
+    sign_agent_trace,
+)
+from argus_verify.transparency import TransparencyLog
 from argus_verify.trust_root import (
     InstitutionalTrustRoot,
     KeyGovernanceRecord,
@@ -26,6 +68,7 @@ from argus_verify.trust_root import (
     load_institutional_trust_root,
     verify_institutional_trust_root,
 )
+from argus_verify.verifier import VerificationPolicy
 
 
 def test_trust_root_role_separation_and_sod_enforcement() -> None:
@@ -93,7 +136,9 @@ def test_trust_root_role_separation_and_sod_enforcement() -> None:
     # M288 verification-time check: forged unsigned root violating SoD is rejected
     bad_dict = valid_root.to_dict()
     bad_dict.pop("signature", None)
-    bad_dict["records"][1]["principal_id"] = "svc:compiler"
+    for rec_item in bad_dict["records"]:
+        if "MLRO_REVIEWER" in rec_item["allowed_roles"]:
+            rec_item["principal_id"] = "svc:compiler"
     bad_tr = InstitutionalTrustRoot.from_dict(bad_dict)
     ok_bad, bad_errs = verify_institutional_trust_root(bad_tr)
     assert not ok_bad
@@ -251,3 +296,454 @@ def test_trust_root_private_key_rejection_and_hybrid_pqc_roundtrip() -> None:
             trusted_scitt_timestamp_utc="2026-06-01T00:00:00Z",
         )
         assert verdict.verified and verdict.key_id == hyb.key_id
+
+
+def _make_phase2_structuring_ledger() -> CanonicalLedger:
+    return CanonicalLedger.build(
+        namespace="phase2_structuring",
+        entities=[
+            {"id": "ENT-S1", "entity_type": "BUSINESS", "name": "Apex Shell LLC", "country": "US"},
+            {"id": "ENT-S2", "entity_type": "BUSINESS", "name": "Harbor Export Ltd", "country": "US"},
+        ],
+        accounts=[
+            {"id": "ACCT-S1", "account_type": "CHECKING", "currency": "USD", "institution_name": "Meridian Bank"},
+            {"id": "ACCT-S2", "account_type": "CHECKING", "currency": "USD", "institution_name": "Atlantic Bank"},
+        ],
+        relationships=[
+            {"id": "REL-1", "entity_id": "ENT-S1", "account_id": "ACCT-S1", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            {"id": "REL-2", "entity_id": "ENT-S2", "account_id": "ACCT-S2", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {
+                "id": "TX-P2-1",
+                "event_type": "TRANSFER",
+                "source_account_id": "ACCT-S1",
+                "target_account_id": "ACCT-S2",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2025-06-15T10:00:00Z",
+                "posted_at": "2025-06-15T10:00:05Z",
+                "payment_format": "WIRE",
+            },
+            {
+                "id": "TX-P2-2",
+                "event_type": "TRANSFER",
+                "source_account_id": "ACCT-S1",
+                "target_account_id": "ACCT-S2",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2025-06-15T12:00:00Z",
+                "posted_at": "2025-06-15T12:00:05Z",
+                "payment_format": "WIRE",
+            },
+            {
+                "id": "TX-P2-3",
+                "event_type": "TRANSFER",
+                "source_account_id": "ACCT-S1",
+                "target_account_id": "ACCT-S2",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2025-06-15T14:00:00Z",
+                "posted_at": "2025-06-15T14:00:05Z",
+                "payment_format": "WIRE",
+            },
+        ],
+    )
+
+
+def _make_phase2_sar_proposal(
+    ledger: CanonicalLedger,
+    *,
+    case_id: str = "CASE-P2-01",
+    resolved_by: str | None = None,
+) -> tuple[ClaimIR, ProposedInvestigation]:
+    ir = ClaimIR(
+        case_id=case_id,
+        subject_id="ENT-S1",
+        aggregates=(
+            AggregateMetricBinding(
+                binding_id="AGG-1",
+                metric="SUM_BY_CURRENCY",
+                currency="USD",
+                event_ids=("TX-P2-1", "TX-P2-2", "TX-P2-3"),
+                claim_id="CLM-1",
+            ),
+        ),
+        ownerships=(
+            TemporalOwnershipBinding(
+                binding_id="OWN-1",
+                entity_id="ENT-S1",
+                account_id="ACCT-S1",
+                event_id="TX-P2-1",
+                claim_id="CLM-2",
+            ),
+        ),
+        typed_holes=(
+            TypedHole(
+                hole_id="HOLE-MLRO-P2",
+                hole_kind="QUALITATIVE_SUSPICION_OVERRIDE",
+                section="WHY",
+                summary="Independent MLRO judgment required on three split $9,500 wires.",
+                required_approver_role="MLRO",
+                resolved_by=resolved_by,
+                resolution_rationale=(
+                    "Independent MLRO confirmed structuring without commercial invoice."
+                    if resolved_by is not None
+                    else None
+                ),
+            ),
+        ),
+        methodology_note="Deterministic ClaimIR structuring proof across three split wires.",
+    )
+    prop, _ = compile_claim_ir_to_proposal(
+        ir,
+        ledger,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        contributors=["agent-proposer-1"],
+    )
+    return ir, prop
+
+
+def test_pi_queue_blocks_mlro_hole_parking_and_receipt_forgery(tmp_path: Path) -> None:
+    """M289 + M292 killer: blocks parking alerts in rev-1 MLRO_HOLE_OPEN drafts and receipt hole-count forgery."""
+    compiler_key = Ed25519Signer.generate()
+    mlro_key = Ed25519Signer.generate()
+    log_key = Ed25519Signer.generate()
+    tlog = TransparencyLog("p2-queue-log", log_key)
+    pack = us_bsa_institutional_policy_pack()
+    ver_pol = VerificationPolicy(bank_policy_pack=pack, allow_exact_policy_fallback=True)
+
+    led = _make_phase2_structuring_ledger()
+    _, prop_open = _make_phase2_sar_proposal(led, case_id="CASE-PARK-01", resolved_by=None)
+
+    # 1. Compile unapproved rev-1 draft (unresolved_typed_hole_count == 1)
+    b_open = compile_signed_bundle(
+        prop_open,
+        led,
+        compiler_key,
+        policy=ver_pol,
+        transparency_log=tlog,
+        include_fincen_xml=False,
+        compiled_at_utc="2025-06-16T10:00:00Z",
+    )
+    assert b_open.audit_receipt["unresolved_typed_hole_count"] == 1
+    z_open = write_bundle_zip(b_open, tmp_path / "open_rev1.zip")
+
+    # M292: Forging audit_receipt.json unresolved_typed_hole_count=0 on rev-1 bundle fails verify_bundle_files!
+    forged_rcpt = copy.deepcopy(b_open.audit_receipt)
+    forged_rcpt["unresolved_typed_hole_count"] = 0
+    forged_report = verify_bundle_files(
+        narrative_bytes=b_open.narrative_bytes,
+        manifest_bytes=b_open.manifest_bytes,
+        signatures_bytes=b_open.signatures_bytes,
+        audit_receipt_bytes=json.dumps(forged_rcpt, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        compiler_public_key_pem=compiler_key.public_key_pem(),
+    )
+    assert not forged_report.verified
+    assert any("unresolved_typed_hole_count" in e for e in forged_report.errors)
+
+    # M289: pi_QUEUE MUST reject parked rev-1 MLRO_HOLE_OPEN bundle fail-closed!
+    qman = AlertQueueManifest(
+        queue_id="Q-P2-01",
+        window_start_utc="2025-06-01T00:00:00Z",
+        window_end_utc="2025-06-30T23:59:59Z",
+        alerts=(
+            AlertQueueEntry(
+                case_id="CASE-PARK-01",
+                alerted_at_utc="2025-06-15T15:00:00Z",
+                expected_ledger_digest=led.ledger_digest(),
+            ),
+        ),
+    )
+    p_open = build_queue_case_proof_from_bundle_zip(z_open)
+    qcert_open = prove_alert_queue_completeness(
+        qman,
+        [p_open],
+        log_public_key_pem=log_key.public_key_pem(),
+        compiler_public_key_pem=compiler_key.public_key_pem(),
+        authorized_policy_digests=[pack.policy_digest()],
+    )
+    assert qcert_open.status == "FAILED"
+    assert any(v.code == "QUEUE_DECISION_UNRESOLVED_TYPED_HOLE" for v in qcert_open.violations)
+
+    # 2. Resolve MLRO TypedHole (rev-2) -> unresolved_typed_hole_count == 0 -> pi_QUEUE VERIFIED (0 SAR bits!)
+    z_rev2 = tmp_path / "final_rev2.zip"
+    b_rev2, _ = resolve_typed_holes_and_reseal(
+        z_open,
+        z_rev2,
+        reviewer_id="mlro-carol",
+        reviewer_signer=mlro_key,
+        compiler_signer=compiler_key,
+        hole_resolutions={"HOLE-MLRO-P2": "Independent MLRO confirmed structuring with zero commercial rationale."},
+        compiler_public_key_pem=compiler_key.public_key_pem(),
+        policy_pack=pack,
+        allow_exact_policy_fallback=True,
+        transparency_log=tlog,
+        include_fincen_xml=False,
+        compiled_at_utc="2025-06-17T10:00:00Z",
+        reviewed_at_utc="2025-06-17T10:05:00Z",
+    )
+    assert b_rev2.audit_receipt["unresolved_typed_hole_count"] == 0
+    p_rev2 = build_queue_case_proof_from_bundle_zip(z_rev2)
+    qcert_ok = prove_alert_queue_completeness(
+        qman,
+        [p_rev2],
+        log_public_key_pem=log_key.public_key_pem(),
+        compiler_public_key_pem=compiler_key.public_key_pem(),
+        authorized_policy_digests=[pack.policy_digest()],
+    )
+    assert qcert_ok.status == "VERIFIED"
+    assert qcert_ok.zero_sar_existence_disclosed is True
+
+
+def test_pi_trace_verification_transport_blocks_upstream_proof_swap() -> None:
+    """M290 killer: blocks stripping or swapping upstream SQL_AUDIT certificate between trace and ledger."""
+    sql_signer = Ed25519Signer.generate()
+    conn = load_csv_tables_to_readonly_sqlite(
+        {
+            "txs": (
+                "id,amount,currency,event_at\n"
+                "TX-P2-1,9500.00,USD,2025-06-15T10:00:00Z\n"
+                "TX-P2-2,9500.00,USD,2025-06-15T12:00:00Z\n"
+                "TX-P2-3,9500.00,USD,2025-06-15T14:00:00Z\n"
+            )
+        }
+    )
+    try:
+        cert1 = audit_sql_query(
+            "SELECT id, amount, currency, event_at FROM txs",
+            conn,
+            config=SQLAuditConfig(base_table="txs"),
+            signer=sql_signer,
+        )
+    finally:
+        conn.close()
+    assert cert1.status == "VERIFIED"
+
+    led_clean = _make_phase2_structuring_ledger()
+    led_bound = _make_phase2_structuring_ledger()
+    led_bound.reconciliation["sql_proof"] = {
+        "certificate_digest": cert1.certificate_digest(),
+        "status": cert1.status,
+        "certificate": cert1.to_dict(),
+    }
+    _, prop = _make_phase2_sar_proposal(led_bound, case_id="CASE-TR-01", resolved_by="mlro-carol")
+
+    trace = AgentInvestigationTrace.start("sess-tr-1", "CASE-TR-01", "ENT-S1").append_step(
+        "SQL_AUDIT",
+        status="PASSED",
+        summary="Verified complete SQL extraction",
+        artifact_digest=cert1.certificate_digest(),
+    )
+
+    # 1. Bound ledger matches trace artifact_digest -> passes cleanly!
+    viols_ok = audit_proposal_against_trajectory(prop, led_bound, trace)
+    assert viols_ok == []
+
+    # 2. Stripped sql_proof (present in trace, missing in ledger) -> TRACE_UPSTREAM_PROOF_SWAP!
+    viols_strip = audit_proposal_against_trajectory(prop, led_clean, trace)
+    assert any(v.code == "TRACE_UPSTREAM_PROOF_SWAP" for v in viols_strip)
+
+    # 3. Swapped sql_proof digest (D2 != D1) -> TRACE_UPSTREAM_PROOF_SWAP!
+    led_swapped = _make_phase2_structuring_ledger()
+    led_swapped.reconciliation["sql_proof"] = {
+        "certificate_digest": "f" * 64,
+        "status": "VERIFIED",
+    }
+    viols_swap = audit_proposal_against_trajectory(prop, led_swapped, trace)
+    assert any(v.code == "TRACE_UPSTREAM_PROOF_SWAP" for v in viols_swap)
+
+
+def test_end_to_end_trust_root_bundle_and_in_memory_dossier_parity(tmp_path: Path) -> None:
+    """M291 + TrustRoot E2E: 10-year offline bundle + in-memory dossier tamper detection + XML/redaction trace gate."""
+    gov_key = Ed25519Signer.generate()
+    comp_key = Ed25519Signer.generate()
+    mlro_key = Ed25519Signer.generate()
+    log_key = Ed25519Signer.generate()
+    trace_key = Ed25519Signer.generate()
+    mrm_key = Ed25519Signer.generate()
+    sql_key = Ed25519Signer.generate()
+
+    # Compiler key was valid in 2025, rotated at end of 2025, and later revoked in 2026-06-01!
+    trust_root = InstitutionalTrustRoot.build(
+        "BANK-P2-GLOBAL",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="svc:compiler-2025",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+                valid_until_utc="2025-12-31T23:59:59Z",
+                revoked_at_utc="2026-06-01T00:00:00Z",
+                revocation_reason="Annual HSM rotation & retirement",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="mlro:carol",
+                allowed_roles=("MLRO_REVIEWER",),
+                public_key_pem=mlro_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+                valid_until_utc="2027-12-31T23:59:59Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:scitt-log",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=log_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:agent-tracer",
+                allowed_roles=("AGENT_TRACE_SIGNER",),
+                public_key_pem=trace_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="mrm:validator-2nd-line",
+                allowed_roles=("MRM_DOSSIER_SIGNER",),
+                public_key_pem=mrm_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:sql-prover",
+                allowed_roles=("SQL_PROVER",),
+                public_key_pem=sql_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-02T00:00:00Z",
+        root_signer=gov_key,
+    )
+
+    tlog = TransparencyLog("p2-archival-log", log_key)
+    pack = us_bsa_institutional_policy_pack()
+    led = _make_phase2_structuring_ledger()
+    _, prop = _make_phase2_sar_proposal(led, case_id="CASE-HIST-2025", resolved_by="mlro-carol")
+    trace = sign_agent_trace(
+        AgentInvestigationTrace.start(
+            "sess-2025", "CASE-HIST-2025", "ENT-S1", created_at_utc="2025-06-16T09:00:00Z"
+        ).append_step(
+            "PROPOSAL_ATTEMPT",
+            status="PASSED",
+            summary="Verified structuring proposal",
+            ledger_digest=led.ledger_digest(),
+            provisional_hole_ids=("HOLE-MLRO-P2",),
+            recorded_at_utc="2025-06-16T09:05:00Z",
+        ),
+        trace_key,
+    )
+    bundle = compile_signed_bundle(
+        prop,
+        led,
+        comp_key,
+        policy=VerificationPolicy(
+            bank_policy_pack=pack,
+            allow_exact_policy_fallback=True,
+            agent_trace=trace,
+            agent_trace_public_key_pem=trace_key.public_key_pem(),
+        ),
+        transparency_log=tlog,
+        include_fincen_xml=True,
+        compiled_at_utc="2025-06-16T10:00:00Z",
+    )
+    approval = sign_approval_envelope(
+        bundle,
+        "mlro-carol",
+        mlro_key,
+        reviewed_at_utc="2025-06-16T10:15:00Z",
+    )
+    z_path = write_bundle_zip(bundle, tmp_path / "historical_2025.zip", approval=approval)
+
+    # 1. Year 2031 offline audit using ONLY trust_root (zero raw PEM args!) succeeds because SCITT proves 2025 inclusion!
+    rep_2031 = verify_bundle_zip(
+        z_path,
+        trust_root=trust_root,
+        trust_evaluation_time_utc="2031-06-16T10:00:00Z",
+        require_approval=True,
+        require_scitt=True,
+    )
+    assert rep_2031.verified, rep_2031.errors
+    assert rep_2031.compiler_signature_status == "VERIFIED"
+    assert rep_2031.reviewer_signature_status == "VERIFIED"
+    assert rep_2031.scitt_log_status == "VERIFIED"
+    assert rep_2031.agent_trace_status == "VERIFIED"
+
+    # 2. Role escalation inside approval.json: SQL_PROVER signing MLRO approval rejected by trust_root!
+    bad_approval = sign_approval_envelope(
+        bundle,
+        "mlro-carol",
+        sql_key,
+        reviewed_at_utc="2025-06-16T10:15:00Z",
+    )
+    z_bad_role = write_bundle_zip(bundle, tmp_path / "bad_role.zip", approval=bad_approval)
+    rep_bad_role = verify_bundle_zip(
+        z_bad_role,
+        trust_root=trust_root,
+        trust_evaluation_time_utc="2031-06-16T10:00:00Z",
+        require_approval=True,
+        require_scitt=True,
+    )
+    assert not rep_bad_role.verified
+    assert any("TRUST_KEY_ROLE_UNAUTHORIZED" in e for e in rep_bad_role.errors)
+
+    # 3. Salt redaction & FinCEN XML extraction now honor trust_root + agent_trace_public_key_pem!
+    redacted_out = export_salt_redacted_bundle_zip(
+        z_path,
+        tmp_path / "redacted.zip",
+        trust_root=trust_root,
+        trust_evaluation_time_utc="2031-06-16T10:00:00Z",
+        require_approval=True,
+        require_scitt=True,
+    )
+    assert redacted_out["verified"] is True and redacted_out["salts_stripped"] is True
+
+    xml_out = extract_verified_fincen_xml(
+        z_path,
+        trust_root=trust_root,
+        trust_evaluation_time_utc="2031-06-16T10:00:00Z",
+        require_approval=True,
+        require_scitt=True,
+        require_submission_ready_tin=False,
+    )
+    assert xml_out["verified"] is True
+
+    # 4. In-memory MRMExaminationDossier with InstitutionalTrustRoot + M291 in-memory .zip tamper catch!
+    dossier = compile_mrm_examination_dossier(
+        institution_id="BANK-P2-GLOBAL",
+        policy_pack=pack,
+        audience="SOVEREIGN_EXAMINER",
+        bundle_zip_paths=[z_path],
+        trust_root=trust_root,
+        governance_root_public_key_pem=gov_key.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-05T10:00:00Z",
+        signer=mrm_key,
+        compiled_at_utc="2026-06-05T10:00:00Z",
+    )
+    ok_dos, dos_errs, _ = verify_mrm_examination_dossier(
+        dossier,
+        trust_root=trust_root,
+        governance_root_public_key_pem=gov_key.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-05T10:00:00Z",
+    )
+    assert ok_dos, dos_errs
+
+    # M291: Embed a bundle signed by an UNTRUSTED/wrong key in an in-memory dossier; verification MUST fail even when SHA-256 matches!
+    rogue_dossier = compile_mrm_examination_dossier(
+        institution_id="BANK-P2-GLOBAL",
+        policy_pack=pack,
+        audience="SOVEREIGN_EXAMINER",
+        bundle_zip_paths=[z_bad_role],
+        compiler_public_key_pem=comp_key.public_key_pem(),
+        reviewer_public_key_pem=sql_key.public_key_pem(),
+        signer=mrm_key,
+        compiled_at_utc="2026-06-05T10:00:00Z",
+    )
+    ok_rogue, rogue_errs, _ = verify_mrm_examination_dossier(
+        rogue_dossier,
+        trust_root=trust_root,
+        governance_root_public_key_pem=gov_key.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-05T10:00:00Z",
+    )
+    assert not ok_rogue
+    assert any("Embedded case bundle" in e and "TRUST_KEY_ROLE_UNAUTHORIZED" in e for e in rogue_errs)
+

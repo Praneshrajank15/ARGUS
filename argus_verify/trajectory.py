@@ -60,6 +60,20 @@ _INDEPENDENT_MLRO_ROLES: frozenset[str] = frozenset({
     "BSA_OFFICER",
     "SENIOR_INVESTIGATOR",
 })
+TRAJECTORY_VIOLATION_CODES: frozenset[str] = frozenset({
+    "TRACE_HASH_CHAIN_BROKEN",
+    "TRACE_SIGNATURE_INVALID",
+    "TRACE_SUBJECT_OR_LEDGER_SWAP",
+    "AGENT_RATIONALIZATION_SUPPRESSED_RED_FLAG",
+    "TRACE_TYPED_HOLE_DROPPED",
+    "TRACE_WINDOW_SHRINK_EVASION",
+    "TRACE_UPSTREAM_PROOF_SWAP",
+})
+_UPSTREAM_PROOF_TRANSPORT_BINDINGS: tuple[tuple[str, str, str], ...] = (
+    ("SQL_AUDIT", "sql_proof", "certificate_digest"),
+    ("INTAKE_INGEST", "intake_mapping", "certificate_digest"),
+    ("SETTLEMENT_PROVE", "settlement_anchor", "anchor_digest"),
+)
 
 
 class TrajectoryError(ValueError):
@@ -528,6 +542,43 @@ def audit_proposal_against_trajectory(
                     ),
                     expected=ledger.ledger_digest(),
                     observed=step.ledger_digest,
+                )
+            )
+
+    # PCAA Verification Transport (M290 target): upstream proof artifacts observed in PASSED trace
+    # steps MUST match the certificate digest pinned into ledger.reconciliation (blocks strip/swap).
+    for step_kind, recon_key, digest_field in _UPSTREAM_PROOF_TRANSPORT_BINDINGS:
+        matched_steps = [
+            s
+            for s in trace.steps
+            if s.kind == step_kind
+            and s.status == "PASSED"
+            and s.artifact_digest is not None
+            and (s.ledger_digest is None or s.ledger_digest in valid_ledger_digests)
+        ]
+        if not matched_steps:
+            continue
+        expected_artifact_digest = matched_steps[-1].artifact_digest
+        assert expected_artifact_digest is not None
+        raw_meta = ledger.reconciliation.get(recon_key)
+        observed_digest = (
+            str(raw_meta[digest_field])
+            if isinstance(raw_meta, Mapping) and raw_meta.get(digest_field) is not None
+            else None
+        )
+        if observed_digest != expected_artifact_digest:
+            violations.append(
+                TrajectoryViolation(
+                    code="TRACE_UPSTREAM_PROOF_SWAP",
+                    field=f"ledger.reconciliation.{recon_key}.{digest_field}",
+                    message=(
+                        f"Verification-transport mismatch for {step_kind}: trace step "
+                        f"{matched_steps[-1].step_index} verified artifact_digest "
+                        f"{expected_artifact_digest[:12]}..., but ledger.reconciliation.{recon_key} "
+                        f"pins {observed_digest[:12] + '...' if observed_digest else 'MISSING'}"
+                    ),
+                    expected=expected_artifact_digest,
+                    observed=observed_digest or "MISSING",
                 )
             )
 

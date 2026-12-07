@@ -276,12 +276,12 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.verifier",
         description="BUG_4 regression: restrict fabricated geography audit to WHERE section only",
         target=(
-            "            # 4h. Fabricated geography / jurisdiction check (incl. OFAC/FATF)\n"
-            "            if pol.strict_geography_audit:"
+            "    # 4h. Fabricated geography / jurisdiction check (incl. OFAC/FATF)\n"
+            "    if pol.strict_geography_audit:"
         ),
         replacement=(
-            "            # 4h. Fabricated geography / jurisdiction check (incl. OFAC/FATF)\n"
-            "            if pol.strict_geography_audit and is_where_section:"
+            "    # 4h. Fabricated geography / jurisdiction check (incl. OFAC/FATF)\n"
+            "    if pol.strict_geography_audit and is_where_section:"
         ),
         fast_tests=("tests/test_claim_ir_and_policy_compiler.py::test_bug4_and_m05_all_section_prose_audit_ofac_multiword_and_unicode",),
     ),
@@ -714,7 +714,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M67",
         module="argus_verify.bundle",
         description="BUG_13a regression: ignore embedded policy_pack.json during offline verify_bundle_zip",
-        target="        effective_policy_pack = policy_pack or embedded_policy_pack",
+        target="        effective_policy_pack = policy_pack or state.embedded_policy_pack",
         replacement="        effective_policy_pack = policy_pack",
         fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug13a_offline_self_contained_policy_pack_achieves_verified_and_rejects_deletion",),
     ),
@@ -722,8 +722,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M68",
         module="argus_verify.bundle",
         description="BUG_8c regression: skip full embedded_ledger.ledger_digest() == ledger_digest check",
-        target="            if recomputed_ledger_digest != ledger_digest:",
-        replacement="            if False and recomputed_ledger_digest != ledger_digest:",
+        target="            if recomputed_ledger_digest != state.ledger_digest:",
+        replacement="            if False and recomputed_ledger_digest != state.ledger_digest:",
         fast_tests=("tests/test_cose_scitt_and_replay.py::test_bug8c_full_ledger_snapshot_uncited_tx_tamper_rejected",),
     ),
     ComplianceMutant(
@@ -1779,15 +1779,17 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.verifier",
         description="D5 narrative side-door regression: skip factual grounding on proposal.interpretations",
         target=(
-            "        for interp in proposal.interpretations:\n"
-            "            _audit_grounded_prose_block(\n"
-            '                f"interpretations[{interp.interpretation_id}].text",\n'
-            '                f"interpretations[{interp.interpretation_id}].text",\n'
-            "                interp.text,\n"
-            "                run_safety_checks=False,\n"
-            "            )"
+            "    for interp in proposal.interpretations:\n"
+            "        narrative_amounts_checked += _audit_single_prose_block(\n"
+            "            ctx,\n"
+            '            f"interpretations[{interp.interpretation_id}].text",\n'
+            '            f"interpretations[{interp.interpretation_id}].text",\n'
+            "            interp.text,\n"
+            "            violations,\n"
+            "            run_safety_checks=False,\n"
+            "        )"
         ),
-        replacement="        for _interp in ():\n            pass",
+        replacement="    for _interp in ():\n        pass",
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d5_auxiliary_prose_grounding_side_door_closed",),
     ),
     ComplianceMutant(
@@ -1795,17 +1797,19 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.verifier",
         description="D5 narrative side-door regression: skip factual grounding on proposal.typed_holes",
         target=(
-            "        for hole in proposal.typed_holes:\n"
-            '            hole_is_off_ledger = hole.hole_kind in ("OFF_LEDGER_EVIDENCE", "EXTERNAL_LAW_ENFORCEMENT_REFERRAL")\n'
-            "            _audit_grounded_prose_block(\n"
-            '                f"typed_holes[{hole.hole_id}].summary",\n'
-            '                f"typed_holes[{hole.hole_id}].summary",\n'
-            "                hole.summary,\n"
-            "                run_safety_checks=False,\n"
-            "                check_dates=not hole_is_off_ledger,\n"
-            "            )"
+            "    for hole in proposal.typed_holes:\n"
+            '        hole_is_off_ledger = hole.hole_kind in ("OFF_LEDGER_EVIDENCE", "EXTERNAL_LAW_ENFORCEMENT_REFERRAL")\n'
+            "        narrative_amounts_checked += _audit_single_prose_block(\n"
+            "            ctx,\n"
+            '            f"typed_holes[{hole.hole_id}].summary",\n'
+            '            f"typed_holes[{hole.hole_id}].summary",\n'
+            "            hole.summary,\n"
+            "            violations,\n"
+            "            run_safety_checks=False,\n"
+            "            check_dates=not hole_is_off_ledger,\n"
+            "        )"
         ),
-        replacement="        for hole in ():\n            pass",
+        replacement="    for hole in ():\n        pass",
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_d5_auxiliary_prose_grounding_side_door_closed",),
     ),
     ComplianceMutant(
@@ -1897,11 +1901,11 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.bundle",
         description="C1 PQC key-reuse regression: drop SPKI component overlap check between compiler and reviewer keys",
         target=(
-            "            if compiler_public_key_pem is not None and reviewer_public_key_pem is not None:\n"
-            "                if _pem_spki_components(compiler_public_key_pem) & _pem_spki_components(reviewer_public_key_pem):\n"
-            "                    same_key_reuse = True"
+            "        if compiler_public_key_pem is not None and reviewer_public_key_pem is not None:\n"
+            "            if _pem_spki_components(compiler_public_key_pem) & _pem_spki_components(reviewer_public_key_pem):\n"
+            "                same_key_reuse = True"
         ),
-        replacement="            if False and compiler_public_key_pem is not None:\n                same_key_reuse = True",
+        replacement="        if False and compiler_public_key_pem is not None:\n            same_key_reuse = True",
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_c1_c2_m1_m4_self_approval_bypasses_and_policy_strip_downgrade_blocked",),
     ),
     ComplianceMutant(
@@ -1965,12 +1969,12 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.verifier",
         description="H5 claim side-door regression: skip factual prose grounding on factual_claims[*].statement",
         target=(
-            "        for clm_idx, clm in enumerate(proposal.factual_claims):\n"
-            "            clm_extra_amts: dict[str, set[Decimal]] = {}"
+            "    for clm_idx, clm in enumerate(proposal.factual_claims):\n"
+            "        clm_extra_amts: dict[str, set[Decimal]] = {}"
         ),
         replacement=(
-            "        for clm_idx, clm in ():\n"
-            "            clm_extra_amts: dict[str, set[Decimal]] = {}"
+            "    for clm_idx, clm in ():\n"
+            "        clm_extra_amts: dict[str, set[Decimal]] = {}"
         ),
         fast_tests=("tests/test_frontier_closure_d1_d13.py::test_adversarial_h5_p0_m2_m3_prose_side_doors_count_boundaries_and_fx_rate_guards",),
     ),
@@ -2035,8 +2039,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M191",
         module="argus_verify.bundle",
         description="Pillar-1 offline audit regression: force claim_ir_status VERIFIED even when CLAIM_IR_COMPILATION_MISMATCH occurred",
-        target='            claim_ir_failed = any(v.code == "CLAIM_IR_COMPILATION_MISMATCH" for v in recheck.violations)',
-        replacement="            claim_ir_failed = False",
+        target='        claim_ir_failed = any(v.code == "CLAIM_IR_COMPILATION_MISMATCH" for v in recheck.violations)',
+        replacement="        claim_ir_failed = False",
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar1_no_threshold_breach_reversal_clearance_and_bundle_offline_proof",),
     ),
     ComplianceMutant(
@@ -2100,16 +2104,16 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M198",
         module="argus_verify.bundle",
         description="Pillar-2 offline audit regression: bypass SettlementAnchorCertificate signature verification inside verify_bundle_files",
-        target="                if ok_sa and not sa_local_errs:",
-        replacement="                if True:",
+        target="            if ok_sa and not sa_local_errs:",
+        replacement="            if True:",
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_fedwire_pacs004_camt053_four_way_anchor_and_offline_bundle",),
     ),
     ComplianceMutant(
         mutant_id="M199",
         module="argus_verify.verifier",
         description="Pillar-3 F1 regression: apply US postal homonym masking even when US is absent from ledger jurisdictions",
-        target='                if "US" in allowed_geo_codes:\n                    geo_scan_block = _mask_us_postal_homonyms(geo_scan_block)',
-        replacement="                if True:\n                    geo_scan_block = _mask_us_postal_homonyms(geo_scan_block)",
+        target='        if "US" in ctx.allowed_geo_codes:\n            geo_scan_block = _mask_us_postal_homonyms(geo_scan_block)',
+        replacement="        if True:\n            geo_scan_block = _mask_us_postal_homonyms(geo_scan_block)",
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar3_precision_fixes_f1_f2_f3_and_adversarial_controls",),
     ),
     ComplianceMutant(
@@ -2350,8 +2354,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M222",
         module="argus_verify.bundle",
         description="v2.3 S1 6-Morphism pi_INTAKE regression: ignore failed IntakeMappingCertificate verification in verify_bundle_files",
-        target="                if ok_im and not im_local_errs:\n                    intake_mapping_status = (",
-        replacement="                if True or (ok_im and not im_local_errs):\n                    intake_mapping_status = (",
+        target="            if ok_im and not im_local_errs:\n                state.intake_mapping_status = (",
+        replacement="            if True or (ok_im and not im_local_errs):\n                state.intake_mapping_status = (",
         fast_tests=("tests/test_v23_kms_interbank_travel_btl_closure.py::test_s1_tms_per_pair_valid_from_double_posting_signed_cert_and_6morphism_bundle",),
     ),
     ComplianceMutant(

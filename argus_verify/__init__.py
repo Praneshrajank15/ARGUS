@@ -1858,6 +1858,9 @@ if TYPE_CHECKING:
         TRACE_SPEC_VERSION as TRACE_SPEC_VERSION,
     )
     from .trajectory import (
+        TRAJECTORY_VIOLATION_CODES as TRAJECTORY_VIOLATION_CODES,
+    )
+    from .trajectory import (
         AgentInvestigationTrace as AgentInvestigationTrace,
     )
     from .trajectory import (
@@ -2861,6 +2864,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "AGENT_TRACE_SIG_DOMAIN",
         "AGENT_TRACE_STEP_DOMAIN",
         "TRACE_SPEC_VERSION",
+        "TRAJECTORY_VIOLATION_CODES",
         "AgentInvestigationTrace",
         "AgentTraceStep",
         "TraceStepKind",

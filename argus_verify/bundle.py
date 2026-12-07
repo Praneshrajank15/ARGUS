@@ -87,6 +87,9 @@ from .policy import (
     extract_subject_policy_metrics,
 )
 from .proof_envelopes import (
+    INTAKE_MAPPING_SIG_DOMAIN,
+    SETTLEMENT_ANCHOR_SIG_DOMAIN,
+    SQL_PROOF_SIG_DOMAIN,
     IntakeMappingCertificate,
     SettlementAnchorCertificate,
     SQLCompletenessCertificate,
@@ -103,8 +106,14 @@ from .proposer import (
 )
 from .selective_disclosure import SaltedClaimTree, verify_salted_claim_tree
 from .smt_policy import SMTConfig, is_smt_available
-from .trajectory import AgentInvestigationTrace, verify_agent_trace_integrity
+from .trajectory import (
+    AGENT_TRACE_SIG_DOMAIN,
+    TRAJECTORY_VIOLATION_CODES,
+    AgentInvestigationTrace,
+    verify_agent_trace_integrity,
+)
 from .transparency import InclusionProof, SignedTreeHead, TransparencyLog, verify_inclusion_proof
+from .trust_root import InstitutionalTrustRoot
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
 PAYLOAD_DIGEST_DOMAIN = b"argus.bundle.payload.v1"
@@ -728,6 +737,7 @@ def compile_signed_bundle(
         "claims_checked": ver.claims_checked,
         "narrative_amounts_checked": ver.narrative_amounts_checked,
         "verification_status": ver.status,
+        "unresolved_typed_hole_count": len(unresolved_holes),
         "compiler_key_id": compiler_signer.key_id,
         "bsa_tipping_off_redacted": True,
         "notice": (
@@ -1081,19 +1091,32 @@ def _write_deterministic_zip_member(zf: zipfile.ZipFile, arcname: str, data: byt
 
 
 def read_hardened_bundle_zip(
-    zip_path: Path,
+    zip_path: Path | bytes | bytearray | io.BytesIO,
     *,
     max_uncompressed_bytes: int = MAX_BUNDLE_UNCOMPRESSED_BYTES,
     max_compression_ratio: float = MAX_BUNDLE_COMPRESSION_RATIO,
 ) -> dict[str, bytes]:
-    """Read and validate a .zip bundle archive against ZipSlip, ZIP bombs, duplicate entries & unsigned members."""
+    """Read and validate a .zip bundle archive (path or in-memory bytes) against ZipSlip, ZIP bombs & unsigned members."""
     try:
-        file_size = zip_path.stat().st_size
-        if file_size > max_uncompressed_bytes:
-            raise BundleSecurityError(
-                f"ZIP archive file size ({file_size}) exceeds maximum ({max_uncompressed_bytes} bytes)"
-            )
-        raw_archive_bytes = zip_path.read_bytes()
+        if isinstance(zip_path, (bytes, bytearray)):
+            raw_archive_bytes = bytes(zip_path)
+            if len(raw_archive_bytes) > max_uncompressed_bytes:
+                raise BundleSecurityError(
+                    f"ZIP archive file size ({len(raw_archive_bytes)}) exceeds maximum ({max_uncompressed_bytes} bytes)"
+                )
+        elif isinstance(zip_path, io.BytesIO):
+            raw_archive_bytes = zip_path.getvalue()
+            if len(raw_archive_bytes) > max_uncompressed_bytes:
+                raise BundleSecurityError(
+                    f"ZIP archive file size ({len(raw_archive_bytes)}) exceeds maximum ({max_uncompressed_bytes} bytes)"
+                )
+        else:
+            file_size = zip_path.stat().st_size
+            if file_size > max_uncompressed_bytes:
+                raise BundleSecurityError(
+                    f"ZIP archive file size ({file_size}) exceeds maximum ({max_uncompressed_bytes} bytes)"
+                )
+            raw_archive_bytes = zip_path.read_bytes()
     except BundleSecurityError:
         raise
     except OSError as exc:
@@ -1684,103 +1707,103 @@ def resolve_typed_holes_and_reseal(
     return resealed, approval
 
 
-def verify_bundle_files(
+@dataclass
+class _BundleAuditState:
+    """Mutable offline verification state accumulated across verify_bundle_files stages."""
+
+    computed_payload_digest: str
+    manifest: dict[str, Any]
+    signatures: dict[str, Any]
+    ledger_digest: str
+    manifest_policy_digest: str | None
+    field_merkle_root: str
+    classification: str
+    disposition: str
+    errors: list[str] = field(default_factory=list)
+    policy_status: str = "NOT_PINNED"
+    embedded_policy_pack: BankPolicyPack | None = None
+    receipt_doc_parsed: dict[str, Any] | None = None
+    manifest_sql_digest: str | None = None
+    sql_proof_status: str = "NOT_PINNED"
+    embedded_sql_cert_obj: SQLCompletenessCertificate | None = None
+    scitt_status: str = "NOT_SUPPLIED"
+    verified_scitt_sth: SignedTreeHead | None = None
+    verified_cose_meta: tuple[str | None, int, int] | None = None
+    trusted_scitt_timestamp_utc: str | None = None
+    resolved_log_public_key_pem: bytes | None = None
+    witness_quorum_status: str = "NOT_PINNED"
+    witness_cosignature_count: int = 0
+    compiler_sig_status: str = "FAILED"
+    compiler_principal_id: str | None = None
+    resolved_compiler_public_key_pem: bytes | None = None
+    reviewer_sig_status: str = "NOT_SUPPLIED"
+    claim_status: str = "FAILED"
+    claims_checked: int = 0
+    rechecked_totals: dict[str, str] | None = None
+    settlement_anchor_digest: str | None = None
+    settlement_anchor_status: str = "NOT_PINNED"
+    intake_mapping_digest: str | None = None
+    intake_mapping_status: str = "NOT_PINNED"
+    verified_ingestion_contract: str = "LEGACY_UNTRUSTED_PROSE_V1"
+    verified_claim_ir_digest: str | None = None
+    claim_ir_status: str = "NOT_PINNED"
+    agent_trace_digest: str | None = None
+    agent_trace_status: str = "NOT_PINNED"
+    fincen_status: str = "NOT_INCLUDED"
+    provenance_status: str = "NOT_CHECKED_ORIGINAL_FILES_NOT_SUPPLIED"
+    provenance_checked: int = 0
+
+
+def _resolve_manifest_unresolved_hole_count(
+    manifest: Mapping[str, Any],
+    errors: list[str],
     *,
-    narrative_bytes: bytes,
-    manifest_bytes: bytes,
-    signatures_bytes: bytes,
-    fincen_xml_bytes: bytes | None = None,
-    approval_bytes: bytes | None = None,
-    audit_receipt_bytes: bytes | None = None,
-    scitt_receipt_bytes: bytes | None = None,
-    scitt_cose_bytes: bytes | None = None,
-    scitt_statement_bytes: bytes | None = None,
-    scitt_quorum_bytes: bytes | None = None,
-    policy_pack_bytes: bytes | None = None,
-    salts_bytes: bytes | None = None,
-    compiler_public_key_pem: bytes | None = None,
-    reviewer_public_key_pem: bytes | None = None,
-    log_public_key_pem: bytes | None = None,
-    expected_log_id: str | None = None,
-    witness_quorum_policy: WitnessQuorumPolicy | None = None,
-    source_files_by_id: dict[str, bytes] | None = None,
-    policy_pack: BankPolicyPack | None = None,
-    expected_policy_digest: str | None = None,
-    smt_config: SMTConfig | None = None,
-    allow_exact_policy_fallback: bool = False,
-    sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,
-    sql_public_key_pem: bytes | None = None,
-    expected_sql_proof_digest: str | None = None,
-    settlement_public_key_pem: bytes | None = None,
-    expected_settlement_anchor_digest: str | None = None,
-    intake_public_key_pem: bytes | None = None,
-    expected_intake_mapping_digest: str | None = None,
-    agent_trace_public_key_pem: bytes | None = None,
-    require_approval: bool = False,
-    require_scitt: bool = False,
-    require_witness_quorum: bool = False,
-    require_embedded_policy_file: bool = False,
-    expected_knowledge_cutoff_utc: str | None = None,
-) -> OfflineAuditReport:
-    """Offline auditor verifier: checks Ed25519 signatures, SCITT inclusion, RFC-8785, claims, FinCEN XML & CSVs."""
-    errors: list[str] = []
-
-    narrative_hash = sha256_hex(narrative_bytes)
-    manifest_hash = sha256_hex(manifest_bytes)
-    fincen_hash = sha256_hex(fincen_xml_bytes) if fincen_xml_bytes is not None else None
-    computed_payload_digest = compute_bundle_payload_digest(narrative_hash, manifest_hash, fincen_hash)
-
-    try:
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
-        if canonical_json(manifest) != manifest_bytes:
-            errors.append("Manifest bytes are not canonical RFC-8785")
-    except Exception as exc:
-        return OfflineAuditReport(
-            verified=False,
-            payload_digest=computed_payload_digest,
-            ledger_digest="",
-            field_merkle_root="",
-            compiler_signature_status="FAILED",
-            reviewer_signature_status="NOT_CHECKED",
-            scitt_log_status="NOT_CHECKED",
-            claim_verification_status="FAILED",
-            fincen_xml_status="NOT_CHECKED",
-            provenance_status="NOT_CHECKED",
-            provenance_files_checked=0,
-            claims_checked=0,
-            classification="UNKNOWN",
-            disposition="UNKNOWN",
-            errors=[f"Invalid manifest JSON: {exc}"],
-            verification_limits="Malformed bundle manifest.",
+    record_error: bool = True,
+) -> int:
+    case_meta_hdr = manifest.get("case") or {}
+    raw_hole_cnt = case_meta_hdr.get("unresolved_typed_hole_count")
+    if raw_hole_cnt is not None and (isinstance(raw_hole_cnt, bool) or not isinstance(raw_hole_cnt, int) or raw_hole_cnt < 0):
+        if record_error:
+            errors.append(f"Manifest unresolved_typed_hole_count must be a non-negative integer, got {raw_hole_cnt!r}")
+        return 1
+    cnt = int(raw_hole_cnt or 0)
+    if cnt == 0:
+        cnt = sum(
+            1 for h in (case_meta_hdr.get("typed_holes") or [])
+            if isinstance(h, dict) and not h.get("resolved_by")
         )
+    return cnt
 
-    try:
-        signatures = json.loads(signatures_bytes.decode("utf-8"))
-    except Exception as exc:
-        signatures = {}
-        errors.append(f"Invalid signatures.json: {exc}")
 
-    ledger_digest = str((manifest.get("ledger") or {}).get("ledger_digest", ""))
-    manifest_policy_digest = (manifest.get("verification") or {}).get("policy_digest")
-    if manifest_policy_digest is None and isinstance(manifest.get("policy"), dict):
-        manifest_policy_digest = manifest["policy"].get("policy_digest")
-    field_merkle_root = str(signatures.get("field_merkle_root", ""))
-    classification = str(manifest.get("classification", "UNKNOWN"))
-    disposition = str(manifest.get("disposition", "SAR_ESCALATION_DRAFT"))
+def _verify_bundle_receipt_salts_and_policy(
+    state: _BundleAuditState,
+    *,
+    narrative_hash: str,
+    fincen_hash: str | None,
+    audit_receipt_bytes: bytes | None,
+    salts_bytes: bytes | None,
+    policy_pack_bytes: bytes | None,
+    policy_pack: BankPolicyPack | None,
+    expected_policy_digest: str | None,
+    require_embedded_policy_file: bool,
+) -> None:
+    """Stage 1: Core manifest/signatures bindings, audit_receipt structure, salts Merkle tree & policy pack."""
+    manifest = state.manifest
+    signatures = state.signatures
+    errors = state.errors
 
     if manifest.get("narrative_sha256") != narrative_hash:
         errors.append("Manifest narrative_sha256 does not match narrative.txt bytes")
     if manifest.get("fincen_xml_sha256") != fincen_hash:
         errors.append("Manifest fincen_xml_sha256 does not match fincen_sar.xml presence/bytes")
-    if signatures.get("payload_digest") != computed_payload_digest:
+    if signatures.get("payload_digest") != state.computed_payload_digest:
         errors.append("signatures.json payload_digest does not match recomputed bundle digest")
-    if "policy_digest" in signatures and signatures.get("policy_digest") != manifest_policy_digest:
+    if "policy_digest" in signatures and signatures.get("policy_digest") != state.manifest_policy_digest:
         errors.append("signatures.json policy_digest does not match manifest policy_digest")
     if manifest.get("filing_status") != "REVIEW_PACKAGE_NOT_FILED":
         errors.append("Manifest missing explicit REVIEW_PACKAGE_NOT_FILED status")
 
-    # Policy digest & embedded canonical policy_pack.json pinning check
-    policy_status = "PINNED_NOT_RECHECKED" if manifest_policy_digest else "NOT_PINNED"
+    state.policy_status = "PINNED_NOT_RECHECKED" if state.manifest_policy_digest else "NOT_PINNED"
     manifest_policy_obj = manifest.get("policy") if isinstance(manifest.get("policy"), dict) else None
     pinned_policy_pack_sha = (
         str(manifest_policy_obj["policy_pack_sha256"])
@@ -1788,32 +1811,32 @@ def verify_bundle_files(
         else None
     )
     if "policy_pack_sha256" in signatures and signatures.get("policy_pack_sha256") != pinned_policy_pack_sha:
-        policy_status = "FAILED"
+        state.policy_status = "FAILED"
         errors.append("signatures.json policy_pack_sha256 does not match manifest policy metadata")
 
-    receipt_doc_parsed: dict[str, Any] | None = None
     expected_total_fields = (
         int(signatures["total_committed_fields"])
         if isinstance(signatures.get("total_committed_fields"), int)
         and not isinstance(signatures.get("total_committed_fields"), bool)
         else None
     )
+    manifest_hole_cnt = _resolve_manifest_unresolved_hole_count(manifest, errors, record_error=False)
     if audit_receipt_bytes is not None:
         try:
             _rcpt_check = json.loads(audit_receipt_bytes.decode("utf-8"))
             if not isinstance(_rcpt_check, dict):
                 raise ValueError("audit_receipt.json must decode to a JSON object")
-            receipt_doc_parsed = _rcpt_check
+            state.receipt_doc_parsed = _rcpt_check
             if canonical_json(_rcpt_check) != audit_receipt_bytes:
                 errors.append("audit_receipt.json bytes are not canonical RFC-8785")
-            if "policy_digest" in _rcpt_check and _rcpt_check.get("policy_digest") != manifest_policy_digest:
-                policy_status = "FAILED"
+            if "policy_digest" in _rcpt_check and _rcpt_check.get("policy_digest") != state.manifest_policy_digest:
+                state.policy_status = "FAILED"
                 errors.append("audit_receipt.json policy_digest does not match manifest policy_digest")
-            if _rcpt_check.get("payload_digest") != computed_payload_digest:
+            if _rcpt_check.get("payload_digest") != state.computed_payload_digest:
                 errors.append("audit_receipt.json payload_digest does not match bundle payload_digest")
-            if _rcpt_check.get("ledger_digest") != ledger_digest:
+            if _rcpt_check.get("ledger_digest") != state.ledger_digest:
                 errors.append("audit_receipt.json ledger_digest does not match manifest ledger_digest")
-            if field_merkle_root and _rcpt_check.get("field_merkle_root") != field_merkle_root:
+            if state.field_merkle_root and _rcpt_check.get("field_merkle_root") != state.field_merkle_root:
                 errors.append("audit_receipt.json field_merkle_root does not match signatures.json")
             rcpt_total_fields = _rcpt_check.get("total_committed_fields")
             if expected_total_fields is not None:
@@ -1821,25 +1844,20 @@ def verify_bundle_files(
                     errors.append("audit_receipt.json total_committed_fields does not match signatures.json")
             elif rcpt_total_fields is not None and (type(rcpt_total_fields) is not int or rcpt_total_fields < 1):
                 errors.append("audit_receipt.json total_committed_fields must be a positive integer")
-            rcpt_sig = _rcpt_check.get("receipt_signature")
+            # Zero-tipping-off hole count binding check (M292 target)
+            if "unresolved_typed_hole_count" in _rcpt_check:
+                rcpt_holes = _rcpt_check.get("unresolved_typed_hole_count")
+                if type(rcpt_holes) is not int or rcpt_holes < 0 or rcpt_holes != manifest_hole_cnt:
+                    errors.append(
+                        f"audit_receipt.json unresolved_typed_hole_count ({rcpt_holes!r}) does not match "
+                        f"manifest unresolved_typed_hole_count ({manifest_hole_cnt})"
+                    )
             rcpt_body = {
                 k: v for k, v in _rcpt_check.items() if k not in ("receipt_digest", "receipt_signature")
             }
             recomputed_rcpt_digest = canonical_digest(rcpt_body, domain=RECEIPT_DIGEST_DOMAIN)
             if _rcpt_check.get("receipt_digest") != recomputed_rcpt_digest:
                 errors.append("audit_receipt.json receipt_digest does not match canonical receipt body")
-            elif compiler_public_key_pem is not None:
-                if not isinstance(rcpt_sig, dict):
-                    errors.append("audit_receipt.json missing required receipt_signature")
-                else:
-                    ok_rcpt, rcpt_err = verify_any_signature_envelope(
-                        compiler_public_key_pem,
-                        RECEIPT_SIG_DOMAIN,
-                        recomputed_rcpt_digest,
-                        rcpt_sig,
-                    )
-                    if not ok_rcpt or rcpt_sig.get("signed_digest") != recomputed_rcpt_digest:
-                        errors.append(f"audit_receipt.json signature invalid: {rcpt_err or 'signed_digest mismatch'}")
         except Exception as exc:
             errors.append(f"Malformed audit_receipt.json: {exc}")
 
@@ -1849,7 +1867,7 @@ def verify_bundle_files(
             salts_tree = SaltedClaimTree.from_salts_dict(salts_obj)
             ok_salts, salts_errs = verify_salted_claim_tree(
                 salts_tree,
-                expected_field_root=field_merkle_root or None,
+                expected_field_root=state.field_merkle_root or None,
                 expected_total_fields=expected_total_fields,
             )
             if not ok_salts:
@@ -1859,7 +1877,7 @@ def verify_bundle_files(
                 expected_sd = _build_expected_sd_claims(
                     str(signatures.get("bundle_id", "")),
                     manifest,
-                    computed_payload_digest,
+                    state.computed_payload_digest,
                 )
                 actual_sd = {lf.field_name: lf.value for lf in salts_tree.leaves}
                 if actual_sd != expected_sd:
@@ -1869,57 +1887,477 @@ def verify_bundle_files(
         except Exception as exc:
             errors.append(f"Malformed sealed salts.json: {exc}")
 
-    embedded_policy_pack: BankPolicyPack | None = None
     if policy_pack_bytes is not None:
         if pinned_policy_pack_sha is None:
-            policy_status = "FAILED"
+            state.policy_status = "FAILED"
             errors.append("Unpinned policy_pack.json present in bundle without manifest policy_pack_sha256")
         else:
             try:
                 raw_pack_obj = json.loads(policy_pack_bytes.decode("utf-8"))
                 if canonical_json(raw_pack_obj) != policy_pack_bytes:
-                    policy_status = "FAILED"
+                    state.policy_status = "FAILED"
                     errors.append("Embedded policy_pack.json bytes are not canonical RFC-8785")
                 if sha256_hex(policy_pack_bytes) != pinned_policy_pack_sha:
-                    policy_status = "FAILED"
+                    state.policy_status = "FAILED"
                     errors.append("Embedded policy_pack.json SHA-256 does not match manifest policy_pack_sha256")
                 parsed_emb_pack = BankPolicyPack.model_validate(raw_pack_obj)
-                if manifest_policy_digest is None or parsed_emb_pack.policy_digest() != manifest_policy_digest:
-                    policy_status = "FAILED"
+                if state.manifest_policy_digest is None or parsed_emb_pack.policy_digest() != state.manifest_policy_digest:
+                    state.policy_status = "FAILED"
                     errors.append(
                         f"Embedded policy_pack.json policy_digest ({parsed_emb_pack.policy_digest()}) "
-                        f"does not match manifest policy_digest ({manifest_policy_digest})"
+                        f"does not match manifest policy_digest ({state.manifest_policy_digest})"
                     )
                 else:
-                    embedded_policy_pack = parsed_emb_pack
+                    state.embedded_policy_pack = parsed_emb_pack
             except Exception as exc:
-                policy_status = "FAILED"
+                state.policy_status = "FAILED"
                 errors.append(f"Malformed embedded policy_pack.json: {exc}")
     elif require_embedded_policy_file and pinned_policy_pack_sha is not None and policy_pack is None:
-        policy_status = "FAILED"
+        state.policy_status = "FAILED"
         errors.append("Manifest pins policy_pack_sha256, but policy_pack.json is missing from .zip bundle")
 
     if expected_policy_digest is not None:
-        if manifest_policy_digest != expected_policy_digest:
-            policy_status = "FAILED"
+        if state.manifest_policy_digest != expected_policy_digest:
+            state.policy_status = "FAILED"
             errors.append(
-                f"Bundle policy_digest ({manifest_policy_digest}) does not match expected policy_digest ({expected_policy_digest})"
+                f"Bundle policy_digest ({state.manifest_policy_digest}) does not match expected policy_digest ({expected_policy_digest})"
             )
-        elif policy_status != "FAILED":
-            policy_status = "VERIFIED"
+        elif state.policy_status != "FAILED":
+            state.policy_status = "VERIFIED"
 
     if policy_pack is not None:
         supplied_policy_digest = policy_pack.policy_digest()
-        if manifest_policy_digest is None:
-            policy_status = "FAILED"
+        if state.manifest_policy_digest is None:
+            state.policy_status = "FAILED"
             errors.append("Bundle has no pinned policy_digest, but offline verification required a BankPolicyPack")
-        elif manifest_policy_digest != supplied_policy_digest:
-            policy_status = "FAILED"
+        elif state.manifest_policy_digest != supplied_policy_digest:
+            state.policy_status = "FAILED"
             errors.append(
-                f"Bundle policy_digest ({manifest_policy_digest}) does not match supplied BankPolicyPack digest ({supplied_policy_digest})"
+                f"Bundle policy_digest ({state.manifest_policy_digest}) does not match supplied BankPolicyPack digest ({supplied_policy_digest})"
             )
 
-    # 1b. Layer-2 SQL completeness proof digest & optional offline certificate verification
+
+def _verify_bundle_scitt_and_quorum(
+    state: _BundleAuditState,
+    *,
+    audit_receipt_bytes: bytes | None,
+    scitt_receipt_bytes: bytes | None,
+    scitt_cose_bytes: bytes | None,
+    scitt_statement_bytes: bytes | None,
+    scitt_quorum_bytes: bytes | None,
+    log_public_key_pem: bytes | None,
+    expected_log_id: str | None,
+    witness_quorum_policy: WitnessQuorumPolicy | None,
+    require_scitt: bool,
+    require_witness_quorum: bool,
+    trust_root: InstitutionalTrustRoot | None,
+    trust_evaluation_time_utc: str | None,
+) -> None:
+    """Stage 2: IETF SCITT (RFC 9942 COSE + JSON) & C2SP witness quorum; establishes trusted T_SCITT."""
+    errors = state.errors
+    eff_cose_bytes = scitt_cose_bytes
+    eff_json_scitt_bytes = scitt_receipt_bytes
+    if eff_cose_bytes is None and eff_json_scitt_bytes is not None and eff_json_scitt_bytes[:1] == b"\xd2":
+        eff_cose_bytes = eff_json_scitt_bytes
+        eff_json_scitt_bytes = None
+
+    eff_log_pub = log_public_key_pem
+    parsed_json_inc: InclusionProof | None = None
+    if eff_json_scitt_bytes is not None:
+        try:
+            parsed_json_inc = InclusionProof.from_dict(json.loads(eff_json_scitt_bytes.decode("utf-8")))
+        except Exception:
+            parsed_json_inc = None
+
+    # Resolve SCITT_LOG key from InstitutionalTrustRoot when needed (or validate log key role/revocation)
+    if eff_log_pub is None and trust_root is not None and (
+        eff_cose_bytes is not None or eff_json_scitt_bytes is not None or scitt_statement_bytes is not None or scitt_quorum_bytes is not None
+    ):
+        hint_log_kid = parsed_json_inc.sth.key_id if parsed_json_inc is not None else None
+        log_rec, log_ver = trust_root.resolve_key_for_role(
+            "SCITT_LOG",
+            key_id=hint_log_kid,
+            evaluation_time_utc=trust_evaluation_time_utc,
+        )
+        if log_ver.verified and log_rec is not None:
+            eff_log_pub = log_rec.public_key_bytes()
+        else:
+            errors.append(
+                f"InstitutionalTrustRoot rejected SCITT_LOG key [{log_ver.code}]: {log_ver.detail or 'unauthorized'}"
+            )
+    state.resolved_log_public_key_pem = eff_log_pub
+
+    if eff_cose_bytes is None and eff_json_scitt_bytes is None and scitt_statement_bytes is None:
+        if require_scitt:
+            state.scitt_status = "MISSING"
+            errors.append("SCITT Transparency Log inclusion receipt is required but missing")
+    else:
+        if audit_receipt_bytes is None or state.receipt_doc_parsed is None:
+            state.scitt_status = "FAILED"
+            errors.append("SCITT receipt supplied without valid audit_receipt.json leaf bytes")
+        elif eff_log_pub is None:
+            state.scitt_status = "NOT_VERIFIED_LOG_KEY_NOT_SUPPLIED"
+            if require_scitt:
+                errors.append("Transparency log public key required to verify SCITT receipt")
+        else:
+            scitt_ok = True
+            if state.receipt_doc_parsed.get("payload_digest") != state.computed_payload_digest:
+                scitt_ok = False
+                errors.append("audit_receipt.json payload_digest does not match bundle payload_digest")
+            if state.field_merkle_root and state.receipt_doc_parsed.get("field_merkle_root") != state.field_merkle_root:
+                scitt_ok = False
+                errors.append("audit_receipt.json field_merkle_root does not match signatures.json")
+            leaf_canonical = canonical_json(state.receipt_doc_parsed)
+            cose_meta: tuple[str | None, int, int] | None = None
+            if scitt_ok and eff_cose_bytes is not None:
+                ok_cose, err_cose = verify_cose_inclusion_receipt(
+                    leaf_canonical,
+                    eff_cose_bytes,
+                    eff_log_pub,
+                    expected_log_id=expected_log_id,
+                )
+                if not ok_cose:
+                    scitt_ok = False
+                    errors.append(f"SCITT RFC 9942 COSE receipt verification failed: {err_cose}")
+                else:
+                    cose_meta = inspect_cose_inclusion_metadata(eff_cose_bytes)
+                    state.verified_cose_meta = cose_meta
+            if scitt_ok and eff_json_scitt_bytes is not None:
+                try:
+                    inc = parsed_json_inc or InclusionProof.from_dict(json.loads(eff_json_scitt_bytes.decode("utf-8")))
+                    if expected_log_id is not None and inc.log_id != expected_log_id:
+                        scitt_ok = False
+                        errors.append(
+                            f"SCITT JSON receipt log_id ({inc.log_id}) does not match expected ({expected_log_id})"
+                        )
+                    ok_scitt, err_scitt = verify_inclusion_proof(
+                        leaf_canonical, inc, eff_log_pub
+                    )
+                    if not ok_scitt:
+                        scitt_ok = False
+                        errors.append(f"SCITT Transparency Log JSON receipt verification failed: {err_scitt}")
+                    elif cose_meta is not None and (
+                        cose_meta[0] != inc.log_id
+                        or cose_meta[1] != inc.tree_size
+                        or cose_meta[2] != inc.leaf_index
+                    ):
+                        scitt_ok = False
+                        errors.append(
+                            "Dual-receipt split-brain detected: scitt_receipt.cose and scitt_receipt.json disagree on (log_id, tree_size, leaf_index)"
+                        )
+                    else:
+                        state.verified_scitt_sth = inc.sth
+                        state.trusted_scitt_timestamp_utc = inc.sth.timestamp_utc
+                except Exception as exc:
+                    scitt_ok = False
+                    errors.append(f"Malformed legacy SCITT JSON receipt: {exc}")
+            state.scitt_status = "VERIFIED" if scitt_ok else "FAILED"
+
+    # 4b. Federated C2SP k-of-n Witness Quorum Attestation (`scitt_quorum.json`)
+    if scitt_quorum_bytes is None:
+        if require_witness_quorum or witness_quorum_policy is not None:
+            state.witness_quorum_status = "MISSING"
+            errors.append("SCITT witness quorum attestation (scitt_quorum.json) is required but missing")
+    else:
+        try:
+            q_doc = json.loads(scitt_quorum_bytes.decode("utf-8"))
+            if not isinstance(q_doc, dict):
+                raise ValueError("scitt_quorum.json must decode to a JSON object")
+            q_local_errs: list[str] = []
+            if canonical_json(q_doc) != scitt_quorum_bytes:
+                q_local_errs.append("scitt_quorum.json bytes are not canonical RFC-8785")
+            q_body = {k: v for k, v in q_doc.items() if k != "quorum_digest"}
+            recomputed_q_digest = canonical_digest(q_body, domain=BUNDLE_QUORUM_DOMAIN)
+            if q_doc.get("quorum_digest") != recomputed_q_digest:
+                q_local_errs.append("scitt_quorum.json quorum_digest mismatch")
+            if q_doc.get("bundle_id") != state.signatures.get("bundle_id"):
+                q_local_errs.append("scitt_quorum.json bundle_id does not match signatures.json")
+            if q_doc.get("payload_digest") != state.computed_payload_digest:
+                q_local_errs.append("scitt_quorum.json payload_digest does not match bundle payload_digest")
+            raw_q_sth = q_doc.get("sth")
+            if not isinstance(raw_q_sth, Mapping):
+                raise ValueError("scitt_quorum.json missing sth object")
+            q_sth = SignedTreeHead.from_dict(raw_q_sth)
+            raw_cosigs = q_doc.get("witness_cosignatures")
+            if not isinstance(raw_cosigs, list) or not raw_cosigs:
+                raise ValueError("scitt_quorum.json witness_cosignatures must be a non-empty list")
+            cosig_objs = [WitnessCosignature.from_dict(c) for c in raw_cosigs]
+            state.witness_cosignature_count = len(cosig_objs)
+            if expected_log_id is not None and q_sth.log_id != expected_log_id:
+                q_local_errs.append(
+                    f"scitt_quorum.json log_id ({q_sth.log_id}) does not match expected ({expected_log_id})"
+                )
+            verified_scitt_sth = state.verified_scitt_sth
+            if verified_scitt_sth is not None and (
+                q_sth.log_id != verified_scitt_sth.log_id
+                or q_sth.tree_size != verified_scitt_sth.tree_size
+                or q_sth.root_hash != verified_scitt_sth.root_hash
+            ):
+                q_local_errs.append(
+                    "SCITT quorum split-brain rejected: scitt_quorum.json STH diverges from scitt_receipt.json STH"
+                )
+            if state.verified_cose_meta is not None and (
+                (state.verified_cose_meta[0] is not None and q_sth.log_id != state.verified_cose_meta[0])
+                or q_sth.tree_size != state.verified_cose_meta[1]
+            ):
+                q_local_errs.append(
+                    "SCITT quorum split-brain rejected: scitt_quorum.json STH diverges from scitt_receipt.cose"
+                )
+            if witness_quorum_policy is not None:
+                if eff_log_pub is None:
+                    q_local_errs.append("Transparency log public key required to verify SCITT witness quorum")
+                else:
+                    ok_q, _, q_errs = verify_witness_quorum(
+                        q_sth,
+                        cosig_objs,
+                        witness_quorum_policy,
+                        log_public_key_pem=eff_log_pub,
+                    )
+                    if not ok_q:
+                        q_local_errs.extend(f"SCITT witness quorum failed: {qe}" for qe in q_errs)
+                if q_local_errs:
+                    state.witness_quorum_status = "FAILED"
+                    errors.extend(q_local_errs)
+                else:
+                    state.witness_quorum_status = "VERIFIED"
+                    if state.trusted_scitt_timestamp_utc is None:
+                        state.trusted_scitt_timestamp_utc = q_sth.timestamp_utc
+            elif require_witness_quorum:
+                state.witness_quorum_status = "FAILED"
+                errors.extend(q_local_errs)
+                errors.append("witness_quorum_policy is required when require_witness_quorum=True")
+            else:
+                if q_local_errs:
+                    state.witness_quorum_status = "FAILED"
+                    errors.extend(q_local_errs)
+                else:
+                    state.witness_quorum_status = "PINNED_NOT_RECHECKED"
+        except Exception as exc:
+            state.witness_quorum_status = "FAILED"
+            errors.append(f"Malformed scitt_quorum.json: {exc}")
+
+
+def _verify_bundle_compiler_and_reviewer(
+    state: _BundleAuditState,
+    *,
+    approval_bytes: bytes | None,
+    scitt_statement_bytes: bytes | None,
+    compiler_public_key_pem: bytes | None,
+    reviewer_public_key_pem: bytes | None,
+    expected_log_id: str | None,
+    require_approval: bool,
+    trust_root: InstitutionalTrustRoot | None,
+    trust_evaluation_time_utc: str | None,
+) -> None:
+    """Stage 3: Compiler, audit_receipt, RFC 9943 statement & independent MLRO approval verification."""
+    errors = state.errors
+    manifest = state.manifest
+    signatures = state.signatures
+    compiler_sig = signatures.get("compiler_signature") or {}
+    compiled_at_self = str(manifest["compiled_at_utc"]) if manifest.get("compiled_at_utc") else None
+
+    # 2. Compiler asymmetric signature (InstitutionalTrustRoot and/or explicit compiler_public_key_pem)
+    resolved_comp_pub = compiler_public_key_pem
+    if compiler_public_key_pem is None and trust_root is None:
+        state.compiler_sig_status = "NOT_VERIFIED_PUBLIC_KEY_NOT_SUPPLIED"
+        errors.append("Compiler public key is required for cryptographic signature verification")
+    else:
+        comp_ok = True
+        if trust_root is not None:
+            t_comp = trust_root.verify_role_signature(
+                compiler_sig,
+                required_role="COMPILER",
+                domain=BUNDLE_SIG_DOMAIN,
+                signed_digest=state.computed_payload_digest,
+                trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                self_asserted_timestamp_utc=compiled_at_self,
+                evaluation_time_utc=trust_evaluation_time_utc,
+            )
+            if not t_comp.verified:
+                comp_ok = False
+                errors.append(
+                    f"Compiler signature failed trust-root verification [{t_comp.code}]: {t_comp.detail or 'invalid'}"
+                )
+            else:
+                state.compiler_principal_id = t_comp.principal_id
+                if resolved_comp_pub is None and t_comp.key_id is not None:
+                    c_rec = trust_root.record_for_key_id(t_comp.key_id)
+                    if c_rec is not None:
+                        resolved_comp_pub = c_rec.public_key_bytes()
+        if compiler_public_key_pem is not None:
+            ok, sig_err = verify_any_signature_envelope(
+                compiler_public_key_pem,
+                BUNDLE_SIG_DOMAIN,
+                state.computed_payload_digest,
+                compiler_sig,
+            )
+            if not ok or compiler_sig.get("signed_digest") != state.computed_payload_digest:
+                comp_ok = False
+                errors.append(f"Compiler signature invalid: {sig_err or 'signed_digest mismatch'}")
+        state.compiler_sig_status = "VERIFIED" if comp_ok else "FAILED"
+    state.resolved_compiler_public_key_pem = resolved_comp_pub
+
+    # Verify audit_receipt.json signature now that resolved compiler key & T_SCITT are known
+    if state.receipt_doc_parsed is not None and (resolved_comp_pub is not None or trust_root is not None):
+        rcpt_sig = state.receipt_doc_parsed.get("receipt_signature")
+        rcpt_body = {
+            k: v for k, v in state.receipt_doc_parsed.items() if k not in ("receipt_digest", "receipt_signature")
+        }
+        recomputed_rcpt_digest = canonical_digest(rcpt_body, domain=RECEIPT_DIGEST_DOMAIN)
+        if state.receipt_doc_parsed.get("receipt_digest") == recomputed_rcpt_digest:
+            if not isinstance(rcpt_sig, dict):
+                errors.append("audit_receipt.json missing required receipt_signature")
+            else:
+                if trust_root is not None:
+                    t_rcpt = trust_root.verify_role_signature(
+                        rcpt_sig,
+                        required_role="COMPILER",
+                        domain=RECEIPT_SIG_DOMAIN,
+                        signed_digest=recomputed_rcpt_digest,
+                        trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                        self_asserted_timestamp_utc=compiled_at_self,
+                        evaluation_time_utc=trust_evaluation_time_utc,
+                    )
+                    if not t_rcpt.verified:
+                        errors.append(
+                            f"audit_receipt.json failed trust-root verification [{t_rcpt.code}]: {t_rcpt.detail or 'invalid'}"
+                        )
+                if compiler_public_key_pem is not None:
+                    ok_rcpt, rcpt_err = verify_any_signature_envelope(
+                        compiler_public_key_pem,
+                        RECEIPT_SIG_DOMAIN,
+                        recomputed_rcpt_digest,
+                        rcpt_sig,
+                    )
+                    if not ok_rcpt or rcpt_sig.get("signed_digest") != recomputed_rcpt_digest:
+                        errors.append(f"audit_receipt.json signature invalid: {rcpt_err or 'signed_digest mismatch'}")
+
+    # Verify RFC 9943 scitt_statement.cose using resolved compiler & log public keys
+    if scitt_statement_bytes is not None and state.scitt_status == "VERIFIED" and state.receipt_doc_parsed is not None:
+        if resolved_comp_pub is None:
+            state.scitt_status = "FAILED"
+            errors.append("Compiler public key required to verify RFC 9943 scitt_statement.cose")
+        elif state.resolved_log_public_key_pem is not None:
+            leaf_canonical = canonical_json(state.receipt_doc_parsed)
+            ok_stmt, stmt_payload, err_stmt = verify_scitt_transparent_statement(
+                scitt_statement_bytes,
+                resolved_comp_pub,
+                state.resolved_log_public_key_pem,
+                expected_subject=str(signatures.get("bundle_id", "")) or None,
+                expected_log_id=expected_log_id,
+            )
+            if not ok_stmt or stmt_payload != leaf_canonical:
+                state.scitt_status = "FAILED"
+                errors.append(
+                    f"SCITT RFC 9943 Transparent Statement verification failed: {err_stmt or 'statement payload diverges from audit_receipt.json'}"
+                )
+
+    # 3. Independent Reviewer signature (mandatory whenever unresolved MLRO TypedHoles exist)
+    unresolved_hole_count = _resolve_manifest_unresolved_hole_count(manifest, errors, record_error=True)
+    effective_require_approval = require_approval or (unresolved_hole_count > 0)
+    if approval_bytes is None:
+        if effective_require_approval:
+            state.reviewer_sig_status = "MISSING"
+            if unresolved_hole_count > 0 and not require_approval:
+                errors.append(
+                    f"Independent MLRO/BSA reviewer approval envelope is mandatory: "
+                    f"bundle carries {unresolved_hole_count} unresolved TypedHole(s)"
+                )
+            else:
+                errors.append("Independent reviewer approval envelope is required but missing")
+        return
+
+    try:
+        approval_doc = json.loads(approval_bytes.decode("utf-8"))
+        envelope = approval_doc["envelope"]
+        env_sig = approval_doc["signature"]
+        approval_failed = False
+        recomputed_env_digest = domain_sha256(APPROVAL_DIGEST_DOMAIN, canonical_json(envelope))
+        if approval_doc.get("envelope_digest") != recomputed_env_digest:
+            approval_failed = True
+            errors.append("Approval envelope_digest does not match canonical envelope bytes")
+        if envelope.get("payload_digest") != state.computed_payload_digest:
+            approval_failed = True
+            errors.append("Approval envelope payload_digest does not match bundle payload_digest")
+        if envelope.get("decision") != "APPROVED":
+            approval_failed = True
+            errors.append(f"Approval decision is {envelope.get('decision')!r}, not APPROVED")
+        raw_rev_id = envelope.get("reviewer_id")
+        norm_rev_id = raw_rev_id.strip() if isinstance(raw_rev_id, str) else ""
+        all_contribs = {
+            str(c).strip()
+            for c in (
+                list((manifest.get("case") or {}).get("material_contributors") or [])
+                + list(envelope.get("material_contributors") or [])
+            )
+            if isinstance(c, str) and c.strip()
+        }
+        if not norm_rev_id or norm_rev_id in all_contribs:
+            approval_failed = True
+            errors.append("Reviewer independence violated: reviewer is listed as a material contributor")
+        same_key_reuse = bool(_sig_dict_key_ids(env_sig) & _sig_dict_key_ids(compiler_sig))
+        if compiler_public_key_pem is not None and reviewer_public_key_pem is not None:
+            if _pem_spki_components(compiler_public_key_pem) & _pem_spki_components(reviewer_public_key_pem):
+                same_key_reuse = True
+        if same_key_reuse:
+            approval_failed = True
+            errors.append("Reviewer signing key cannot match compiler signing key")
+
+        if reviewer_public_key_pem is None and trust_root is None:
+            state.reviewer_sig_status = "NOT_VERIFIED_PUBLIC_KEY_NOT_SUPPLIED"
+            errors.append("Reviewer public key required to verify approval signature")
+        else:
+            rev_ok = True
+            if trust_root is not None:
+                t_rev = trust_root.verify_role_signature(
+                    env_sig,
+                    required_role="MLRO_REVIEWER",
+                    domain=APPROVAL_SIG_DOMAIN,
+                    signed_digest=recomputed_env_digest,
+                    trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                    self_asserted_timestamp_utc=str(envelope["reviewed_at_utc"]) if envelope.get("reviewed_at_utc") else None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if not t_rev.verified:
+                    rev_ok = False
+                    errors.append(
+                        f"Reviewer signature failed trust-root verification [{t_rev.code}]: {t_rev.detail or 'invalid'}"
+                    )
+                elif state.compiler_principal_id is not None and t_rev.principal_id == state.compiler_principal_id:
+                    rev_ok = False
+                    errors.append(
+                        f"SOD_PRINCIPAL_CONFLICT: reviewer principal '{t_rev.principal_id}' matches compiler principal"
+                    )
+            if reviewer_public_key_pem is not None:
+                ok_r, r_err = verify_any_signature_envelope(
+                    reviewer_public_key_pem,
+                    APPROVAL_SIG_DOMAIN,
+                    recomputed_env_digest,
+                    env_sig,
+                )
+                if not ok_r or env_sig.get("signed_digest") != recomputed_env_digest:
+                    rev_ok = False
+                    errors.append(f"Reviewer signature invalid: {r_err or 'signed_digest mismatch'}")
+            state.reviewer_sig_status = "FAILED" if (approval_failed or not rev_ok) else "VERIFIED"
+    except Exception as exc:
+        state.reviewer_sig_status = "FAILED"
+        errors.append(f"Malformed approval.json: {exc}")
+
+
+def _verify_bundle_sql_proof(
+    state: _BundleAuditState,
+    *,
+    audit_receipt_bytes: bytes | None,
+    sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None,
+    sql_public_key_pem: bytes | None,
+    expected_sql_proof_digest: str | None,
+    trust_root: InstitutionalTrustRoot | None,
+    trust_evaluation_time_utc: str | None,
+) -> None:
+    """Stage 4: Layer-2 SQL completeness proof digest, embedded certificate & trust-root SQL_PROVER check."""
+    errors = state.errors
+    manifest = state.manifest
+    signatures = state.signatures
     manifest_recon = (manifest.get("ledger") or {}).get("reconciliation")
     manifest_sql_proof = (
         manifest_recon.get("sql_proof")
@@ -1936,58 +2374,59 @@ def verify_bundle_files(
         if manifest_sql_proof is not None and manifest_sql_proof.get("status")
         else None
     )
-    sql_proof_status = "PINNED_NOT_RECHECKED" if manifest_sql_digest else "NOT_PINNED"
+    state.manifest_sql_digest = manifest_sql_digest
+    state.sql_proof_status = "PINNED_NOT_RECHECKED" if manifest_sql_digest else "NOT_PINNED"
     if manifest_sql_status is not None and manifest_sql_status != "VERIFIED":
-        sql_proof_status = "FAILED"
+        state.sql_proof_status = "FAILED"
         errors.append(f"Pinned sql_proof status in manifest is {manifest_sql_status!r}, not VERIFIED")
     if "sql_proof_digest" in signatures and signatures.get("sql_proof_digest") != manifest_sql_digest:
-        sql_proof_status = "FAILED"
+        state.sql_proof_status = "FAILED"
         errors.append("signatures.json sql_proof_digest does not match manifest ledger.reconciliation.sql_proof")
     if audit_receipt_bytes is not None:
         try:
             _rcpt_sql = json.loads(audit_receipt_bytes.decode("utf-8"))
             if "sql_proof_digest" in _rcpt_sql or manifest_sql_digest is not None:
                 if _rcpt_sql.get("sql_proof_digest") != manifest_sql_digest:
-                    sql_proof_status = "FAILED"
+                    state.sql_proof_status = "FAILED"
                     errors.append("audit_receipt.json sql_proof_digest does not match manifest sql_proof")
                 if (
                     manifest_sql_status is not None
                     and _rcpt_sql.get("sql_proof_status") is not None
                     and _rcpt_sql.get("sql_proof_status") != manifest_sql_status
                 ):
-                    sql_proof_status = "FAILED"
+                    state.sql_proof_status = "FAILED"
                     errors.append("audit_receipt.json sql_proof_status does not match manifest sql_proof")
         except Exception:
             pass
     if expected_sql_proof_digest is not None:
         if manifest_sql_digest != expected_sql_proof_digest:
-            sql_proof_status = "FAILED"
+            state.sql_proof_status = "FAILED"
             errors.append(
                 f"Bundle sql_proof_digest ({manifest_sql_digest}) does not match expected ({expected_sql_proof_digest})"
             )
-        elif sql_proof_status != "FAILED":
-            sql_proof_status = "VERIFIED"
+        elif state.sql_proof_status != "FAILED":
+            state.sql_proof_status = "VERIFIED"
+
     embedded_sql_cert_raw = (
         manifest_sql_proof.get("certificate")
         if manifest_sql_proof is not None and isinstance(manifest_sql_proof.get("certificate"), dict)
         else None
     )
-    embedded_sql_cert_obj: SQLCompletenessCertificate | None = None
     if embedded_sql_cert_raw is not None:
         try:
             emb_cert_obj = SQLCompletenessCertificate.from_dict(embedded_sql_cert_raw)
-            embedded_sql_cert_obj = emb_cert_obj
+            state.embedded_sql_cert_obj = emb_cert_obj
             emb_digest = emb_cert_obj.certificate_digest()
             if emb_digest != manifest_sql_digest or emb_cert_obj.certificate_digest_hex != manifest_sql_digest:
-                sql_proof_status = "FAILED"
+                state.sql_proof_status = "FAILED"
                 errors.append(
                     f"Embedded manifest SQLCompletenessCertificate digest ({emb_digest}) does not match pinned ({manifest_sql_digest})"
                 )
             elif manifest_sql_status is not None and emb_cert_obj.status != manifest_sql_status:
-                sql_proof_status = "FAILED"
+                state.sql_proof_status = "FAILED"
                 errors.append("Embedded manifest SQLCompletenessCertificate status does not match pinned status")
             elif emb_cert_obj.status != "VERIFIED":
-                sql_proof_status = "FAILED"
+                state.sql_proof_status = "FAILED"
                 errors.append(f"Embedded SQLCompletenessCertificate status is {emb_cert_obj.status}, not VERIFIED")
             elif sql_certificate is None and sql_public_key_pem is not None:
                 ok_emb, emb_errs = verify_sql_certificate_signature(
@@ -1995,14 +2434,28 @@ def verify_bundle_files(
                     public_key_pem=sql_public_key_pem,
                 )
                 if not ok_emb:
-                    sql_proof_status = "FAILED"
+                    state.sql_proof_status = "FAILED"
                     for ee in emb_errs:
                         errors.append(f"Embedded SQLCompletenessCertificate verification failed: {ee}")
-                elif emb_cert_obj.status != "VERIFIED":
-                    sql_proof_status = "FAILED"
-                    errors.append(f"Embedded SQLCompletenessCertificate status is {emb_cert_obj.status}, not VERIFIED")
-                elif sql_proof_status != "FAILED":
-                    sql_proof_status = "VERIFIED"
+                elif state.sql_proof_status != "FAILED":
+                    state.sql_proof_status = "VERIFIED"
+            elif sql_certificate is None and trust_root is not None and emb_cert_obj.signature is not None:
+                t_sql = trust_root.verify_role_signature(
+                    emb_cert_obj.signature,
+                    required_role="SQL_PROVER",
+                    domain=SQL_PROOF_SIG_DOMAIN,
+                    signed_digest=emb_digest,
+                    trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                    self_asserted_timestamp_utc=emb_cert_obj.audited_at_utc,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if not t_sql.verified:
+                    state.sql_proof_status = "FAILED"
+                    errors.append(
+                        f"Embedded SQLCompletenessCertificate failed trust-root SQL_PROVER check [{t_sql.code}]: {t_sql.detail}"
+                    )
+                elif state.sql_proof_status != "FAILED":
+                    state.sql_proof_status = "VERIFIED"
             elif sql_certificate is None and emb_cert_obj.signature is not None:
                 ok_emb_struct, emb_struct_errs = verify_sql_certificate_signature(
                     emb_cert_obj,
@@ -2010,22 +2463,23 @@ def verify_bundle_files(
                     allow_unkeyed_structural_only=True,
                 )
                 if not ok_emb_struct:
-                    sql_proof_status = "FAILED"
+                    state.sql_proof_status = "FAILED"
                     for ee in emb_struct_errs:
                         errors.append(f"Embedded SQLCompletenessCertificate verification failed: {ee}")
         except Exception as exc:
-            sql_proof_status = "FAILED"
+            state.sql_proof_status = "FAILED"
             errors.append(f"Malformed embedded SQLCompletenessCertificate in manifest: {exc}")
     elif sql_certificate is None and sql_public_key_pem is not None:
-        sql_proof_status = "FAILED"
+        state.sql_proof_status = "FAILED"
         errors.append("Bundle has no embedded SQLCompletenessCertificate, but offline verification supplied sql_public_key_pem")
+
     if sql_certificate is not None:
         ok_sql_cert, sql_cert_errs = verify_sql_certificate_signature(
             sql_certificate,
             public_key_pem=sql_public_key_pem,
         )
         if not ok_sql_cert:
-            sql_proof_status = "FAILED"
+            state.sql_proof_status = "FAILED"
             for se in sql_cert_errs:
                 errors.append(f"SQLCompletenessCertificate verification failed: {se}")
         else:
@@ -2036,305 +2490,270 @@ def verify_bundle_files(
             )
             cert_digest = cert_obj.certificate_digest()
             if manifest_sql_digest is None:
-                sql_proof_status = "FAILED"
+                state.sql_proof_status = "FAILED"
                 errors.append("Bundle has no pinned sql_proof_digest, but offline verification supplied a SQLCompletenessCertificate")
             elif manifest_sql_digest != cert_digest:
-                sql_proof_status = "FAILED"
+                state.sql_proof_status = "FAILED"
                 errors.append(
                     f"Bundle sql_proof_digest ({manifest_sql_digest}) does not match supplied SQLCompletenessCertificate ({cert_digest})"
                 )
             elif cert_obj.status != "VERIFIED":
-                sql_proof_status = "FAILED"
+                state.sql_proof_status = "FAILED"
                 errors.append(f"Supplied SQLCompletenessCertificate status is {cert_obj.status}, not VERIFIED")
-            elif sql_proof_status != "FAILED":
-                sql_proof_status = "VERIFIED"
+            elif state.sql_proof_status != "FAILED":
+                state.sql_proof_status = "VERIFIED"
 
-    # 2. Compiler asymmetric signature (Ed25519 or Hybrid Ed25519 + NIST FIPS 204 ML-DSA-65)
-    compiler_sig = signatures.get("compiler_signature") or {}
-    if compiler_public_key_pem is None:
-        compiler_sig_status = "NOT_VERIFIED_PUBLIC_KEY_NOT_SUPPLIED"
-        errors.append("Compiler public key is required for cryptographic signature verification")
-    else:
-        ok, sig_err = verify_any_signature_envelope(
-            compiler_public_key_pem,
-            BUNDLE_SIG_DOMAIN,
-            computed_payload_digest,
-            compiler_sig,
-        )
-        if ok and compiler_sig.get("signed_digest") == computed_payload_digest:
-            compiler_sig_status = "VERIFIED"
-        else:
-            compiler_sig_status = "FAILED"
-            errors.append(f"Compiler signature invalid: {sig_err or 'signed_digest mismatch'}")
 
-    # 3. Independent Reviewer signature (mandatory whenever unresolved MLRO TypedHoles exist)
-    case_meta_hdr = manifest.get("case") or {}
-    raw_hole_cnt = case_meta_hdr.get("unresolved_typed_hole_count")
-    if raw_hole_cnt is not None and (isinstance(raw_hole_cnt, bool) or not isinstance(raw_hole_cnt, int) or raw_hole_cnt < 0):
-        errors.append(f"Manifest unresolved_typed_hole_count must be a non-negative integer, got {raw_hole_cnt!r}")
-        unresolved_hole_count = 1
-    else:
-        unresolved_hole_count = int(raw_hole_cnt or 0)
-    if unresolved_hole_count == 0:
-        unresolved_hole_count = sum(
-            1 for h in (case_meta_hdr.get("typed_holes") or [])
-            if isinstance(h, dict) and not h.get("resolved_by")
-        )
-    effective_require_approval = require_approval or (unresolved_hole_count > 0)
-    reviewer_sig_status = "NOT_SUPPLIED"
-    if approval_bytes is None:
-        if effective_require_approval:
-            reviewer_sig_status = "MISSING"
-            if unresolved_hole_count > 0 and not require_approval:
-                errors.append(
-                    f"Independent MLRO/BSA reviewer approval envelope is mandatory: "
-                    f"bundle carries {unresolved_hole_count} unresolved TypedHole(s)"
-                )
-            else:
-                errors.append("Independent reviewer approval envelope is required but missing")
-    else:
+def _verify_bundle_embedded_subproofs(
+    state: _BundleAuditState,
+    *,
+    embedded_ledger: CanonicalLedger,
+    recheck: VerificationResult,
+    raw_case_trace: Any,
+    agent_trace_public_key_pem: bytes | None,
+    settlement_public_key_pem: bytes | None,
+    expected_settlement_anchor_digest: str | None,
+    intake_public_key_pem: bytes | None,
+    expected_intake_mapping_digest: str | None,
+    trust_root: InstitutionalTrustRoot | None,
+    trust_evaluation_time_utc: str | None,
+) -> None:
+    """Stage 5b: Verify embedded pi_TRACE, ClaimIR, pi_SETTLE & pi_INTAKE certificates."""
+    errors = state.errors
+    manifest = state.manifest
+    signatures = state.signatures
+    receipt_doc_parsed = state.receipt_doc_parsed
+
+    # 5b-1. pi_TRACE embedded trajectory verification (single-owner TRAJECTORY_VIOLATION_CODES)
+    sig_at_digest = signatures.get("agent_trace_digest")
+    receipt_at_digest = (
+        receipt_doc_parsed.get("agent_trace_digest") if receipt_doc_parsed is not None else None
+    )
+    recheck_trace_failed = any(v.code in TRAJECTORY_VIOLATION_CODES for v in recheck.violations)
+    if isinstance(raw_case_trace, Mapping):
         try:
-            approval_doc = json.loads(approval_bytes.decode("utf-8"))
-            envelope = approval_doc["envelope"]
-            env_sig = approval_doc["signature"]
-            approval_failed = False
-            recomputed_env_digest = domain_sha256(APPROVAL_DIGEST_DOMAIN, canonical_json(envelope))
-            if approval_doc.get("envelope_digest") != recomputed_env_digest:
-                approval_failed = True
-                errors.append("Approval envelope_digest does not match canonical envelope bytes")
-            if envelope.get("payload_digest") != computed_payload_digest:
-                approval_failed = True
-                errors.append("Approval envelope payload_digest does not match bundle payload_digest")
-            if envelope.get("decision") != "APPROVED":
-                approval_failed = True
-                errors.append(f"Approval decision is {envelope.get('decision')!r}, not APPROVED")
-            raw_rev_id = envelope.get("reviewer_id")
-            norm_rev_id = raw_rev_id.strip() if isinstance(raw_rev_id, str) else ""
-            all_contribs = {
-                str(c).strip()
-                for c in (
-                    list((manifest.get("case") or {}).get("material_contributors") or [])
-                    + list(envelope.get("material_contributors") or [])
+            at_obj = AgentInvestigationTrace.from_dict(raw_case_trace)
+            state.agent_trace_digest = at_obj.trace_digest
+            ok_at, at_errs = verify_agent_trace_integrity(
+                at_obj,
+                public_key_pem=agent_trace_public_key_pem,
+            )
+            at_local_errs: list[str] = []
+            if trust_root is not None and at_obj.signature is not None:
+                t_at = trust_root.verify_role_signature(
+                    at_obj.signature,
+                    required_role="AGENT_TRACE_SIGNER",
+                    domain=AGENT_TRACE_SIG_DOMAIN,
+                    signed_digest=at_obj.trace_digest,
+                    trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                    self_asserted_timestamp_utc=at_obj.created_at_utc,
+                    evaluation_time_utc=trust_evaluation_time_utc,
                 )
-                if isinstance(c, str) and c.strip()
-            }
-            if not norm_rev_id or norm_rev_id in all_contribs:
-                approval_failed = True
-                errors.append("Reviewer independence violated: reviewer is listed as a material contributor")
-            same_key_reuse = bool(_sig_dict_key_ids(env_sig) & _sig_dict_key_ids(compiler_sig))
-            if compiler_public_key_pem is not None and reviewer_public_key_pem is not None:
-                if _pem_spki_components(compiler_public_key_pem) & _pem_spki_components(reviewer_public_key_pem):
-                    same_key_reuse = True
-            if same_key_reuse:
-                approval_failed = True
-                errors.append("Reviewer signing key cannot match compiler signing key")
-
-            if reviewer_public_key_pem is None:
-                reviewer_sig_status = "NOT_VERIFIED_PUBLIC_KEY_NOT_SUPPLIED"
-                errors.append("Reviewer public key required to verify approval signature")
+                if not t_at.verified:
+                    at_local_errs.append(
+                        f"Trust-root AGENT_TRACE_SIGNER check failed [{t_at.code}]: {t_at.detail}"
+                    )
+            if sig_at_digest is not None and sig_at_digest != at_obj.trace_digest:
+                at_local_errs.append(
+                    "signatures.json agent_trace_digest does not match manifest case.agent_trace"
+                )
+            if receipt_doc_parsed is not None and (
+                "agent_trace_digest" in receipt_doc_parsed
+                or "agent_trace_status" in receipt_doc_parsed
+            ):
+                if receipt_doc_parsed.get("agent_trace_digest") != at_obj.trace_digest:
+                    at_local_errs.append(
+                        "audit_receipt.json agent_trace_digest does not match manifest case.agent_trace"
+                    )
+                if (
+                    receipt_doc_parsed.get("agent_trace_status") is not None
+                    and receipt_doc_parsed.get("agent_trace_status") != "VERIFIED"
+                ):
+                    at_local_errs.append("audit_receipt.json agent_trace_status is not VERIFIED")
+            if ok_at and not at_local_errs and not recheck_trace_failed:
+                state.agent_trace_status = (
+                    "VERIFIED"
+                    if (agent_trace_public_key_pem is not None or trust_root is not None or at_obj.signature is None)
+                    else "PINNED_NOT_RECHECKED"
+                )
             else:
-                ok_r, r_err = verify_any_signature_envelope(
-                    reviewer_public_key_pem,
-                    APPROVAL_SIG_DOMAIN,
-                    recomputed_env_digest,
-                    env_sig,
-                )
-                if ok_r and env_sig.get("signed_digest") == recomputed_env_digest:
-                    reviewer_sig_status = "FAILED" if approval_failed else "VERIFIED"
-                else:
-                    reviewer_sig_status = "FAILED"
-                    errors.append(f"Reviewer signature invalid: {r_err or 'signed_digest mismatch'}")
+                state.agent_trace_status = "FAILED"
+                for ae in at_local_errs:
+                    errors.append(f"Agent trajectory verification failed: {ae}")
+                if not ok_at and not recheck_trace_failed:
+                    for ae in at_errs:
+                        errors.append(f"Agent trajectory verification failed: {ae}")
         except Exception as exc:
-            reviewer_sig_status = "FAILED"
-            errors.append(f"Malformed approval.json: {exc}")
+            state.agent_trace_status = "FAILED"
+            if not recheck_trace_failed:
+                errors.append(f"Malformed embedded manifest.case.agent_trace: {exc}")
+    elif (
+        raw_case_trace is not None
+        or sig_at_digest is not None
+        or receipt_at_digest is not None
+        or agent_trace_public_key_pem is not None
+    ):
+        state.agent_trace_status = "FAILED"
+        if raw_case_trace is None and agent_trace_public_key_pem is None:
+            errors.append("Expected embedded manifest.case.agent_trace is missing")
 
-    # 4. IETF SCITT Transparency Log Inclusion Proof verification (RFC 9942 COSE + 400-day JSON compat)
-    eff_cose_bytes = scitt_cose_bytes
-    eff_json_scitt_bytes = scitt_receipt_bytes
-    if eff_cose_bytes is None and eff_json_scitt_bytes is not None and eff_json_scitt_bytes[:1] == b"\xd2":
-        eff_cose_bytes = eff_json_scitt_bytes
-        eff_json_scitt_bytes = None
-
-    scitt_status = "NOT_SUPPLIED"
-    verified_scitt_sth: SignedTreeHead | None = None
-    verified_cose_meta: tuple[str | None, int, int] | None = None
-    if eff_cose_bytes is None and eff_json_scitt_bytes is None and scitt_statement_bytes is None:
-        if require_scitt:
-            scitt_status = "MISSING"
-            errors.append("SCITT Transparency Log inclusion receipt is required but missing")
+    # 5b-2. ClaimIR compilation proof binding
+    has_ir_in_manifest = manifest.get("claim_ir") is not None or manifest.get("claim_ir_proof") is not None
+    if has_ir_in_manifest:
+        claim_ir_failed = any(v.code == "CLAIM_IR_COMPILATION_MISMATCH" for v in recheck.violations)
+        raw_ir_proof = manifest.get("claim_ir_proof")
+        if isinstance(raw_ir_proof, Mapping) and raw_ir_proof.get("ledger_digest") != state.ledger_digest:
+            claim_ir_failed = True
+            errors.append(
+                "Manifest claim_ir_proof.ledger_digest does not match pinned manifest ledger_digest"
+            )
+        state.claim_ir_status = "FAILED" if claim_ir_failed else "VERIFIED"
     else:
-        if audit_receipt_bytes is None or receipt_doc_parsed is None:
-            scitt_status = "FAILED"
-            errors.append("SCITT receipt supplied without valid audit_receipt.json leaf bytes")
-        elif log_public_key_pem is None:
-            scitt_status = "NOT_VERIFIED_LOG_KEY_NOT_SUPPLIED"
-            if require_scitt:
-                errors.append("Transparency log public key required to verify SCITT receipt")
-        else:
-            scitt_ok = True
-            if receipt_doc_parsed.get("payload_digest") != computed_payload_digest:
-                scitt_ok = False
-                errors.append("audit_receipt.json payload_digest does not match bundle payload_digest")
-            if field_merkle_root and receipt_doc_parsed.get("field_merkle_root") != field_merkle_root:
-                scitt_ok = False
-                errors.append("audit_receipt.json field_merkle_root does not match signatures.json")
-            leaf_canonical = canonical_json(receipt_doc_parsed)
-            cose_meta: tuple[str | None, int, int] | None = None
-            if scitt_ok and eff_cose_bytes is not None:
-                ok_cose, err_cose = verify_cose_inclusion_receipt(
-                    leaf_canonical,
-                    eff_cose_bytes,
-                    log_public_key_pem,
-                    expected_log_id=expected_log_id,
-                )
-                if not ok_cose:
-                    scitt_ok = False
-                    errors.append(f"SCITT RFC 9942 COSE receipt verification failed: {err_cose}")
-                else:
-                    cose_meta = inspect_cose_inclusion_metadata(eff_cose_bytes)
-                    verified_cose_meta = cose_meta
-            if scitt_ok and eff_json_scitt_bytes is not None:
-                try:
-                    inc = InclusionProof.from_dict(json.loads(eff_json_scitt_bytes.decode("utf-8")))
-                    if expected_log_id is not None and inc.log_id != expected_log_id:
-                        scitt_ok = False
-                        errors.append(
-                            f"SCITT JSON receipt log_id ({inc.log_id}) does not match expected ({expected_log_id})"
-                        )
-                    ok_scitt, err_scitt = verify_inclusion_proof(
-                        leaf_canonical, inc, log_public_key_pem
-                    )
-                    if not ok_scitt:
-                        scitt_ok = False
-                        errors.append(f"SCITT Transparency Log JSON receipt verification failed: {err_scitt}")
-                    elif cose_meta is not None and (
-                        cose_meta[0] != inc.log_id
-                        or cose_meta[1] != inc.tree_size
-                        or cose_meta[2] != inc.leaf_index
-                    ):
-                        scitt_ok = False
-                        errors.append(
-                            "Dual-receipt split-brain detected: scitt_receipt.cose and scitt_receipt.json disagree on (log_id, tree_size, leaf_index)"
-                        )
-                    else:
-                        verified_scitt_sth = inc.sth
-                except Exception as exc:
-                    scitt_ok = False
-                    errors.append(f"Malformed legacy SCITT JSON receipt: {exc}")
-            if scitt_ok and scitt_statement_bytes is not None:
-                if compiler_public_key_pem is None:
-                    scitt_ok = False
-                    errors.append("Compiler public key required to verify RFC 9943 scitt_statement.cose")
-                else:
-                    ok_stmt, stmt_payload, err_stmt = verify_scitt_transparent_statement(
-                        scitt_statement_bytes,
-                        compiler_public_key_pem,
-                        log_public_key_pem,
-                        expected_subject=str(signatures.get("bundle_id", "")) or None,
-                        expected_log_id=expected_log_id,
-                    )
-                    if not ok_stmt or stmt_payload != leaf_canonical:
-                        scitt_ok = False
-                        errors.append(
-                            f"SCITT RFC 9943 Transparent Statement verification failed: {err_stmt or 'statement payload diverges from audit_receipt.json'}"
-                        )
-            scitt_status = "VERIFIED" if scitt_ok else "FAILED"
+        state.claim_ir_status = "NOT_PINNED"
 
-    # 4b. Federated C2SP k-of-n Witness Quorum Attestation (`scitt_quorum.json`)
-    witness_quorum_status = "NOT_PINNED"
-    witness_cosignature_count = 0
-    if scitt_quorum_bytes is None:
-        if require_witness_quorum or witness_quorum_policy is not None:
-            witness_quorum_status = "MISSING"
-            errors.append("SCITT witness quorum attestation (scitt_quorum.json) is required but missing")
-    else:
+    # 5b-3. pi_SETTLE external settlement anchor
+    raw_settlement = embedded_ledger.reconciliation.get("settlement_anchor")
+    sig_sa_digest = signatures.get("settlement_anchor_digest")
+    if isinstance(raw_settlement, Mapping):
         try:
-            q_doc = json.loads(scitt_quorum_bytes.decode("utf-8"))
-            if not isinstance(q_doc, dict):
-                raise ValueError("scitt_quorum.json must decode to a JSON object")
-            q_local_errs: list[str] = []
-            if canonical_json(q_doc) != scitt_quorum_bytes:
-                q_local_errs.append("scitt_quorum.json bytes are not canonical RFC-8785")
-            q_body = {k: v for k, v in q_doc.items() if k != "quorum_digest"}
-            recomputed_q_digest = canonical_digest(q_body, domain=BUNDLE_QUORUM_DOMAIN)
-            if q_doc.get("quorum_digest") != recomputed_q_digest:
-                q_local_errs.append("scitt_quorum.json quorum_digest mismatch")
-            if q_doc.get("bundle_id") != signatures.get("bundle_id"):
-                q_local_errs.append("scitt_quorum.json bundle_id does not match signatures.json")
-            if q_doc.get("payload_digest") != computed_payload_digest:
-                q_local_errs.append("scitt_quorum.json payload_digest does not match bundle payload_digest")
-            raw_q_sth = q_doc.get("sth")
-            if not isinstance(raw_q_sth, Mapping):
-                raise ValueError("scitt_quorum.json missing sth object")
-            q_sth = SignedTreeHead.from_dict(raw_q_sth)
-            raw_cosigs = q_doc.get("witness_cosignatures")
-            if not isinstance(raw_cosigs, list) or not raw_cosigs:
-                raise ValueError("scitt_quorum.json witness_cosignatures must be a non-empty list")
-            cosig_objs = [WitnessCosignature.from_dict(c) for c in raw_cosigs]
-            witness_cosignature_count = len(cosig_objs)
-            if expected_log_id is not None and q_sth.log_id != expected_log_id:
-                q_local_errs.append(
-                    f"scitt_quorum.json log_id ({q_sth.log_id}) does not match expected ({expected_log_id})"
+            sa_cert = SettlementAnchorCertificate.from_dict(raw_settlement)
+            state.settlement_anchor_digest = sa_cert.anchor_digest
+            ok_sa, sa_errs = verify_settlement_anchor_signature(
+                sa_cert,
+                public_key_pem=settlement_public_key_pem,
+            )
+            sa_local_errs: list[str] = list(sa_errs)
+            if trust_root is not None and sa_cert.signature is not None:
+                t_sa = trust_root.verify_role_signature(
+                    sa_cert.signature,
+                    required_role="SETTLEMENT_PROVER",
+                    domain=SETTLEMENT_ANCHOR_SIG_DOMAIN,
+                    signed_digest=sa_cert.anchor_digest,
+                    trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                    self_asserted_timestamp_utc=sa_cert.anchored_at_utc,
+                    evaluation_time_utc=trust_evaluation_time_utc,
                 )
-            if verified_scitt_sth is not None and (
-                q_sth.log_id != verified_scitt_sth.log_id
-                or q_sth.tree_size != verified_scitt_sth.tree_size
-                or q_sth.root_hash != verified_scitt_sth.root_hash
-            ):
-                q_local_errs.append(
-                    "SCITT quorum split-brain rejected: scitt_quorum.json STH diverges from scitt_receipt.json STH"
-                )
-            if verified_cose_meta is not None and (
-                (verified_cose_meta[0] is not None and q_sth.log_id != verified_cose_meta[0])
-                or q_sth.tree_size != verified_cose_meta[1]
-            ):
-                q_local_errs.append(
-                    "SCITT quorum split-brain rejected: scitt_quorum.json STH diverges from scitt_receipt.cose"
-                )
-            if witness_quorum_policy is not None:
-                if log_public_key_pem is None:
-                    q_local_errs.append("Transparency log public key required to verify SCITT witness quorum")
-                else:
-                    ok_q, _, q_errs = verify_witness_quorum(
-                        q_sth,
-                        cosig_objs,
-                        witness_quorum_policy,
-                        log_public_key_pem=log_public_key_pem,
+                if not t_sa.verified:
+                    sa_local_errs.append(
+                        f"Trust-root SETTLEMENT_PROVER check failed [{t_sa.code}]: {t_sa.detail}"
                     )
-                    if not ok_q:
-                        q_local_errs.extend(f"SCITT witness quorum failed: {qe}" for qe in q_errs)
-                if q_local_errs:
-                    witness_quorum_status = "FAILED"
-                    errors.extend(q_local_errs)
-                else:
-                    witness_quorum_status = "VERIFIED"
-            elif require_witness_quorum:
-                witness_quorum_status = "FAILED"
-                errors.extend(q_local_errs)
-                errors.append("witness_quorum_policy is required when require_witness_quorum=True")
+            if sa_cert.status != "VERIFIED":
+                sa_local_errs.append(f"Embedded settlement_anchor status is {sa_cert.status}")
+            if sa_cert.ledger_digest != embedded_ledger.base_ledger_digest():
+                sa_local_errs.append(
+                    f"Embedded settlement_anchor ledger_digest ({sa_cert.ledger_digest}) != "
+                    f"embedded base_ledger_digest ({embedded_ledger.base_ledger_digest()})"
+                )
+            if sig_sa_digest is not None and sig_sa_digest != sa_cert.anchor_digest:
+                sa_local_errs.append("signatures.json settlement_anchor_digest does not match manifest settlement_anchor")
+            if receipt_doc_parsed is not None and (
+                "settlement_anchor_digest" in receipt_doc_parsed
+                or "settlement_anchor_status" in receipt_doc_parsed
+            ):
+                if receipt_doc_parsed.get("settlement_anchor_digest") != sa_cert.anchor_digest:
+                    sa_local_errs.append("audit_receipt.json settlement_anchor_digest does not match manifest settlement_anchor")
+                if (
+                    receipt_doc_parsed.get("settlement_anchor_status") is not None
+                    and receipt_doc_parsed.get("settlement_anchor_status") != sa_cert.status
+                ):
+                    sa_local_errs.append("audit_receipt.json settlement_anchor_status does not match manifest settlement_anchor")
+            if expected_settlement_anchor_digest is not None and sa_cert.anchor_digest != expected_settlement_anchor_digest:
+                sa_local_errs.append("Embedded settlement_anchor_digest does not match expected_settlement_anchor_digest")
+            if ok_sa and not sa_local_errs:
+                state.settlement_anchor_status = (
+                    "VERIFIED"
+                    if (settlement_public_key_pem is not None or trust_root is not None or expected_settlement_anchor_digest is not None)
+                    else "PINNED_NOT_RECHECKED"
+                )
             else:
-                if q_local_errs:
-                    witness_quorum_status = "FAILED"
-                    errors.extend(q_local_errs)
-                else:
-                    witness_quorum_status = "PINNED_NOT_RECHECKED"
+                state.settlement_anchor_status = "FAILED"
+                for se in sa_local_errs:
+                    errors.append(f"Settlement anchor verification failed: {se}")
         except Exception as exc:
-            witness_quorum_status = "FAILED"
-            errors.append(f"Malformed scitt_quorum.json: {exc}")
+            state.settlement_anchor_status = "FAILED"
+            errors.append(f"Malformed embedded settlement_anchor: {exc}")
+    elif sig_sa_digest is not None or expected_settlement_anchor_digest is not None:
+        state.settlement_anchor_status = "FAILED"
+        errors.append("Expected settlement_anchor is missing from embedded ledger reconciliation")
 
-    # 5. Embedded full ledger snapshot & deterministic claim/policy re-verification
-    claim_status = "FAILED"
-    claims_checked = 0
-    rechecked_totals: dict[str, str] | None = None
-    settlement_anchor_digest: str | None = None
-    settlement_anchor_status = "NOT_PINNED"
-    intake_mapping_digest: str | None = None
-    intake_mapping_status = "NOT_PINNED"
-    verified_ingestion_contract = "LEGACY_UNTRUSTED_PROSE_V1"
-    verified_claim_ir_digest: str | None = None
-    claim_ir_status = "NOT_PINNED"
-    agent_trace_digest: str | None = None
-    agent_trace_status = "NOT_PINNED"
+    # 5b-4. pi_INTAKE external TMS mapping provenance certificate
+    raw_intake = embedded_ledger.reconciliation.get("intake_mapping")
+    sig_im_digest = signatures.get("intake_mapping_digest")
+    if isinstance(raw_intake, Mapping):
+        try:
+            im_cert = IntakeMappingCertificate.from_dict(raw_intake)
+            state.intake_mapping_digest = im_cert.certificate_digest
+            ok_im, im_errs = verify_intake_mapping_certificate(
+                im_cert,
+                embedded_ledger,
+                public_key_pem=intake_public_key_pem,
+            )
+            im_local_errs: list[str] = list(im_errs)
+            if trust_root is not None and im_cert.signature is not None:
+                t_im = trust_root.verify_role_signature(
+                    im_cert.signature,
+                    required_role="INTAKE_PROVER",
+                    domain=INTAKE_MAPPING_SIG_DOMAIN,
+                    signed_digest=im_cert.certificate_digest,
+                    trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                    self_asserted_timestamp_utc=None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if not t_im.verified:
+                    im_local_errs.append(
+                        f"Trust-root INTAKE_PROVER check failed [{t_im.code}]: {t_im.detail}"
+                    )
+            if sig_im_digest is not None and sig_im_digest != im_cert.certificate_digest:
+                im_local_errs.append("signatures.json intake_mapping_digest does not match manifest intake_mapping")
+            if receipt_doc_parsed is not None and (
+                "intake_mapping_digest" in receipt_doc_parsed
+                or "intake_mapping_status" in receipt_doc_parsed
+            ):
+                if receipt_doc_parsed.get("intake_mapping_digest") != im_cert.certificate_digest:
+                    im_local_errs.append("audit_receipt.json intake_mapping_digest does not match manifest intake_mapping")
+                if (
+                    receipt_doc_parsed.get("intake_mapping_status") is not None
+                    and receipt_doc_parsed.get("intake_mapping_status") != im_cert.status
+                ):
+                    im_local_errs.append("audit_receipt.json intake_mapping_status does not match manifest intake_mapping")
+            if expected_intake_mapping_digest is not None and im_cert.certificate_digest != expected_intake_mapping_digest:
+                im_local_errs.append("Embedded intake_mapping_digest does not match expected_intake_mapping_digest")
+            if ok_im and not im_local_errs:
+                state.intake_mapping_status = (
+                    "VERIFIED"
+                    if (intake_public_key_pem is not None or trust_root is not None or im_cert.signature is None or expected_intake_mapping_digest is not None)
+                    else "PINNED_NOT_RECHECKED"
+                )
+            else:
+                state.intake_mapping_status = "FAILED"
+                for ie in im_local_errs:
+                    errors.append(f"Intake mapping provenance verification failed: {ie}")
+        except Exception as exc:
+            state.intake_mapping_status = "FAILED"
+            errors.append(f"Malformed embedded intake_mapping certificate: {exc}")
+    elif sig_im_digest is not None or expected_intake_mapping_digest is not None or intake_public_key_pem is not None:
+        state.intake_mapping_status = "FAILED"
+        errors.append("Expected intake_mapping certificate is missing from embedded ledger reconciliation")
+
+
+def _reverify_bundle_ledger_and_claims(
+    state: _BundleAuditState,
+    *,
+    policy_pack: BankPolicyPack | None,
+    smt_config: SMTConfig | None,
+    allow_exact_policy_fallback: bool,
+    settlement_public_key_pem: bytes | None,
+    expected_settlement_anchor_digest: str | None,
+    intake_public_key_pem: bytes | None,
+    expected_intake_mapping_digest: str | None,
+    agent_trace_public_key_pem: bytes | None,
+    expected_knowledge_cutoff_utc: str | None,
+    trust_root: InstitutionalTrustRoot | None,
+    trust_evaluation_time_utc: str | None,
+) -> None:
+    """Stage 5: Reconstruct embedded full ledger snapshot, enforce bi-temporal cutoff & re-verify claims."""
+    errors = state.errors
+    manifest = state.manifest
     try:
         ledger_hdr = manifest.get("ledger") or {}
         snap = ledger_hdr.get("snapshot") if isinstance(ledger_hdr, dict) else None
@@ -2350,19 +2769,19 @@ def verify_bundle_files(
             )
             embedded_ledger.reconciliation = ledger_hdr.get("reconciliation") or embedded_ledger.reconciliation
             recomputed_ledger_digest = embedded_ledger.ledger_digest()
-            if recomputed_ledger_digest != ledger_digest:
+            if recomputed_ledger_digest != state.ledger_digest:
                 errors.append(
                     f"Embedded full ledger snapshot digest ({recomputed_ledger_digest}) "
-                    f"does not match pinned ledger_digest ({ledger_digest})"
+                    f"does not match pinned ledger_digest ({state.ledger_digest})"
                 )
-            if embedded_sql_cert_obj is not None:
+            if state.embedded_sql_cert_obj is not None:
                 try:
                     verify_sql_certificate_ledger_parity(
-                        embedded_sql_cert_obj,
+                        state.embedded_sql_cert_obj,
                         list(embedded_ledger.transactions.values()),
                     )
                 except LedgerIntegrityError as exc:
-                    sql_proof_status = "FAILED"
+                    state.sql_proof_status = "FAILED"
                     errors.append(f"Embedded SQL-to-Ledger parity verification failed: {exc}")
         else:
             cited = manifest.get("cited_records") or []
@@ -2393,8 +2812,8 @@ def verify_bundle_files(
         proposal = ProposedInvestigation.model_validate({
             "case_id": case_meta["case_id"],
             "subject_id": case_meta["subject_id"],
-            "disposition": disposition,
-            "classification": classification,
+            "disposition": state.disposition,
+            "classification": state.classification,
             "typologies": case_meta.get("typologies") or [],
             "proposer_model": case_meta.get("proposer_model", "unknown"),
             "proposer_prompt_digest": case_meta.get("proposer_prompt_digest"),
@@ -2468,7 +2887,7 @@ def verify_bundle_files(
                     f"expected_knowledge_cutoff_utc ({exp_cutoff_iso!r})"
                 )
 
-        effective_policy_pack = policy_pack or embedded_policy_pack
+        effective_policy_pack = policy_pack or state.embedded_policy_pack
         use_smt_recheck = effective_policy_pack is not None and (policy_pack is not None or is_smt_available())
         raw_case_trace = (manifest.get("case") or {}).get("agent_trace")
         if agent_trace_public_key_pem is not None and raw_case_trace is None:
@@ -2488,188 +2907,27 @@ def verify_bundle_files(
         if raw_case_trace is not None and not isinstance(raw_case_trace, Mapping):
             errors.append("Malformed manifest.case.agent_trace: expected JSON object")
         recheck = verify_investigation(proposal, embedded_ledger, policy=recheck_policy)
-        claims_checked = recheck.claims_checked
-        rechecked_totals = dict(recheck.computed_totals_by_currency) if recheck.passed else None
-        verified_ingestion_contract = recheck.ingestion_contract
-        verified_claim_ir_digest = recheck.claim_ir_digest
-        # Verify embedded pi_TRACE agent investigation trajectory if present (or expected)
-        sig_at_digest = signatures.get("agent_trace_digest")
-        receipt_at_digest = (
-            receipt_doc_parsed.get("agent_trace_digest") if receipt_doc_parsed is not None else None
-        )
-        _trace_viol_codes = frozenset({
-            "TRACE_HASH_CHAIN_BROKEN",
-            "TRACE_SIGNATURE_INVALID",
-            "TRACE_SUBJECT_OR_LEDGER_SWAP",
-            "AGENT_RATIONALIZATION_SUPPRESSED_RED_FLAG",
-            "TRACE_TYPED_HOLE_DROPPED",
-            "TRACE_WINDOW_SHRINK_EVASION",
-        })
-        recheck_trace_failed = any(v.code in _trace_viol_codes for v in recheck.violations)
-        if isinstance(raw_case_trace, Mapping):
-            try:
-                at_obj = AgentInvestigationTrace.from_dict(raw_case_trace)
-                agent_trace_digest = at_obj.trace_digest
-                ok_at, at_errs = verify_agent_trace_integrity(
-                    at_obj,
-                    public_key_pem=agent_trace_public_key_pem,
-                )
-                at_local_errs: list[str] = []
-                if sig_at_digest is not None and sig_at_digest != at_obj.trace_digest:
-                    at_local_errs.append(
-                        "signatures.json agent_trace_digest does not match manifest case.agent_trace"
-                    )
-                if receipt_doc_parsed is not None and (
-                    "agent_trace_digest" in receipt_doc_parsed
-                    or "agent_trace_status" in receipt_doc_parsed
-                ):
-                    if receipt_doc_parsed.get("agent_trace_digest") != at_obj.trace_digest:
-                        at_local_errs.append(
-                            "audit_receipt.json agent_trace_digest does not match manifest case.agent_trace"
-                        )
-                    if (
-                        receipt_doc_parsed.get("agent_trace_status") is not None
-                        and receipt_doc_parsed.get("agent_trace_status") != "VERIFIED"
-                    ):
-                        at_local_errs.append(
-                            "audit_receipt.json agent_trace_status is not VERIFIED"
-                        )
-                if ok_at and not at_local_errs and not recheck_trace_failed:
-                    agent_trace_status = (
-                        "VERIFIED"
-                        if (agent_trace_public_key_pem is not None or at_obj.signature is None)
-                        else "PINNED_NOT_RECHECKED"
-                    )
-                else:
-                    agent_trace_status = "FAILED"
-                    for ae in at_local_errs:
-                        errors.append(f"Agent trajectory verification failed: {ae}")
-                    if not ok_at and not recheck_trace_failed:
-                        for ae in at_errs:
-                            errors.append(f"Agent trajectory verification failed: {ae}")
-            except Exception as exc:
-                agent_trace_status = "FAILED"
-                if not recheck_trace_failed:
-                    errors.append(f"Malformed embedded manifest.case.agent_trace: {exc}")
-        elif (
-            raw_case_trace is not None
-            or sig_at_digest is not None
-            or receipt_at_digest is not None
-            or agent_trace_public_key_pem is not None
-        ):
-            agent_trace_status = "FAILED"
-            if raw_case_trace is None and agent_trace_public_key_pem is None:
-                errors.append("Expected embedded manifest.case.agent_trace is missing")
-        has_ir_in_manifest = manifest.get("claim_ir") is not None or manifest.get("claim_ir_proof") is not None
-        if has_ir_in_manifest:
-            claim_ir_failed = any(v.code == "CLAIM_IR_COMPILATION_MISMATCH" for v in recheck.violations)
-            raw_ir_proof = manifest.get("claim_ir_proof")
-            if isinstance(raw_ir_proof, Mapping) and raw_ir_proof.get("ledger_digest") != ledger_digest:
-                claim_ir_failed = True
-                errors.append(
-                    "Manifest claim_ir_proof.ledger_digest does not match pinned manifest ledger_digest"
-                )
-            claim_ir_status = "FAILED" if claim_ir_failed else "VERIFIED"
-        else:
-            claim_ir_status = "NOT_PINNED"
-        # Verify embedded pi_SETTLE external settlement anchor if present (or expected)
-        raw_settlement = embedded_ledger.reconciliation.get("settlement_anchor")
-        sig_sa_digest = signatures.get("settlement_anchor_digest")
-        if isinstance(raw_settlement, Mapping):
-            try:
-                sa_cert = SettlementAnchorCertificate.from_dict(raw_settlement)
-                settlement_anchor_digest = sa_cert.anchor_digest
-                ok_sa, sa_errs = verify_settlement_anchor_signature(
-                    sa_cert,
-                    public_key_pem=settlement_public_key_pem,
-                )
-                sa_local_errs: list[str] = list(sa_errs)
-                if sa_cert.status != "VERIFIED":
-                    sa_local_errs.append(f"Embedded settlement_anchor status is {sa_cert.status}")
-                if sa_cert.ledger_digest != embedded_ledger.base_ledger_digest():
-                    sa_local_errs.append(
-                        f"Embedded settlement_anchor ledger_digest ({sa_cert.ledger_digest}) != "
-                        f"embedded base_ledger_digest ({embedded_ledger.base_ledger_digest()})"
-                    )
-                if sig_sa_digest is not None and sig_sa_digest != sa_cert.anchor_digest:
-                    sa_local_errs.append("signatures.json settlement_anchor_digest does not match manifest settlement_anchor")
-                if receipt_doc_parsed is not None and (
-                    "settlement_anchor_digest" in receipt_doc_parsed
-                    or "settlement_anchor_status" in receipt_doc_parsed
-                ):
-                    if receipt_doc_parsed.get("settlement_anchor_digest") != sa_cert.anchor_digest:
-                        sa_local_errs.append("audit_receipt.json settlement_anchor_digest does not match manifest settlement_anchor")
-                    if (
-                        receipt_doc_parsed.get("settlement_anchor_status") is not None
-                        and receipt_doc_parsed.get("settlement_anchor_status") != sa_cert.status
-                    ):
-                        sa_local_errs.append("audit_receipt.json settlement_anchor_status does not match manifest settlement_anchor")
-                if expected_settlement_anchor_digest is not None and sa_cert.anchor_digest != expected_settlement_anchor_digest:
-                    sa_local_errs.append("Embedded settlement_anchor_digest does not match expected_settlement_anchor_digest")
-                if ok_sa and not sa_local_errs:
-                    settlement_anchor_status = (
-                        "VERIFIED"
-                        if (settlement_public_key_pem is not None or expected_settlement_anchor_digest is not None)
-                        else "PINNED_NOT_RECHECKED"
-                    )
-                else:
-                    settlement_anchor_status = "FAILED"
-                    for se in sa_local_errs:
-                        errors.append(f"Settlement anchor verification failed: {se}")
-            except Exception as exc:
-                settlement_anchor_status = "FAILED"
-                errors.append(f"Malformed embedded settlement_anchor: {exc}")
-        elif sig_sa_digest is not None or expected_settlement_anchor_digest is not None:
-            settlement_anchor_status = "FAILED"
-            errors.append("Expected settlement_anchor is missing from embedded ledger reconciliation")
+        state.claims_checked = recheck.claims_checked
+        state.rechecked_totals = dict(recheck.computed_totals_by_currency) if recheck.passed else None
+        state.verified_ingestion_contract = recheck.ingestion_contract
+        state.verified_claim_ir_digest = recheck.claim_ir_digest
 
-        # Verify embedded pi_INTAKE external TMS mapping provenance certificate if present (or expected)
-        raw_intake = embedded_ledger.reconciliation.get("intake_mapping")
-        sig_im_digest = signatures.get("intake_mapping_digest")
-        if isinstance(raw_intake, Mapping):
-            try:
-                im_cert = IntakeMappingCertificate.from_dict(raw_intake)
-                intake_mapping_digest = im_cert.certificate_digest
-                ok_im, im_errs = verify_intake_mapping_certificate(
-                    im_cert,
-                    embedded_ledger,
-                    public_key_pem=intake_public_key_pem,
-                )
-                im_local_errs: list[str] = list(im_errs)
-                if sig_im_digest is not None and sig_im_digest != im_cert.certificate_digest:
-                    im_local_errs.append("signatures.json intake_mapping_digest does not match manifest intake_mapping")
-                if receipt_doc_parsed is not None and (
-                    "intake_mapping_digest" in receipt_doc_parsed
-                    or "intake_mapping_status" in receipt_doc_parsed
-                ):
-                    if receipt_doc_parsed.get("intake_mapping_digest") != im_cert.certificate_digest:
-                        im_local_errs.append("audit_receipt.json intake_mapping_digest does not match manifest intake_mapping")
-                    if (
-                        receipt_doc_parsed.get("intake_mapping_status") is not None
-                        and receipt_doc_parsed.get("intake_mapping_status") != im_cert.status
-                    ):
-                        im_local_errs.append("audit_receipt.json intake_mapping_status does not match manifest intake_mapping")
-                if expected_intake_mapping_digest is not None and im_cert.certificate_digest != expected_intake_mapping_digest:
-                    im_local_errs.append("Embedded intake_mapping_digest does not match expected_intake_mapping_digest")
-                if ok_im and not im_local_errs:
-                    intake_mapping_status = (
-                        "VERIFIED"
-                        if (intake_public_key_pem is not None or im_cert.signature is None or expected_intake_mapping_digest is not None)
-                        else "PINNED_NOT_RECHECKED"
-                    )
-                else:
-                    intake_mapping_status = "FAILED"
-                    for ie in im_local_errs:
-                        errors.append(f"Intake mapping provenance verification failed: {ie}")
-            except Exception as exc:
-                intake_mapping_status = "FAILED"
-                errors.append(f"Malformed embedded intake_mapping certificate: {exc}")
-        elif sig_im_digest is not None or expected_intake_mapping_digest is not None or intake_public_key_pem is not None:
-            intake_mapping_status = "FAILED"
-            errors.append("Expected intake_mapping certificate is missing from embedded ledger reconciliation")
+        _verify_bundle_embedded_subproofs(
+            state,
+            embedded_ledger=embedded_ledger,
+            recheck=recheck,
+            raw_case_trace=raw_case_trace,
+            agent_trace_public_key_pem=agent_trace_public_key_pem,
+            settlement_public_key_pem=settlement_public_key_pem,
+            expected_settlement_anchor_digest=expected_settlement_anchor_digest,
+            intake_public_key_pem=intake_public_key_pem,
+            expected_intake_mapping_digest=expected_intake_mapping_digest,
+            trust_root=trust_root,
+            trust_evaluation_time_utc=trust_evaluation_time_utc,
+        )
+
         if recheck.passed:
             if effective_policy_pack is not None and not use_smt_recheck:
-                # 4-dep pure-Python fallback (no z3 installed): evaluate Cedar-DRT-proven exact lattice
                 snaps = extract_subject_policy_metrics(
                     proposal,
                     embedded_ledger,
@@ -2680,20 +2938,20 @@ def verify_bundle_files(
                     h.qualifies_for_qualitative_sar_override for h in proposal.typed_holes
                 )
                 if proposal.disposition == "AUTO_DISPOSITION_NO_SAR" and exact_eval.escalation_required:
-                    policy_status = "FAILED"
+                    state.policy_status = "FAILED"
                     errors.append("Embedded BankPolicyPack exact offline evaluation refuted AUTO_DISPOSITION_NO_SAR")
                 elif proposal.disposition == "SAR_ESCALATION_DRAFT" and not exact_eval.escalation_required and not has_qualitative_hole:
-                    policy_status = "FAILED"
+                    state.policy_status = "FAILED"
                     errors.append("Embedded BankPolicyPack exact offline evaluation rejected UNGROUNDED_DEFENSIVE_SAR")
-                elif policy_status != "FAILED":
-                    policy_status = "VERIFIED"
-            elif effective_policy_pack is not None and policy_status != "FAILED":
-                policy_status = "VERIFIED"
-            claim_status = "VERIFIED" if not any("Embedded full ledger snapshot" in e for e in errors) else "FAILED"
+                elif state.policy_status != "FAILED":
+                    state.policy_status = "VERIFIED"
+            elif effective_policy_pack is not None and state.policy_status != "FAILED":
+                state.policy_status = "VERIFIED"
+            state.claim_status = "VERIFIED" if not any("Embedded full ledger snapshot" in e for e in errors) else "FAILED"
         else:
-            claim_status = "FAILED"
+            state.claim_status = "FAILED"
             if effective_policy_pack is not None:
-                policy_status = "FAILED"
+                state.policy_status = "FAILED"
             for viol in recheck.violations:
                 errors.append(f"Claim/narrative re-verification failed [{viol.code}]: {viol.message}")
     except Exception as exc:
@@ -2701,154 +2959,324 @@ def verify_bundle_files(
             raise
         errors.append(f"Embedded claim re-verification crashed: {type(exc).__name__}: {exc}")
 
-    # 6. FinCEN SAR XML 2.0 validation
-    fincen_status = "NOT_INCLUDED"
+
+def _verify_bundle_fincen_xml_and_provenance(
+    state: _BundleAuditState,
+    *,
+    fincen_xml_bytes: bytes | None,
+    policy_pack: BankPolicyPack | None,
+    source_files_by_id: dict[str, bytes] | None,
+) -> None:
+    """Stages 6 & 7: FinCEN SAR XML 2.0 validation & optional original raw source CSV provenance."""
+    errors = state.errors
+    manifest = state.manifest
     if fincen_xml_bytes is not None:
         totals = (manifest.get("verification") or {}).get("computed_totals_by_currency") or {}
-        if rechecked_totals is not None and totals != rechecked_totals:
+        if state.rechecked_totals is not None and totals != state.rechecked_totals:
             errors.append(
                 f"Manifest verification.computed_totals_by_currency ({totals}) "
-                f"diverges from live recomputed totals ({rechecked_totals})"
+                f"diverges from live recomputed totals ({state.rechecked_totals})"
             )
-        fincen_pack = policy_pack if policy_pack is not None else embedded_policy_pack
+        fincen_pack = policy_pack if policy_pack is not None else state.embedded_policy_pack
         eff_pack_fx = fincen_pack.fx_rates_to_usd if fincen_pack is not None else None
         expected_usd, _, _ = compute_fincen_usd_total(
-            rechecked_totals if rechecked_totals is not None else totals,
+            state.rechecked_totals if state.rechecked_totals is not None else totals,
             fx_rates_to_usd=eff_pack_fx,
         )
         fc_val = validate_fincen_sar_xml(fincen_xml_bytes, expected_exact_usd_total=expected_usd)
         if fc_val.valid:
-            fincen_status = "VERIFIED"
+            state.fincen_status = "VERIFIED"
         else:
-            fincen_status = "FAILED"
+            state.fincen_status = "FAILED"
             for e in fc_val.errors:
                 errors.append(f"FinCEN SAR XML 2.0 validation failed: {e}")
 
-    # 7. Optional original raw source CSV provenance check
-    provenance_checked = 0
     if source_files_by_id is None:
-        provenance_status = "NOT_CHECKED_ORIGINAL_FILES_NOT_SUPPLIED"
-    else:
-        provenance_status = "VERIFIED"
-        model_by_kind: dict[str, type[_BaseRecord]] = {
-            "entities": EntityRecord,
-            "accounts": AccountRecord,
-            "relationships": RelationshipRecord,
-            "transactions": TransactionRecord,
-        }
-        manifest_sfs = {sf["source_file_id"]: sf for sf in (manifest.get("source_files") or [])}
-        row_cache: dict[str, dict[int, dict[str, Any]]] = {}
-        for sf_id, sf_meta in manifest_sfs.items():
-            raw = source_files_by_id.get(sf_id)
-            if raw is None:
-                errors.append(f"Original source file missing for source_file_id={sf_id}")
-                provenance_status = "FAILED"
-                continue
-            if sha256_hex(raw) != sf_meta["sha256"] or len(raw) != sf_meta["size"]:
-                errors.append(f"Original source file hash/size mismatch for {sf_id}")
-                provenance_status = "FAILED"
-                continue
-            provenance_checked += 1
-            kind = sf_meta["kind"]
-            if kind not in model_by_kind or b"\x00" in raw:
-                errors.append(f"Unsupported or binary source CSV for {sf_id} ({kind})")
-                provenance_status = "FAILED"
-                continue
-            model = model_by_kind[kind]
-            known_fields = set(model.model_fields)
-            try:
-                reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
-                headers = reader.fieldnames or []
-                if (
-                    not headers
-                    or any(not h or not h.strip() for h in headers)
-                    or len(headers) != len(set(headers))
-                    or not set(REQUIRED_HEADERS[kind]).issubset(headers)
-                ):
-                    errors.append(f"Invalid CSV headers in source file {sf_id}")
-                    provenance_status = "FAILED"
-                    continue
-                parsed_rows: dict[int, dict[str, Any]] = {}
-                tx_objs: list[TransactionRecord] = []
-                tx_first_ord: dict[str, int] = {}
-                for ordinal, row in enumerate(reader, 1):
-                    if ordinal > MAX_ROWS_PER_FILE or None in row or any(v is None or len(v) > 4096 for v in row.values()):
-                        raise ValueError(f"Malformed or oversized CSV row {ordinal} in {sf_id}")
-                    filtered_row = {k: v for k, v in row.items() if k in known_fields}
-                    validated = model.model_validate(filtered_row)
-                    if kind == "transactions" and isinstance(validated, TransactionRecord):
-                        tx_objs.append(validated)
-                        cid = validated.posting_group_id if validated.posting_group_id else validated.id
-                        tx_first_ord.setdefault(cid, ordinal)
-                    else:
-                        parsed_rows[ordinal] = validated.model_dump(exclude={"supersedes_hash"})
-                if kind == "transactions":
-                    collapsed_txs, _ = collapse_double_postings(tx_objs)
-                    for ctx in collapsed_txs:
-                        first_ord = tx_first_ord.get(ctx.id)
-                        if first_ord is not None:
-                            parsed_rows[first_ord] = ctx.model_dump(exclude={"supersedes_hash"})
-                row_cache[sf_id] = parsed_rows
-            except Exception as exc:
-                errors.append(f"Failed parsing original source CSV {sf_id}: {exc}")
-                provenance_status = "FAILED"
-                continue
+        state.provenance_status = "NOT_CHECKED_ORIGINAL_FILES_NOT_SUPPLIED"
+        return
 
-        for rec in (manifest.get("cited_records") or []):
-            sf_id = rec["source_file_id"]
-            if sf_id not in row_cache:
+    state.provenance_status = "VERIFIED"
+    model_by_kind: dict[str, type[_BaseRecord]] = {
+        "entities": EntityRecord,
+        "accounts": AccountRecord,
+        "relationships": RelationshipRecord,
+        "transactions": TransactionRecord,
+    }
+    manifest_sfs = {sf["source_file_id"]: sf for sf in (manifest.get("source_files") or [])}
+    row_cache: dict[str, dict[int, dict[str, Any]]] = {}
+    for sf_id, sf_meta in manifest_sfs.items():
+        raw = source_files_by_id.get(sf_id)
+        if raw is None:
+            errors.append(f"Original source file missing for source_file_id={sf_id}")
+            state.provenance_status = "FAILED"
+            continue
+        if sha256_hex(raw) != sf_meta["sha256"] or len(raw) != sf_meta["size"]:
+            errors.append(f"Original source file hash/size mismatch for {sf_id}")
+            state.provenance_status = "FAILED"
+            continue
+        state.provenance_checked += 1
+        kind = sf_meta["kind"]
+        if kind not in model_by_kind or b"\x00" in raw:
+            errors.append(f"Unsupported or binary source CSV for {sf_id} ({kind})")
+            state.provenance_status = "FAILED"
+            continue
+        model = model_by_kind[kind]
+        known_fields = set(model.model_fields)
+        try:
+            reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+            headers = reader.fieldnames or []
+            if (
+                not headers
+                or any(not h or not h.strip() for h in headers)
+                or len(headers) != len(set(headers))
+                or not set(REQUIRED_HEADERS[kind]).issubset(headers)
+            ):
+                errors.append(f"Invalid CSV headers in source file {sf_id}")
+                state.provenance_status = "FAILED"
                 continue
-            raw_row = row_cache[sf_id].get(rec["row_number"])
-            if raw_row is None:
-                errors.append(f"Cited row {rec['row_number']} missing in source file {sf_id}")
-                provenance_status = "FAILED"
-                continue
-            if canonical_digest(raw_row) != rec["digest"]:
-                errors.append(f"Cited record {rec['kind']}/{rec['external_id']} digest mismatch against source row {rec['row_number']}")
-                provenance_status = "FAILED"
+            parsed_rows: dict[int, dict[str, Any]] = {}
+            tx_objs: list[TransactionRecord] = []
+            tx_first_ord: dict[str, int] = {}
+            for ordinal, row in enumerate(reader, 1):
+                if ordinal > MAX_ROWS_PER_FILE or None in row or any(v is None or len(v) > 4096 for v in row.values()):
+                    raise ValueError(f"Malformed or oversized CSV row {ordinal} in {sf_id}")
+                filtered_row = {k: v for k, v in row.items() if k in known_fields}
+                validated = model.model_validate(filtered_row)
+                if kind == "transactions" and isinstance(validated, TransactionRecord):
+                    tx_objs.append(validated)
+                    cid = validated.posting_group_id if validated.posting_group_id else validated.id
+                    tx_first_ord.setdefault(cid, ordinal)
+                else:
+                    parsed_rows[ordinal] = validated.model_dump(exclude={"supersedes_hash"})
+            if kind == "transactions":
+                collapsed_txs, _ = collapse_double_postings(tx_objs)
+                for ctx in collapsed_txs:
+                    first_ord = tx_first_ord.get(ctx.id)
+                    if first_ord is not None:
+                        parsed_rows[first_ord] = ctx.model_dump(exclude={"supersedes_hash"})
+            row_cache[sf_id] = parsed_rows
+        except Exception as exc:
+            errors.append(f"Failed parsing original source CSV {sf_id}: {exc}")
+            state.provenance_status = "FAILED"
+            continue
+
+    for rec in (manifest.get("cited_records") or []):
+        sf_id = rec["source_file_id"]
+        if sf_id not in row_cache:
+            continue
+        raw_row = row_cache[sf_id].get(rec["row_number"])
+        if raw_row is None:
+            errors.append(f"Cited row {rec['row_number']} missing in source file {sf_id}")
+            state.provenance_status = "FAILED"
+            continue
+        if canonical_digest(raw_row) != rec["digest"]:
+            errors.append(f"Cited record {rec['kind']}/{rec['external_id']} digest mismatch against source row {rec['row_number']}")
+            state.provenance_status = "FAILED"
+
+
+def verify_bundle_files(
+    *,
+    narrative_bytes: bytes,
+    manifest_bytes: bytes,
+    signatures_bytes: bytes,
+    fincen_xml_bytes: bytes | None = None,
+    approval_bytes: bytes | None = None,
+    audit_receipt_bytes: bytes | None = None,
+    scitt_receipt_bytes: bytes | None = None,
+    scitt_cose_bytes: bytes | None = None,
+    scitt_statement_bytes: bytes | None = None,
+    scitt_quorum_bytes: bytes | None = None,
+    policy_pack_bytes: bytes | None = None,
+    salts_bytes: bytes | None = None,
+    compiler_public_key_pem: bytes | None = None,
+    reviewer_public_key_pem: bytes | None = None,
+    log_public_key_pem: bytes | None = None,
+    expected_log_id: str | None = None,
+    witness_quorum_policy: WitnessQuorumPolicy | None = None,
+    source_files_by_id: dict[str, bytes] | None = None,
+    policy_pack: BankPolicyPack | None = None,
+    expected_policy_digest: str | None = None,
+    smt_config: SMTConfig | None = None,
+    allow_exact_policy_fallback: bool = False,
+    sql_certificate: SQLCompletenessCertificate | Mapping[str, Any] | None = None,
+    sql_public_key_pem: bytes | None = None,
+    expected_sql_proof_digest: str | None = None,
+    settlement_public_key_pem: bytes | None = None,
+    expected_settlement_anchor_digest: str | None = None,
+    intake_public_key_pem: bytes | None = None,
+    expected_intake_mapping_digest: str | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
+    require_approval: bool = False,
+    require_scitt: bool = False,
+    require_witness_quorum: bool = False,
+    require_embedded_policy_file: bool = False,
+    expected_knowledge_cutoff_utc: str | None = None,
+    trust_root: InstitutionalTrustRoot | None = None,
+    trust_evaluation_time_utc: str | None = None,
+) -> OfflineAuditReport:
+    """Offline auditor verifier: checks signatures, trust root, SCITT, RFC-8785, claims, FinCEN XML & CSVs."""
+    narrative_hash = sha256_hex(narrative_bytes)
+    manifest_hash = sha256_hex(manifest_bytes)
+    fincen_hash = sha256_hex(fincen_xml_bytes) if fincen_xml_bytes is not None else None
+    computed_payload_digest = compute_bundle_payload_digest(narrative_hash, manifest_hash, fincen_hash)
+
+    init_errors: list[str] = []
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        if canonical_json(manifest) != manifest_bytes:
+            init_errors.append("Manifest bytes are not canonical RFC-8785")
+    except Exception as exc:
+        return OfflineAuditReport(
+            verified=False,
+            payload_digest=computed_payload_digest,
+            ledger_digest="",
+            field_merkle_root="",
+            compiler_signature_status="FAILED",
+            reviewer_signature_status="NOT_CHECKED",
+            scitt_log_status="NOT_CHECKED",
+            claim_verification_status="FAILED",
+            fincen_xml_status="NOT_CHECKED",
+            provenance_status="NOT_CHECKED",
+            provenance_files_checked=0,
+            claims_checked=0,
+            classification="UNKNOWN",
+            disposition="UNKNOWN",
+            errors=[f"Invalid manifest JSON: {exc}"],
+            verification_limits="Malformed bundle manifest.",
+        )
+
+    try:
+        signatures = json.loads(signatures_bytes.decode("utf-8"))
+    except Exception as exc:
+        signatures = {}
+        init_errors.append(f"Invalid signatures.json: {exc}")
+
+    ledger_digest = str((manifest.get("ledger") or {}).get("ledger_digest", ""))
+    manifest_policy_digest = (manifest.get("verification") or {}).get("policy_digest")
+    if manifest_policy_digest is None and isinstance(manifest.get("policy"), dict):
+        manifest_policy_digest = manifest["policy"].get("policy_digest")
+
+    state = _BundleAuditState(
+        computed_payload_digest=computed_payload_digest,
+        manifest=manifest,
+        signatures=signatures,
+        ledger_digest=ledger_digest,
+        manifest_policy_digest=manifest_policy_digest,
+        field_merkle_root=str(signatures.get("field_merkle_root", "")),
+        classification=str(manifest.get("classification", "UNKNOWN")),
+        disposition=str(manifest.get("disposition", "SAR_ESCALATION_DRAFT")),
+        errors=init_errors,
+    )
+
+    _verify_bundle_receipt_salts_and_policy(
+        state,
+        narrative_hash=narrative_hash,
+        fincen_hash=fincen_hash,
+        audit_receipt_bytes=audit_receipt_bytes,
+        salts_bytes=salts_bytes,
+        policy_pack_bytes=policy_pack_bytes,
+        policy_pack=policy_pack,
+        expected_policy_digest=expected_policy_digest,
+        require_embedded_policy_file=require_embedded_policy_file,
+    )
+    _verify_bundle_scitt_and_quorum(
+        state,
+        audit_receipt_bytes=audit_receipt_bytes,
+        scitt_receipt_bytes=scitt_receipt_bytes,
+        scitt_cose_bytes=scitt_cose_bytes,
+        scitt_statement_bytes=scitt_statement_bytes,
+        scitt_quorum_bytes=scitt_quorum_bytes,
+        log_public_key_pem=log_public_key_pem,
+        expected_log_id=expected_log_id,
+        witness_quorum_policy=witness_quorum_policy,
+        require_scitt=require_scitt,
+        require_witness_quorum=require_witness_quorum,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
+    )
+    _verify_bundle_compiler_and_reviewer(
+        state,
+        approval_bytes=approval_bytes,
+        scitt_statement_bytes=scitt_statement_bytes,
+        compiler_public_key_pem=compiler_public_key_pem,
+        reviewer_public_key_pem=reviewer_public_key_pem,
+        expected_log_id=expected_log_id,
+        require_approval=require_approval,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
+    )
+    _verify_bundle_sql_proof(
+        state,
+        audit_receipt_bytes=audit_receipt_bytes,
+        sql_certificate=sql_certificate,
+        sql_public_key_pem=sql_public_key_pem,
+        expected_sql_proof_digest=expected_sql_proof_digest,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
+    )
+    _reverify_bundle_ledger_and_claims(
+        state,
+        policy_pack=policy_pack,
+        smt_config=smt_config,
+        allow_exact_policy_fallback=allow_exact_policy_fallback,
+        settlement_public_key_pem=settlement_public_key_pem,
+        expected_settlement_anchor_digest=expected_settlement_anchor_digest,
+        intake_public_key_pem=intake_public_key_pem,
+        expected_intake_mapping_digest=expected_intake_mapping_digest,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
+        expected_knowledge_cutoff_utc=expected_knowledge_cutoff_utc,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
+    )
+    _verify_bundle_fincen_xml_and_provenance(
+        state,
+        fincen_xml_bytes=fincen_xml_bytes,
+        policy_pack=policy_pack,
+        source_files_by_id=source_files_by_id,
+    )
 
     return OfflineAuditReport(
-        verified=len(errors) == 0,
-        payload_digest=computed_payload_digest,
-        ledger_digest=ledger_digest,
-        field_merkle_root=field_merkle_root,
-        compiler_signature_status=compiler_sig_status,
-        reviewer_signature_status=reviewer_sig_status,
-        scitt_log_status=scitt_status,
-        claim_verification_status=claim_status,
-        fincen_xml_status=fincen_status,
-        provenance_status=provenance_status,
-        provenance_files_checked=provenance_checked,
-        claims_checked=claims_checked,
-        classification=classification,
-        disposition=disposition,
-        errors=errors,
+        verified=len(state.errors) == 0,
+        payload_digest=state.computed_payload_digest,
+        ledger_digest=state.ledger_digest,
+        field_merkle_root=state.field_merkle_root,
+        compiler_signature_status=state.compiler_sig_status,
+        reviewer_signature_status=state.reviewer_sig_status,
+        scitt_log_status=state.scitt_status,
+        claim_verification_status=state.claim_status,
+        fincen_xml_status=state.fincen_status,
+        provenance_status=state.provenance_status,
+        provenance_files_checked=state.provenance_checked,
+        claims_checked=state.claims_checked,
+        classification=state.classification,
+        disposition=state.disposition,
+        errors=state.errors,
         verification_limits=(
             "Ed25519 signatures and SCITT Merkle inclusion proofs verify key-holder attestation, "
             "append-only log presence, and exact arithmetic proofs over embedded records. Independent "
             "key custody, original source verification (--source-dir), and human judgment over off-ledger "
             "facts remain operational requirements."
         ),
-        policy_digest=manifest_policy_digest,
-        policy_status=policy_status,
-        sql_proof_digest=manifest_sql_digest,
-        sql_proof_status=sql_proof_status,
-        settlement_anchor_digest=settlement_anchor_digest,
-        settlement_anchor_status=settlement_anchor_status,
-        intake_mapping_digest=intake_mapping_digest,
-        intake_mapping_status=intake_mapping_status,
-        ingestion_contract=verified_ingestion_contract,
-        claim_ir_digest=verified_claim_ir_digest,
-        claim_ir_status=claim_ir_status,
-        agent_trace_digest=agent_trace_digest,
-        agent_trace_status=agent_trace_status,
-        witness_quorum_status=witness_quorum_status,
-        witness_cosignature_count=witness_cosignature_count,
+        policy_digest=state.manifest_policy_digest,
+        policy_status=state.policy_status,
+        sql_proof_digest=state.manifest_sql_digest,
+        sql_proof_status=state.sql_proof_status,
+        settlement_anchor_digest=state.settlement_anchor_digest,
+        settlement_anchor_status=state.settlement_anchor_status,
+        intake_mapping_digest=state.intake_mapping_digest,
+        intake_mapping_status=state.intake_mapping_status,
+        ingestion_contract=state.verified_ingestion_contract,
+        claim_ir_digest=state.verified_claim_ir_digest,
+        claim_ir_status=state.claim_ir_status,
+        agent_trace_digest=state.agent_trace_digest,
+        agent_trace_status=state.agent_trace_status,
+        witness_quorum_status=state.witness_quorum_status,
+        witness_cosignature_count=state.witness_cosignature_count,
     )
 
 
 def verify_bundle_zip(
-    zip_path: Path,
+    zip_path: Path | bytes | bytearray | io.BytesIO,
     *,
     compiler_public_key_pem: bytes | None = None,
     reviewer_public_key_pem: bytes | None = None,
@@ -2873,6 +3301,8 @@ def verify_bundle_zip(
     require_witness_quorum: bool = False,
     strict_raise: bool = False,
     expected_knowledge_cutoff_utc: str | None = None,
+    trust_root: InstitutionalTrustRoot | None = None,
+    trust_evaluation_time_utc: str | None = None,
 ) -> OfflineAuditReport:
     """Verify an exported .zip Evidence Bundle offline with ZIP-bomb, allowlist, & embedded policy hardening."""
     try:
@@ -2959,6 +3389,8 @@ def verify_bundle_zip(
         require_witness_quorum=require_witness_quorum,
         require_embedded_policy_file=True,
         expected_knowledge_cutoff_utc=expected_knowledge_cutoff_utc,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
     )
 
 
@@ -2972,11 +3404,14 @@ def export_salt_redacted_bundle_zip(
     sql_public_key_pem: bytes | None = None,
     settlement_public_key_pem: bytes | None = None,
     intake_public_key_pem: bytes | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
     witness_quorum_policy: WitnessQuorumPolicy | None = None,
     policy_pack: BankPolicyPack | None = None,
     require_approval: bool = False,
     require_scitt: bool = False,
     require_witness_quorum: bool = False,
+    trust_root: InstitutionalTrustRoot | None = None,
+    trust_evaluation_time_utc: str | None = None,
 ) -> dict[str, Any]:
     """Verify a `.zip` bundle fail-closed and export a `31 U.S.C. § 5318(g)(2)` salt-redacted archive.
 
@@ -2992,11 +3427,14 @@ def export_salt_redacted_bundle_zip(
         sql_public_key_pem=sql_public_key_pem,
         settlement_public_key_pem=settlement_public_key_pem,
         intake_public_key_pem=intake_public_key_pem,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
         witness_quorum_policy=witness_quorum_policy,
         policy_pack=policy_pack,
         require_approval=require_approval,
         require_scitt=require_scitt,
         require_witness_quorum=require_witness_quorum,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
     )
     if not audit.verified:
         raise BundleError(
@@ -3025,11 +3463,14 @@ def export_salt_redacted_bundle_zip(
         sql_public_key_pem=sql_public_key_pem,
         settlement_public_key_pem=settlement_public_key_pem,
         intake_public_key_pem=intake_public_key_pem,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
         witness_quorum_policy=witness_quorum_policy,
         policy_pack=policy_pack,
         require_approval=require_approval,
         require_scitt=require_scitt,
         require_witness_quorum=require_witness_quorum,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
     )
     if not recheck_audit.verified:
         raise BundleError(f"Redacted archive failed post-export offline verification: {recheck_audit.errors[:3]}")
@@ -3057,12 +3498,15 @@ def extract_verified_fincen_xml(
     sql_public_key_pem: bytes | None = None,
     settlement_public_key_pem: bytes | None = None,
     intake_public_key_pem: bytes | None = None,
+    agent_trace_public_key_pem: bytes | None = None,
     witness_quorum_policy: WitnessQuorumPolicy | None = None,
     policy_pack: BankPolicyPack | None = None,
     require_approval: bool = True,
     require_scitt: bool = False,
     require_witness_quorum: bool = False,
     require_submission_ready_tin: bool = True,
+    trust_root: InstitutionalTrustRoot | None = None,
+    trust_evaluation_time_utc: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed extraction of `fincen_sar.xml` gated on signatures, MLRO approval & non-placeholder TINs."""
     audit = verify_bundle_zip(
@@ -3073,11 +3517,14 @@ def extract_verified_fincen_xml(
         sql_public_key_pem=sql_public_key_pem,
         settlement_public_key_pem=settlement_public_key_pem,
         intake_public_key_pem=intake_public_key_pem,
+        agent_trace_public_key_pem=agent_trace_public_key_pem,
         witness_quorum_policy=witness_quorum_policy,
         policy_pack=policy_pack,
         require_approval=require_approval,
         require_scitt=require_scitt,
         require_witness_quorum=require_witness_quorum,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
     )
     if not audit.verified:
         raise BundleError(
@@ -3143,6 +3590,8 @@ def extract_verified_goaml_xml(
     require_scitt: bool = False,
     require_witness_quorum: bool = False,
     require_submission_ready: bool = True,
+    trust_root: InstitutionalTrustRoot | None = None,
+    trust_evaluation_time_utc: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed on-demand UNODC goAML 5.0 / EU AMLR Art. 69 STR XML compiler & extractor.
 
@@ -3170,6 +3619,8 @@ def extract_verified_goaml_xml(
         require_approval=require_approval,
         require_scitt=require_scitt,
         require_witness_quorum=require_witness_quorum,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
     )
     if not audit.verified:
         raise BundleError(
