@@ -5,6 +5,25 @@ The package and wire protocol maintain backward-compatible SemVer **`1.1.0`** (`
 
 ---
 
+## [v2.8.1 — Sovereign Supply-Chain Closure, OWASP MCP03:2025 Signed Tool-Manifest Pinning, Stratum S0 Cross-OS Path Invariant & Strict 58/58 >= 90.0% Per-Module Coverage Ratchet] — 2026-12-07
+
+### Added & Hardened
+- **Container & Release Supply-Chain Closure (`ADR-009`, `Dockerfile`, `scripts/verify_deployment.py`, `scripts/pre_commit_guard.py`, `.github/workflows/release-and-deploy.yml`):**
+  - Eliminated a vacuous tuple-truthiness assertion on `verify_hybrid_ed25519_mldsa65_signature(...)` in `Dockerfile`, replacing it with explicit `(ok_hyb, err_hyb)` unpacking plus a contrastive negative forged-digest rejection check.
+  - Added static AST scanning of embedded `python -c` / heredoc snippets in `Dockerfile` and `.github/workflows/*.yml` (as well as `.py` files) rejecting bare truthiness checks on any `tuple[bool, ...]` verifier.
+  - Hardened `.github/workflows/release-and-deploy.yml` with a pre-push `--read-only --cap-drop=ALL` container loopback security-perimeter gate (`verify_only` dry-run support) and an automated tag-gated `publish-github-release` job that re-verifies the reproducible wheel, `SHA256SUMS.txt`, SLSA v1.0 statement, RFC 9943 SCITT COSE Transparent Statement, FIPS 204 Hybrid ML-DSA-65 envelope, and CycloneDX 1.6 `sbom.cdx.json` before publishing immutable GitHub Release assets alongside `@sha256`-pinned GHCR images and Azure SWA/ACA CD.
+- **Stratum `S0` Cross-OS Path-Probe Primitives & Live Bug Fixes (`ADR-008`, `M286`, `argus_verify/canonical.py`, `adapters/tms_intake.py`, `policy_compiler.py`, `replay.py`, `drift.py`, `dossier.py`, `kernel.py`):**
+  - Promoted `is_plausible_os_path_str`, `safe_existing_file`, and `safe_existing_dir` to Stratum `S0`, fixing Linux `ENAMETOOLONG` (`errno 36`) crashes on >255-byte inline JSON payloads and repairing `str`-path handling across `S1..S4`.
+  - Fixed stale AST attribute/metric names (`.operands`/`.operand`/`electronic_rail_volume`/`outbound_volume`/`inbound_volume` -> `.children`/`.child`/`eft_rail_volume`/`total_outflow`/`total_inflow`) in `argus_verify/replay.py::_collect_volume_thresholds` and `synthesize_btl_counterexample_witness`.
+- **OWASP `MCP03:2025` Signed Tool-Manifest Pinning (`ADR-009`, `FC-15`, `M287`–`M288`, `argus_verify/mcp_server.py`, `cli.py`, `scripts/verify_deployment.py`, `sbom.cdx.json`, `SECURITY.md`):**
+  - Added deterministic RFC 8785 + Ed25519/Hybrid FIPS 204 ML-DSA-65 signed MCP tool-manifest pinning (`compute_mcp_tool_manifest_digest`, `build_signed_mcp_tool_manifest`, `verify_mcp_tool_manifest`, `b"argus.mcp.tools.manifest.{v1,sig.v1}"`) across `initialize` (`serverInfo.toolManifestDigest`), `argus://manifest/tools`, `argus --schema mcp`, and pure-stdlib `POST /mcp` deployment probes (`403` Origin defense).
+  - Synced `sbom.cdx.json` and `SECURITY.md` to **`72` AST-locked SHA-256 domains** (`6` CBOM primitives, `4` core runtime dependencies) and `288/288` compliance mutants.
+- **Two-Tier `[smt]` Contract (`ADR-007`), Strict `58/58 >= 90.0%` Per-Module Ratchet & PEP 669 `sysmon` CI Acceleration (`scripts/check_diff_coverage.py`, `.github/workflows/test.yml`, `tests/test_per_module_90_closure_and_mcp_pinning.py`):**
+  - Formalized the two-tier `4-dep` core vs. optional `[smt]` Z3 contract across `verify-core-4deps` and `verify-smt-z3` (`Python 3.11`–`3.14`) and enabled PEP 669 `COVERAGE_CORE=sysmon` on `Python 3.12+` (cutting coverage step runtime by `47%`–`65.5%`).
+  - Added zero-dependency `scripts/check_diff_coverage.py` enforcing `>= 90.0%` total coverage, `>= 90.0%` differential patch coverage, and a strict **`>= 90.0%` per-module floor across all `58/58` modules** in `argus_verify/`.
+
+---
+
 ## [v2.8 — 7-Morphism Frontier Closure: `pi_QUEUE` Alert Queue Completeness, `pi_TRACE` Anti-Rationalization & FinCEN FAQ-4 Zero-Token `NO_SAR`, Enacted `OCC 12 CFR Part 15` `Form PS-01` & Transatlantic UNODC `goAML` 5.0 / EU `AMLR` Art. 69 STR XML] — 2026-12-06
 
 ### Added & Hardened

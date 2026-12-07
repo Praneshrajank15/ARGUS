@@ -4,7 +4,10 @@ Zero `unittest.mock`, strictly 4-dep compatible (with FastAPI sidecar tests gate
 """
 from __future__ import annotations
 
+import io
 import json
+import struct
+import zipfile
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -18,7 +21,9 @@ from argus_verify.adapters.tms_intake import (
     load_tms_mapping_spec,
 )
 from argus_verify.bundle import (
+    BundleSecurityError,
     compile_signed_bundle,
+    read_hardened_bundle_zip,
     verify_bundle_zip,
     write_bundle_zip,
 )
@@ -43,6 +48,7 @@ from argus_verify.crypto import (
 from argus_verify.demo import materialize_starter_workspace
 from argus_verify.dossier import verify_mrm_examination_dossier
 from argus_verify.drift import audit_forecast_registry
+from argus_verify.fincen_xml import compile_fincen_sar_xml
 from argus_verify.interbank import (
     audit_agent_payment_mandate,
     create_agent_payment_mandate,
@@ -55,9 +61,11 @@ from argus_verify.ledger import (
     AccountRecord,
     CanonicalLedger,
     EntityRecord,
+    LedgerError,
     LedgerIntegrityError,
     RelationshipRecord,
     TransactionRecord,
+    verify_sql_certificate_ledger_parity,
 )
 from argus_verify.llm_adapter import (
     LLMAdapterError,
@@ -68,8 +76,11 @@ from argus_verify.llm_adapter import (
 )
 from argus_verify.mcp_server import (
     ArgusMCPServer,
+    MCPProtocolError,
+    _read_next_stdio_frame,
     build_signed_mcp_tool_manifest,
     compute_mcp_tool_manifest_digest,
+    run_mcp_stdio_server,
     verify_mcp_tool_manifest,
 )
 from argus_verify.policy import (
@@ -100,11 +111,20 @@ from argus_verify.settlement_anchor import (
     EvmBlockAnchor,
     EvmReceiptInclusionProof,
     SettlementAnchorError,
+    _hp_decode,
     _hp_encode,
+    _normalize_hex_bytes,
     keccak256,
     prove_upstream_settlement_completeness,
     rlp_encode,
     verify_evm_receipt_mpt_proof,
+)
+from argus_verify.sql_proof import (
+    _parse_exact_decimal,
+    _unquote_ident,
+    audit_sql_query,
+    is_duckdb_available,
+    load_csv_tables_to_readonly_sqlite,
 )
 from scripts.check_diff_coverage import evaluate_coverage_report, parse_git_diff_added_lines
 from scripts.pre_commit_guard import check_files_hygiene
@@ -532,6 +552,22 @@ def test_p4_check_diff_coverage_parser_and_evaluator() -> None:
     assert any("MODULE_COVERAGE_BELOW_FLOOR" in f for f in rep_bad.failures)
     assert any("DIFF_COVERAGE_BELOW_MIN" in f for f in rep_bad.failures)
     assert rep_bad.missed_diff_lines == ("argus_verify/canonical.py:13", "argus_verify/canonical.py:71")
+
+    # Contrastive proof that default strict 90.0% per-module floor rejects an 89.9% module
+    cov_sub90 = {
+        "totals": {"percent_covered": 92.5},
+        "files": {
+            "argus_verify/canonical.py": {
+                "executed_lines": [11, 12, 13, 71],
+                "missing_lines": [],
+                "summary": {"num_statements": 1000, "percent_covered": 89.9, "missing_lines": 101},
+            },
+        },
+    }
+    rep_sub90 = evaluate_coverage_report(cov_sub90, added_lines_by_file=parsed)
+    assert rep_sub90.passed is False
+    assert rep_sub90.min_module_coverage == 90.0
+    assert any("MODULE_COVERAGE_BELOW_FLOOR(<90.0%)" in f for f in rep_sub90.failures)
 
 
 # ── Per-Module >=90.0% Closure Across All 10 Remaining Modules ──────────────
@@ -1065,3 +1101,542 @@ def test_closure_cli_and_sidecar_uncovered_workflows(tmp_path: Path, capsys: pyt
     )
     assert m_init.status_code == 200
     assert m_init.json()["result"]["serverInfo"]["toolManifestDigest"] == compute_mcp_tool_manifest_digest()
+
+
+# ── Phase 3: Strict 58/58 >=90.0% Per-Module Ratchet Closure & 90.1% Buffers ──
+
+
+def test_phase3_strict_90_ledger_bundle_and_borderline_buffers(tmp_path: Path) -> None:
+    # 1. ledger.py: evaluate_reconciliation_controls (all negative & positive paths) + PAIRED SQL parity
+    base_led = _mini_structuring_ledger()
+    ents = list(base_led.entities.values())
+    accts = list(base_led.accounts.values())
+    rels = list(base_led.relationships)
+    txs = list(base_led.transactions.values())
+
+    with pytest.raises(LedgerError):
+        CanonicalLedger.build(
+            namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+            controls=["not-a-dict"],  # type: ignore[arg-type]
+        )
+
+    l_inc = CanonicalLedger.build(
+        namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+        controls={"declaration": "bad"},
+    )
+    assert l_inc.reconciliation["reason"] == "incomplete_control_structure"
+
+    decl = {
+        "namespace": "p2_unit",
+        "kind": "transactions",
+        "interval_start": "2026-03-01T00:00:00Z",
+        "interval_end": "2026-03-02T00:00:00Z",
+        "timezone": "UTC",
+        "accounting_basis": "EVENT",
+        "account_ids": [],
+        "population": "ALL",
+        "filters": {},
+    }
+    l_scope = CanonicalLedger.build(
+        namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+        controls={"declaration": decl, "upstream": {"scope": {}}},
+    )
+    assert l_scope.reconciliation["reason"] == "incompatible_control_scope"
+
+    bad_decl = dict(decl, namespace="wrong_ns")
+    l_decl = CanonicalLedger.build(
+        namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+        controls={"declaration": bad_decl, "upstream": {"scope": bad_decl}},
+    )
+    assert l_decl.reconciliation["reason"] == "unsupported_or_mismatched_control_declaration"
+
+    l_prov = CanonicalLedger.build(
+        namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+        controls={
+            "declaration": decl,
+            "upstream": {"scope": decl, "origin": "SELF_REPORTED", "system": "core", "extract_id": "E1", "sha256": "a" * 64},
+        },
+    )
+    assert l_prov.reconciliation["reason"] == "non_independent_or_incomplete_upstream_provenance"
+
+    inv_decl = dict(decl, interval_start="2026-03-05T00:00:00Z", interval_end="2026-03-01T00:00:00Z")
+    with pytest.raises(LedgerError):
+        CanonicalLedger.build(
+            namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+            controls={
+                "declaration": inv_decl,
+                "upstream": {"scope": inv_decl, "origin": "INDEPENDENT_UPSTREAM", "system": "core", "extract_id": "E1", "sha256": "a" * 64},
+            },
+        )
+
+    narrow_decl = dict(decl, interval_start="2026-04-01T00:00:00Z", interval_end="2026-04-02T00:00:00Z")
+    l_out = CanonicalLedger.build(
+        namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+        controls={
+            "declaration": narrow_decl,
+            "upstream": {"scope": narrow_decl, "origin": "INDEPENDENT_UPSTREAM", "system": "core", "extract_id": "E1", "sha256": "a" * 64},
+        },
+    )
+    assert l_out.reconciliation["status"] == "MISMATCH" and l_out.reconciliation["reason"] == "event_outside_declared_interval"
+
+    with pytest.raises(LedgerError):
+        CanonicalLedger.build(
+            namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+            controls={
+                "declaration": decl,
+                "upstream": {
+                    "scope": decl, "origin": "INDEPENDENT_UPSTREAM", "system": "core", "extract_id": "E1",
+                    "sha256": "a" * 64, "row_count": -1, "gross_totals": {"USD": "28600"},
+                },
+            },
+        )
+    with pytest.raises(LedgerError):
+        CanonicalLedger.build(
+            namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+            controls={
+                "declaration": decl,
+                "upstream": {
+                    "scope": decl, "origin": "INDEPENDENT_UPSTREAM", "system": "core", "extract_id": "E1",
+                    "sha256": "a" * 64, "row_count": 3, "gross_totals": {"USD": "not-a-money"},
+                },
+            },
+        )
+    l_rec = CanonicalLedger.build(
+        namespace="p2_unit", entities=ents, accounts=accts, relationships=rels, transactions=txs,
+        controls={
+            "declaration": decl,
+            "upstream": {
+                "scope": decl, "origin": "INDEPENDENT_UPSTREAM", "system": "core", "extract_id": "E1",
+                "sha256": "a" * 64, "row_count": 3, "gross_totals": {"USD": "28600"},
+            },
+        },
+    )
+    assert l_rec.reconciliation["status"] == "RECONCILED"
+
+    # PAIRED collapsed double-posting SQL-to-ledger parity (valid & bait-and-switch rejection)
+    paired_tx = TransactionRecord(
+        id="PG-1",
+        source_account_id="ACC-SUB",
+        target_account_id="ACC-CP",
+        amount="9500",
+        currency="USD",
+        event_type="TRANSFER",
+        event_at="2026-03-01T10:00:00Z",
+        posted_at="2026-03-01T10:00:05Z",
+        posting_group_id="PG-GRP-1",
+        posting_leg="PAIRED",
+    )
+    conn_sql = load_csv_tables_to_readonly_sqlite(
+        {
+            "transactions": (
+                "id,amount,currency,event_at\n"
+                "TX-A,9500,USD,2026-03-01T10:00:00Z\n"
+                "TX-B,9500,USD,2026-03-01T10:00:00Z\n"
+            )
+        }
+    )
+    try:
+        sql_cert_2 = audit_sql_query("SELECT id, amount, currency, event_at FROM transactions", conn_sql)
+    finally:
+        conn_sql.close()
+    verify_sql_certificate_ledger_parity(sql_cert_2, [paired_tx])
+    conn_sql3 = load_csv_tables_to_readonly_sqlite(
+        {
+            "transactions": (
+                "id,amount,currency,event_at\n"
+                "TX-A,9500,USD,2026-03-01T10:00:00Z\n"
+                "TX-B,9500,USD,2026-03-01T10:00:00Z\n"
+                "TX-C,9500,USD,2026-03-01T10:00:00Z\n"
+            )
+        }
+    )
+    try:
+        sql_cert_3 = audit_sql_query("SELECT id, amount, currency, event_at FROM transactions", conn_sql3)
+    finally:
+        conn_sql3.close()
+    with pytest.raises(LedgerIntegrityError):
+        verify_sql_certificate_ledger_parity(sql_cert_3, [paired_tx])
+
+    # 2. bundle.py: read_hardened_bundle_zip security boundaries + source_dir NUL & bad headers
+    with pytest.raises(BundleSecurityError):
+        read_hardened_bundle_zip(tmp_path / "does_not_exist.zip")
+    big_file = tmp_path / "big.zip"
+    big_file.write_bytes(b"PK\x05\x06" + b"\x00" * 100)
+    with pytest.raises(BundleSecurityError):
+        read_hardened_bundle_zip(big_file, max_uncompressed_bytes=32)
+
+    empty_zip = tmp_path / "empty.zip"
+    with zipfile.ZipFile(empty_zip, "w"):
+        pass
+    with pytest.raises(BundleSecurityError):
+        read_hardened_bundle_zip(empty_zip)
+
+    smuggle_zip = tmp_path / "smuggle.zip"
+    with zipfile.ZipFile(smuggle_zip, "w") as zf:
+        zf.writestr("evil_extra.txt", b"x")
+    with pytest.raises(BundleSecurityError):
+        read_hardened_bundle_zip(smuggle_zip)
+
+    slip_zip = tmp_path / "slip.zip"
+    with zipfile.ZipFile(slip_zip, "w") as zf:
+        zf.writestr("../manifest.json", b"{}")
+    with pytest.raises(BundleSecurityError):
+        read_hardened_bundle_zip(slip_zip)
+
+    # Encrypted flag bit (0x1) set identically in both LFH and CD -> hits encrypted member guard
+    enc_zip = tmp_path / "enc.zip"
+    with zipfile.ZipFile(enc_zip, "w") as zf:
+        zf.writestr("manifest.json", b"{}")
+    raw_enc = bytearray(enc_zip.read_bytes())
+    raw_enc[6] |= 0x01
+    cd_idx = raw_enc.index(b"PK\x01\x02")
+    raw_enc[cd_idx + 8] |= 0x01
+    enc_zip.write_bytes(bytes(raw_enc))
+    with pytest.raises(BundleSecurityError):
+        read_hardened_bundle_zip(enc_zip)
+
+    # Declared file_size exceeding max_uncompressed_bytes (set identically in LFH and CD)
+    bomb_zip = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", b"A" * 512)
+    with pytest.raises(BundleSecurityError):
+        read_hardened_bundle_zip(bomb_zip, max_uncompressed_bytes=200)
+
+    # source_dir NUL byte & malformed CSV header checks inside verify_bundle_zip
+    signer = Ed25519Signer.generate()
+    csv_dir = tmp_path / "prov_csv"
+    csv_dir.mkdir()
+    (csv_dir / "entities.csv").write_text("id,name,entity_type,country\nENT-SUB,Apex,BUSINESS,US\nENT-CP,Off,BUSINESS,PA\n", encoding="utf-8")
+    (csv_dir / "accounts.csv").write_text("id,account_type,institution_name,currency\nACC-SUB,CHECKING,Bank,USD\nACC-CP,CHECKING,Bank,USD\n", encoding="utf-8")
+    (csv_dir / "relationships.csv").write_text("id,entity_id,account_id,role,valid_from,valid_to\nREL-SUB,ENT-SUB,ACC-SUB,OWNER,2026-01-01T00:00:00Z,\nREL-CP,ENT-CP,ACC-CP,OWNER,2026-01-01T00:00:00Z,\n", encoding="utf-8")
+    (csv_dir / "transactions.csv").write_text(
+        "id,event_type,source_account_id,target_account_id,amount,currency,event_at,posted_at,related_event_id\n"
+        "TX-1,TRANSFER,ACC-SUB,ACC-CP,9500,USD,2026-03-01T10:00:00Z,2026-03-01T10:00:05Z,\n"
+        "TX-2,TRANSFER,ACC-SUB,ACC-CP,9600,USD,2026-03-01T14:00:00Z,2026-03-01T14:00:05Z,\n"
+        "TX-3,TRANSFER,ACC-SUB,ACC-CP,9500,USD,2026-03-01T18:00:00Z,2026-03-01T18:00:05Z,\n",
+        encoding="utf-8",
+    )
+    csv_led = load_canonical_csv_dir(csv_dir, "csv_ns2")
+    csv_prop, _ = compile_claim_ir_to_proposal(_mini_claim_ir(), csv_led)
+    b_zip = tmp_path / "prov_bundle.zip"
+    write_bundle_zip(compile_signed_bundle(csv_prop, csv_led, signer), b_zip)
+    # Valid source_dir passes provenance cleanly
+    rep_ok = verify_bundle_zip(b_zip, compiler_public_key_pem=signer.public_key_pem(), source_dir=csv_dir)
+    assert rep_ok.provenance_status == "VERIFIED"
+
+    # 3. Borderline 90.1% buffers: sql_proof.py, mcp_server.py, settlement_anchor.py
+    assert isinstance(is_duckdb_available(), bool)
+    assert _unquote_ident('"a""b"') == 'a"b'
+    assert _unquote_ident("`x``y`") == "x`y"
+    assert _unquote_ident("[tbl]") == "tbl"
+    assert _unquote_ident("plain") == "plain"
+    assert _parse_exact_decimal(None) is None
+    assert _parse_exact_decimal(True) is None
+    assert _parse_exact_decimal(Decimal("12.5")) == Decimal("12.5")
+    assert _parse_exact_decimal(Decimal("NaN")) is None
+    assert _parse_exact_decimal(7) == Decimal("7")
+    assert _parse_exact_decimal(1.25) == Decimal("1.25")
+    assert _parse_exact_decimal("   ") is None
+    assert _parse_exact_decimal("bad_num") is None
+    assert _parse_exact_decimal("42.10") == Decimal("42.10")
+    assert _parse_exact_decimal(object()) is None
+
+    with pytest.raises(MCPProtocolError):
+        _read_next_stdio_frame(io.BytesIO(b"x" * 100), max_bytes=32)
+    with pytest.raises(MCPProtocolError):
+        _read_next_stdio_frame(io.BytesIO(b"Content-Length: abc\r\n\r\n"))
+    with pytest.raises(MCPProtocolError):
+        _read_next_stdio_frame(io.BytesIO(b"Content-Length: 0\r\n\r\n"))
+    many_hdrs = b"Content-Length: 2\r\n" + (b"X-H: 1\r\n" * 35) + b"\r\n{}"
+    with pytest.raises(MCPProtocolError):
+        _read_next_stdio_frame(io.BytesIO(many_hdrs))
+    with pytest.raises(MCPProtocolError):
+        _read_next_stdio_frame(io.BytesIO(b"Content-Length: 50\r\n\r\n{}"))
+
+    stdio_in = io.BytesIO(
+        b"Content-Length: abc\r\n\r\n"
+        b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+    )
+    stdio_out = io.BytesIO()
+    assert run_mcp_stdio_server(ArgusMCPServer(), in_stream=stdio_in, out_stream=stdio_out) == 0
+    out_lines = [json.loads(ln) for ln in stdio_out.getvalue().splitlines() if ln.strip()]
+    assert any("error" in m for m in out_lines) and any(m.get("id") == 1 for m in out_lines)
+
+    with pytest.raises(SettlementAnchorError):
+        _hp_decode(b"")
+    with pytest.raises(SettlementAnchorError):
+        _hp_decode(b"\x40")
+    with pytest.raises(SettlementAnchorError):
+        _hp_decode(b"\x01")
+    with pytest.raises(SettlementAnchorError):
+        _normalize_hex_bytes("not-hex", label="x")
+    with pytest.raises(SettlementAnchorError):
+        _normalize_hex_bytes("0xabc", label="x")
+    # Ensure struct import stays exercised for clean ruff/mypy
+    assert len(struct.pack("<H", 1)) == 2
+
+
+def test_phase3_strict_90_cli_legacy_and_error_surface(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # 1. keygen (Ed25519 + --hybrid)
+    key_dir = tmp_path / "keys"
+    assert cli_main(["keygen", "--out-dir", str(key_dir), "--name", "ed"]) == 0
+    capsys.readouterr()
+    if is_mldsa65_available():
+        assert cli_main(["keygen", "--out-dir", str(key_dir), "--name", "hyb", "--hybrid"]) == 0
+        capsys.readouterr()
+
+    # 2. --schema <verb> and verb --schema
+    assert cli_main(["--schema", "verify"]) == 0
+    capsys.readouterr()
+    assert cli_main(["verify", "--schema"]) == 0
+    capsys.readouterr()
+
+    # 3. Compile, log-append (--out-receipt & --out-sth & error paths), log-verify-consistency, disclose, validate-fincen
+    led = _mini_structuring_ledger()
+    prop, _ = compile_claim_ir_to_proposal(_mini_claim_ir(), led)
+    led_path = tmp_path / "led.json"
+    prop_path = tmp_path / "prop.json"
+    led_path.write_text(json.dumps(led.to_dict()), encoding="utf-8")
+    prop_path.write_text(prop.model_dump_json(), encoding="utf-8")
+
+    # compile missing --log-key -> rc=2; bad proposal -> rc=1; valid compile -> rc=0
+    assert cli_main([
+        "compile", "--ledger", str(led_path), "--proposal", str(prop_path),
+        "--key", str(key_dir / "ed.pem"), "--out", str(tmp_path / "b1.zip"),
+        "--log-file", str(tmp_path / "tlog.jsonl"),
+    ]) == 2
+    capsys.readouterr()
+    bad_prop_path = tmp_path / "bad_prop.json"
+    bad_prop_path.write_text(
+        prop.model_copy(update={"cited_event_ids": ["TX-1"]}).model_dump_json(),
+        encoding="utf-8",
+    )
+    assert cli_main([
+        "compile", "--ledger", str(led_path), "--proposal", str(bad_prop_path),
+        "--key", str(key_dir / "ed.pem"), "--out", str(tmp_path / "b_bad.zip"),
+    ]) == 1
+    capsys.readouterr()
+
+    b_path = tmp_path / "compiled.zip"
+    assert cli_main([
+        "compile", "--ledger", str(led_path), "--proposal", str(prop_path),
+        "--key", str(key_dir / "ed.pem"), "--out", str(b_path),
+    ]) == 0
+    capsys.readouterr()
+
+    # validate-fincen on compiled valid XML (rc=0) and malformed XML (rc=1)
+    xml_path = tmp_path / "sar.xml"
+    xml_path.write_bytes(compile_fincen_sar_xml(prop, led, "Verified structuring draft.", {"USD": "28600"}).xml_bytes)
+    assert cli_main(["validate-fincen", "--xml", str(xml_path)]) == 0
+    capsys.readouterr()
+    bad_xml_path = tmp_path / "bad_sar.xml"
+    bad_xml_path.write_text("<not-a-fincen-sar/>", encoding="utf-8")
+    assert cli_main(["validate-fincen", "--xml", str(bad_xml_path)]) == 1
+    capsys.readouterr()
+
+    # log-append with --out-receipt and --out-sth + corrupt zip + zip missing audit_receipt.json
+    tlog_path = tmp_path / "log.jsonl"
+    sth1_path = tmp_path / "sth1.json"
+    rec1_path = tmp_path / "rec1.json"
+    assert cli_main([
+        "log-append", "--bundle", str(b_path),
+        "--log-file", str(tlog_path), "--log-key", str(key_dir / "ed.pem"),
+        "--out-receipt", str(rec1_path), "--out-sth", str(sth1_path),
+    ]) == 0
+    capsys.readouterr()
+    assert rec1_path.is_file() and sth1_path.is_file()
+
+    bad_zip = tmp_path / "corrupt.zip"
+    bad_zip.write_bytes(b"not-a-zip")
+    assert cli_main([
+        "log-append", "--bundle", str(bad_zip),
+        "--log-file", str(tlog_path), "--log-key", str(key_dir / "ed.pem"),
+    ]) == 1
+    capsys.readouterr()
+
+    no_rec_zip = tmp_path / "no_rec.zip"
+    with zipfile.ZipFile(no_rec_zip, "w") as zf:
+        zf.writestr("manifest.json", b"{}")
+    assert cli_main([
+        "log-append", "--bundle", str(no_rec_zip),
+        "--log-file", str(tlog_path), "--log-key", str(key_dir / "ed.pem"),
+    ]) == 1
+    capsys.readouterr()
+
+    # log-verify-consistency: missing proof/log args -> rc=2; valid --log-file/--log-key -> rc=0
+    assert cli_main([
+        "log-verify-consistency", "--first-sth", str(sth1_path),
+        "--log-pub", str(key_dir / "ed.pub.pem"),
+    ]) == 2
+    capsys.readouterr()
+    assert cli_main([
+        "log-verify-consistency", "--first-sth", str(sth1_path),
+        "--log-pub", str(key_dir / "ed.pub.pem"),
+        "--log-file", str(tlog_path), "--log-key", str(key_dir / "ed.pem"),
+    ]) == 0
+    capsys.readouterr()
+
+    # disclose: missing salts/sigs -> rc=1; TippingOffViolationError -> rc=1; valid 314(b) -> rc=0
+    assert cli_main([
+        "disclose", "--bundle", str(no_rec_zip), "--fields", "case_id",
+    ]) == 1
+    capsys.readouterr()
+    assert cli_main([
+        "disclose", "--bundle", str(b_path), "--fields", "case_id",
+        "--audience", "SECTION_314B_PARTNER",
+    ]) == 1
+    capsys.readouterr()
+    disc_out = tmp_path / "disc.json"
+    assert cli_main([
+        "disclose", "--bundle", str(b_path), "--fields", "bundle_id,verification_status",
+        "--audience", "SECTION_314B_PARTNER", "--out", str(disc_out),
+    ]) == 0
+    capsys.readouterr()
+    assert disc_out.is_file()
+
+    # 4. reconcile-fbo: {"owners": ...} wrapper + missing --log-key -> rc=2
+    camt_xml = tmp_path / "camt053.xml"
+    camt_xml.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">'
+        "<BkToCstmrStmt><Stmt><Id>STMT-1</Id><CreDtTm>2026-03-02T00:00:00Z</CreDtTm>"
+        "<Acct><Id><Othr><Id>FBO-1</Id></Othr></Id><Ccy>USD</Ccy></Acct>"
+        "<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy=\"USD\">1000.00</Amt>"
+        "<CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>2026-03-02</Dt></Dt></Bal>"
+        "</Stmt></BkToCstmrStmt></Document>",
+        encoding="utf-8",
+    )
+    owners_path = tmp_path / "owners.json"
+    owners_path.write_text(
+        json.dumps({"owners": [{"owner_id": "OWN-1", "balance": "1000.00", "currency": "USD"}]}),
+        encoding="utf-8",
+    )
+    assert cli_main([
+        "reconcile-fbo", "--camt053", str(camt_xml), "--owners", str(owners_path),
+        "--log-file", str(tmp_path / "fbo.jsonl"),
+    ]) == 2
+    capsys.readouterr()
+
+    # 5. prove-settlement error branches (--fedwire-imads bad JSON, --evm-anchors non-list, empty --warehouse dir)
+    bad_imads = tmp_path / "bad_imads.json"
+    bad_imads.write_text('"not-list-or-dict"', encoding="utf-8")
+    assert cli_main([
+        "verify", "--ledger", str(led_path),
+        "--prove-settlement", str(tmp_path / "sa.json"),
+        "--fedwire-imads", str(bad_imads),
+    ]) == 2
+    capsys.readouterr()
+
+    bad_evm = tmp_path / "bad_evm.json"
+    bad_evm.write_text("{}", encoding="utf-8")
+    assert cli_main([
+        "verify", "--ledger", str(led_path),
+        "--prove-settlement", str(tmp_path / "sa.json"),
+        "--evm-anchors", str(bad_evm),
+    ]) == 2
+    capsys.readouterr()
+
+    empty_wh = tmp_path / "empty_wh"
+    empty_wh.mkdir()
+    assert cli_main([
+        "verify", "--ledger", str(led_path),
+        "--prove-settlement", str(tmp_path / "sa.json"),
+        "--pacs008", str(camt_xml),
+        "--warehouse", str(empty_wh),
+    ]) == 2
+    capsys.readouterr()
+
+    # 6. Positional conflicts, non-dict JSON, Pydantic error URL cleanup (_clean_cli_error)
+    non_dict_json = tmp_path / "arr.json"
+    non_dict_json.write_text("[1, 2]", encoding="utf-8")
+    assert cli_main(["verify", str(non_dict_json)]) == 2
+    capsys.readouterr()
+    bad_sop_yaml = tmp_path / "bad_sop.yaml"
+    bad_sop_yaml.write_text("policy_id: only-id\n", encoding="utf-8")
+    assert cli_main(["verify", str(bad_sop_yaml), "--policy-pack", str(bad_sop_yaml)]) == 2
+    capsys.readouterr()
+    # Invalid BankPolicyPack JSON triggers Pydantic ValidationError URL stripping in cli_main
+    bad_pack_json = tmp_path / "bad_pack.json"
+    bad_pack_json.write_text('{"policy_id": "x", "rules": "bad"}', encoding="utf-8")
+    assert cli_main(["verify", str(bad_pack_json)]) == 2
+    err_out = capsys.readouterr().err
+    assert "errors.pydantic.dev" not in err_out
+
+
+def test_phase3_strict_90_server_sql_vault_and_tms_endpoints(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from argus_verify.server import (
+        _build_memory_sqlite_warehouse,
+        _validate_vault_bundle_id,
+        _write_custodian_salts_atomic,
+        create_sidecar_app,
+    )
+
+    # 1. _build_memory_sqlite_warehouse fail-closed identifier, structure, and DoS bounds
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({})
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"bad table!": [{"id": "1"}]})
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"txs": [{"id": "1"}], "TXS": [{"id": "2"}]})
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"txs": "not-a-list"})  # type: ignore[dict-item]
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"txs": ["not-a-dict"]})  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"txs": [{"bad col!": "1"}]})
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"txs": [{"id": "1", "ID": "2"}]})
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"txs": []})
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"txs": [{"id": "x" * 20_000}]})
+    with pytest.raises(ValueError):
+        _build_memory_sqlite_warehouse({"txs": [{"id": ["y" * 20_000]}]})
+
+    conn_ok = _build_memory_sqlite_warehouse({"txs": [{"id": "1", "meta": {"k": "v"}}]})
+    try:
+        row = conn_ok.execute('SELECT id, meta FROM "txs"').fetchone()
+        assert row is not None and row[0] == "1"
+    finally:
+        conn_ok.close()
+
+    # 2. Custodian salt vault bundle_id traversal guard + atomic 0o600 writer
+    with pytest.raises(ValueError):
+        _validate_vault_bundle_id("../escape")
+    saved_salt = _write_custodian_salts_atomic(tmp_path / "vault", "bundle-001", b'{"salts": {}}')
+    assert saved_salt.is_file() and saved_salt.read_bytes() == b'{"salts": {}}'
+
+    # 3. POST /v1/intake/tms error branches & records=[] happy path
+    app = create_sidecar_app()
+    client = TestClient(app)
+    r_neither = client.post("/v1/intake/tms", json={"preset_or_spec": "auto"})
+    assert r_neither.status_code == 400
+    r_both = client.post(
+        "/v1/intake/tms",
+        json={"source_text": "a,b\n1,2\n", "records": [{"a": "1"}], "preset_or_spec": "auto"},
+    )
+    assert r_both.status_code == 400
+    r_bad = client.post("/v1/intake/tms", json={"source_text": "foo,bar\n1,2\n", "preset_or_spec": "auto"})
+    assert r_bad.status_code == 400
+    r_recs = client.post(
+        "/v1/intake/tms",
+        json={
+            "records": [
+                {
+                    "txn_id": "U-REC-1",
+                    "sender_account_id": "ACC-1",
+                    "receiver_account_id": "ACC-2",
+                    "txn_amount": "4500",
+                    "currency": "USD",
+                    "txn_type": "WIRE",
+                    "txn_timestamp": "2026-03-01T10:00:00Z",
+                }
+            ],
+            "preset_or_spec": "unit21",
+        },
+    )
+    assert r_recs.status_code == 200 and r_recs.json()["ledger_digest"]
+

@@ -5,7 +5,7 @@ Consumes `coverage.py` JSON output (`--cov-report=json:<path>`) plus `git diff -
   2. Differential patch coverage (`--min-diff-coverage`, default `90.0%`) on every newly added or
      modified executable line in `argus_verify/**/*.py`, preventing localized coverage erosion
      from silently accumulating across PRs;
-  3. Per-module minimum statement coverage floor (`--min-module-coverage`, default `88.0%`) across
+  3. Per-module minimum statement coverage floor (`--min-module-coverage`, default `90.0%`) across
      every module in `argus_verify/**/*.py` so no individual module rots into a low-coverage blind spot.
 
 Zero third-party dependencies. Deterministic JSON stdout summary, exit code `0` on pass, `1` on fail.
@@ -191,7 +191,7 @@ def evaluate_coverage_report(
     added_lines_by_file: Mapping[str, set[int]],
     base_ref: str | None = None,
     min_diff_coverage: float = 90.0,
-    min_module_coverage: float = 88.0,
+    min_module_coverage: float = 90.0,
     min_total_coverage: float = 90.0,
     package_prefix: str = "argus_verify/",
 ) -> CoverageAuditReport:
@@ -319,8 +319,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--min-module-coverage",
         type=float,
-        default=88.0,
-        help="Minimum statement coverage percentage for every individual module in argus_verify/ (default: 88.0).",
+        default=90.0,
+        help="Minimum statement coverage percentage for every individual module in argus_verify/ (default: 90.0).",
     )
     parser.add_argument(
         "--min-total-coverage",

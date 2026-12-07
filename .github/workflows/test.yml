@@ -87,14 +87,14 @@ jobs:
         run: ruff check argus_verify benchmarks tests scripts
       - name: Type-check with mypy --strict
         run: mypy --strict argus_verify benchmarks tests scripts
-      - name: Run full test suite with Z3 SMT and coverage (>=90.0% total, >=90.0% diff, >=88.0% per-module)
+      - name: Run full test suite with Z3 SMT and coverage (>=90.0% total, >=90.0% diff, >=90.0% per-module)
         env:
           PYTHONHASHSEED: "0"
           COVERAGE_CORE: ${{ matrix.python-version == '3.11' && 'ctrace' || 'sysmon' }}
           ARGUS_DIFF_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
           pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-report=json:/tmp/argus-coverage.json --cov-fail-under=90.0 -v
-          python -B scripts/check_diff_coverage.py --coverage-json /tmp/argus-coverage.json --min-total-coverage 90.0 --min-diff-coverage 90.0 --min-module-coverage 88.0
+          python -B scripts/check_diff_coverage.py --coverage-json /tmp/argus-coverage.json --min-total-coverage 90.0 --min-diff-coverage 90.0 --min-module-coverage 90.0
       - name: Run 288-mutant source-level compliance mutation gate (100% kill required)
         env:
           PYTHONHASHSEED: "0"

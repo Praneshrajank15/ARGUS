@@ -180,6 +180,72 @@ jobs:
           sbom-path: sbom.cdx.json
           push-to-registry: true
 
+  publish-github-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build-wheel-sbom-attest, publish-hardened-image]
+    if: >-
+      github.ref_type == 'tag' &&
+      (github.event_name != 'workflow_dispatch' || inputs.verify_only != true)
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: argus-verify-release-artifacts
+          path: release_assets
+      - name: Re-verify reproducible wheel, SHA256SUMS, SLSA v1.0, RFC 9943 SCITT & FIPS 204 PQC envelope
+        run: |
+          test -f release_assets/dist/SHA256SUMS.txt
+          test -f release_assets/sbom.cdx.json
+          cmp -s sbom.cdx.json release_assets/sbom.cdx.json
+          pip install --no-cache-dir release_assets/dist/*.whl
+          python -B scripts/generate_sbom.py --check --verify-release-dir release_assets/dist
+      - name: Create or update immutable GitHub Release with signed provenance assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          IMAGE_REF: ${{ needs.publish-hardened-image.outputs.image_ref }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          WHEEL_PATH="$(ls release_assets/dist/*.whl | head -n 1)"
+          WHEEL_NAME="$(basename "${WHEEL_PATH}")"
+          {
+            echo "# argus-verify ${TAG_NAME}"
+            echo ""
+            echo "Deterministic, zero-LLM formal compliance verification firewall release (wire-compatible package SemVer \`1.1.0\` per \`ADR-005\`)."
+            echo ""
+            echo "## Verified Artifacts"
+            echo "- **Reproducible Wheel:** \`${WHEEL_NAME}\` (\`SOURCE_DATE_EPOCH=1795996800\`, dual-build SHA-256 identical)"
+            echo "- **Hardened OCI Image (\`--read-only\` loopback verified):** \`${IMAGE_REF}\`"
+            echo "- **Provenance & Supply-Chain Assets:** \`SHA256SUMS.txt\`, \`argus-verify.slsa-v1.intoto.json\`, \`argus-verify.release.scitt.cose\` (RFC 9943 SCITT), \`argus-verify.release.pqc.json\` (FIPS 204 Hybrid Ed25519 + ML-DSA-65), \`sbom.cdx.json\` (CycloneDX 1.6 SBOM + CBOM)"
+            echo "- **Source Commit:** \`${COMMIT_SHA}\`"
+            echo ""
+            echo "## SHA-256 Checksums"
+            echo '```text'
+            cat release_assets/dist/SHA256SUMS.txt
+            echo '```'
+          } > /tmp/release_notes.md
+          ASSETS=(
+            "${WHEEL_PATH}"
+            "release_assets/dist/SHA256SUMS.txt"
+            "release_assets/dist/argus-verify.slsa-v1.intoto.json"
+            "release_assets/dist/argus-verify.release.scitt.cose"
+            "release_assets/dist/argus-verify.release.pqc.json"
+            "release_assets/sbom.cdx.json"
+          )
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" --clobber "${ASSETS[@]}"
+            gh release edit "${TAG_NAME}" --title "argus-verify ${TAG_NAME}" --notes-file /tmp/release_notes.md
+          else
+            gh release create "${TAG_NAME}" --verify-tag --title "argus-verify ${TAG_NAME}" --notes-file /tmp/release_notes.md "${ASSETS[@]}"
+          fi
+
   deploy-azure-swa:
     runs-on: ubuntu-latest
     timeout-minutes: 10
