@@ -43,6 +43,7 @@ MODULE_STRATA: dict[str, int] = {
     "argus_verify.transparency": 0,
     "argus_verify.selective_disclosure": 0,
     "argus_verify.proof_envelopes": 0,
+    "argus_verify.trust_root": 0,
     # Stratum 1: Bi-Temporal Ledger, Cohort Types, Intake Adapters & Upstream Rail Provers
     "argus_verify.cohort_types": 1,
     "argus_verify.ledger": 1,

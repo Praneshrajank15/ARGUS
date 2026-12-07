@@ -508,6 +508,9 @@ if TYPE_CHECKING:
         Signer as Signer,
     )
     from .crypto import (
+        compute_any_public_key_id as compute_any_public_key_id,
+    )
+    from .crypto import (
         compute_hybrid_key_id as compute_hybrid_key_id,
     )
     from .crypto import (
@@ -1920,6 +1923,45 @@ if TYPE_CHECKING:
     from .transparency import (
         verify_signed_tree_head as verify_signed_tree_head,
     )
+    from .trust_root import (
+        ALL_KEY_ROLES as ALL_KEY_ROLES,
+    )
+    from .trust_root import (
+        INCOMPATIBLE_SOD_ROLE_PAIRS as INCOMPATIBLE_SOD_ROLE_PAIRS,
+    )
+    from .trust_root import (
+        TRUST_ROOT_DIGEST_DOMAIN as TRUST_ROOT_DIGEST_DOMAIN,
+    )
+    from .trust_root import (
+        TRUST_ROOT_SIG_DOMAIN as TRUST_ROOT_SIG_DOMAIN,
+    )
+    from .trust_root import (
+        TRUST_ROOT_VERSION as TRUST_ROOT_VERSION,
+    )
+    from .trust_root import (
+        InstitutionalTrustRoot as InstitutionalTrustRoot,
+    )
+    from .trust_root import (
+        KeyGovernanceRecord as KeyGovernanceRecord,
+    )
+    from .trust_root import (
+        KeyRole as KeyRole,
+    )
+    from .trust_root import (
+        TrustRootError as TrustRootError,
+    )
+    from .trust_root import (
+        TrustVerificationVerdict as TrustVerificationVerdict,
+    )
+    from .trust_root import (
+        check_records_separation_of_duties as check_records_separation_of_duties,
+    )
+    from .trust_root import (
+        load_institutional_trust_root as load_institutional_trust_root,
+    )
+    from .trust_root import (
+        verify_institutional_trust_root as verify_institutional_trust_root,
+    )
     from .ui import (
         InspectorBundleStore as InspectorBundleStore,
     )
@@ -2317,6 +2359,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "HybridSigner",
         "SignatureEnvelope",
         "Signer",
+        "compute_any_public_key_id",
         "compute_hybrid_key_id",
         "compute_key_id",
         "compute_mldsa65_key_id",
@@ -2842,6 +2885,21 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "verify_consistency_proof",
         "verify_inclusion_proof",
         "verify_signed_tree_head",
+    ),
+    ".trust_root": (
+        "ALL_KEY_ROLES",
+        "INCOMPATIBLE_SOD_ROLE_PAIRS",
+        "TRUST_ROOT_DIGEST_DOMAIN",
+        "TRUST_ROOT_SIG_DOMAIN",
+        "TRUST_ROOT_VERSION",
+        "InstitutionalTrustRoot",
+        "KeyGovernanceRecord",
+        "KeyRole",
+        "TrustRootError",
+        "TrustVerificationVerdict",
+        "check_records_separation_of_duties",
+        "load_institutional_trust_root",
+        "verify_institutional_trust_root",
     ),
     ".ui": (
         "InspectorBundleStore",

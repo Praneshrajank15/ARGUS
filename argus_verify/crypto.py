@@ -300,6 +300,18 @@ def compute_hybrid_key_id(ed25519_public_key_pem: bytes, mldsa65_public_key_pem:
     return f"hybrid-ed25519-mldsa65:{digest[:16]}"
 
 
+def compute_any_public_key_id(public_key_pem: bytes) -> str:
+    """Derive canonical key_id for classical Ed25519, pure ML-DSA-65, or Hybrid SPKI PEM."""
+    ed_pem, ml_pem = extract_cose_public_keys(public_key_pem)
+    if ed_pem is not None and ml_pem is not None:
+        return compute_hybrid_key_id(ed_pem, ml_pem)
+    if ed_pem is not None:
+        return compute_key_id(ed_pem)
+    if ml_pem is not None:
+        return compute_mldsa65_key_id(ml_pem)
+    raise CryptoError("Public key PEM does not contain a supported Ed25519 or ML-DSA-65 key")
+
+
 def _hybrid_signing_input(
     domain: bytes,
     digest_hex: str,
