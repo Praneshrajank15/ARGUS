@@ -747,3 +747,266 @@ def test_end_to_end_trust_root_bundle_and_in_memory_dossier_parity(tmp_path: Pat
     assert not ok_rogue
     assert any("Embedded case bundle" in e and "TRUST_KEY_ROLE_UNAUTHORIZED" in e for e in rogue_errs)
 
+
+def test_four_surface_bare_claim_ir_coercion_parity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Prove SDK, CLI, HTTP Sidecar, and MCP identically coerce bare ClaimIR via kernel.py."""
+    from fastapi.testclient import TestClient
+
+    import argus_verify
+    from argus_verify.cli import main as cli_main
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.server import create_sidecar_app
+
+    led = _make_phase2_structuring_ledger()
+    ir, _ = _make_phase2_sar_proposal(led, case_id="CASE-4SURF-01", resolved_by="mlro-carol")
+    led_dict = led.to_dict()
+    ir_dict = ir.model_dump(mode="json")
+
+    # 1. SDK
+    sdk_res = argus_verify.verify(led_dict, ir_dict)
+    assert sdk_res.passed and sdk_res.claims_checked > 0
+
+    # 2. CLI (`--proposal` with bare ClaimIR JSON)
+    led_path = tmp_path / "ledger.json"
+    ir_path = tmp_path / "bare_ir.json"
+    led_path.write_text(json.dumps(led_dict), encoding="utf-8")
+    ir_path.write_text(json.dumps(ir_dict), encoding="utf-8")
+    rc = cli_main(["verify", "--ledger", str(led_path), "--proposal", str(ir_path), "--format", "json"])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["passed"] is True
+    assert cli_out["claims_checked"] == sdk_res.claims_checked
+
+    # 3. HTTP Sidecar (`POST /v1/verify` with bare ClaimIR inside `proposal`)
+    client = TestClient(create_sidecar_app())
+    r_http = client.post("/v1/verify", json={"ledger": led_dict, "proposal": ir_dict})
+    assert r_http.status_code == 200, r_http.text
+    http_out = r_http.json()
+    assert http_out["passed"] is True
+    assert http_out["claims_checked"] == sdk_res.claims_checked
+
+    # 4. MCP (`argus_verify_investigation` with bare ClaimIR inside `proposal`)
+    mcp = ArgusMCPServer()
+    mcp_out, is_err = mcp.call_tool("argus_verify_investigation", {"ledger": led_dict, "proposal": ir_dict})
+    assert not is_err, mcp_out
+    assert mcp_out["passed"] is True
+    assert mcp_out["claims_checked"] == sdk_res.claims_checked
+
+
+def test_four_surface_trust_root_cli_sidecar_and_mcp_parity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Prove InstitutionalTrustRoot offline governance works uniformly across CLI, Sidecar, and MCP."""
+    import base64
+
+    from fastapi.testclient import TestClient
+
+    from argus_verify.bundle import read_hardened_bundle_zip
+    from argus_verify.cli import main as cli_main
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.server import create_sidecar_app
+
+    gov_key = Ed25519Signer.generate()
+    comp_key = Ed25519Signer.generate()
+    mlro_key = Ed25519Signer.generate()
+    log_key = Ed25519Signer.generate()
+    sql_key = Ed25519Signer.generate()
+
+    trust_root = InstitutionalTrustRoot.build(
+        "BANK-4SURF-01",
+        [
+            KeyGovernanceRecord.create(
+                principal_id="svc:compiler-2025",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+                valid_until_utc="2025-12-31T23:59:59Z",
+                revoked_at_utc="2026-06-01T00:00:00Z",
+                revocation_reason="Scheduled annual rotation",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="mlro:carol",
+                allowed_roles=("MLRO_REVIEWER",),
+                public_key_pem=mlro_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:scitt-log",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=log_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="svc:sql-prover",
+                allowed_roles=("SQL_PROVER",),
+                public_key_pem=sql_key.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-02T00:00:00Z",
+        root_signer=gov_key,
+    )
+    tr_path = tmp_path / "trust_root.json"
+    tr_path.write_text(json.dumps(trust_root.to_dict()), encoding="utf-8")
+
+    tlog = TransparencyLog("four-surface-log", log_key)
+    pack = us_bsa_institutional_policy_pack()
+    led = _make_phase2_structuring_ledger()
+    _, prop = _make_phase2_sar_proposal(led, case_id="CASE-TR-4S", resolved_by="mlro-carol")
+    bundle = compile_signed_bundle(
+        prop,
+        led,
+        comp_key,
+        policy=VerificationPolicy(bank_policy_pack=pack, allow_exact_policy_fallback=True),
+        transparency_log=tlog,
+        include_fincen_xml=False,
+        compiled_at_utc="2025-06-16T10:00:00Z",
+    )
+    approval = sign_approval_envelope(
+        bundle,
+        "mlro-carol",
+        mlro_key,
+        reviewed_at_utc="2025-06-16T10:15:00Z",
+    )
+    z_ok = write_bundle_zip(bundle, tmp_path / "ok_2025.zip", approval=approval)
+
+    # 1. CLI bundle verification in year 2031 using ONLY --trust-root (0 raw PEM flags!)
+    rc_ok = cli_main([
+        "verify",
+        str(z_ok),
+        "--trust-root",
+        str(tr_path),
+        "--trust-eval-time",
+        "2031-06-16T10:00:00Z",
+        "--require-approval",
+        "--require-scitt",
+        "--format",
+        "json",
+    ])
+    assert rc_ok == 0
+    cli_rep = json.loads(capsys.readouterr().out)
+    assert cli_rep["verified"] is True
+
+    # 2. Sidecar /v1/verify-bundle with trust_root (both valid 2031 audit AND role-escalation reject)
+    client = TestClient(create_sidecar_app())
+    ok_members = read_hardened_bundle_zip(z_ok)
+    r_vb = client.post(
+        "/v1/verify-bundle",
+        json={
+            "narrative_b64": base64.b64encode(ok_members["narrative.txt"]).decode("ascii"),
+            "manifest_b64": base64.b64encode(ok_members["manifest.json"]).decode("ascii"),
+            "signatures_b64": base64.b64encode(ok_members["signatures.json"]).decode("ascii"),
+            "approval_b64": base64.b64encode(ok_members["approval.json"]).decode("ascii"),
+            "audit_receipt_b64": base64.b64encode(ok_members["audit_receipt.json"]).decode("ascii"),
+            "scitt_receipt_b64": base64.b64encode(ok_members["scitt_receipt.json"]).decode("ascii"),
+            "scitt_cose_receipt_b64": base64.b64encode(ok_members["scitt_receipt.cose"]).decode("ascii"),
+            "scitt_statement_b64": base64.b64encode(ok_members["scitt_statement.cose"]).decode("ascii"),
+            "require_approval": True,
+            "require_scitt": True,
+            "trust_root": trust_root.to_dict(),
+            "trust_evaluation_time_utc": "2031-06-16T10:00:00Z",
+        },
+    )
+    assert r_vb.status_code == 200, r_vb.text
+    assert r_vb.json()["verified"] is True
+
+    bad_approval = sign_approval_envelope(bundle, "mlro-carol", sql_key, reviewed_at_utc="2025-06-16T10:15:00Z")
+    bad_approval_bytes = json.dumps(
+        {
+            "envelope": bad_approval.envelope,
+            "envelope_digest": bad_approval.envelope_digest,
+            "signature": bad_approval.signature,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    r_vb_bad = client.post(
+        "/v1/verify-bundle",
+        json={
+            "narrative_b64": base64.b64encode(ok_members["narrative.txt"]).decode("ascii"),
+            "manifest_b64": base64.b64encode(ok_members["manifest.json"]).decode("ascii"),
+            "signatures_b64": base64.b64encode(ok_members["signatures.json"]).decode("ascii"),
+            "approval_b64": base64.b64encode(bad_approval_bytes).decode("ascii"),
+            "audit_receipt_b64": base64.b64encode(ok_members["audit_receipt.json"]).decode("ascii"),
+            "scitt_receipt_b64": base64.b64encode(ok_members["scitt_receipt.json"]).decode("ascii"),
+            "scitt_cose_receipt_b64": base64.b64encode(ok_members["scitt_receipt.cose"]).decode("ascii"),
+            "scitt_statement_b64": base64.b64encode(ok_members["scitt_statement.cose"]).decode("ascii"),
+            "require_approval": True,
+            "require_scitt": True,
+            "trust_root": trust_root.to_dict(),
+            "trust_evaluation_time_utc": "2031-06-16T10:00:00Z",
+        },
+    )
+    assert r_vb_bad.status_code == 200
+    assert r_vb_bad.json()["verified"] is False
+    assert any("TRUST_KEY_ROLE_UNAUTHORIZED" in e for e in r_vb_bad.json()["errors"])
+
+    # 3. pi_QUEUE with trust_root across Sidecar /v1/queue/prove, MCP argus_replay_cohort, and CLI --prove-queue!
+    qman = AlertQueueManifest(
+        queue_id="Q-4SURF-01",
+        window_start_utc="2025-06-01T00:00:00Z",
+        window_end_utc="2025-06-30T23:59:59Z",
+        alerts=(
+            AlertQueueEntry(
+                case_id="CASE-TR-4S",
+                alerted_at_utc="2025-06-15T15:00:00Z",
+                expected_ledger_digest=led.ledger_digest(),
+            ),
+        ),
+    )
+    qproof = build_queue_case_proof_from_bundle_zip(z_ok)
+    qman_dict = qman.model_dump(mode="json")
+
+    r_q = client.post(
+        "/v1/queue/prove",
+        json={
+            "queue_manifest": qman_dict,
+            "case_proofs": [qproof.to_dict()],
+            "authorized_policy_digests": [pack.policy_digest()],
+            "trust_root": trust_root.to_dict(),
+            "trust_evaluation_time_utc": "2031-06-16T10:00:00Z",
+        },
+    )
+    assert r_q.status_code == 200, r_q.text
+    assert r_q.json()["verified"] is True
+
+    mcp = ArgusMCPServer()
+    mcp_q, is_err_q = mcp.call_tool(
+        "argus_replay_cohort",
+        {
+            "queue_manifest": qman_dict,
+            "queue_proofs": [qproof.to_dict()],
+            "authorized_policy_digests": [pack.policy_digest()],
+            "trust_root": trust_root.to_dict(),
+            "trust_evaluation_time_utc": "2031-06-16T10:00:00Z",
+        },
+    )
+    assert not is_err_q, mcp_q
+    assert mcp_q["verified"] is True
+
+    qman_path = tmp_path / "qman.json"
+    qproofs_path = tmp_path / "qproofs.json"
+    qman_path.write_text(json.dumps(qman_dict), encoding="utf-8")
+    qproofs_path.write_text(json.dumps([qproof.to_dict()]), encoding="utf-8")
+    rc_q = cli_main([
+        "verify",
+        "--queue-manifest",
+        str(qman_path),
+        "--queue-proofs",
+        str(qproofs_path),
+        "--authorized-policy-digest",
+        pack.policy_digest(),
+        "--trust-root",
+        str(tr_path),
+        "--trust-eval-time",
+        "2031-06-16T10:00:00Z",
+        "--format",
+        "json",
+    ])
+    assert rc_q == 0
+    cli_q_out = json.loads(capsys.readouterr().out)
+    assert cli_q_out["verified"] is True
+
+

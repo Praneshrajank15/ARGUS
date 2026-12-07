@@ -39,6 +39,7 @@ from .smt_policy import SMTConfig
 from .sql_proof import SQLAuditConfig, audit_sql_query, load_csv_tables_to_readonly_sqlite
 from .trajectory import AgentInvestigationTrace
 from .transparency import TransparencyLog
+from .trust_root import InstitutionalTrustRoot, load_institutional_trust_root
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
 
@@ -146,6 +147,71 @@ def coerce_proposal(
             compiled, _ = compile_claim_ir_to_proposal(ir, ledger)
             return compiled
     return ProposedInvestigation.model_validate(raw_obj)
+
+
+def coerce_surface_proposal(
+    ledger: CanonicalLedger,
+    *,
+    proposal_input: ProposedInvestigation | ClaimIRSubmission | ClaimIR | Mapping[str, Any] | Path | str | None = None,
+    claim_ir_input: ClaimIRSubmission | ClaimIR | Mapping[str, Any] | Path | str | None = None,
+) -> ProposedInvestigation:
+    """Single-authority proposal / ClaimIR coercion shared by SDK, CLI, Sidecar, and MCP."""
+    if proposal_input is not None and claim_ir_input is not None:
+        raise ValueError("Provide either 'claim_ir' or 'proposal', not both")
+    if claim_ir_input is not None:
+        if isinstance(claim_ir_input, (ClaimIRSubmission, ClaimIR)):
+            return coerce_proposal(claim_ir_input, ledger=ledger)
+        if isinstance(claim_ir_input, (str, Path)):
+            existing_ir = safe_existing_file(claim_ir_input)
+            if existing_ir is not None:
+                raw_ir: Any = json.loads(existing_ir.read_text(encoding="utf-8"))
+            elif isinstance(claim_ir_input, str) and claim_ir_input.lstrip().startswith("{"):
+                raw_ir = json.loads(claim_ir_input)
+            else:
+                raise FileNotFoundError(f"ClaimIR file not found: {claim_ir_input}")
+        else:
+            raw_ir = dict(claim_ir_input)
+        if not isinstance(raw_ir, dict):
+            raise ValueError("ClaimIR payload must be a JSON object")
+        if "claim_ir" in raw_ir:
+            sub = ClaimIRSubmission.model_validate(raw_ir)
+            compiled, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
+            return compiled
+        ir = ClaimIR.model_validate(raw_ir)
+        compiled, _ = compile_claim_ir_to_proposal(ir, ledger)
+        return compiled
+    if proposal_input is not None:
+        return coerce_proposal(proposal_input, ledger=ledger)
+    raise ValueError("Provide either 'claim_ir' (recommended) or 'proposal'")
+
+
+def coerce_policy_pack(
+    *,
+    policy_pack: BankPolicyPack | Mapping[str, Any] | Path | str | None = None,
+    sop_source: str | Path | None = None,
+    sop_format: str | None = None,
+    require_smt_audit: bool = False,
+) -> BankPolicyPack | None:
+    """Single-authority BankPolicyPack / SOP resolution shared across all 4 surfaces."""
+    if policy_pack is not None:
+        if isinstance(policy_pack, BankPolicyPack):
+            return policy_pack
+        if isinstance(policy_pack, (str, Path)):
+            return load_or_compile_policy_pack(policy_pack)
+        return BankPolicyPack.model_validate(dict(policy_pack))
+    if sop_source is not None:
+        fmt_arg: Any = sop_format
+        return compile_sop_policy(sop_source, fmt=fmt_arg, require_smt_audit=require_smt_audit).pack
+    return None
+
+
+def load_optional_trust_root(
+    source: InstitutionalTrustRoot | Mapping[str, Any] | Path | str | None,
+) -> InstitutionalTrustRoot | None:
+    """Load an optional sovereign InstitutionalTrustRoot from object, dict, or JSON file."""
+    if source is None:
+        return None
+    return load_institutional_trust_root(source)
 
 
 def load_or_compile_policy_pack(source: Path | str) -> BankPolicyPack:

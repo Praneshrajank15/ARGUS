@@ -465,17 +465,43 @@ class _VerifyModeHandlers:
 
     @staticmethod
     def dossier(args: argparse.Namespace, fmt: str) -> int:
+        import json
         from pathlib import Path
 
         from .dossier import verify_mrm_examination_dossier
+        from .kernel import load_optional_trust_root
 
         d_pub = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
+        rev_pub = Path(args.reviewer_pub).read_bytes() if getattr(args, "reviewer_pub", None) else None
+        log_pub = Path(args.log_pub).read_bytes() if getattr(args, "log_pub", None) else None
+        sql_pub = Path(args.sql_pub).read_bytes() if getattr(args, "sql_pub", None) else None
+        settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
+        intake_pub = Path(args.intake_pub).read_bytes() if getattr(args, "intake_pub", None) else None
+        trace_pub = Path(args.agent_trace_pub).read_bytes() if getattr(args, "agent_trace_pub", None) else None
+        gov_pub = Path(args.governance_root_pub).read_bytes() if getattr(args, "governance_root_pub", None) else None
+        trust_root_obj = load_optional_trust_root(getattr(args, "trust_root", None))
+        trust_eval_time = getattr(args, "trust_eval_time", None)
+        qpol_obj = None
+        if getattr(args, "quorum_policy", None):
+            from .federation import WitnessQuorumPolicy
+
+            qpol_obj = WitnessQuorumPolicy.from_dict(json.loads(Path(args.quorum_policy).read_text(encoding="utf-8")))
         dos_exp_aud: Any = getattr(args, "audience", None)
         ok_dos, errs_dos, dos_summary = verify_mrm_examination_dossier(
             Path(str(args.dossier)),
             public_key_pem=d_pub,
             expected_audience=dos_exp_aud,
             compiler_public_key_pem=d_pub,
+            reviewer_public_key_pem=rev_pub,
+            log_public_key_pem=log_pub,
+            sql_public_key_pem=sql_pub,
+            settlement_public_key_pem=settle_pub,
+            intake_public_key_pem=intake_pub,
+            agent_trace_public_key_pem=trace_pub,
+            witness_quorum_policy=qpol_obj,
+            trust_root=trust_root_obj,
+            governance_root_public_key_pem=gov_pub,
+            trust_evaluation_time_utc=trust_eval_time,
         )
         _emit(
             dos_summary,
@@ -494,6 +520,7 @@ class _VerifyModeHandlers:
         from pathlib import Path
 
         from .federation import WitnessQuorumPolicy
+        from .kernel import load_optional_trust_root
         from .queue_completeness import (
             QueueCaseProofEntry,
             build_queue_case_proof_from_bundle_zip,
@@ -510,8 +537,10 @@ class _VerifyModeHandlers:
         qman = load_alert_queue_manifest(Path(qman_path))
         comp_pub_q = Path(args.compiler_pub).read_bytes() if getattr(args, "compiler_pub", None) else None
         log_pub_q = Path(args.log_pub).read_bytes() if getattr(args, "log_pub", None) else None
-        if log_pub_q is None:
-            msg = "--prove-queue requires --log-pub <scitt_log.pub.pem> to offline-verify SCITT inclusion receipts"
+        trust_root_q = load_optional_trust_root(getattr(args, "trust_root", None))
+        trust_eval_time_q = getattr(args, "trust_eval_time", None)
+        if log_pub_q is None and trust_root_q is None:
+            msg = "--prove-queue requires --log-pub <scitt_log.pub.pem> or --trust-root <trust_root.json> to offline-verify SCITT inclusion receipts"
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
         qp_p = Path(qproofs_path)
@@ -545,6 +574,8 @@ class _VerifyModeHandlers:
             compiler_public_key_pem=comp_pub_q,
             witness_quorum_policy=qpol_q,
             signer=q_signer,
+            trust_root=trust_root_q,
+            evaluation_time_utc=trust_eval_time_q,
         )
         q_pure = qcert.to_dict()
         out_q = getattr(args, "prove_queue", None) or args.out
@@ -877,14 +908,11 @@ class _VerifyModeHandlers:
             _emit({"error": msg, "verified": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
             return 2
         from .claim_ir import (
-            ClaimIR,
             ClaimIRError,
             ClearanceRefutedError,
-            compile_claim_ir_submission_to_proposal,
-            compile_claim_ir_to_proposal,
             compile_faq4_no_sar_clearance,
         )
-        from .proposer import ClaimIRSubmission, ProposedInvestigation
+        from .kernel import coerce_surface_proposal
         from .smt_policy import SMTUnavailableError
         from .verifier import VerificationPolicy, verify_investigation
 
@@ -947,21 +975,10 @@ class _VerifyModeHandlers:
                 )
             elif claim_ir_arg:
                 raw_ir_obj = json.loads(_read_text_arg_or_stdin(claim_ir_arg))
-                if not isinstance(raw_ir_obj, dict):
-                    raise ValueError("--claim-ir JSON must be an object")
-                if "claim_ir" in raw_ir_obj:
-                    sub = ClaimIRSubmission.model_validate(raw_ir_obj)
-                    proposal, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
-                else:
-                    ir_model = ClaimIR.model_validate(raw_ir_obj)
-                    proposal, _ = compile_claim_ir_to_proposal(ir_model, ledger)
+                proposal = coerce_surface_proposal(ledger, claim_ir_input=raw_ir_obj)
             else:
                 raw_prop_obj = json.loads(_read_text_arg_or_stdin(args.proposal))
-                if isinstance(raw_prop_obj, dict) and "claim_ir" in raw_prop_obj and "sections" not in raw_prop_obj:
-                    sub = ClaimIRSubmission.model_validate(raw_prop_obj)
-                    proposal, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
-                else:
-                    proposal = ProposedInvestigation.model_validate(raw_prop_obj)
+                proposal = coerce_surface_proposal(ledger, proposal_input=raw_prop_obj)
         except ClearanceRefutedError as exc:
             ref_out = exc.verification_result.to_dict()
             ref_out["faq4_auto_cleared"] = False
@@ -1129,6 +1146,7 @@ class _VerifyModeHandlers:
             extract_verified_goaml_xml,
             verify_bundle_zip,
         )
+        from .kernel import load_optional_trust_root
         from .smt_policy import SMTUnavailableError
 
         comp_pub = Path(args.compiler_pub).read_bytes() if args.compiler_pub else None
@@ -1138,6 +1156,8 @@ class _VerifyModeHandlers:
         settle_pub = Path(args.settlement_pub).read_bytes() if getattr(args, "settlement_pub", None) else None
         intake_pub = Path(args.intake_pub).read_bytes() if getattr(args, "intake_pub", None) else None
         trace_pub = Path(args.agent_trace_pub).read_bytes() if getattr(args, "agent_trace_pub", None) else None
+        trust_root_b = load_optional_trust_root(getattr(args, "trust_root", None))
+        trust_eval_time = getattr(args, "trust_eval_time", None)
         src_dir = Path(args.source_dir) if args.source_dir else None
         pack = _load_policy_pack(args.policy_pack)
         qpol_path = getattr(args, "quorum_policy", None)
@@ -1159,6 +1179,9 @@ class _VerifyModeHandlers:
                     sql_public_key_pem=sql_pub,
                     settlement_public_key_pem=settle_pub,
                     intake_public_key_pem=intake_pub,
+                    agent_trace_public_key_pem=trace_pub,
+                    trust_root=trust_root_b,
+                    trust_evaluation_time_utc=trust_eval_time,
                     witness_quorum_policy=qpol_obj,
                     policy_pack=pack,
                     require_approval=not bool(getattr(args, "allow_unapproved_draft", False)),
@@ -1201,6 +1224,9 @@ class _VerifyModeHandlers:
                     sql_public_key_pem=sql_pub,
                     settlement_public_key_pem=settle_pub,
                     intake_public_key_pem=intake_pub,
+                    agent_trace_public_key_pem=trace_pub,
+                    trust_root=trust_root_b,
+                    trust_evaluation_time_utc=trust_eval_time,
                     witness_quorum_policy=qpol_obj,
                     policy_pack=pack,
                     require_approval=not bool(getattr(args, "allow_unapproved_draft", False)),
@@ -1241,6 +1267,9 @@ class _VerifyModeHandlers:
                     sql_public_key_pem=sql_pub,
                     settlement_public_key_pem=settle_pub,
                     intake_public_key_pem=intake_pub,
+                    agent_trace_public_key_pem=trace_pub,
+                    trust_root=trust_root_b,
+                    trust_evaluation_time_utc=trust_eval_time,
                     witness_quorum_policy=qpol_obj,
                     policy_pack=pack,
                     require_approval=args.require_approval,
@@ -1278,6 +1307,8 @@ class _VerifyModeHandlers:
                 settlement_public_key_pem=settle_pub,
                 intake_public_key_pem=intake_pub,
                 agent_trace_public_key_pem=trace_pub,
+                trust_root=trust_root_b,
+                trust_evaluation_time_utc=trust_eval_time,
                 witness_quorum_policy=qpol_obj,
                 source_dir=src_dir,
                 policy_pack=pack,
@@ -3719,6 +3750,21 @@ def build_parser() -> argparse.ArgumentParser:
     g_keys.add_argument("--fbo-pub", default=None, help="Public key PEM for standalone FBO attestation verification")
     g_keys.add_argument("--mlro-pub", default=None, help="MLRO public key PEM for standalone override fixture verification")
     g_keys.add_argument("--delegator-pub", default=None, help="Human/institutional delegator public key PEM for --agent-mandate")
+    g_keys.add_argument(
+        "--trust-root",
+        default=None,
+        help="Signed InstitutionalTrustRoot JSON file enforcing offline key roles, validity windows, revocations, and 1st/2nd-line SoD",
+    )
+    g_keys.add_argument(
+        "--trust-eval-time",
+        default=None,
+        help="Optional ISO-8601 UTC evaluation timestamp override when verifying keys against --trust-root",
+    )
+    g_keys.add_argument(
+        "--governance-root-pub",
+        default=None,
+        help="Optional governance root public key PEM pinning --trust-root / dossier trust root signature",
+    )
     g_keys.add_argument(
         "--kms-uri",
         default=None,

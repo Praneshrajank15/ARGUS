@@ -38,11 +38,8 @@ from .adapters.tms_intake import (
 from .bundle import VerificationFailedError, compile_signed_bundle
 from .canonical import canonical_digest
 from .claim_ir import (
-    ClaimIR,
     ClearanceRefutedError,
     build_claim_ir_json_schema,
-    compile_claim_ir_submission_to_proposal,
-    compile_claim_ir_to_proposal,
     compile_faq4_no_sar_clearance,
 )
 from .confidentiality import (
@@ -76,6 +73,7 @@ from .interbank import (
     verify_agent_mandate_certificate,
     verify_travel_rule_certificate,
 )
+from .kernel import coerce_policy_pack, coerce_surface_proposal, load_optional_trust_root
 from .ledger import CanonicalLedger
 from .policy import (
     BankPolicyPack,
@@ -84,7 +82,6 @@ from .policy import (
     us_bsa_institutional_policy_pack,
 )
 from .policy_compiler import compile_sop_policy
-from .proposer import ClaimIRSubmission, ProposedInvestigation
 from .repair import build_repair_feedback
 from .replay import (
     HistoricalCohortCase,
@@ -430,6 +427,11 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "max_decision_latency_hours": {"type": "integer", "default": 720},
                     "log_public_key_pem": {"type": "string"},
                     "compiler_public_key_pem": {"type": "string"},
+                    "trust_root": {
+                        "type": "object",
+                        "description": "Optional signed InstitutionalTrustRoot JSON governing key roles, validity windows, and revocations.",
+                    },
+                    "trust_evaluation_time_utc": {"type": "string"},
                 },
             },
         },
@@ -779,40 +781,6 @@ def verify_mcp_tool_manifest(
                     errors.append(f"MCP03_SIGNATURE_INVALID: {sig_err}")
 
     return len(errors) == 0, errors
-
-
-def _resolve_pack(
-    policy_pack: Mapping[str, Any] | None,
-    sop_source: str | None,
-    sop_format: str | None,
-) -> BankPolicyPack | None:
-    if policy_pack is not None:
-        return BankPolicyPack.model_validate(dict(policy_pack))
-    if sop_source is not None:
-        fmt_arg: Any = sop_format
-        return compile_sop_policy(sop_source, fmt=fmt_arg, require_smt_audit=False).pack
-    return None
-
-
-def _resolve_proposal(
-    ledger: CanonicalLedger,
-    proposal_dict: Mapping[str, Any] | None,
-    claim_ir_dict: Mapping[str, Any] | None,
-) -> ProposedInvestigation:
-    if claim_ir_dict is not None and proposal_dict is not None:
-        raise ValueError("Provide either 'claim_ir' or 'proposal', not both")
-    if claim_ir_dict is not None:
-        raw = dict(claim_ir_dict)
-        if "claim_ir" in raw:
-            sub = ClaimIRSubmission.model_validate(raw)
-            prop, _ = compile_claim_ir_submission_to_proposal(sub, ledger)
-            return prop
-        ir = ClaimIR.model_validate(raw)
-        prop, _ = compile_claim_ir_to_proposal(ir, ledger)
-        return prop
-    if proposal_dict is not None:
-        return ProposedInvestigation.model_validate(dict(proposal_dict))
-    raise ValueError("Provide either 'claim_ir' (recommended) or 'proposal'")
 
 
 class ArgusMCPServer:
@@ -1213,10 +1181,10 @@ class ArgusMCPServer:
             else str(sop_source)
         )
         fmt: Any = "JSON" if policy_pack is not None else args.get("sop_format")
-        baseline = _resolve_pack(
-            args.get("baseline_policy_pack"),
-            args.get("baseline_sop_source"),
-            args.get("baseline_sop_format"),
+        baseline = coerce_policy_pack(
+            policy_pack=args.get("baseline_policy_pack"),
+            sop_source=args.get("baseline_sop_source"),
+            sop_format=args.get("baseline_sop_format"),
         )
         compiled = compile_sop_policy(
             raw_src,
@@ -1228,7 +1196,11 @@ class ArgusMCPServer:
 
     def _tool_verify_investigation(self, args: dict[str, Any]) -> dict[str, Any]:
         ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
-        pack = _resolve_pack(args.get("policy_pack"), args.get("sop_source"), args.get("sop_format"))
+        pack = coerce_policy_pack(
+            policy_pack=args.get("policy_pack"),
+            sop_source=args.get("sop_source"),
+            sop_format=args.get("sop_format"),
+        )
         req_ir = bool(args.get("require_structural_claim_ir", False))
         cutoff = str(args["knowledge_cutoff_utc"]) if args.get("knowledge_cutoff_utc") else None
         sid = str(args.get("session_id") or "").strip()
@@ -1254,10 +1226,18 @@ class ArgusMCPServer:
                     knowledge_cutoff_utc=cutoff,
                 )
             except ClearanceRefutedError as exc:
-                proposal = exc.proposal if exc.proposal is not None else _resolve_proposal(ledger, None, None)
+                proposal = (
+                    exc.proposal
+                    if exc.proposal is not None
+                    else coerce_surface_proposal(ledger, proposal_input=None, claim_ir_input=None)
+                )
                 res = exc.verification_result
         else:
-            proposal = _resolve_proposal(ledger, args.get("proposal"), args.get("claim_ir"))
+            proposal = coerce_surface_proposal(
+                ledger,
+                proposal_input=args.get("proposal"),
+                claim_ir_input=args.get("claim_ir"),
+            )
             ver_pol = VerificationPolicy(
                 require_structural_claim_ir=req_ir,
                 bank_policy_pack=pack,
@@ -1325,7 +1305,11 @@ class ArgusMCPServer:
 
     def _tool_seal_bundle(self, args: dict[str, Any]) -> dict[str, Any]:
         ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
-        pack = _resolve_pack(args.get("policy_pack"), args.get("sop_source"), args.get("sop_format"))
+        pack = coerce_policy_pack(
+            policy_pack=args.get("policy_pack"),
+            sop_source=args.get("sop_source"),
+            sop_format=args.get("sop_format"),
+        )
         req_ir = bool(args.get("require_structural_claim_ir", False))
         cutoff = str(args["knowledge_cutoff_utc"]) if args.get("knowledge_cutoff_utc") else None
         sid = str(args.get("session_id") or "").strip()
@@ -1355,7 +1339,11 @@ class ArgusMCPServer:
             except ClearanceRefutedError as exc:
                 raise VerificationFailedError(exc.verification_result) from None
         else:
-            proposal = _resolve_proposal(ledger, args.get("proposal"), args.get("claim_ir"))
+            proposal = coerce_surface_proposal(
+                ledger,
+                proposal_input=args.get("proposal"),
+                claim_ir_input=args.get("claim_ir"),
+            )
 
         ver_pol = VerificationPolicy(
             require_structural_claim_ir=req_ir,
@@ -1455,8 +1443,18 @@ class ArgusMCPServer:
             qproofs = [QueueCaseProofEntry.from_dict(dict(p)) for p in raw_proofs]
             auth_pols_raw = args.get("authorized_policy_digests")
             auth_pols = tuple(str(x) for x in auth_pols_raw) if isinstance(auth_pols_raw, list) and auth_pols_raw else None
+            trust_root_obj = load_optional_trust_root(args.get("trust_root"))
+            eval_time_utc = (
+                str(args["trust_evaluation_time_utc"])
+                if args.get("trust_evaluation_time_utc")
+                else None
+            )
             log_pub_raw = args.get("log_public_key_pem")
-            eff_log_pub = str(log_pub_raw).encode("utf-8") if log_pub_raw else self._tlog.signer.public_key_pem()
+            eff_log_pub = (
+                str(log_pub_raw).encode("utf-8")
+                if log_pub_raw
+                else (None if trust_root_obj is not None else self._tlog.signer.public_key_pem())
+            )
             comp_pub_raw = args.get("compiler_public_key_pem")
             eff_comp_pub = str(comp_pub_raw).encode("utf-8") if comp_pub_raw else None
             want_sign_q = bool(args.get("sign_btl", True))
@@ -1468,6 +1466,8 @@ class ArgusMCPServer:
                 compiler_public_key_pem=eff_comp_pub,
                 max_decision_latency_hours=int(args.get("max_decision_latency_hours", 720)),
                 signer=self._signer if want_sign_q else None,
+                trust_root=trust_root_obj,
+                evaluation_time_utc=eval_time_utc,
             )
             q_out: dict[str, Any] = {
                 "mode": "PROVE_ALERT_QUEUE_COMPLETENESS",
@@ -1515,11 +1515,15 @@ class ArgusMCPServer:
             else:
                 raise ValueError("Provide 'tms_source_text', 'cohort_csv', or 'cases'")
 
-        cand_pack = _resolve_pack(args.get("policy_pack"), args.get("sop_source"), args.get("sop_format"))
-        base_pack = _resolve_pack(
-            args.get("baseline_policy_pack"),
-            args.get("baseline_sop_source"),
-            args.get("baseline_sop_format"),
+        cand_pack = coerce_policy_pack(
+            policy_pack=args.get("policy_pack"),
+            sop_source=args.get("sop_source"),
+            sop_format=args.get("sop_format"),
+        )
+        base_pack = coerce_policy_pack(
+            policy_pack=args.get("baseline_policy_pack"),
+            sop_source=args.get("baseline_sop_source"),
+            sop_format=args.get("baseline_sop_format"),
         )
         if base_pack is not None:
             if cand_pack is None:
