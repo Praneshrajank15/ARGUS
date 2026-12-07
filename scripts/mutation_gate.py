@@ -499,12 +499,12 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.sql_proof",
         description="Skip LIMIT / TOP / FETCH / Window-Rank untruncated shadow counter-query",
         target=(
-            "            if truncs or window_rank_filters:\n"
-            "                # Build untruncated SQL stripping both LIMIT/TOP/FETCH spans AND window-rank WHERE bounds"
+            "    if ctx.truncs or ctx.window_rank_filters:\n"
+            "        # Build untruncated SQL stripping both LIMIT/TOP/FETCH spans AND window-rank WHERE bounds"
         ),
         replacement=(
-            "            if False and (truncs or window_rank_filters):\n"
-            "                # Build untruncated SQL stripping both LIMIT/TOP/FETCH spans AND window-rank WHERE bounds"
+            "    if False and (ctx.truncs or ctx.window_rank_filters):\n"
+            "        # Build untruncated SQL stripping both LIMIT/TOP/FETCH spans AND window-rank WHERE bounds"
         ),
         fast_tests=("tests/test_sql_proof.py::test_trap_outer_limit_50_hides_five_structuring_wires",),
     ),
@@ -512,16 +512,16 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M44",
         module="argus_verify.sql_proof",
         description="Disable INNER JOIN / implicit-comma / degraded-LEFT chasm drop detection",
-        target="                if not cfg.allow_join_row_filtering and len(dropped_pks) > cfg.max_omitted_rows:",
-        replacement="                if False and not cfg.allow_join_row_filtering and len(dropped_pks) > cfg.max_omitted_rows:",
+        target="        if not cfg.allow_join_row_filtering and len(dropped_pks) > cfg.max_omitted_rows:",
+        replacement="        if False and not cfg.allow_join_row_filtering and len(dropped_pks) > cfg.max_omitted_rows:",
         fast_tests=("tests/test_sql_proof.py::test_trap_inner_join_chasm_drops_unmapped_offshore_wire",),
     ),
     ComplianceMutant(
         mutant_id="M45",
         module="argus_verify.sql_proof",
         description="Disable 1:N / CROSS JOIN fan-out row duplication and sum inflation check",
-        target="                if extra > 0 and not neutralized_by_distinct:",
-        replacement="                if False and extra > 0 and not neutralized_by_distinct:",
+        target="        if extra > 0 and not neutralized_by_distinct:",
+        replacement="        if False and extra > 0 and not neutralized_by_distinct:",
         fast_tests=("tests/test_sql_proof.py::test_trap_1_to_n_ubo_fanout_triples_sum_and_multi_role_detail_rows",),
     ),
     ComplianceMutant(
@@ -529,29 +529,29 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.sql_proof",
         description="Disable IEEE-754 REAL/FLOAT column, CAST, and binary64 SUM drift check",
         target=(
-            "            if (\n"
-            "                float_cast_detected\n"
-            "                or bool(float_drift)\n"
-            "                or (cfg.strict_no_float_columns and float_storage_detected)\n"
-            "            ):"
+            "    if (\n"
+            "        float_cast_detected\n"
+            "        or bool(float_drift)\n"
+            "        or (cfg.strict_no_float_columns and float_storage_detected)\n"
+            "    ):"
         ),
-        replacement="            if False:",
+        replacement="    if False:",
         fast_tests=("tests/test_sql_proof.py::test_trap_ieee754_real_column_0_1_plus_0_2_and_large_precision_absorption",),
     ),
     ComplianceMutant(
         mutant_id="M47",
         module="argus_verify.sql_proof",
         description="Disable WHERE three-valued logic NULL-predicate shadow counter-query",
-        target="            if all_null_traps:",
-        replacement="            if False and all_null_traps:",
+        target="    if all_null_traps:",
+        replacement="    if False and all_null_traps:",
         fast_tests=("tests/test_sql_proof.py::test_trap_where_neq_not_like_and_not_in_list_drop_null_rows",),
     ),
     ComplianceMutant(
         mutant_id="M48",
         module="argus_verify.sql_proof",
         description="Disable Jane Street 'Clean Too Good' 0-row anomaly alert on non-empty base table",
-        target="            if cfg.check_clean_too_good_zero_rows and returned_row_count == 0 and base_table_row_count > 0:",
-        replacement="            if False and cfg.check_clean_too_good_zero_rows and returned_row_count == 0:",
+        target="    if cfg.check_clean_too_good_zero_rows and ctx.returned_row_count == 0 and ctx.base_table_row_count > 0:",
+        replacement="    if False and cfg.check_clean_too_good_zero_rows and ctx.returned_row_count == 0:",
         fast_tests=("tests/test_sql_proof.py::test_trap_clean_too_good_zero_rows_date_slash_and_lowercase_currency",),
     ),
     ComplianceMutant(
@@ -608,19 +608,19 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.sql_proof",
         description="EXPLOIT_4 regression: disable SELECT DISTINCT structuring-wire collapse shadow proof",
         target=(
-            "                    distinct_spans\n"
-            "                    and not any_join_neutralized_by_distinct\n"
-            "                    and fanout_extra_rows == 0"
+            "        distinct_spans\n"
+            "        and not any_join_neutralized_by_distinct\n"
+            "        and fanout_extra_rows == 0"
         ),
-        replacement="                    False and distinct_spans",
+        replacement="        False and distinct_spans",
         fast_tests=("tests/test_sql_proof.py::test_exploit_4_select_distinct_structuring_collapse_vs_clean_pk_distinct",),
     ),
     ComplianceMutant(
         mutant_id="M56",
         module="argus_verify.sql_proof",
         description="EXPLOIT_5 regression: disable deduplicating UNION vs UNION ALL collapse shadow proof",
-        target="                if dedup_union_spans:",
-        replacement="                if False and dedup_union_spans:",
+        target="    if dedup_union_spans:",
+        replacement="    if False and dedup_union_spans:",
         fast_tests=("tests/test_sql_proof.py::test_exploit_5_deduplicating_union_collapse_vs_union_all",),
     ),
     ComplianceMutant(
@@ -641,8 +641,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M58",
         module="argus_verify.sql_proof",
         description="EXPLOIT_7 regression: disable GROUP BY ... HAVING bucket-omission shadow proof",
-        target="                if having_spans:",
-        replacement="                if False and having_spans:",
+        target="    if having_spans:",
+        replacement="    if False and having_spans:",
         fast_tests=("tests/test_sql_proof.py::test_exploit_7_having_bucket_suppression_caught_zero_fp_on_clean_having",),
     ),
     ComplianceMutant(

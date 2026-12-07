@@ -2829,6 +2829,915 @@ def _is_temporal_conjunct(conj: WhereConjunct, time_cols_lower: frozenset[str]) 
     return False
 
 
+@dataclass(frozen=True)
+class _SQLAuditContext:
+    """Shared read-only warehouse context passed across SQL completeness prover stages."""
+
+    ast: QueryNode
+    norm_sql: str
+    all_cores: list[SelectCore]
+    truncs: list[TruncationClause]
+    window_rank_filters: list[WindowRankFilter]
+    cfg: SQLAuditConfig
+    params: Sequence[Any] | Mapping[str, Any] | None
+    runner: _ReadOnlyWarehouseRunner
+    schemas: dict[str, TableSchemaInfo]
+    base_info: TableSchemaInfo
+    base_table_name: str
+    pk_col: str
+    base_cols_lower: dict[str, str]
+    amt_col: str | None
+    ccy_col: str | None
+    evt_col: str | None
+    post_col: str | None
+    base_table_row_count: int
+    ret_cols: list[str]
+    ret_rows: list[tuple[Any, ...]]
+    returned_row_count: int
+    ret_ccy_idx: int | None
+    ret_amt_idx: int | None
+    returned_amounts: dict[str, Decimal]
+    base_trunc_strip_edits: list[tuple[int, int, str]]
+    limit_clause_detected: bool
+
+
+def _prove_sql_truncation(
+    ctx: _SQLAuditContext,
+    violations: list[SQLProofViolation],
+) -> tuple[int, dict[str, Decimal], list[tuple[Any, ...]], int, dict[str, Decimal]]:
+    """Proof 1: Silent LIMIT / TOP / FETCH / OFFSET / Window-Rank truncation (including CTE-buried LIMITs)."""
+    cfg = ctx.cfg
+    untruncated_row_count = ctx.returned_row_count
+    untruncated_amounts = dict(ctx.returned_amounts)
+    untruncated_rows = ctx.ret_rows
+    omitted_row_count = 0
+    omitted_amounts: dict[str, Decimal] = {}
+
+    if ctx.truncs or ctx.window_rank_filters:
+        # Build untruncated SQL stripping both LIMIT/TOP/FETCH spans AND window-rank WHERE bounds
+        untrunc_sql = _apply_span_edits(ctx.norm_sql, ctx.base_trunc_strip_edits)
+        u_cols, u_rows = ctx.runner.execute_query(untrunc_sql, ctx.params)
+        untruncated_rows = u_rows
+        untruncated_row_count = len(u_rows)
+        u_ccy_idx = _col_index(u_cols, cfg.currency_column)
+        u_amt_idx = _find_money_col_index(u_cols, cfg.amount_column)
+        untruncated_amounts = _sum_rows_by_currency(
+            u_rows,
+            ccy_idx=u_ccy_idx,
+            amt_idx=u_amt_idx,
+            default_currency=cfg.default_currency,
+        )
+        omitted_row_count = max(0, untruncated_row_count - ctx.returned_row_count)
+        omitted_amounts = _subtract_currency_maps(untruncated_amounts, ctx.returned_amounts)
+
+        for cte in ctx.ast.ctes:
+            cte_truncs = _collect_truncations(cte.query)
+            if not cte_truncs:
+                continue
+            cte_body_sql = ctx.norm_sql[cte.body_span[0] : cte.body_span[1]]
+            rel_truncs = [
+                TruncationClause(
+                    kind=tr.kind,
+                    scope_kind=tr.scope_kind,
+                    span=(tr.span[0] - cte.body_span[0], tr.span[1] - cte.body_span[0]),
+                    limit_expr=tr.limit_expr,
+                    offset_expr=tr.offset_expr,
+                    insert_limit_at=(
+                        tr.insert_limit_at - cte.body_span[0]
+                        if tr.insert_limit_at is not None
+                        else None
+                    ),
+                    percent_or_ties=tr.percent_or_ties,
+                )
+                for tr in cte_truncs
+            ]
+            cte_pfx = (
+                cte.query.branches[0].cte_prefix_sql
+                if cte.query.branches
+                else ""
+            )
+            cte_trunc_exec = f"{cte_pfx} {_build_sqlite_executable_sql(cte_body_sql, rel_truncs)}".strip()
+            cte_untrunc_exec = f"{cte_pfx} {_build_untruncated_sql(cte_body_sql, rel_truncs)}".strip()
+            c1_cols, c1_rows = ctx.runner.execute_query(cte_trunc_exec, ctx.params)
+            c2_cols, c2_rows = ctx.runner.execute_query(cte_untrunc_exec, ctx.params)
+            cte_omitted = max(0, len(c2_rows) - len(c1_rows))
+            if cte_omitted > omitted_row_count:
+                omitted_row_count = cte_omitted
+                untruncated_row_count = max(untruncated_row_count, len(c2_rows))
+                c1_amts = _sum_rows_by_currency(
+                    c1_rows,
+                    ccy_idx=_col_index(c1_cols, cfg.currency_column),
+                    amt_idx=_find_money_col_index(c1_cols, cfg.amount_column),
+                    default_currency=cfg.default_currency,
+                )
+                c2_amts = _sum_rows_by_currency(
+                    c2_rows,
+                    ccy_idx=_col_index(c2_cols, cfg.currency_column),
+                    amt_idx=_find_money_col_index(c2_cols, cfg.amount_column),
+                    default_currency=cfg.default_currency,
+                )
+                cte_diff = _subtract_currency_maps(c2_amts, c1_amts)
+                if cte_diff:
+                    omitted_amounts = cte_diff
+
+        max_omitted_abs = max((abs(v) for v in omitted_amounts.values()), default=Decimal("0"))
+        material_trunc = (
+            omitted_row_count > cfg.max_omitted_rows
+            or max_omitted_abs > cfg.max_omitted_amount
+            or (cfg.forbid_any_limit_clause and ctx.limit_clause_detected)
+        )
+        if material_trunc:
+            mechanisms = sorted(
+                {tr.kind for tr in ctx.truncs} | ({"WINDOW_RANK"} if ctx.window_rank_filters else set())
+            )
+            violations.append(
+                SQLProofViolation(
+                    code="SQL_LIMIT_TRUNCATION",
+                    severity="CRITICAL",
+                    message=(
+                        f"Silent SQL truncation ({', '.join(mechanisms)}) omitted {omitted_row_count} row(s) "
+                        f"(returned={ctx.returned_row_count}, untruncated={untruncated_row_count}, "
+                        f"omitted_amounts={_decimal_map_strings(omitted_amounts)})"
+                    ),
+                    omitted_rows=omitted_row_count,
+                    amount_delta_by_currency=_decimal_map_strings(omitted_amounts),
+                    details={"mechanisms": mechanisms},
+                )
+            )
+    return untruncated_row_count, untruncated_amounts, untruncated_rows, omitted_row_count, omitted_amounts
+
+
+def _prove_sql_joins_and_fanout(
+    ctx: _SQLAuditContext,
+    violations: list[SQLProofViolation],
+) -> tuple[int, int, dict[str, Decimal], int, dict[str, Decimal], bool]:
+    """Proof 2: INNER/Comma/Degraded-LEFT Join Chasm & 1:N Fan-Out (Direct + CTE/Subquery Lineage)."""
+    cfg = ctx.cfg
+    distinct_base_pk_count = ctx.returned_row_count
+    dropped_pk_count = 0
+    dropped_amounts: dict[str, Decimal] = {}
+    fanout_extra_rows = 0
+    inflated_deltas: dict[str, Decimal] = {}
+    any_join_neutralized_by_distinct = False
+
+    base_table_lower = ctx.base_table_name.lower()
+    lineage_ctes = _resolve_base_lineage_ctes(ctx.ast, ctx.base_table_name)
+    join_cores = [
+        c
+        for c in ctx.all_cores
+        if len(c.tables) >= 2
+        and any(
+            _source_base_lineage_priority(t, base_table_lower, lineage_ctes) > 0
+            for t in c.tables
+        )
+    ]
+    for jcore in join_cores:
+        base_src = max(
+            (
+                t
+                for t in jcore.tables
+                if _source_base_lineage_priority(t, base_table_lower, lineage_ctes) > 0
+            ),
+            key=lambda t: _source_base_lineage_priority(t, base_table_lower, lineage_ctes),
+        )
+        is_direct_base = (
+            base_src.table_name is not None and base_src.table_name.lower() == base_table_lower
+        )
+        base_qual = base_src.ref_name or "__argus_base"
+        q_ref = _quote_ident(base_qual)
+        if is_direct_base:
+            base_from_sql = f"{_quote_ident(ctx.base_table_name)} AS {q_ref}"
+            src_cols_map = dict(ctx.base_cols_lower)
+        else:
+            raw_src_sql = (
+                ctx.norm_sql[base_src.raw_span[0] : base_src.raw_span[1]]
+                if base_src.raw_span[1] > base_src.raw_span[0]
+                else _quote_ident(base_src.table_name or ctx.base_table_name)
+            )
+            base_from_sql = f"{raw_src_sql} AS {q_ref}"
+            try:
+                probe_cols, _ = ctx.runner.execute_query(
+                    f"{jcore.cte_prefix_sql} SELECT * FROM {base_from_sql} LIMIT 0".strip(),
+                    ctx.params,
+                )
+                src_cols_map = {col.lower(): col for col in probe_cols}
+            except Exception:
+                continue
+            if ctx.pk_col.lower() not in src_cols_map:
+                continue
+
+        j_pk_col = src_cols_map.get(ctx.pk_col.lower(), ctx.pk_col)
+        j_ccy_col = src_cols_map.get(cfg.currency_column.lower())
+        j_amt_col = src_cols_map.get(cfg.amount_column.lower())
+
+        other_quals_l = {
+            t.ref_name.lower()
+            for t in jcore.tables
+            if t is not base_src and t.ref_name
+        }
+        other_cols_l: set[str] = set()
+        for t in jcore.tables:
+            if t is not base_src and t.table_name:
+                s_info = ctx.schemas.get(t.table_name.lower())
+                if s_info is not None:
+                    other_cols_l.update(col.lower() for col in s_info.columns)
+
+        base_only_preds: list[str] = []
+        for conj in jcore.where_conjuncts:
+            if conj.referenced_qualifiers & other_quals_l:
+                continue
+            if any(
+                ident in other_cols_l and ident not in src_cols_map
+                for ident in conj.unqualified_idents
+            ):
+                continue
+            base_only_preds.append(conj.text)
+
+        pk_expr = f"{q_ref}.{_quote_ident(j_pk_col)}"
+        ccy_expr = f"{q_ref}.{_quote_ident(j_ccy_col)}" if j_ccy_col else f"'{cfg.default_currency}'"
+        amt_expr = f"{q_ref}.{_quote_ident(j_amt_col)}" if j_amt_col else "NULL"
+
+        base_where_sql = f" WHERE {' AND '.join(base_only_preds)}" if base_only_preds else ""
+        base_probe_sql = (
+            f"{jcore.cte_prefix_sql} SELECT {pk_expr}, {ccy_expr}, {amt_expr} "
+            f"FROM {base_from_sql}{base_where_sql}"
+        ).strip()
+        _, b_rows = ctx.runner.execute_query(base_probe_sql, ctx.params)
+        base_pk_map: dict[Any, tuple[str, Decimal]] = {}
+        for br in b_rows:
+            b_ccy = str(br[1]).strip().upper() if br[1] not in (None, "") else cfg.default_currency
+            b_amt = _parse_exact_decimal(br[2]) or Decimal("0")
+            base_pk_map[br[0]] = (b_ccy, b_amt)
+
+        assert jcore.from_span is not None
+        from_clause_text = ctx.norm_sql[jcore.from_span[0] : jcore.from_span[1]]
+        full_where_sql = (
+            f" WHERE {ctx.norm_sql[jcore.where_span[0] : jcore.where_span[1]]}"
+            if jcore.where_span is not None
+            else ""
+        )
+        join_probe_sql = (
+            f"{jcore.cte_prefix_sql} SELECT {pk_expr}, {ccy_expr}, {amt_expr} "
+            f"{from_clause_text}{full_where_sql}"
+        ).strip()
+        _, j_rows = ctx.runner.execute_query(join_probe_sql, ctx.params)
+
+        post_join_pks: set[Any] = set()
+        distinct_buckets: dict[str, list[Decimal]] = {}
+        raw_buckets: dict[str, list[Decimal]] = {}
+        for jr in j_rows:
+            pk_val = jr[0]
+            j_ccy = str(jr[1]).strip().upper() if jr[1] not in (None, "") else cfg.default_currency
+            j_amt = _parse_exact_decimal(jr[2]) or Decimal("0")
+            raw_buckets.setdefault(j_ccy, []).append(j_amt)
+            if pk_val not in post_join_pks:
+                post_join_pks.add(pk_val)
+                distinct_buckets.setdefault(j_ccy, []).append(j_amt)
+
+        distinct_base_pk_count = len(post_join_pks)
+
+        dropped_pks = set(base_pk_map) - post_join_pks
+        if not cfg.allow_join_row_filtering and len(dropped_pks) > cfg.max_omitted_rows:
+            drop_buckets: dict[str, list[Decimal]] = {}
+            for dpk in dropped_pks:
+                d_ccy, d_amt = base_pk_map[dpk]
+                drop_buckets.setdefault(d_ccy, []).append(d_amt)
+            c_dropped_amts = {c: exact_sum(vs) for c, vs in sorted(drop_buckets.items())}
+            dropped_pk_count += len(dropped_pks)
+            for ccy, amt in c_dropped_amts.items():
+                dropped_amounts[ccy] = dropped_amounts.get(ccy, Decimal("0")) + amt
+            join_kinds = sorted({t.join_type for t in jcore.tables[1:]})
+            violations.append(
+                SQLProofViolation(
+                    code="SQL_JOIN_CHASM_DROP",
+                    severity="CRITICAL",
+                    message=(
+                        f"JOIN chasm ({', '.join(join_kinds)}) silently dropped {len(dropped_pks)} "
+                        f"base '{ctx.base_table_name}' row(s) (base_pks={len(base_pk_map)}, "
+                        f"post_join_distinct_pks={len(post_join_pks)}, "
+                        f"dropped_amounts={_decimal_map_strings(c_dropped_amts)})"
+                    ),
+                    omitted_rows=len(dropped_pks),
+                    amount_delta_by_currency=_decimal_map_strings(c_dropped_amts),
+                    details={"join_types": join_kinds, "via_cte_or_subquery": not is_direct_base},
+                )
+            )
+
+        extra = len(j_rows) - len(post_join_pks)
+        neutralized_by_distinct = (
+            jcore.distinct
+            and not jcore.has_aggregates
+            and not jcore.has_group_by
+            and ctx.returned_row_count == len(post_join_pks)
+        )
+        if extra > 0 and neutralized_by_distinct:
+            any_join_neutralized_by_distinct = True
+        if extra > 0 and not neutralized_by_distinct:
+            raw_totals = {c: exact_sum(vs) for c, vs in sorted(raw_buckets.items())}
+            dist_totals = {c: exact_sum(vs) for c, vs in sorted(distinct_buckets.items())}
+            c_inflated = _subtract_currency_maps(raw_totals, dist_totals)
+            fanout_extra_rows += extra
+            for ccy, amt in c_inflated.items():
+                inflated_deltas[ccy] = inflated_deltas.get(ccy, Decimal("0")) + amt
+            join_kinds = sorted({t.join_type for t in jcore.tables[1:]})
+            violations.append(
+                SQLProofViolation(
+                    code="SQL_JOIN_FANOUT_INFLATION",
+                    severity="CRITICAL",
+                    message=(
+                        f"1:N / Cartesian JOIN fan-out ({', '.join(join_kinds)}) duplicated {extra} "
+                        f"row(s) (post_join_rows={len(j_rows)} vs distinct_pks={len(post_join_pks)}, "
+                        f"inflated_delta={_decimal_map_strings(c_inflated)})"
+                    ),
+                    omitted_rows=extra,
+                    amount_delta_by_currency=_decimal_map_strings(c_inflated),
+                    details={
+                        "join_types": join_kinds,
+                        "post_join_rows": len(j_rows),
+                        "via_cte_or_subquery": not is_direct_base,
+                    },
+                )
+            )
+    return (
+        distinct_base_pk_count,
+        dropped_pk_count,
+        dropped_amounts,
+        fanout_extra_rows,
+        inflated_deltas,
+        any_join_neutralized_by_distinct,
+    )
+
+
+def _prove_sql_float_drift(
+    ctx: _SQLAuditContext,
+    violations: list[SQLProofViolation],
+) -> tuple[bool, dict[str, Decimal]]:
+    """Proof 3: IEEE-754 REAL/FLOAT Storage, CAST & Binary64 SUM Drift."""
+    cfg = ctx.cfg
+    float_drift: dict[str, Decimal] = {}
+    ast_float_casts = [fc for c in ctx.all_cores for fc in c.float_casts]
+    float_cast_detected = len(ast_float_casts) > 0
+
+    declared_amt_type = (
+        ctx.base_info.column_types.get(ctx.amt_col.lower(), "") if ctx.amt_col is not None else ""
+    )
+    schema_float_col = any(ft in declared_amt_type for ft in ("REAL", "FLOA", "DOUB"))
+    runtime_real_cells = False
+    if ctx.amt_col is not None and ctx.base_table_row_count > 0:
+        _, typeof_rows = ctx.runner.execute_query(
+            f"SELECT DISTINCT typeof({_quote_ident(ctx.amt_col)}) FROM {_quote_ident(ctx.base_table_name)}"
+        )
+        runtime_real_cells = any(str(r[0]).lower() == "real" for r in typeof_rows)
+
+    float_storage_detected = schema_float_col or runtime_real_cells
+    float_storage_or_cast_detected = float_storage_detected or float_cast_detected
+
+    control_col: str | None = None
+    if cfg.exact_control_amount_column is not None:
+        control_col = ctx.base_cols_lower.get(cfg.exact_control_amount_column.lower())
+    elif ctx.amt_col is not None:
+        for cand in (f"{ctx.amt_col}_exact", f"{ctx.amt_col}_text", "amount_exact", "amount_text"):
+            if cand.lower() in ctx.base_cols_lower and cand.lower() != ctx.amt_col.lower():
+                control_col = ctx.base_cols_lower[cand.lower()]
+                break
+
+    query_uses_sum = any(c.has_sum_aggregate for c in ctx.all_cores)
+    if ctx.amt_col is not None and ctx.base_table_row_count > 0 and (
+        float_storage_or_cast_detected or query_uses_sum
+    ):
+        q_tbl = _quote_ident(ctx.base_table_name)
+        ccy_sel = _quote_ident(ctx.ccy_col) if ctx.ccy_col else f"'{cfg.default_currency}'"
+        exact_src_col = control_col or ctx.amt_col
+        _, raw_exact_rows = ctx.runner.execute_query(
+            f"SELECT {ccy_sel}, {_quote_ident(exact_src_col)} FROM {q_tbl}"
+        )
+        exact_totals = _sum_rows_by_currency(
+            raw_exact_rows,
+            ccy_idx=0,
+            amt_idx=1,
+            default_currency=cfg.default_currency,
+        )
+        _, sql_sum_rows = ctx.runner.execute_query(
+            f"SELECT {ccy_sel}, SUM(CAST({_quote_ident(ctx.amt_col)} AS REAL)) "
+            f"FROM {q_tbl} GROUP BY {ccy_sel}"
+        )
+        for sr in sql_sum_rows:
+            s_ccy = str(sr[0]).strip().upper() if sr[0] not in (None, "") else cfg.default_currency
+            if sr[1] is None:
+                continue
+            sql_dec = Decimal.from_float(float(sr[1]))
+            exact_dec = exact_totals.get(s_ccy, Decimal("0"))
+            delta = sql_dec - exact_dec
+            if delta != 0:
+                float_drift[s_ccy] = delta
+
+    if query_uses_sum and ctx.ret_amt_idx is not None:
+        for r in ctx.ret_rows:
+            cell = r[ctx.ret_amt_idx]
+            if isinstance(cell, float):
+                exact_from_fp = Decimal.from_float(cell)
+                short_dec = Decimal(str(cell))
+                if exact_from_fp != short_dec:
+                    r_ccy = (
+                        str(r[ctx.ret_ccy_idx]).strip().upper()
+                        if (ctx.ret_ccy_idx is not None and r[ctx.ret_ccy_idx] not in (None, ""))
+                        else cfg.default_currency
+                    )
+                    float_drift.setdefault(r_ccy, exact_from_fp - short_dec)
+
+    if (
+        float_cast_detected
+        or bool(float_drift)
+        or (cfg.strict_no_float_columns and float_storage_detected)
+    ):
+        reasons: list[str] = []
+        if float_cast_detected:
+            reasons.append(f"AST float cast ({', '.join(lbl for _, _, lbl in ast_float_casts)})")
+        if float_storage_detected:
+            reasons.append(
+                f"REAL/FLOAT storage on '{ctx.base_table_name}.{ctx.amt_col}' (declared='{declared_amt_type}')"
+            )
+        if float_drift:
+            reasons.append(f"IEEE-754 binary64 SUM drift={_decimal_map_strings(float_drift)}")
+        violations.append(
+            SQLProofViolation(
+                code="SQL_FLOAT_DRIFT_DETECTED",
+                severity="HIGH",
+                message=f"IEEE-754 binary float hazard detected: {'; '.join(reasons)}",
+                amount_delta_by_currency=_decimal_map_strings(float_drift),
+                details={
+                    "float_cast_detected": float_cast_detected,
+                    "float_storage_detected": float_storage_detected,
+                    "declared_type": declared_amt_type,
+                },
+            )
+        )
+    return float_storage_or_cast_detected, float_drift
+
+
+def _prove_sql_null_traps(
+    ctx: _SQLAuditContext,
+    violations: list[SQLProofViolation],
+) -> tuple[int, dict[str, Decimal]]:
+    """Proof 4A: WHERE Three-Valued Logic NULL-Predicate Trap."""
+    cfg = ctx.cfg
+    null_dropped_row_count = 0
+    null_dropped_amounts: dict[str, Decimal] = {}
+    all_null_traps = [t for c in ctx.all_cores for t in c.null_traps]
+    if all_null_traps:
+        base_untrunc_sql = _build_untruncated_sql(ctx.norm_sql, ctx.truncs)
+        if ctx.truncs:
+            nu_cols, nu_rows = ctx.runner.execute_query(base_untrunc_sql, ctx.params)
+            nu_amts = _sum_rows_by_currency(
+                nu_rows,
+                ccy_idx=_col_index(nu_cols, cfg.currency_column),
+                amt_idx=_find_money_col_index(nu_cols, cfg.amount_column),
+                default_currency=cfg.default_currency,
+            )
+        else:
+            nu_rows = ctx.ret_rows
+            nu_amts = ctx.returned_amounts
+
+        repaired_raw = _rewrite_null_traps(ctx.norm_sql, all_null_traps)
+        if ctx.truncs:
+            rep_ast, rep_norm = parse_select_ast(repaired_raw)
+            repaired_sql = _build_untruncated_sql(rep_norm, _collect_truncations(rep_ast))
+        else:
+            repaired_sql = repaired_raw
+        nr_cols, nr_rows = ctx.runner.execute_query(repaired_sql, ctx.params)
+        nr_amts = _sum_rows_by_currency(
+            nr_rows,
+            ccy_idx=_col_index(nr_cols, cfg.currency_column),
+            amt_idx=_find_money_col_index(nr_cols, cfg.amount_column),
+            default_currency=cfg.default_currency,
+        )
+        null_dropped_row_count = max(0, len(nr_rows) - len(nu_rows))
+        null_dropped_amounts = _subtract_currency_maps(nr_amts, nu_amts)
+        if null_dropped_row_count > cfg.max_omitted_rows or any(
+            abs(v) > cfg.max_omitted_amount for v in null_dropped_amounts.values()
+        ):
+            trap_kinds = sorted({t.kind for t in all_null_traps})
+            violations.append(
+                SQLProofViolation(
+                    code="SQL_NULL_PREDICATE_DROP",
+                    severity="CRITICAL",
+                    message=(
+                        f"Three-valued SQL NULL predicate ({', '.join(trap_kinds)}) silently dropped "
+                        f"{null_dropped_row_count} row(s) "
+                        f"(dropped_amounts={_decimal_map_strings(null_dropped_amounts)})"
+                    ),
+                    omitted_rows=null_dropped_row_count,
+                    amount_delta_by_currency=_decimal_map_strings(null_dropped_amounts),
+                    details={"trap_kinds": trap_kinds},
+                )
+            )
+    return null_dropped_row_count, null_dropped_amounts
+
+
+def _prove_sql_temporal_cutoff(
+    ctx: _SQLAuditContext,
+    untruncated_row_count: int,
+    untruncated_amounts: dict[str, Decimal],
+    violations: list[SQLProofViolation],
+) -> tuple[int, dict[str, Decimal]]:
+    """Proof 4B: Temporal Window Cut-Off Omission."""
+    cfg = ctx.cfg
+    temporal_omitted_row_count = 0
+    temporal_omitted_amounts: dict[str, Decimal] = {}
+    time_cols_lower = frozenset(
+        c.lower() for c in (cfg.event_time_column, cfg.posted_time_column) if c
+    )
+    has_expected_window = (
+        cfg.expected_window_start_utc is not None or cfg.expected_window_end_utc is not None
+    )
+    temporal_conjuncts: list[tuple[SelectCore, WhereConjunct]] = []
+    for core in ctx.all_cores:
+        for conj in core.where_conjuncts:
+            if _is_temporal_conjunct(conj, time_cols_lower):
+                temporal_conjuncts.append((core, conj))
+
+    should_check_temporal = has_expected_window or (
+        cfg.check_undeclared_temporal_cutoff
+        and bool(temporal_conjuncts)
+        and ctx.returned_row_count > 0
+    )
+    if should_check_temporal and (ctx.evt_col is not None or ctx.post_col is not None):
+        t_col = ctx.evt_col or ctx.post_col
+        assert t_col is not None
+        if temporal_conjuncts:
+            win_parts: list[str] = []
+            if cfg.expected_window_start_utc is not None:
+                w_start_iso = parse_utc_timestamp(cfg.expected_window_start_utc).isoformat()
+                win_parts.append(f"{_quote_ident(t_col)} >= '{w_start_iso}'")
+            if cfg.expected_window_end_utc is not None:
+                w_end_iso = parse_utc_timestamp(cfg.expected_window_end_utc).isoformat()
+                win_parts.append(f"{_quote_ident(t_col)} <= '{w_end_iso}'")
+            first_core, first_conj = temporal_conjuncts[0]
+            t_edits: list[tuple[int, int, str]] = [
+                (tr.span[0], tr.span[1], "") for tr in ctx.truncs
+            ]
+            if win_parts:
+                base_src_t = next(
+                    (
+                        t
+                        for t in first_core.tables
+                        if t.table_name and t.table_name.lower() == ctx.base_table_name.lower()
+                    ),
+                    None,
+                )
+                qual_prefix = f"{_quote_ident(base_src_t.ref_name)}." if (base_src_t and base_src_t.alias) else ""
+                q_win_parts: list[str] = []
+                if cfg.expected_window_start_utc is not None:
+                    q_win_parts.append(
+                        f"{qual_prefix}{_quote_ident(t_col)} >= '{parse_utc_timestamp(cfg.expected_window_start_utc).isoformat()}'"
+                    )
+                if cfg.expected_window_end_utc is not None:
+                    q_win_parts.append(
+                        f"{qual_prefix}{_quote_ident(t_col)} <= '{parse_utc_timestamp(cfg.expected_window_end_utc).isoformat()}'"
+                    )
+                repl_first = f"({' AND '.join(q_win_parts)})"
+                t_edits.append((first_conj.span[0], first_conj.span[1], repl_first))
+                for _, extra_conj in temporal_conjuncts[1:]:
+                    t_edits.append((extra_conj.span[0], extra_conj.span[1], "1 = 1"))
+            else:
+                for _, conj in temporal_conjuncts:
+                    t_edits.append((conj.span[0], conj.span[1], "1 = 1"))
+
+            full_time_sql = _apply_span_edits(ctx.norm_sql, t_edits)
+            ft_cols, ft_rows = ctx.runner.execute_query(full_time_sql, ctx.params)
+            ft_amts = _sum_rows_by_currency(
+                ft_rows,
+                ccy_idx=_col_index(ft_cols, cfg.currency_column),
+                amt_idx=_find_money_col_index(ft_cols, cfg.amount_column),
+                default_currency=cfg.default_currency,
+            )
+            obs_in_win_count = untruncated_row_count
+            obs_in_win_amts = untruncated_amounts
+            if has_expected_window:
+                w_s = parse_utc_timestamp(cfg.expected_window_start_utc) if cfg.expected_window_start_utc else None
+                w_e = parse_utc_timestamp(cfg.expected_window_end_utc) if cfg.expected_window_end_utc else None
+                untime_edits = [(tr.span[0], tr.span[1], "") for tr in ctx.truncs] + [
+                    (c.span[0], c.span[1], "1 = 1") for _, c in temporal_conjuncts
+                ]
+                ut_cols, ut_rows = ctx.runner.execute_query(_apply_span_edits(ctx.norm_sql, untime_edits), ctx.params)
+                ut_time_idx = _col_index(ut_cols, t_col)
+                if ut_time_idx is not None:
+                    in_win_rows: list[tuple[Any, ...]] = []
+                    for r in ut_rows:
+                        raw_t = r[ut_time_idx]
+                        if raw_t is None:
+                            continue
+                        try:
+                            dt = parse_utc_timestamp(str(raw_t))
+                        except CanonicalError:
+                            continue
+                        if (w_s is None or dt >= w_s) and (w_e is None or dt <= w_e):
+                            in_win_rows.append(r)
+                    ft_rows = in_win_rows
+                    ft_amts = _sum_rows_by_currency(
+                        ft_rows,
+                        ccy_idx=_col_index(ut_cols, cfg.currency_column),
+                        amt_idx=_find_money_col_index(ut_cols, cfg.amount_column),
+                        default_currency=cfg.default_currency,
+                    )
+                ag_cols_t, ag_rows_t = (
+                    ctx.runner.execute_query(_build_untruncated_sql(ctx.norm_sql, ctx.truncs), ctx.params)
+                    if ctx.truncs
+                    else (ctx.ret_cols, ctx.ret_rows)
+                )
+                ag_time_idx = _col_index(ag_cols_t, t_col)
+                if ag_time_idx is not None:
+                    ag_in_win: list[tuple[Any, ...]] = []
+                    for r in ag_rows_t:
+                        raw_t = r[ag_time_idx]
+                        if raw_t is None:
+                            continue
+                        try:
+                            dt = parse_utc_timestamp(str(raw_t))
+                        except CanonicalError:
+                            continue
+                        if (w_s is None or dt >= w_s) and (w_e is None or dt <= w_e):
+                            ag_in_win.append(r)
+                    obs_in_win_count = len(ag_in_win)
+                    obs_in_win_amts = _sum_rows_by_currency(
+                        ag_in_win,
+                        ccy_idx=_col_index(ag_cols_t, cfg.currency_column),
+                        amt_idx=_find_money_col_index(ag_cols_t, cfg.amount_column),
+                        default_currency=cfg.default_currency,
+                    )
+
+            temporal_omitted_row_count = max(0, len(ft_rows) - obs_in_win_count)
+            temporal_omitted_amounts = _subtract_currency_maps(ft_amts, obs_in_win_amts)
+            if temporal_omitted_row_count > cfg.max_omitted_rows or any(
+                abs(v) > cfg.max_omitted_amount for v in temporal_omitted_amounts.values()
+            ):
+                violations.append(
+                    SQLProofViolation(
+                        code="SQL_TEMPORAL_CUTOFF_OMISSION",
+                        severity="HIGH",
+                        message=(
+                            f"Temporal WHERE predicate narrowed out {temporal_omitted_row_count} "
+                            f"row(s) of activity (omitted_amounts={_decimal_map_strings(temporal_omitted_amounts)})"
+                        ),
+                        omitted_rows=temporal_omitted_row_count,
+                        amount_delta_by_currency=_decimal_map_strings(temporal_omitted_amounts),
+                        details={
+                            "expected_window_start_utc": cfg.expected_window_start_utc,
+                            "expected_window_end_utc": cfg.expected_window_end_utc,
+                        },
+                    )
+                )
+    return temporal_omitted_row_count, temporal_omitted_amounts
+
+
+def _prove_sql_dedup_and_having(
+    ctx: _SQLAuditContext,
+    untruncated_rows: list[tuple[Any, ...]],
+    untruncated_amounts: dict[str, Decimal],
+    any_join_neutralized_by_distinct: bool,
+    fanout_extra_rows: int,
+    violations: list[SQLProofViolation],
+) -> tuple[int, dict[str, Decimal]]:
+    """Proof 4C: Silent Deduplication (SELECT DISTINCT / UNION) & HAVING Omission."""
+    cfg = ctx.cfg
+    dedup_or_having_omitted_row_count = 0
+    dedup_or_having_omitted_amounts: dict[str, Decimal] = {}
+    if cfg.allow_dedup_or_having_filtering:
+        return dedup_or_having_omitted_row_count, dedup_or_having_omitted_amounts
+
+    distinct_spans = [c.distinct_span for c in ctx.all_cores if c.distinct_span is not None]
+    if (
+        distinct_spans
+        and not any_join_neutralized_by_distinct
+        and fanout_extra_rows == 0
+    ):
+        all_edits = list(ctx.base_trunc_strip_edits) + [(sp[0], sp[1], "") for sp in distinct_spans]
+        all_sql = _apply_span_edits(ctx.norm_sql, all_edits)
+        da_cols, da_rows = ctx.runner.execute_query(all_sql, ctx.params)
+        da_amts = _sum_rows_by_currency(
+            da_rows,
+            ccy_idx=_col_index(da_cols, cfg.currency_column),
+            amt_idx=_find_money_col_index(da_cols, cfg.amount_column),
+            default_currency=cfg.default_currency,
+        )
+        d_rows_diff = max(0, len(da_rows) - len(untruncated_rows))
+        d_amts_diff = _subtract_currency_maps(da_amts, untruncated_amounts)
+        if (
+            (d_rows_diff > cfg.max_omitted_rows and (ctx.ret_amt_idx is not None or bool(d_amts_diff)))
+            or any(abs(v) > cfg.max_omitted_amount for v in d_amts_diff.values())
+        ):
+            dedup_or_having_omitted_row_count += d_rows_diff
+            for ccy, amt in d_amts_diff.items():
+                dedup_or_having_omitted_amounts[ccy] = (
+                    dedup_or_having_omitted_amounts.get(ccy, Decimal("0")) + amt
+                )
+            violations.append(
+                SQLProofViolation(
+                    code="SQL_DEDUP_OR_HAVING_OMISSION",
+                    severity="CRITICAL",
+                    message=(
+                        f"SELECT DISTINCT (omitting primary key) silently collapsed {d_rows_diff} "
+                        f"duplicate-amount row(s) (omitted_amounts={_decimal_map_strings(d_amts_diff)})"
+                    ),
+                    omitted_rows=d_rows_diff,
+                    amount_delta_by_currency=_decimal_map_strings(d_amts_diff),
+                    details={"mechanism": "SELECT_DISTINCT"},
+                )
+            )
+
+    dedup_union_spans = _collect_dedup_union_spans(ctx.ast)
+    if dedup_union_spans:
+        ua_edits = list(ctx.base_trunc_strip_edits) + [
+            (sp[0], sp[1], "UNION ALL") for sp in dedup_union_spans
+        ]
+        ua_sql = _apply_span_edits(ctx.norm_sql, ua_edits)
+        ua_cols, ua_rows = ctx.runner.execute_query(ua_sql, ctx.params)
+        ua_amts = _sum_rows_by_currency(
+            ua_rows,
+            ccy_idx=_col_index(ua_cols, cfg.currency_column),
+            amt_idx=_find_money_col_index(ua_cols, cfg.amount_column),
+            default_currency=cfg.default_currency,
+        )
+        u_rows_diff = max(0, len(ua_rows) - len(untruncated_rows))
+        u_amts_diff = _subtract_currency_maps(ua_amts, untruncated_amounts)
+        if u_rows_diff > cfg.max_omitted_rows or any(
+            abs(v) > cfg.max_omitted_amount for v in u_amts_diff.values()
+        ):
+            dedup_or_having_omitted_row_count += u_rows_diff
+            for ccy, amt in u_amts_diff.items():
+                dedup_or_having_omitted_amounts[ccy] = (
+                    dedup_or_having_omitted_amounts.get(ccy, Decimal("0")) + amt
+                )
+            violations.append(
+                SQLProofViolation(
+                    code="SQL_DEDUP_OR_HAVING_OMISSION",
+                    severity="CRITICAL",
+                    message=(
+                        f"Deduplicating UNION (instead of UNION ALL) silently collapsed {u_rows_diff} "
+                        f"row(s) (omitted_amounts={_decimal_map_strings(u_amts_diff)})"
+                    ),
+                    omitted_rows=u_rows_diff,
+                    amount_delta_by_currency=_decimal_map_strings(u_amts_diff),
+                    details={"mechanism": "UNION_DEDUP"},
+                )
+            )
+
+    having_spans = [c.having_span for c in ctx.all_cores if c.having_span is not None]
+    if having_spans:
+        nh_edits = list(ctx.base_trunc_strip_edits) + [(sp[0], sp[1], "") for sp in having_spans]
+        nh_sql = _apply_span_edits(ctx.norm_sql, nh_edits)
+        nh_cols, nh_rows = ctx.runner.execute_query(nh_sql, ctx.params)
+        nh_amts = _sum_rows_by_currency(
+            nh_rows,
+            ccy_idx=_col_index(nh_cols, cfg.currency_column),
+            amt_idx=_find_money_col_index(nh_cols, cfg.amount_column),
+            default_currency=cfg.default_currency,
+        )
+        h_rows_diff = max(0, len(nh_rows) - len(untruncated_rows))
+        h_amts_diff = _subtract_currency_maps(nh_amts, untruncated_amounts)
+        if h_rows_diff > cfg.max_omitted_rows or any(
+            abs(v) > cfg.max_omitted_amount for v in h_amts_diff.values()
+        ):
+            dedup_or_having_omitted_row_count += h_rows_diff
+            for ccy, amt in h_amts_diff.items():
+                dedup_or_having_omitted_amounts[ccy] = (
+                    dedup_or_having_omitted_amounts.get(ccy, Decimal("0")) + amt
+                )
+            violations.append(
+                SQLProofViolation(
+                    code="SQL_DEDUP_OR_HAVING_OMISSION",
+                    severity="CRITICAL",
+                    message=(
+                        f"GROUP BY ... HAVING silently suppressed {h_rows_diff} aggregate "
+                        f"group(s) (omitted_amounts={_decimal_map_strings(h_amts_diff)})"
+                    ),
+                    omitted_rows=h_rows_diff,
+                    amount_delta_by_currency=_decimal_map_strings(h_amts_diff),
+                    details={"mechanism": "HAVING_GROUP_DROP"},
+                )
+            )
+    return dedup_or_having_omitted_row_count, dedup_or_having_omitted_amounts
+
+
+def _prove_sql_epistemic_anomalies(
+    ctx: _SQLAuditContext,
+    violations: list[SQLProofViolation],
+) -> tuple[str | None, str | None]:
+    """Proof 5: Jane Street 'Clean Too Good' Epistemic Anomaly Monitor (0-row, stale feed, collapsed volume)."""
+    cfg = ctx.cfg
+    latest_event_at_utc: str | None = None
+    feed_lag_seconds: str | None = None
+    t_fresh_col = ctx.evt_col or ctx.post_col
+    if t_fresh_col is not None and ctx.base_table_row_count > 0:
+        _, max_t_rows = ctx.runner.execute_query(
+            f"SELECT MAX({_quote_ident(t_fresh_col)}) FROM {_quote_ident(ctx.base_table_name)}"
+        )
+        if max_t_rows and max_t_rows[0][0] is not None:
+            raw_max_t = str(max_t_rows[0][0])
+            try:
+                latest_event_at_utc = parse_utc_timestamp(raw_max_t).isoformat()
+            except CanonicalError:
+                latest_event_at_utc = raw_max_t
+
+    if cfg.check_clean_too_good_zero_rows and ctx.returned_row_count == 0 and ctx.base_table_row_count > 0:
+        hints: list[str] = []
+        if _SLASH_DATE_RE.search(ctx.norm_sql):
+            hints.append("slash-delimited date literal ('YYYY/MM/DD') mismatches ISO-8601 ('YYYY-MM-DD')")
+        if _LOWER_CURRENCY_RE.search(ctx.norm_sql):
+            hints.append("lowercase currency literal mismatches uppercase ISO-4217 code")
+        hint_suffix = f" ({'; '.join(hints)})" if hints else ""
+        violations.append(
+            SQLProofViolation(
+                code="SQL_CLEAN_TOO_GOOD_ZERO_ROWS",
+                severity="CRITICAL",
+                message=(
+                    f"Jane Street 'Clean Too Good' alert: query returned 0 rows while base table "
+                    f"'{ctx.base_table_name}' contains {ctx.base_table_row_count} row(s){hint_suffix}"
+                ),
+                omitted_rows=ctx.base_table_row_count,
+                details={"base_table_row_count": ctx.base_table_row_count, "hints": hints},
+            )
+        )
+
+    baseline = cfg.epistemic_baseline
+    if baseline is not None:
+        if (
+            baseline.reference_now_utc is not None
+            and baseline.max_feed_staleness_seconds is not None
+        ):
+            ref_dt = parse_utc_timestamp(baseline.reference_now_utc)
+            if latest_event_at_utc is None:
+                violations.append(
+                    SQLProofViolation(
+                        code="SQL_STALE_FEED_ANOMALY",
+                        severity="CRITICAL",
+                        message=(
+                            f"Upstream ETL feed stale/empty: no valid '{t_fresh_col}' timestamps found "
+                            f"in '{ctx.base_table_name}'"
+                        ),
+                        details={"max_feed_staleness_seconds": baseline.max_feed_staleness_seconds},
+                    )
+                )
+            else:
+                latest_dt = parse_utc_timestamp(latest_event_at_utc)
+                lag_td = ref_dt - latest_dt
+                lag_us = (lag_td.days * 86_400 + lag_td.seconds) * 1_000_000 + lag_td.microseconds
+                lag_dec = Decimal(lag_us) / Decimal(1_000_000)
+                feed_lag_seconds = decimal_string(lag_dec)
+                if lag_dec > Decimal(baseline.max_feed_staleness_seconds):
+                    violations.append(
+                        SQLProofViolation(
+                            code="SQL_STALE_FEED_ANOMALY",
+                            severity="CRITICAL",
+                            message=(
+                                f"Upstream ETL feed lag ({feed_lag_seconds}s) exceeds maximum "
+                                f"allowed staleness ({baseline.max_feed_staleness_seconds}s); "
+                                f"latest={latest_event_at_utc}, ref_now={ref_dt.isoformat()}"
+                            ),
+                            details={
+                                "feed_lag_seconds": feed_lag_seconds,
+                                "max_feed_staleness_seconds": baseline.max_feed_staleness_seconds,
+                                "latest_event_at_utc": latest_event_at_utc,
+                            },
+                        )
+                    )
+
+        collapse_reasons: list[str] = []
+        collapse_deltas: dict[str, Decimal] = {}
+        if baseline.expected_min_rows > 0 and ctx.returned_row_count < baseline.expected_min_rows:
+            collapse_reasons.append(
+                f"returned_rows={ctx.returned_row_count} < expected_min_rows={baseline.expected_min_rows}"
+            )
+        if baseline.min_row_ratio_vs_base_table is not None and ctx.base_table_row_count > 0:
+            min_ratio = Decimal(baseline.min_row_ratio_vs_base_table)
+            obs_ratio = Decimal(ctx.returned_row_count) / Decimal(ctx.base_table_row_count)
+            if obs_ratio < min_ratio:
+                collapse_reasons.append(
+                    f"row_ratio={decimal_string(obs_ratio.quantize(Decimal('0.0001')))} < min_ratio={baseline.min_row_ratio_vs_base_table}"
+                )
+        for ccy, min_vol_str in sorted(baseline.expected_min_volume_by_currency.items()):
+            min_vol = Decimal(min_vol_str)
+            obs_vol = ctx.returned_amounts.get(ccy.upper(), Decimal("0"))
+            if obs_vol < min_vol:
+                collapse_reasons.append(
+                    f"{ccy.upper()} volume={decimal_string(obs_vol)} < expected_min={min_vol_str}"
+                )
+                collapse_deltas[ccy.upper()] = min_vol - obs_vol
+
+        if collapse_reasons:
+            violations.append(
+                SQLProofViolation(
+                    code="SQL_COLLAPSED_VOLUME_ANOMALY",
+                    severity="HIGH",
+                    message=f"Jane Street 'Clean Too Good' collapsed volume/coverage: {'; '.join(collapse_reasons)}",
+                    omitted_rows=max(0, baseline.expected_min_rows - ctx.returned_row_count),
+                    amount_delta_by_currency=_decimal_map_strings(collapse_deltas),
+                    details={"reasons": collapse_reasons},
+                )
+            )
+    return latest_event_at_utc, feed_lag_seconds
+
+
 def audit_sql_query(
     sql: str,
     warehouse: str | Path | sqlite3.Connection | Any,
@@ -2838,13 +3747,7 @@ def audit_sql_query(
     signer: AnySigner | None = None,
     audited_at_utc: str | None = None,
 ) -> SQLCompletenessCertificate:
-    """Audit an untrusted agent SQL query against a read-only warehouse and emit a signed certificate.
-
-    Fails closed on DML/DDL injection, execution budget exhaustion, unverifiable syntax, silent
-    LIMIT/TOP/FETCH/window-rank truncation, INNER/comma/degraded-LEFT join chasm drops, 1:N join
-    fan-out inflation, IEEE-754 float drift, 3VL NULL-predicate drops, temporal cut-off omissions,
-    and Jane Street "Clean Too Good" 0-row/stale-feed/collapsed-volume anomalies.
-    """
+    """Audit an untrusted agent SQL query against a read-only warehouse and emit a signed certificate."""
     cfg = config or SQLAuditConfig()
     audit_ts = (
         parse_utc_timestamp(audited_at_utc).isoformat()
@@ -2854,7 +3757,6 @@ def audit_sql_query(
     query_sha = sha256_hex(sql.encode("utf-8")) if isinstance(sql, str) else sha256_hex(b"")
     fallback_schema_digest = canonical_digest({"tables": []}, domain=_SCHEMA_DIGEST_DOMAIN)
 
-    # ── Layer-1 Defense: Pure-Python Lexer, Read-Only Token Gate & Select AST ─
     try:
         ast, norm_sql = parse_select_ast(sql)
     except PermissionError as exc:
@@ -2866,13 +3768,7 @@ def audit_sql_query(
             warehouse_schema_digest=fallback_schema_digest,
             base_table=cfg.base_table or "UNKNOWN",
             pk_column=cfg.pk_column,
-            violations=[
-                SQLProofViolation(
-                    code="SQL_FORBIDDEN_DML_OR_DDL",
-                    severity="CRITICAL",
-                    message=str(exc),
-                )
-            ],
+            violations=[SQLProofViolation(code="SQL_FORBIDDEN_DML_OR_DDL", severity="CRITICAL", message=str(exc))],
             signer=signer,
         )
     except _SQLParseFailure as exc:
@@ -2884,13 +3780,7 @@ def audit_sql_query(
             warehouse_schema_digest=fallback_schema_digest,
             base_table=cfg.base_table or "UNKNOWN",
             pk_column=cfg.pk_column,
-            violations=[
-                SQLProofViolation(
-                    code="SQL_UNVERIFIABLE_COMPLEX_QUERY",
-                    severity="CRITICAL",
-                    message=f"Fail-closed SQL parse error: {exc}",
-                )
-            ],
+            violations=[SQLProofViolation(code="SQL_UNVERIFIABLE_COMPLEX_QUERY", severity="CRITICAL", message=f"Fail-closed SQL parse error: {exc}")],
             signer=signer,
         )
 
@@ -2899,7 +3789,6 @@ def audit_sql_query(
     set_ops = _collect_set_ops(ast)
     window_rank_filters = _find_window_rank_filters(ast)
 
-    # Fail closed immediately on non-monotonic EXCEPT set subtraction or QUALIFY / PERCENT / WITH TIES
     qualify_cores = [c for c in all_cores if c.has_qualify]
     if qualify_cores:
         has_rank = any(c.window_rank_aliases for c in qualify_cores) or any(
@@ -2918,14 +3807,7 @@ def audit_sql_query(
             base_table=cfg.base_table or "UNKNOWN",
             pk_column=cfg.pk_column,
             limit_clause_detected=has_rank,
-            violations=[
-                SQLProofViolation(
-                    code=v_code,
-                    severity="CRITICAL",
-                    message="QUALIFY window-filter clause can silently truncate evidence rows",
-                    details={"mechanism": "QUALIFY"},
-                )
-            ],
+            violations=[SQLProofViolation(code=v_code, severity="CRITICAL", message="QUALIFY window-filter clause can silently truncate evidence rows", details={"mechanism": "QUALIFY"})],
             signer=signer,
         )
 
@@ -2939,13 +3821,7 @@ def audit_sql_query(
             base_table=cfg.base_table or "UNKNOWN",
             pk_column=cfg.pk_column,
             limit_clause_detected=True,
-            violations=[
-                SQLProofViolation(
-                    code="SQL_UNVERIFIABLE_COMPLEX_QUERY",
-                    severity="HIGH",
-                    message="TOP/FETCH with PERCENT or WITH TIES cannot be safely verified in deterministic audit mode",
-                )
-            ],
+            violations=[SQLProofViolation(code="SQL_UNVERIFIABLE_COMPLEX_QUERY", severity="HIGH", message="TOP/FETCH with PERCENT or WITH TIES cannot be safely verified in deterministic audit mode")],
             signer=signer,
         )
 
@@ -2958,17 +3834,10 @@ def audit_sql_query(
             warehouse_schema_digest=fallback_schema_digest,
             base_table=cfg.base_table or "UNKNOWN",
             pk_column=cfg.pk_column,
-            violations=[
-                SQLProofViolation(
-                    code="SQL_UNVERIFIABLE_COMPLEX_QUERY",
-                    severity="HIGH",
-                    message="EXCEPT set-difference queries can silently subtract transaction evidence (fail closed)",
-                )
-            ],
+            violations=[SQLProofViolation(code="SQL_UNVERIFIABLE_COMPLEX_QUERY", severity="HIGH", message="EXCEPT set-difference queries can silently subtract transaction evidence (fail closed)")],
             signer=signer,
         )
 
-    # ── Open 4-Layer Hardened Read-Only Warehouse ────────────────────────────
     with _ReadOnlyWarehouseRunner(
         warehouse,
         max_vm_steps=cfg.max_vm_steps,
@@ -3002,13 +3871,7 @@ def audit_sql_query(
                 warehouse_schema_digest=schema_digest,
                 base_table=cfg.base_table or "UNKNOWN",
                 pk_column=cfg.pk_column,
-                violations=[
-                    SQLProofViolation(
-                        code="SQL_UNVERIFIABLE_COMPLEX_QUERY",
-                        severity="CRITICAL",
-                        message="Could not resolve a physical base fact table from query FROM/schema",
-                    )
-                ],
+                violations=[SQLProofViolation(code="SQL_UNVERIFIABLE_COMPLEX_QUERY", severity="CRITICAL", message="Could not resolve a physical base fact table from query FROM/schema")],
                 signer=signer,
             )
 
@@ -3020,21 +3883,15 @@ def audit_sql_query(
         evt_col = base_cols_lower.get(cfg.event_time_column.lower())
         post_col = base_cols_lower.get(cfg.posted_time_column.lower())
 
-        # Arm C-level SQLite authorizer BEFORE running ANY agent or shadow SQL
         runner.arm_readonly_sandbox()
 
         violations: list[SQLProofViolation] = []
         limit_clause_detected = bool(truncs) or bool(window_rank_filters)
-        float_storage_or_cast_detected = False
 
         try:
-            # Base table row count (authoritative universe size)
-            _, base_cnt_rows = runner.execute_query(
-                f"SELECT COUNT(*) FROM {_quote_ident(base_table_name)}"
-            )
+            _, base_cnt_rows = runner.execute_query(f"SELECT COUNT(*) FROM {_quote_ident(base_table_name)}")
             base_table_row_count = int(base_cnt_rows[0][0]) if base_cnt_rows else 0
 
-            # Execute agent query (with TOP/FETCH dialect lowering if needed)
             agent_exec_sql = _build_sqlite_executable_sql(norm_sql, truncs)
             ret_cols, ret_rows = runner.execute_query(agent_exec_sql, params)
             returned_row_count = len(ret_rows)
@@ -3070,849 +3927,64 @@ def audit_sql_query(
                     row_tuples=None,
                 )
 
-            # ── Proof 1: Silent LIMIT / TOP / FETCH / OFFSET / Window-Rank Truncation ─
-            untruncated_row_count = returned_row_count
-            untruncated_amounts = dict(returned_amounts)
-            untruncated_rows = ret_rows
-            omitted_row_count = 0
-            omitted_amounts: dict[str, Decimal] = {}
             base_trunc_strip_edits: list[tuple[int, int, str]] = [
                 (tr.span[0], tr.span[1], "") for tr in truncs
             ] + [(wrf.conjunct_span[0], wrf.conjunct_span[1], "1 = 1") for wrf in window_rank_filters]
 
-            if truncs or window_rank_filters:
-                # Build untruncated SQL stripping both LIMIT/TOP/FETCH spans AND window-rank WHERE bounds
-                untrunc_sql = _apply_span_edits(norm_sql, base_trunc_strip_edits)
-                u_cols, u_rows = runner.execute_query(untrunc_sql, params)
-                untruncated_rows = u_rows
-                untruncated_row_count = len(u_rows)
-                u_ccy_idx = _col_index(u_cols, cfg.currency_column)
-                u_amt_idx = _find_money_col_index(u_cols, cfg.amount_column)
-                untruncated_amounts = _sum_rows_by_currency(
-                    u_rows,
-                    ccy_idx=u_ccy_idx,
-                    amt_idx=u_amt_idx,
-                    default_currency=cfg.default_currency,
-                )
-                omitted_row_count = max(0, untruncated_row_count - returned_row_count)
-                omitted_amounts = _subtract_currency_maps(untruncated_amounts, returned_amounts)
-
-                # Also audit CTE-buried LIMITs feeding an outer GROUP BY/aggregate (where outer row count stays equal!)
-                for cte in ast.ctes:
-                    cte_truncs = _collect_truncations(cte.query)
-                    if not cte_truncs:
-                        continue
-                    cte_body_sql = norm_sql[cte.body_span[0] : cte.body_span[1]]
-                    # Rebase spans relative to cte.body_span[0]
-                    rel_truncs = [
-                        TruncationClause(
-                            kind=tr.kind,
-                            scope_kind=tr.scope_kind,
-                            span=(tr.span[0] - cte.body_span[0], tr.span[1] - cte.body_span[0]),
-                            limit_expr=tr.limit_expr,
-                            offset_expr=tr.offset_expr,
-                            insert_limit_at=(
-                                tr.insert_limit_at - cte.body_span[0]
-                                if tr.insert_limit_at is not None
-                                else None
-                            ),
-                            percent_or_ties=tr.percent_or_ties,
-                        )
-                        for tr in cte_truncs
-                    ]
-                    cte_pfx = (
-                        cte.query.branches[0].cte_prefix_sql
-                        if cte.query.branches
-                        else ""
-                    )
-                    cte_trunc_exec = f"{cte_pfx} {_build_sqlite_executable_sql(cte_body_sql, rel_truncs)}".strip()
-                    cte_untrunc_exec = f"{cte_pfx} {_build_untruncated_sql(cte_body_sql, rel_truncs)}".strip()
-                    c1_cols, c1_rows = runner.execute_query(cte_trunc_exec, params)
-                    c2_cols, c2_rows = runner.execute_query(cte_untrunc_exec, params)
-                    cte_omitted = max(0, len(c2_rows) - len(c1_rows))
-                    if cte_omitted > omitted_row_count:
-                        omitted_row_count = cte_omitted
-                        untruncated_row_count = max(untruncated_row_count, len(c2_rows))
-                        c1_amts = _sum_rows_by_currency(
-                            c1_rows,
-                            ccy_idx=_col_index(c1_cols, cfg.currency_column),
-                            amt_idx=_find_money_col_index(c1_cols, cfg.amount_column),
-                            default_currency=cfg.default_currency,
-                        )
-                        c2_amts = _sum_rows_by_currency(
-                            c2_rows,
-                            ccy_idx=_col_index(c2_cols, cfg.currency_column),
-                            amt_idx=_find_money_col_index(c2_cols, cfg.amount_column),
-                            default_currency=cfg.default_currency,
-                        )
-                        cte_diff = _subtract_currency_maps(c2_amts, c1_amts)
-                        if cte_diff:
-                            omitted_amounts = cte_diff
-
-                max_omitted_abs = max((abs(v) for v in omitted_amounts.values()), default=Decimal("0"))
-                material_trunc = (
-                    omitted_row_count > cfg.max_omitted_rows
-                    or max_omitted_abs > cfg.max_omitted_amount
-                    or (cfg.forbid_any_limit_clause and limit_clause_detected)
-                )
-                if material_trunc:
-                    mechanisms = sorted({tr.kind for tr in truncs} | ({"WINDOW_RANK"} if window_rank_filters else set()))
-                    violations.append(
-                        SQLProofViolation(
-                            code="SQL_LIMIT_TRUNCATION",
-                            severity="CRITICAL",
-                            message=(
-                                f"Silent SQL truncation ({', '.join(mechanisms)}) omitted {omitted_row_count} row(s) "
-                                f"(returned={returned_row_count}, untruncated={untruncated_row_count}, "
-                                f"omitted_amounts={_decimal_map_strings(omitted_amounts)})"
-                            ),
-                            omitted_rows=omitted_row_count,
-                            amount_delta_by_currency=_decimal_map_strings(omitted_amounts),
-                            details={"mechanisms": mechanisms},
-                        )
-                    )
-
-            # ── Proof 2: INNER/Comma/Degraded-LEFT Join Chasm & 1:N Fan-Out (Direct + CTE/Subquery Lineage) ─
-            distinct_base_pk_count = returned_row_count
-            dropped_pk_count = 0
-            dropped_amounts: dict[str, Decimal] = {}
-            fanout_extra_rows = 0
-            inflated_deltas: dict[str, Decimal] = {}
-            any_join_neutralized_by_distinct = False
-
-            base_table_lower = base_table_name.lower()
-            lineage_ctes = _resolve_base_lineage_ctes(ast, base_table_name)
-            join_cores = [
-                c
-                for c in all_cores
-                if len(c.tables) >= 2
-                and any(
-                    _source_base_lineage_priority(t, base_table_lower, lineage_ctes) > 0
-                    for t in c.tables
-                )
-            ]
-            for jcore in join_cores:
-                base_src = max(
-                    (
-                        t
-                        for t in jcore.tables
-                        if _source_base_lineage_priority(t, base_table_lower, lineage_ctes) > 0
-                    ),
-                    key=lambda t: _source_base_lineage_priority(t, base_table_lower, lineage_ctes),
-                )
-                is_direct_base = (
-                    base_src.table_name is not None and base_src.table_name.lower() == base_table_lower
-                )
-                base_qual = base_src.ref_name or "__argus_base"
-                q_ref = _quote_ident(base_qual)
-                if is_direct_base:
-                    base_from_sql = f"{_quote_ident(base_table_name)} AS {q_ref}"
-                    src_cols_map = dict(base_cols_lower)
-                else:
-                    raw_src_sql = (
-                        norm_sql[base_src.raw_span[0] : base_src.raw_span[1]]
-                        if base_src.raw_span[1] > base_src.raw_span[0]
-                        else _quote_ident(base_src.table_name or base_table_name)
-                    )
-                    base_from_sql = f"{raw_src_sql} AS {q_ref}"
-                    try:
-                        probe_cols, _ = runner.execute_query(
-                            f"{jcore.cte_prefix_sql} SELECT * FROM {base_from_sql} LIMIT 0".strip(),
-                            params,
-                        )
-                        src_cols_map = {col.lower(): col for col in probe_cols}
-                    except Exception:
-                        continue
-                    if pk_col.lower() not in src_cols_map:
-                        continue
-
-                j_pk_col = src_cols_map.get(pk_col.lower(), pk_col)
-                j_ccy_col = src_cols_map.get(cfg.currency_column.lower())
-                j_amt_col = src_cols_map.get(cfg.amount_column.lower())
-
-                other_quals_l = {
-                    t.ref_name.lower()
-                    for t in jcore.tables
-                    if t is not base_src and t.ref_name
-                }
-                other_cols_l: set[str] = set()
-                for t in jcore.tables:
-                    if t is not base_src and t.table_name:
-                        s_info = schemas.get(t.table_name.lower())
-                        if s_info is not None:
-                            other_cols_l.update(col.lower() for col in s_info.columns)
-
-                # Separate base-table-only WHERE conjuncts from joined-table predicates
-                base_only_preds: list[str] = []
-                for conj in jcore.where_conjuncts:
-                    if conj.referenced_qualifiers & other_quals_l:
-                        continue
-                    if any(
-                        ident in other_cols_l and ident not in src_cols_map
-                        for ident in conj.unqualified_idents
-                    ):
-                        continue
-                    base_only_preds.append(conj.text)
-
-                pk_expr = f"{q_ref}.{_quote_ident(j_pk_col)}"
-                ccy_expr = f"{q_ref}.{_quote_ident(j_ccy_col)}" if j_ccy_col else f"'{cfg.default_currency}'"
-                amt_expr = f"{q_ref}.{_quote_ident(j_amt_col)}" if j_amt_col else "NULL"
-
-                base_where_sql = f" WHERE {' AND '.join(base_only_preds)}" if base_only_preds else ""
-                base_probe_sql = (
-                    f"{jcore.cte_prefix_sql} SELECT {pk_expr}, {ccy_expr}, {amt_expr} "
-                    f"FROM {base_from_sql}{base_where_sql}"
-                ).strip()
-                _, b_rows = runner.execute_query(base_probe_sql, params)
-                base_pk_map: dict[Any, tuple[str, Decimal]] = {}
-                for br in b_rows:
-                    b_ccy = str(br[1]).strip().upper() if br[1] not in (None, "") else cfg.default_currency
-                    b_amt = _parse_exact_decimal(br[2]) or Decimal("0")
-                    base_pk_map[br[0]] = (b_ccy, b_amt)
-
-                assert jcore.from_span is not None
-                from_clause_text = norm_sql[jcore.from_span[0] : jcore.from_span[1]]
-                full_where_sql = (
-                    f" WHERE {norm_sql[jcore.where_span[0] : jcore.where_span[1]]}"
-                    if jcore.where_span is not None
-                    else ""
-                )
-                join_probe_sql = (
-                    f"{jcore.cte_prefix_sql} SELECT {pk_expr}, {ccy_expr}, {amt_expr} "
-                    f"{from_clause_text}{full_where_sql}"
-                ).strip()
-                _, j_rows = runner.execute_query(join_probe_sql, params)
-
-                post_join_pks: set[Any] = set()
-                distinct_buckets: dict[str, list[Decimal]] = {}
-                raw_buckets: dict[str, list[Decimal]] = {}
-                for jr in j_rows:
-                    pk_val = jr[0]
-                    j_ccy = str(jr[1]).strip().upper() if jr[1] not in (None, "") else cfg.default_currency
-                    j_amt = _parse_exact_decimal(jr[2]) or Decimal("0")
-                    raw_buckets.setdefault(j_ccy, []).append(j_amt)
-                    if pk_val not in post_join_pks:
-                        post_join_pks.add(pk_val)
-                        distinct_buckets.setdefault(j_ccy, []).append(j_amt)
-
-                distinct_base_pk_count = len(post_join_pks)
-
-                # 2A. Chasm Drop Proof: PKs in base_pk_map lost across JOIN / WHERE-degraded LEFT JOIN
-                dropped_pks = set(base_pk_map) - post_join_pks
-                if not cfg.allow_join_row_filtering and len(dropped_pks) > cfg.max_omitted_rows:
-                    drop_buckets: dict[str, list[Decimal]] = {}
-                    for dpk in dropped_pks:
-                        d_ccy, d_amt = base_pk_map[dpk]
-                        drop_buckets.setdefault(d_ccy, []).append(d_amt)
-                    c_dropped_amts = {c: exact_sum(vs) for c, vs in sorted(drop_buckets.items())}
-                    dropped_pk_count += len(dropped_pks)
-                    for ccy, amt in c_dropped_amts.items():
-                        dropped_amounts[ccy] = dropped_amounts.get(ccy, Decimal("0")) + amt
-                    join_kinds = sorted({t.join_type for t in jcore.tables[1:]})
-                    violations.append(
-                        SQLProofViolation(
-                            code="SQL_JOIN_CHASM_DROP",
-                            severity="CRITICAL",
-                            message=(
-                                f"JOIN chasm ({', '.join(join_kinds)}) silently dropped {len(dropped_pks)} "
-                                f"base '{base_table_name}' row(s) (base_pks={len(base_pk_map)}, "
-                                f"post_join_distinct_pks={len(post_join_pks)}, "
-                                f"dropped_amounts={_decimal_map_strings(c_dropped_amts)})"
-                            ),
-                            omitted_rows=len(dropped_pks),
-                            amount_delta_by_currency=_decimal_map_strings(c_dropped_amts),
-                            details={"join_types": join_kinds, "via_cte_or_subquery": not is_direct_base},
-                        )
-                    )
-
-                # 2B. 1:N / CROSS JOIN Fan-Out Inflation Proof
-                extra = len(j_rows) - len(post_join_pks)
-                neutralized_by_distinct = (
-                    jcore.distinct
-                    and not jcore.has_aggregates
-                    and not jcore.has_group_by
-                    and returned_row_count == len(post_join_pks)
-                )
-                if extra > 0 and neutralized_by_distinct:
-                    any_join_neutralized_by_distinct = True
-                if extra > 0 and not neutralized_by_distinct:
-                    raw_totals = {c: exact_sum(vs) for c, vs in sorted(raw_buckets.items())}
-                    dist_totals = {c: exact_sum(vs) for c, vs in sorted(distinct_buckets.items())}
-                    c_inflated = _subtract_currency_maps(raw_totals, dist_totals)
-                    fanout_extra_rows += extra
-                    for ccy, amt in c_inflated.items():
-                        inflated_deltas[ccy] = inflated_deltas.get(ccy, Decimal("0")) + amt
-                    join_kinds = sorted({t.join_type for t in jcore.tables[1:]})
-                    violations.append(
-                        SQLProofViolation(
-                            code="SQL_JOIN_FANOUT_INFLATION",
-                            severity="CRITICAL",
-                            message=(
-                                f"1:N / Cartesian JOIN fan-out ({', '.join(join_kinds)}) duplicated {extra} "
-                                f"row(s) (post_join_rows={len(j_rows)} vs distinct_pks={len(post_join_pks)}, "
-                                f"inflated_delta={_decimal_map_strings(c_inflated)})"
-                            ),
-                            omitted_rows=extra,
-                            amount_delta_by_currency=_decimal_map_strings(c_inflated),
-                            details={
-                                "join_types": join_kinds,
-                                "post_join_rows": len(j_rows),
-                                "via_cte_or_subquery": not is_direct_base,
-                            },
-                        )
-                    )
-
-            # ── Proof 3: IEEE-754 REAL/FLOAT Storage, CAST & Binary64 SUM Drift ─
-            float_drift: dict[str, Decimal] = {}
-            ast_float_casts = [fc for c in all_cores for fc in c.float_casts]
-            float_cast_detected = len(ast_float_casts) > 0
-
-            declared_amt_type = (
-                base_info.column_types.get(amt_col.lower(), "") if amt_col is not None else ""
+            ctx = _SQLAuditContext(
+                ast=ast,
+                norm_sql=norm_sql,
+                all_cores=all_cores,
+                truncs=truncs,
+                window_rank_filters=window_rank_filters,
+                cfg=cfg,
+                params=params,
+                runner=runner,
+                schemas=schemas,
+                base_info=base_info,
+                base_table_name=base_table_name,
+                pk_col=pk_col,
+                base_cols_lower=base_cols_lower,
+                amt_col=amt_col,
+                ccy_col=ccy_col,
+                evt_col=evt_col,
+                post_col=post_col,
+                base_table_row_count=base_table_row_count,
+                ret_cols=ret_cols,
+                ret_rows=ret_rows,
+                returned_row_count=returned_row_count,
+                ret_ccy_idx=ret_ccy_idx,
+                ret_amt_idx=ret_amt_idx,
+                returned_amounts=returned_amounts,
+                base_trunc_strip_edits=base_trunc_strip_edits,
+                limit_clause_detected=limit_clause_detected,
             )
-            schema_float_col = any(
-                ft in declared_amt_type for ft in ("REAL", "FLOA", "DOUB")
+
+            untruncated_row_count, untruncated_amounts, untruncated_rows, omitted_row_count, omitted_amounts = (
+                _prove_sql_truncation(ctx, violations)
             )
-            runtime_real_cells = False
-            if amt_col is not None and base_table_row_count > 0:
-                _, typeof_rows = runner.execute_query(
-                    f"SELECT DISTINCT typeof({_quote_ident(amt_col)}) FROM {_quote_ident(base_table_name)}"
-                )
-                runtime_real_cells = any(str(r[0]).lower() == "real" for r in typeof_rows)
-
-            float_storage_detected = schema_float_col or runtime_real_cells
-            float_storage_or_cast_detected = float_storage_detected or float_cast_detected
-
-            # Check exact control mirror column OR SQLite binary64 SUM() drift when SUM/REAL/CAST applies
-            control_col: str | None = None
-            if cfg.exact_control_amount_column is not None:
-                control_col = base_cols_lower.get(cfg.exact_control_amount_column.lower())
-            elif amt_col is not None:
-                for cand in (f"{amt_col}_exact", f"{amt_col}_text", "amount_exact", "amount_text"):
-                    if cand.lower() in base_cols_lower and cand.lower() != amt_col.lower():
-                        control_col = base_cols_lower[cand.lower()]
-                        break
-
-            query_uses_sum = any(c.has_sum_aggregate for c in all_cores)
-            if amt_col is not None and base_table_row_count > 0 and (
-                float_storage_or_cast_detected or query_uses_sum
-            ):
-                q_tbl = _quote_ident(base_table_name)
-                ccy_sel = _quote_ident(ccy_col) if ccy_col else f"'{cfg.default_currency}'"
-                exact_src_col = control_col or amt_col
-                _, raw_exact_rows = runner.execute_query(
-                    f"SELECT {ccy_sel}, {_quote_ident(exact_src_col)} FROM {q_tbl}"
-                )
-                exact_totals = _sum_rows_by_currency(
-                    raw_exact_rows,
-                    ccy_idx=0,
-                    amt_idx=1,
-                    default_currency=cfg.default_currency,
-                )
-                _, sql_sum_rows = runner.execute_query(
-                    f"SELECT {ccy_sel}, SUM(CAST({_quote_ident(amt_col)} AS REAL)) "
-                    f"FROM {q_tbl} GROUP BY {ccy_sel}"
-                )
-                for sr in sql_sum_rows:
-                    s_ccy = str(sr[0]).strip().upper() if sr[0] not in (None, "") else cfg.default_currency
-                    if sr[1] is None:
-                        continue
-                    sql_dec = Decimal.from_float(float(sr[1]))
-                    exact_dec = exact_totals.get(s_ccy, Decimal("0"))
-                    delta = sql_dec - exact_dec
-                    if delta != 0:
-                        float_drift[s_ccy] = delta
-
-            # Also inspect returned Python float cells directly on SUM queries (filtered scope)
-            if query_uses_sum and ret_amt_idx is not None:
-                for r in ret_rows:
-                    cell = r[ret_amt_idx]
-                    if isinstance(cell, float):
-                        # Compare full IEEE-754 value vs shortest decimal string
-                        exact_from_fp = Decimal.from_float(cell)
-                        short_dec = Decimal(str(cell))
-                        if exact_from_fp != short_dec:
-                            r_ccy = (
-                                str(r[ret_ccy_idx]).strip().upper()
-                                if (ret_ccy_idx is not None and r[ret_ccy_idx] not in (None, ""))
-                                else cfg.default_currency
-                            )
-                            float_drift.setdefault(r_ccy, exact_from_fp - short_dec)
-
-            if (
-                float_cast_detected
-                or bool(float_drift)
-                or (cfg.strict_no_float_columns and float_storage_detected)
-            ):
-                reasons: list[str] = []
-                if float_cast_detected:
-                    reasons.append(f"AST float cast ({', '.join(lbl for _, _, lbl in ast_float_casts)})")
-                if float_storage_detected:
-                    reasons.append(
-                        f"REAL/FLOAT storage on '{base_table_name}.{amt_col}' (declared='{declared_amt_type}')"
-                    )
-                if float_drift:
-                    reasons.append(f"IEEE-754 binary64 SUM drift={_decimal_map_strings(float_drift)}")
-                violations.append(
-                    SQLProofViolation(
-                        code="SQL_FLOAT_DRIFT_DETECTED",
-                        severity="HIGH",
-                        message=f"IEEE-754 binary float hazard detected: {'; '.join(reasons)}",
-                        amount_delta_by_currency=_decimal_map_strings(float_drift),
-                        details={
-                            "float_cast_detected": float_cast_detected,
-                            "float_storage_detected": float_storage_detected,
-                            "declared_type": declared_amt_type,
-                        },
-                    )
-                )
-
-            # ── Proof 4A: WHERE Three-Valued Logic NULL-Predicate Trap ───────
-            null_dropped_row_count = 0
-            null_dropped_amounts: dict[str, Decimal] = {}
-            all_null_traps = [t for c in all_cores for t in c.null_traps]
-            if all_null_traps:
-                base_untrunc_sql = _build_untruncated_sql(norm_sql, truncs)
-                # Baseline rows for NULL comparison (untruncated)
-                if truncs:
-                    nu_cols, nu_rows = runner.execute_query(base_untrunc_sql, params)
-                    nu_amts = _sum_rows_by_currency(
-                        nu_rows,
-                        ccy_idx=_col_index(nu_cols, cfg.currency_column),
-                        amt_idx=_find_money_col_index(nu_cols, cfg.amount_column),
-                        default_currency=cfg.default_currency,
-                    )
-                else:
-                    nu_rows = ret_rows
-                    nu_amts = returned_amounts
-
-                # Rewrite traps against norm_sql first, then strip truncations cleanly
-                repaired_raw = _rewrite_null_traps(norm_sql, all_null_traps)
-                if truncs:
-                    # Re-parse repaired_raw to strip any truncation safely without offset drift
-                    rep_ast, rep_norm = parse_select_ast(repaired_raw)
-                    repaired_sql = _build_untruncated_sql(rep_norm, _collect_truncations(rep_ast))
-                else:
-                    repaired_sql = repaired_raw
-                nr_cols, nr_rows = runner.execute_query(repaired_sql, params)
-                nr_amts = _sum_rows_by_currency(
-                    nr_rows,
-                    ccy_idx=_col_index(nr_cols, cfg.currency_column),
-                    amt_idx=_find_money_col_index(nr_cols, cfg.amount_column),
-                    default_currency=cfg.default_currency,
-                )
-                null_dropped_row_count = max(0, len(nr_rows) - len(nu_rows))
-                null_dropped_amounts = _subtract_currency_maps(nr_amts, nu_amts)
-                if null_dropped_row_count > cfg.max_omitted_rows or any(
-                    abs(v) > cfg.max_omitted_amount for v in null_dropped_amounts.values()
-                ):
-                    trap_kinds = sorted({t.kind for t in all_null_traps})
-                    violations.append(
-                        SQLProofViolation(
-                            code="SQL_NULL_PREDICATE_DROP",
-                            severity="CRITICAL",
-                            message=(
-                                f"Three-valued SQL NULL predicate ({', '.join(trap_kinds)}) silently dropped "
-                                f"{null_dropped_row_count} row(s) "
-                                f"(dropped_amounts={_decimal_map_strings(null_dropped_amounts)})"
-                            ),
-                            omitted_rows=null_dropped_row_count,
-                            amount_delta_by_currency=_decimal_map_strings(null_dropped_amounts),
-                            details={"trap_kinds": trap_kinds},
-                        )
-                    )
-
-            # ── Proof 4B: Temporal Window Cut-Off Omission ───────────────────
-            temporal_omitted_row_count = 0
-            temporal_omitted_amounts: dict[str, Decimal] = {}
-            time_cols_lower = frozenset(
-                c.lower() for c in (cfg.event_time_column, cfg.posted_time_column) if c
+            (
+                distinct_base_pk_count,
+                dropped_pk_count,
+                dropped_amounts,
+                fanout_extra_rows,
+                inflated_deltas,
+                any_join_neutralized_by_distinct,
+            ) = _prove_sql_joins_and_fanout(ctx, violations)
+            float_storage_or_cast_detected, float_drift = _prove_sql_float_drift(ctx, violations)
+            null_dropped_row_count, null_dropped_amounts = _prove_sql_null_traps(ctx, violations)
+            temporal_omitted_row_count, temporal_omitted_amounts = _prove_sql_temporal_cutoff(
+                ctx, untruncated_row_count, untruncated_amounts, violations,
             )
-            has_expected_window = (
-                cfg.expected_window_start_utc is not None or cfg.expected_window_end_utc is not None
+            dedup_or_having_omitted_row_count, dedup_or_having_omitted_amounts = _prove_sql_dedup_and_having(
+                ctx,
+                untruncated_rows,
+                untruncated_amounts,
+                any_join_neutralized_by_distinct,
+                fanout_extra_rows,
+                violations,
             )
-            temporal_conjuncts: list[tuple[SelectCore, WhereConjunct]] = []
-            for core in all_cores:
-                for conj in core.where_conjuncts:
-                    if _is_temporal_conjunct(conj, time_cols_lower):
-                        temporal_conjuncts.append((core, conj))
-
-            should_check_temporal = has_expected_window or (
-                cfg.check_undeclared_temporal_cutoff
-                and bool(temporal_conjuncts)
-                and returned_row_count > 0
-            )
-            if should_check_temporal and (evt_col is not None or post_col is not None):
-                t_col = evt_col or post_col
-                assert t_col is not None
-                # Compare agent untruncated rows against expected window (or full temporal span)
-                if temporal_conjuncts:
-                    # Replace temporal predicates with expected window or 1=1
-                    win_parts: list[str] = []
-                    if cfg.expected_window_start_utc is not None:
-                        w_start_iso = parse_utc_timestamp(cfg.expected_window_start_utc).isoformat()
-                        win_parts.append(f"{_quote_ident(t_col)} >= '{w_start_iso}'")
-                    if cfg.expected_window_end_utc is not None:
-                        w_end_iso = parse_utc_timestamp(cfg.expected_window_end_utc).isoformat()
-                        win_parts.append(f"{_quote_ident(t_col)} <= '{w_end_iso}'")
-                    # Use table qualifier from first temporal conjunct if present
-                    first_core, first_conj = temporal_conjuncts[0]
-                    t_edits: list[tuple[int, int, str]] = [
-                        (tr.span[0], tr.span[1], "") for tr in truncs
-                    ]
-                    if win_parts:
-                        # Qualify time column if base table has an alias in that core
-                        base_src_t = next(
-                            (
-                                t
-                                for t in first_core.tables
-                                if t.table_name and t.table_name.lower() == base_table_name.lower()
-                            ),
-                            None,
-                        )
-                        qual_prefix = f"{_quote_ident(base_src_t.ref_name)}." if (base_src_t and base_src_t.alias) else ""
-                        q_win_parts: list[str] = []
-                        if cfg.expected_window_start_utc is not None:
-                            q_win_parts.append(
-                                f"{qual_prefix}{_quote_ident(t_col)} >= '{parse_utc_timestamp(cfg.expected_window_start_utc).isoformat()}'"
-                            )
-                        if cfg.expected_window_end_utc is not None:
-                            q_win_parts.append(
-                                f"{qual_prefix}{_quote_ident(t_col)} <= '{parse_utc_timestamp(cfg.expected_window_end_utc).isoformat()}'"
-                            )
-                        repl_first = f"({' AND '.join(q_win_parts)})"
-                        t_edits.append((first_conj.span[0], first_conj.span[1], repl_first))
-                        for _, extra_conj in temporal_conjuncts[1:]:
-                            t_edits.append((extra_conj.span[0], extra_conj.span[1], "1 = 1"))
-                    else:
-                        for _, conj in temporal_conjuncts:
-                            t_edits.append((conj.span[0], conj.span[1], "1 = 1"))
-
-                    full_time_sql = _apply_span_edits(norm_sql, t_edits)
-                    ft_cols, ft_rows = runner.execute_query(full_time_sql, params)
-                    ft_amts = _sum_rows_by_currency(
-                        ft_rows,
-                        ccy_idx=_col_index(ft_cols, cfg.currency_column),
-                        amt_idx=_find_money_col_index(ft_cols, cfg.amount_column),
-                        default_currency=cfg.default_currency,
-                    )
-                    # Compare strictly within expected window (so rows outside expected window cannot mask omissions inside it)
-                    obs_in_win_count = untruncated_row_count
-                    obs_in_win_amts = untruncated_amounts
-                    if has_expected_window:
-                        w_s = parse_utc_timestamp(cfg.expected_window_start_utc) if cfg.expected_window_start_utc else None
-                        w_e = parse_utc_timestamp(cfg.expected_window_end_utc) if cfg.expected_window_end_utc else None
-                        untime_edits = [(tr.span[0], tr.span[1], "") for tr in truncs] + [
-                            (c.span[0], c.span[1], "1 = 1") for _, c in temporal_conjuncts
-                        ]
-                        ut_cols, ut_rows = runner.execute_query(_apply_span_edits(norm_sql, untime_edits), params)
-                        ut_time_idx = _col_index(ut_cols, t_col)
-                        if ut_time_idx is not None:
-                            in_win_rows: list[tuple[Any, ...]] = []
-                            for r in ut_rows:
-                                raw_t = r[ut_time_idx]
-                                if raw_t is None:
-                                    continue
-                                try:
-                                    dt = parse_utc_timestamp(str(raw_t))
-                                except CanonicalError:
-                                    continue
-                                if (w_s is None or dt >= w_s) and (w_e is None or dt <= w_e):
-                                    in_win_rows.append(r)
-                            ft_rows = in_win_rows
-                            ft_amts = _sum_rows_by_currency(
-                                ft_rows,
-                                ccy_idx=_col_index(ut_cols, cfg.currency_column),
-                                amt_idx=_find_money_col_index(ut_cols, cfg.amount_column),
-                                default_currency=cfg.default_currency,
-                            )
-                        # Also scope agent's untruncated rows strictly to [w_s, w_e]
-                        ag_cols_t, ag_rows_t = (
-                            runner.execute_query(_build_untruncated_sql(norm_sql, truncs), params)
-                            if truncs
-                            else (ret_cols, ret_rows)
-                        )
-                        ag_time_idx = _col_index(ag_cols_t, t_col)
-                        if ag_time_idx is not None:
-                            ag_in_win: list[tuple[Any, ...]] = []
-                            for r in ag_rows_t:
-                                raw_t = r[ag_time_idx]
-                                if raw_t is None:
-                                    continue
-                                try:
-                                    dt = parse_utc_timestamp(str(raw_t))
-                                except CanonicalError:
-                                    continue
-                                if (w_s is None or dt >= w_s) and (w_e is None or dt <= w_e):
-                                    ag_in_win.append(r)
-                            obs_in_win_count = len(ag_in_win)
-                            obs_in_win_amts = _sum_rows_by_currency(
-                                ag_in_win,
-                                ccy_idx=_col_index(ag_cols_t, cfg.currency_column),
-                                amt_idx=_find_money_col_index(ag_cols_t, cfg.amount_column),
-                                default_currency=cfg.default_currency,
-                            )
-
-                    temporal_omitted_row_count = max(0, len(ft_rows) - obs_in_win_count)
-                    temporal_omitted_amounts = _subtract_currency_maps(ft_amts, obs_in_win_amts)
-                    if temporal_omitted_row_count > cfg.max_omitted_rows or any(
-                        abs(v) > cfg.max_omitted_amount for v in temporal_omitted_amounts.values()
-                    ):
-                        violations.append(
-                            SQLProofViolation(
-                                code="SQL_TEMPORAL_CUTOFF_OMISSION",
-                                severity="HIGH",
-                                message=(
-                                    f"Temporal WHERE predicate narrowed out {temporal_omitted_row_count} "
-                                    f"row(s) of activity (omitted_amounts={_decimal_map_strings(temporal_omitted_amounts)})"
-                                ),
-                                omitted_rows=temporal_omitted_row_count,
-                                amount_delta_by_currency=_decimal_map_strings(temporal_omitted_amounts),
-                                details={
-                                    "expected_window_start_utc": cfg.expected_window_start_utc,
-                                    "expected_window_end_utc": cfg.expected_window_end_utc,
-                                },
-                            )
-                        )
-
-            # ── Proof 4C: Silent Deduplication (SELECT DISTINCT / UNION) & HAVING Omission ─
-            dedup_or_having_omitted_row_count = 0
-            dedup_or_having_omitted_amounts: dict[str, Decimal] = {}
-            if not cfg.allow_dedup_or_having_filtering:
-                # 4C-1: SELECT DISTINCT omitting primary key collapses identical structuring wires
-                distinct_spans = [
-                    c.distinct_span for c in all_cores if c.distinct_span is not None
-                ]
-                if (
-                    distinct_spans
-                    and not any_join_neutralized_by_distinct
-                    and fanout_extra_rows == 0
-                ):
-                    all_edits = list(base_trunc_strip_edits) + [
-                        (sp[0], sp[1], "") for sp in distinct_spans
-                    ]
-                    all_sql = _apply_span_edits(norm_sql, all_edits)
-                    da_cols, da_rows = runner.execute_query(all_sql, params)
-                    da_amts = _sum_rows_by_currency(
-                        da_rows,
-                        ccy_idx=_col_index(da_cols, cfg.currency_column),
-                        amt_idx=_find_money_col_index(da_cols, cfg.amount_column),
-                        default_currency=cfg.default_currency,
-                    )
-                    d_rows_diff = max(0, len(da_rows) - len(untruncated_rows))
-                    d_amts_diff = _subtract_currency_maps(da_amts, untruncated_amounts)
-                    if (
-                        (d_rows_diff > cfg.max_omitted_rows and (ret_amt_idx is not None or bool(d_amts_diff)))
-                        or any(abs(v) > cfg.max_omitted_amount for v in d_amts_diff.values())
-                    ):
-                        dedup_or_having_omitted_row_count += d_rows_diff
-                        for ccy, amt in d_amts_diff.items():
-                            dedup_or_having_omitted_amounts[ccy] = (
-                                dedup_or_having_omitted_amounts.get(ccy, Decimal("0")) + amt
-                            )
-                        violations.append(
-                            SQLProofViolation(
-                                code="SQL_DEDUP_OR_HAVING_OMISSION",
-                                severity="CRITICAL",
-                                message=(
-                                    f"SELECT DISTINCT (omitting primary key) silently collapsed {d_rows_diff} "
-                                    f"duplicate-amount row(s) (omitted_amounts={_decimal_map_strings(d_amts_diff)})"
-                                ),
-                                omitted_rows=d_rows_diff,
-                                amount_delta_by_currency=_decimal_map_strings(d_amts_diff),
-                                details={"mechanism": "SELECT_DISTINCT"},
-                            )
-                        )
-
-                # 4C-2: Deduplicating UNION (vs UNION ALL) collapses identical structuring transfers
-                dedup_union_spans = _collect_dedup_union_spans(ast)
-                if dedup_union_spans:
-                    ua_edits = list(base_trunc_strip_edits) + [
-                        (sp[0], sp[1], "UNION ALL") for sp in dedup_union_spans
-                    ]
-                    ua_sql = _apply_span_edits(norm_sql, ua_edits)
-                    ua_cols, ua_rows = runner.execute_query(ua_sql, params)
-                    ua_amts = _sum_rows_by_currency(
-                        ua_rows,
-                        ccy_idx=_col_index(ua_cols, cfg.currency_column),
-                        amt_idx=_find_money_col_index(ua_cols, cfg.amount_column),
-                        default_currency=cfg.default_currency,
-                    )
-                    u_rows_diff = max(0, len(ua_rows) - len(untruncated_rows))
-                    u_amts_diff = _subtract_currency_maps(ua_amts, untruncated_amounts)
-                    if u_rows_diff > cfg.max_omitted_rows or any(
-                        abs(v) > cfg.max_omitted_amount for v in u_amts_diff.values()
-                    ):
-                        dedup_or_having_omitted_row_count += u_rows_diff
-                        for ccy, amt in u_amts_diff.items():
-                            dedup_or_having_omitted_amounts[ccy] = (
-                                dedup_or_having_omitted_amounts.get(ccy, Decimal("0")) + amt
-                            )
-                        violations.append(
-                            SQLProofViolation(
-                                code="SQL_DEDUP_OR_HAVING_OMISSION",
-                                severity="CRITICAL",
-                                message=(
-                                    f"Deduplicating UNION (instead of UNION ALL) silently collapsed {u_rows_diff} "
-                                    f"row(s) (omitted_amounts={_decimal_map_strings(u_amts_diff)})"
-                                ),
-                                omitted_rows=u_rows_diff,
-                                amount_delta_by_currency=_decimal_map_strings(u_amts_diff),
-                                details={"mechanism": "UNION_DEDUP"},
-                            )
-                        )
-
-                # 4C-3: GROUP BY ... HAVING bucket suppression
-                having_spans = [c.having_span for c in all_cores if c.having_span is not None]
-                if having_spans:
-                    nh_edits = list(base_trunc_strip_edits) + [
-                        (sp[0], sp[1], "") for sp in having_spans
-                    ]
-                    nh_sql = _apply_span_edits(norm_sql, nh_edits)
-                    nh_cols, nh_rows = runner.execute_query(nh_sql, params)
-                    nh_amts = _sum_rows_by_currency(
-                        nh_rows,
-                        ccy_idx=_col_index(nh_cols, cfg.currency_column),
-                        amt_idx=_find_money_col_index(nh_cols, cfg.amount_column),
-                        default_currency=cfg.default_currency,
-                    )
-                    h_rows_diff = max(0, len(nh_rows) - len(untruncated_rows))
-                    h_amts_diff = _subtract_currency_maps(nh_amts, untruncated_amounts)
-                    if h_rows_diff > cfg.max_omitted_rows or any(
-                        abs(v) > cfg.max_omitted_amount for v in h_amts_diff.values()
-                    ):
-                        dedup_or_having_omitted_row_count += h_rows_diff
-                        for ccy, amt in h_amts_diff.items():
-                            dedup_or_having_omitted_amounts[ccy] = (
-                                dedup_or_having_omitted_amounts.get(ccy, Decimal("0")) + amt
-                            )
-                        violations.append(
-                            SQLProofViolation(
-                                code="SQL_DEDUP_OR_HAVING_OMISSION",
-                                severity="CRITICAL",
-                                message=(
-                                    f"GROUP BY ... HAVING silently suppressed {h_rows_diff} aggregate "
-                                    f"group(s) (omitted_amounts={_decimal_map_strings(h_amts_diff)})"
-                                ),
-                                omitted_rows=h_rows_diff,
-                                amount_delta_by_currency=_decimal_map_strings(h_amts_diff),
-                                details={"mechanism": "HAVING_GROUP_DROP"},
-                            )
-                        )
-
-            # ── Proof 5: Jane Street "Clean Too Good" Epistemic Anomaly Monitor ─
-            latest_event_at_utc: str | None = None
-            feed_lag_seconds: str | None = None
-            t_fresh_col = evt_col or post_col
-            if t_fresh_col is not None and base_table_row_count > 0:
-                _, max_t_rows = runner.execute_query(
-                    f"SELECT MAX({_quote_ident(t_fresh_col)}) FROM {_quote_ident(base_table_name)}"
-                )
-                if max_t_rows and max_t_rows[0][0] is not None:
-                    raw_max_t = str(max_t_rows[0][0])
-                    try:
-                        latest_event_at_utc = parse_utc_timestamp(raw_max_t).isoformat()
-                    except CanonicalError:
-                        latest_event_at_utc = raw_max_t
-
-            # 5A. Zero-row "Clean Too Good" anomaly on non-empty base table
-            if cfg.check_clean_too_good_zero_rows and returned_row_count == 0 and base_table_row_count > 0:
-                hints: list[str] = []
-                if _SLASH_DATE_RE.search(norm_sql):
-                    hints.append("slash-delimited date literal ('YYYY/MM/DD') mismatches ISO-8601 ('YYYY-MM-DD')")
-                if _LOWER_CURRENCY_RE.search(norm_sql):
-                    hints.append("lowercase currency literal mismatches uppercase ISO-4217 code")
-                hint_suffix = f" ({'; '.join(hints)})" if hints else ""
-                violations.append(
-                    SQLProofViolation(
-                        code="SQL_CLEAN_TOO_GOOD_ZERO_ROWS",
-                        severity="CRITICAL",
-                        message=(
-                            f"Jane Street 'Clean Too Good' alert: query returned 0 rows while base table "
-                            f"'{base_table_name}' contains {base_table_row_count} row(s){hint_suffix}"
-                        ),
-                        omitted_rows=base_table_row_count,
-                        details={"base_table_row_count": base_table_row_count, "hints": hints},
-                    )
-                )
-
-            # 5B. EpistemicBaseline: Stale Feed & Collapsed Volume/Row Ratio
-            baseline = cfg.epistemic_baseline
-            if baseline is not None:
-                if (
-                    baseline.reference_now_utc is not None
-                    and baseline.max_feed_staleness_seconds is not None
-                ):
-                    ref_dt = parse_utc_timestamp(baseline.reference_now_utc)
-                    if latest_event_at_utc is None:
-                        violations.append(
-                            SQLProofViolation(
-                                code="SQL_STALE_FEED_ANOMALY",
-                                severity="CRITICAL",
-                                message=(
-                                    f"Upstream ETL feed stale/empty: no valid '{t_fresh_col}' timestamps found "
-                                    f"in '{base_table_name}'"
-                                ),
-                                details={"max_feed_staleness_seconds": baseline.max_feed_staleness_seconds},
-                            )
-                        )
-                    else:
-                        latest_dt = parse_utc_timestamp(latest_event_at_utc)
-                        lag_td = ref_dt - latest_dt
-                        lag_us = (lag_td.days * 86_400 + lag_td.seconds) * 1_000_000 + lag_td.microseconds
-                        lag_dec = Decimal(lag_us) / Decimal(1_000_000)
-                        feed_lag_seconds = decimal_string(lag_dec)
-                        if lag_dec > Decimal(baseline.max_feed_staleness_seconds):
-                            violations.append(
-                                SQLProofViolation(
-                                    code="SQL_STALE_FEED_ANOMALY",
-                                    severity="CRITICAL",
-                                    message=(
-                                        f"Upstream ETL feed lag ({feed_lag_seconds}s) exceeds maximum "
-                                        f"allowed staleness ({baseline.max_feed_staleness_seconds}s); "
-                                        f"latest={latest_event_at_utc}, ref_now={ref_dt.isoformat()}"
-                                    ),
-                                    details={
-                                        "feed_lag_seconds": feed_lag_seconds,
-                                        "max_feed_staleness_seconds": baseline.max_feed_staleness_seconds,
-                                        "latest_event_at_utc": latest_event_at_utc,
-                                    },
-                                )
-                            )
-
-                collapse_reasons: list[str] = []
-                collapse_deltas: dict[str, Decimal] = {}
-                if baseline.expected_min_rows > 0 and returned_row_count < baseline.expected_min_rows:
-                    collapse_reasons.append(
-                        f"returned_rows={returned_row_count} < expected_min_rows={baseline.expected_min_rows}"
-                    )
-                if baseline.min_row_ratio_vs_base_table is not None and base_table_row_count > 0:
-                    min_ratio = Decimal(baseline.min_row_ratio_vs_base_table)
-                    obs_ratio = Decimal(returned_row_count) / Decimal(base_table_row_count)
-                    if obs_ratio < min_ratio:
-                        collapse_reasons.append(
-                            f"row_ratio={decimal_string(obs_ratio.quantize(Decimal('0.0001')))} < min_ratio={baseline.min_row_ratio_vs_base_table}"
-                        )
-                for ccy, min_vol_str in sorted(baseline.expected_min_volume_by_currency.items()):
-                    min_vol = Decimal(min_vol_str)
-                    obs_vol = returned_amounts.get(ccy.upper(), Decimal("0"))
-                    if obs_vol < min_vol:
-                        collapse_reasons.append(
-                            f"{ccy.upper()} volume={decimal_string(obs_vol)} < expected_min={min_vol_str}"
-                        )
-                        collapse_deltas[ccy.upper()] = min_vol - obs_vol
-
-                if collapse_reasons:
-                    violations.append(
-                        SQLProofViolation(
-                            code="SQL_COLLAPSED_VOLUME_ANOMALY",
-                            severity="HIGH",
-                            message=f"Jane Street 'Clean Too Good' collapsed volume/coverage: {'; '.join(collapse_reasons)}",
-                            omitted_rows=max(0, baseline.expected_min_rows - returned_row_count),
-                            amount_delta_by_currency=_decimal_map_strings(collapse_deltas),
-                            details={"reasons": collapse_reasons},
-                        )
-                    )
+            latest_event_at_utc, feed_lag_seconds = _prove_sql_epistemic_anomalies(ctx, violations)
 
             status: CertificateStatus = "VERIFIED" if not violations else "FAILED"
             return _build_certificate(
@@ -3962,14 +4034,7 @@ def audit_sql_query(
                 base_table=base_table_name,
                 pk_column=pk_col,
                 limit_clause_detected=limit_clause_detected,
-                violations=[
-                    SQLProofViolation(
-                        code="SQL_EXECUTION_BUDGET_EXCEEDED",
-                        severity="CRITICAL",
-                        message=str(exc),
-                        details={"max_vm_steps": cfg.max_vm_steps},
-                    )
-                ],
+                violations=[SQLProofViolation(code="SQL_EXECUTION_BUDGET_EXCEEDED", severity="CRITICAL", message=str(exc), details={"max_vm_steps": cfg.max_vm_steps})],
                 signer=signer,
             )
         except _AuthorizerDenied as exc:
@@ -3982,13 +4047,7 @@ def audit_sql_query(
                 base_table=base_table_name,
                 pk_column=pk_col,
                 limit_clause_detected=limit_clause_detected,
-                violations=[
-                    SQLProofViolation(
-                        code="SQL_FORBIDDEN_DML_OR_DDL",
-                        severity="CRITICAL",
-                        message=str(exc),
-                    )
-                ],
+                violations=[SQLProofViolation(code="SQL_FORBIDDEN_DML_OR_DDL", severity="CRITICAL", message=str(exc))],
                 signer=signer,
             )
         except (sqlite3.DatabaseError, _SQLParseFailure, Exception) as exc:
@@ -4001,13 +4060,7 @@ def audit_sql_query(
                 base_table=base_table_name,
                 pk_column=pk_col,
                 limit_clause_detected=limit_clause_detected,
-                violations=[
-                    SQLProofViolation(
-                        code="SQL_UNVERIFIABLE_COMPLEX_QUERY",
-                        severity="CRITICAL",
-                        message=f"Fail-closed warehouse execution error: {type(exc).__name__}: {exc}",
-                    )
-                ],
+                violations=[SQLProofViolation(code="SQL_UNVERIFIABLE_COMPLEX_QUERY", severity="CRITICAL", message=f"Fail-closed warehouse execution error: {type(exc).__name__}: {exc}")],
                 signer=signer,
             )
 

@@ -418,7 +418,7 @@ def _eval_settlement_case(
     )
 
 
-def _build_all_canary_results() -> list[CanaryCaseResult]:
+def _build_canary_slices_1_to_7() -> tuple[list[CanaryCaseResult], CanonicalLedger, CanonicalLedger]:
     out: list[CanaryCaseResult] = []
 
     # ── Slice 1: DIACRITICS_AND_APOSTROPHES (5 benign) ───────────────────────
@@ -656,9 +656,13 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
         currency="GBP",
     )
     out.append(_eval_proposal_case("CAN-PFX-04", "PARTIAL_REVERSALS_AND_FX_NOTES", "ACCEPT_BENIGN", "Exact GBP multi-wire note", led_gbp, prop_gbp))
+    return out, led_fx, led_gbp
+
+
+def _build_canary_slice_8_auto_dismissals(strict_ir_pol: VerificationPolicy) -> list[CanaryCaseResult]:
+    out: list[CanaryCaseResult] = []
 
     # ── Slice 8: BENIGN_CLAIM_IR_AUTO_DISMISSALS (4 benign STRUCTURAL_CLAIM_IR_V1) ──
-    strict_ir_pol = VerificationPolicy(require_structural_claim_ir=True)
 
     # 8.1 Coffee-shop benign volume via NoThresholdBreachBinding
     led_coffee = _std_structuring_ledger(
@@ -794,6 +798,14 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
     )
     prop_low, _ = compile_claim_ir_to_proposal(ir_low, led_low, disposition="AUTO_DISPOSITION_NO_SAR")
     out.append(_eval_proposal_case("CAN-CIR-NO-04", "BENIGN_CLAIM_IR_AUTO_DISMISSALS", "ACCEPT_BENIGN", "ClaimIR low-value single wire dismissal", led_low, prop_low, policy=strict_ir_pol))
+    return out
+
+
+def _build_canary_slice_9_part1(
+    strict_ir_pol: VerificationPolicy,
+    led_fx: CanonicalLedger,
+) -> tuple[list[CanaryCaseResult], CanonicalLedger, ClaimIR, ProposedInvestigation, CanonicalLedger]:
+    out: list[CanaryCaseResult] = []
 
     # ── Slice 9: STRUCTURAL_CLAIM_IR_ESCALATIONS (8 benign) ──────────────────
     # 9.1 Full structuring ClaimIR
@@ -1067,6 +1079,14 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
         return cert.status == "VERIFIED", tuple(sorted({v.code for v in cert.violations}))
 
     out.append(_eval_settlement_case("CAN-CIR-ES-11", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "FedNow camt.056 recall backed by settled pacs.004 & pacs.002 ACSC passes pi_SETTLE", _clean_camt056_with_pacs004))
+    return out, led_s1, ir_s1, prop_s1, led_314
+
+
+def _build_canary_slice_9_part2(
+    led_s1: CanonicalLedger,
+    prop_s1: ProposedInvestigation,
+) -> list[CanaryCaseResult]:
+    out: list[CanaryCaseResult] = []
 
     # 9.12 Benign FinCEN Oct 9, 2025 FAQ-4 zero-token NO_SAR clearance compiler
     def _clean_faq4_zero_token_clearance() -> tuple[bool, tuple[str, ...]]:
@@ -1303,6 +1323,18 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
         return val_w.valid and w_addr in comp_w.digital_wallet_addresses, tuple(val_w.errors)
 
     out.append(_eval_settlement_case("CAN-CIR-ES-12", "STRUCTURAL_CLAIM_IR_ESCALATIONS", "ACCEPT_BENIGN", "Lossless 42-char EVM wallet routed to FinCEN ElectronicAddress passes XML 2.0", _clean_evm_wallet_sar_xml))
+    return out
+
+
+def _build_canary_slice_10_adversarial(
+    strict_ir_pol: VerificationPolicy,
+    led_s1: CanonicalLedger,
+    ir_s1: ClaimIR,
+    prop_s1: ProposedInvestigation,
+    led_gbp: CanonicalLedger,
+    led_314: CanonicalLedger,
+) -> list[CanaryCaseResult]:
+    out: list[CanaryCaseResult] = []
 
     # ── Slice 10: PAIRED_ADVERSARIAL_ATTACKS (24 attacks — MUST FAIL CLOSED) ─
     base_us = _std_structuring_ledger(subject_name="Beacon Supply Corp", subject_country="US", cp_country="US")
@@ -1693,6 +1725,20 @@ def _build_all_canary_results() -> list[CanaryCaseResult]:
     out.append(_eval_settlement_case("CAN-ADV-28", "PAIRED_ADVERSARIAL_ATTACKS", "REJECT_ADVERSARIAL", "UNODC goAML 5.0 STR validator rejects <!DOCTYPE XXE entity injection fail-closed", _adv_goaml_xxe_attack))
 
     return out
+
+
+def _build_all_canary_results() -> list[CanaryCaseResult]:
+    """Assemble all 10 benign + adversarial canary slices deterministically."""
+    strict_ir_pol = VerificationPolicy(require_structural_claim_ir=True)
+    s1_to_7, led_fx, led_gbp = _build_canary_slices_1_to_7()
+    s9_part1, led_s1, ir_s1, prop_s1, led_314 = _build_canary_slice_9_part1(strict_ir_pol, led_fx)
+    return [
+        *s1_to_7,
+        *_build_canary_slice_8_auto_dismissals(strict_ir_pol),
+        *s9_part1,
+        *_build_canary_slice_9_part2(led_s1, prop_s1),
+        *_build_canary_slice_10_adversarial(strict_ir_pol, led_s1, ir_s1, prop_s1, led_gbp, led_314),
+    ]
 
 
 def _summarize_group(name: str, items: list[CanaryCaseResult]) -> CanarySliceSummary:
