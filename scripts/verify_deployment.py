@@ -96,6 +96,8 @@ class DeploymentVerificationReport:
     failures: tuple[str, ...]
     compiler_key_id: str | None = None
     observed_version: str | None = None
+    observed_revision: str | None = None
+    observed_build_sha: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +108,8 @@ class DeploymentVerificationReport:
             "failures": list(self.failures),
             "compiler_key_id": self.compiler_key_id,
             "observed_version": self.observed_version,
+            "observed_revision": self.observed_revision,
+            "observed_build_sha": self.observed_build_sha,
         }
 
 
@@ -233,6 +237,13 @@ def audit_dockerfile_hardening_policy(
     if "org.opencontainers.image.source" not in dockerfile_text or "org.opencontainers.image.licenses" not in dockerfile_text:
         errors.append("DOCKERFILE_MISSING_OCI_LABELS: org.opencontainers.image.* provenance labels required")
 
+    if not re.search(r"(?m)^\s*ARG\s+ARGUS_BUILD_SHA=", dockerfile_text) or not re.search(
+        r"(?m)^\s*ENV\s+ARGUS_BUILD_SHA=", dockerfile_text
+    ):
+        errors.append(
+            "DOCKERFILE_MISSING_BUILD_SHA_STAMP: declare ARG ARGUS_BUILD_SHA and ENV ARGUS_BUILD_SHA for data-plane revision verification"
+        )
+
     ignore_lines = {ln.strip() for ln in dockerignore_text.splitlines() if ln.strip() and not ln.strip().startswith("#")}
     for required_line in (
         "!README.md",
@@ -250,6 +261,28 @@ def audit_dockerfile_hardening_policy(
 
     errors.extend(_audit_embedded_python_in_dockerfile(dockerfile_text, repo_root=repo_root))
 
+    return errors
+
+
+def audit_release_workflow_policy(workflow_text: str) -> list[str]:
+    """Audit `.github/workflows/release-and-deploy.yml` for tag-safe OIDC environment & revision convergence gates."""
+    errors: list[str] = []
+    if not re.search(r"(?m)^\s*deploy-azure-aca:\s*$(?:[\s\S]*?)^\s+environment:\s*production\b", workflow_text):
+        errors.append(
+            "RELEASE_WORKFLOW_MISSING_PROD_ENV: deploy-azure-aca must target `environment: production` for tag+main OIDC parity"
+        )
+    if "latestReadyRevisionName" not in workflow_text or "latestRevisionName" not in workflow_text:
+        errors.append(
+            "RELEASE_WORKFLOW_MISSING_REVISION_BARRIER: deploy-azure-aca must wait for latestReadyRevisionName == latestRevisionName"
+        )
+    if "--expected-revision" not in workflow_text or "--expected-build-sha" not in workflow_text:
+        errors.append(
+            "RELEASE_WORKFLOW_MISSING_DATA_PLANE_IDENTITY_CHECK: verify_deployment.py must assert --expected-revision and --expected-build-sha"
+        )
+    if "ARGUS_BUILD_SHA=" not in workflow_text:
+        errors.append(
+            "RELEASE_WORKFLOW_MISSING_LOOPBACK_BUILD_SHA: Docker builds must stamp ARGUS_BUILD_SHA build-arg"
+        )
     return errors
 
 
@@ -652,6 +685,30 @@ def _verify_html_sri_assets(
     return all_ok
 
 
+def _health_matches_expected(
+    resp: HttpProbeResponse,
+    *,
+    expected_revision: str | None,
+    expected_build_sha: str | None,
+) -> bool:
+    """Return True iff `/health` is HTTP 200 and matches requested revision/build-SHA data-plane identity."""
+    if resp.status != 200:
+        return False
+    if not expected_revision and not expected_build_sha:
+        return True
+    try:
+        payload = json.loads(resp.text())
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, Mapping) or payload.get("status") != "ok":
+        return False
+    if expected_revision and str(payload.get("revision") or "") != expected_revision:
+        return False
+    if expected_build_sha and str(payload.get("build_sha") or "") != expected_build_sha:
+        return False
+    return True
+
+
 def verify_live_or_local_target(
     base_url: str,
     *,
@@ -659,17 +716,23 @@ def verify_live_or_local_target(
     api_token: str | None = None,
     timeout_s: float = 15.0,
     cold_start_wait_s: float = 45.0,
+    expected_revision: str | None = None,
+    expected_build_sha: str | None = None,
 ) -> DeploymentVerificationReport:
-    """Run end-to-end dual-surface security, CSP/SRI, CaMeL, auth, and zero-salt verification."""
+    """Run end-to-end dual-surface security, CSP/SRI, CaMeL, auth, revision-identity, and zero-salt verification."""
     root = base_url.rstrip("/")
     checks_passed: list[str] = []
     failures: list[str] = []
     compiler_key_id: str | None = None
     observed_version: str | None = None
+    observed_revision: str | None = None
+    observed_build_sha: str | None = None
+    exp_rev = expected_revision.strip() if expected_revision and expected_revision.strip() else None
+    exp_sha = expected_build_sha.strip() if expected_build_sha and expected_build_sha.strip() else None
 
     auth_headers: dict[str, str] = {"Authorization": f"Bearer {api_token}"} if api_token else {}
 
-    # 0. Bounded scale-to-zero warm-up on /health for sidecar targets (minReplicas: 0 cold start)
+    # 0. Bounded scale-to-zero warm-up AND Envoy rolling-revision cutover convergence on /health
     warmed_health_resp: HttpProbeResponse | None = None
     if mode == "sidecar":
         deadline = time.monotonic() + max(0.0, float(cold_start_wait_s))
@@ -677,11 +740,20 @@ def verify_live_or_local_target(
             rem = deadline - time.monotonic()
             attempt_timeout = min(timeout_s, max(1.0, rem)) if cold_start_wait_s > 0 else timeout_s
             warmed_health_resp = _http_request(f"{root}/health", timeout_s=attempt_timeout)
-            if warmed_health_resp.status not in (0, 502, 503, 504):
+            transient = warmed_health_resp.status in (0, 502, 503, 504)
+            stale_identity = (
+                warmed_health_resp.status == 200
+                and not _health_matches_expected(
+                    warmed_health_resp,
+                    expected_revision=exp_rev,
+                    expected_build_sha=exp_sha,
+                )
+            )
+            if not transient and not stale_identity:
                 break
             if time.monotonic() >= deadline:
                 break
-            time.sleep(min(3.0, max(0.1, deadline - time.monotonic())))
+            time.sleep(min(2.0, max(0.05, deadline - time.monotonic())))
 
     # 1. Contrastive Dual-Surface Inspector workpapers (HTML + Live SHA-384 SRI)
     expected_cases: tuple[tuple[str, str], ...] = (
@@ -806,10 +878,28 @@ def verify_live_or_local_target(
                     failures.append(f"HEALTH_PAYLOAD_INVALID: {hjson!r}")
                 observed_version = str(hjson.get("version", ""))
                 compiler_key_id = str(hjson.get("compiler_key_id", ""))
+                raw_rev = hjson.get("revision")
+                raw_sha = hjson.get("build_sha")
+                observed_revision = str(raw_rev) if raw_rev is not None else None
+                observed_build_sha = str(raw_sha) if raw_sha is not None else None
                 if not compiler_key_id.startswith(("ed25519:", "hybrid-ed25519-mldsa65:")):
                     failures.append(f"HEALTH_KEY_ID_INVALID: {compiler_key_id!r}")
                 else:
                     checks_passed.append("sidecar:health")
+                if exp_rev is not None:
+                    if observed_revision != exp_rev:
+                        failures.append(
+                            f"HEALTH_REVISION_MISMATCH: expected={exp_rev!r} observed={observed_revision!r}"
+                        )
+                    else:
+                        checks_passed.append("sidecar:revision-converged")
+                if exp_sha is not None:
+                    if observed_build_sha != exp_sha:
+                        failures.append(
+                            f"HEALTH_BUILD_SHA_MISMATCH: expected={exp_sha!r} observed={observed_build_sha!r}"
+                        )
+                    else:
+                        checks_passed.append("sidecar:build-sha-verified")
             except json.JSONDecodeError as exc:
                 failures.append(f"HEALTH_JSON_ERROR: {exc}")
 
@@ -908,6 +998,8 @@ def verify_live_or_local_target(
         failures=tuple(failures),
         compiler_key_id=compiler_key_id,
         observed_version=observed_version,
+        observed_revision=observed_revision,
+        observed_build_sha=observed_build_sha,
     )
 
 
@@ -946,7 +1038,17 @@ def main(argv: list[str] | None = None) -> int:
         "--cold-start-wait-seconds",
         type=float,
         default=45.0,
-        help="Bounded warm-up window polling /health for scale-to-zero sidecar targets (default: 45.0).",
+        help="Bounded warm-up & revision-convergence window polling /health for sidecar targets (default: 45.0).",
+    )
+    parser.add_argument(
+        "--expected-revision",
+        default=None,
+        help="Optional expected runtime revision (e.g. Azure Container Apps latestRevisionName) verified on /health.",
+    )
+    parser.add_argument(
+        "--expected-build-sha",
+        default=None,
+        help="Optional expected immutable git commit SHA (ARGUS_BUILD_SHA) verified on /health.",
     )
     args = parser.parse_args(argv)
 
@@ -959,6 +1061,7 @@ def main(argv: list[str] | None = None) -> int:
         bicep_path = REPO_ROOT / "infra" / "azure" / "main.bicep"
         docker_path = REPO_ROOT / "Dockerfile"
         ignore_path = REPO_ROOT / ".dockerignore"
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "release-and-deploy.yml"
         iac_errors: list[str] = []
         if not bicep_path.is_file():
             iac_errors.append(f"Missing {bicep_path}")
@@ -974,11 +1077,22 @@ def main(argv: list[str] | None = None) -> int:
                     repo_root=REPO_ROOT,
                 )
             )
+        if workflow_path.is_file():
+            iac_errors.extend(audit_release_workflow_policy(workflow_path.read_text(encoding="utf-8")))
         if iac_errors:
             print(json.dumps({"iac_audit": "FAILED", "errors": iac_errors}, indent=2), file=sys.stderr)
             exit_code = 1
         else:
-            print(json.dumps({"iac_audit": "PASSED", "bicep": str(bicep_path.name), "dockerfile": "Dockerfile"}))
+            print(
+                json.dumps(
+                    {
+                        "iac_audit": "PASSED",
+                        "bicep": str(bicep_path.name),
+                        "dockerfile": "Dockerfile",
+                        "release_workflow": "release-and-deploy.yml",
+                    }
+                )
+            )
 
     if args.url:
         api_token = os.environ.get(args.api_token_env, "").strip() or None if args.api_token_env else None
@@ -988,6 +1102,8 @@ def main(argv: list[str] | None = None) -> int:
             api_token=api_token,
             timeout_s=float(args.timeout),
             cold_start_wait_s=float(args.cold_start_wait_seconds),
+            expected_revision=args.expected_revision,
+            expected_build_sha=args.expected_build_sha,
         )
         print(json.dumps(report.to_dict(), indent=2))
         if not report.passed:

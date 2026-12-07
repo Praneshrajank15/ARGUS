@@ -119,6 +119,8 @@ jobs:
           load: true
           push: false
           tags: argus-verify:ci-loopback
+          build-args: |
+            ARGUS_BUILD_SHA=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
@@ -140,6 +142,7 @@ jobs:
             --url http://127.0.0.1:8000 \
             --mode sidecar \
             --api-token-env ARGUS_LOOPBACK_TOKEN \
+            --expected-build-sha "${GITHUB_SHA}" \
             --cold-start-wait-seconds 25
       - uses: docker/login-action@v3
         if: github.event_name != 'workflow_dispatch' || inputs.verify_only != true
@@ -157,6 +160,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            ARGUS_BUILD_SHA=${{ github.sha }}
           cache-from: type=gha
           provenance: false
           sbom: false
@@ -286,6 +291,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: [publish-hardened-image]
+    environment: production
     if: >-
       (github.event_name != 'workflow_dispatch' || inputs.verify_only != true) &&
       vars.AZURE_CLIENT_ID != '' &&
@@ -368,13 +374,51 @@ jobs:
               --query properties.outputs.sidecarHttpsUrl.value \
               -o tsv)"
           fi
+          TARGET_APP="${EXISTING_APP}"
+          if [ -z "${TARGET_APP}" ]; then
+            TARGET_APP="$(az containerapp list \
+              --resource-group "${RG_NAME}" \
+              --query "[?starts_with(name, 'argus-verify-api-')].name | [0]" \
+              -o tsv)"
+          fi
+          EXPECTED_REVISION=""
+          for attempt in $(seq 1 30); do
+            REV_STATE="$(az containerapp show \
+              --name "${TARGET_APP}" \
+              --resource-group "${RG_NAME}" \
+              --query "{a:properties.latestRevisionName,b:properties.latestReadyRevisionName,c:properties.provisioningState}" \
+              -o tsv)"
+            IFS=$'\t' read -r LATEST_REV READY_REV PROV_STATE <<< "${REV_STATE}"
+            echo "ACA revision barrier [${attempt}/30]: latest=${LATEST_REV} ready=${READY_REV} state=${PROV_STATE}"
+            if [ -n "${LATEST_REV}" ] && [ "${LATEST_REV}" = "${READY_REV}" ] && [ "${PROV_STATE}" = "Succeeded" ]; then
+              EXPECTED_REVISION="${LATEST_REV}"
+              break
+            fi
+            sleep 4
+          done
+          if [ -z "${EXPECTED_REVISION}" ]; then
+            echo "ERROR: Azure Container App ${TARGET_APP} did not converge latestReadyRevisionName == latestRevisionName within 120s" >&2
+            exit 1
+          fi
           echo "SIDECAR_URL=${SIDECAR_URL}" >> "${GITHUB_ENV}"
-      - name: Verify live Azure Container Apps HTTPS endpoint (CSP3, SRI, CaMeL, 401/403/413, 0-Salt)
+          echo "EXPECTED_REVISION=${EXPECTED_REVISION}" >> "${GITHUB_ENV}"
+      - name: Verify live Azure Container Apps HTTPS endpoint (CSP3, SRI, CaMeL, 401/403/413, Revision & MCP03)
         env:
           ARGUS_API_TOKEN: ${{ secrets.ARGUS_API_TOKEN }}
         run: |
           if [ -n "${ARGUS_API_TOKEN}" ]; then
-            python -B scripts/verify_deployment.py --url "${SIDECAR_URL}" --mode sidecar --api-token-env ARGUS_API_TOKEN --cold-start-wait-seconds 60
+            python -B scripts/verify_deployment.py \
+              --url "${SIDECAR_URL}" \
+              --mode sidecar \
+              --api-token-env ARGUS_API_TOKEN \
+              --expected-revision "${EXPECTED_REVISION}" \
+              --expected-build-sha "${GITHUB_SHA}" \
+              --cold-start-wait-seconds 90
           else
-            python -B scripts/verify_deployment.py --url "${SIDECAR_URL}" --mode sidecar --cold-start-wait-seconds 60
+            python -B scripts/verify_deployment.py \
+              --url "${SIDECAR_URL}" \
+              --mode sidecar \
+              --expected-revision "${EXPECTED_REVISION}" \
+              --expected-build-sha "${GITHUB_SHA}" \
+              --cold-start-wait-seconds 90
           fi

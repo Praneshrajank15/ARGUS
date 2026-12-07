@@ -129,3 +129,14 @@ S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py
 - **Rejected Alternatives:** Relying solely on static code review for `Dockerfile` shell assertions or pinning only MCP tool names without descriptions/annotations/`inputSchema`.
 - **Sacrifice:** Any intentional change to an MCP tool schema deterministically changes `toolManifestDigest`, requiring pinned gateways to update their expected digest on release upgrades.
 - **Condition for Revisiting:** Revisit if MCP standardizes a native server-signed tool-manifest protocol header replacing `serverInfo.toolManifestDigest` + `argus://manifest/tools`.
+
+---
+
+## ADR-010: Immutable Environment-Scoped Azure OIDC (`production`) & Two-Layer Revision-Identity Convergence
+
+- **Status:** Accepted & Enforced (`scripts/verify_deployment.py`, `.github/workflows/release-and-deploy.yml`, `Dockerfile`, `argus_verify/server.py`)
+- **Context & Evidence:** Live `v2.8.1` release deployment uncovered two cloud control-plane/data-plane failure modes: (1) Microsoft Entra ID Federated Identity Credentials reject wildcard tag subjects (`refs/tags/v*` -> `AADSTS700213`) when only a `refs/heads/main` FIC is registered; (2) `az containerapp update` returns before Azure Container Apps' Envoy ingress switches traffic from the outgoing revision, allowing the old revision to answer `200` on `/health` and cause false-negative/stale-revision verification.
+- **Decision:** (1) Target a branch/tag-restricted GitHub `production` environment (`main` + `v*` only) bound to an immutable Entra ID FIC (`repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:production`), unifying secretless OIDC across `main` dispatches and `v*` tags while blocking untrusted branches at the OIDC issuer; (2) Stamp `ARG ARGUS_BUILD_SHA` late in `Dockerfile` (preserving wheel/Z3 layer caches), expose sanitized non-secret `revision` (`CONTAINER_APP_REVISION`) and `build_sha` (`ARGUS_BUILD_SHA`) on `/health`, enforce a control-plane `latestReadyRevisionName == latestRevisionName` barrier in `deploy-azure-aca`, and require data-plane convergence (`--expected-revision` + `--expected-build-sha`) inside `scripts/verify_deployment.py`, audited statically via `audit_release_workflow_policy` under `--audit-iac`.
+- **Rejected Alternatives:** Sleeping an arbitrary fixed duration (`sleep 60`) after `az containerapp update` (flaky under cold pulls and incapable of proving which revision served the probes) or registering per-tag Entra ID FICs manually on every release.
+- **Sacrifice:** `/health` adds two non-secret deployment identifier keys (`revision`, `build_sha`), sanitized to `[A-Za-z0-9._:@/-]{1,128}` (`None` if unset/invalid).
+- **Condition for Revisiting:** Revisit only if Azure Container Apps introduces a native synchronous `--wait-for-traffic-cutover` flag guaranteeing data-plane Envoy cutover before CLI exit.

@@ -128,7 +128,13 @@ from argus_verify.sql_proof import (
 )
 from scripts.check_diff_coverage import evaluate_coverage_report, parse_git_diff_added_lines
 from scripts.pre_commit_guard import check_files_hygiene
-from scripts.verify_deployment import audit_dockerfile_hardening_policy
+from scripts.verify_deployment import (
+    HttpProbeResponse,
+    _health_matches_expected,
+    audit_dockerfile_hardening_policy,
+    audit_release_workflow_policy,
+    verify_live_or_local_target,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1639,4 +1645,154 @@ def test_phase3_strict_90_server_sql_vault_and_tms_endpoints(tmp_path: Path) -> 
         },
     )
     assert r_recs.status_code == 200 and r_recs.json()["ledger_digest"]
+
+
+def test_v282_cloud_hardening_runtime_identity_convergence_and_workflow_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import threading
+
+    # 1. Static IaC guards on release-and-deploy.yml & Dockerfile build-SHA stamp (red-to-green)
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "release-and-deploy.yml").read_text(encoding="utf-8")
+    assert audit_release_workflow_policy(wf_text) == []
+    assert any(
+        "RELEASE_WORKFLOW_MISSING_PROD_ENV" in e
+        for e in audit_release_workflow_policy(wf_text.replace("environment: production", "environment: dev"))
+    )
+    assert any(
+        "RELEASE_WORKFLOW_MISSING_REVISION_BARRIER" in e
+        for e in audit_release_workflow_policy(wf_text.replace("latestReadyRevisionName", "oldRev"))
+    )
+    assert any(
+        "RELEASE_WORKFLOW_MISSING_DATA_PLANE_IDENTITY_CHECK" in e
+        for e in audit_release_workflow_policy(wf_text.replace("--expected-revision", "--ignored"))
+    )
+    assert any(
+        "RELEASE_WORKFLOW_MISSING_LOOPBACK_BUILD_SHA" in e
+        for e in audit_release_workflow_policy(wf_text.replace("ARGUS_BUILD_SHA=", "UNUSED="))
+    )
+
+    real_df = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    real_ig = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert any(
+        "DOCKERFILE_MISSING_BUILD_SHA_STAMP" in e
+        for e in audit_dockerfile_hardening_policy(
+            real_df.replace("ARG ARGUS_BUILD_SHA=local", "# removed"),
+            real_ig,
+            repo_root=REPO_ROOT,
+        )
+    )
+
+    # 2. _health_matches_expected unit boundaries
+    assert _health_matches_expected(
+        HttpProbeResponse(503, {}, b""), expected_revision="rev-1", expected_build_sha=None
+    ) is False
+    assert _health_matches_expected(
+        HttpProbeResponse(200, {}, b"not-json"), expected_revision="rev-1", expected_build_sha=None
+    ) is False
+    assert _health_matches_expected(
+        HttpProbeResponse(200, {}, b'{"status":"degraded"}'), expected_revision="rev-1", expected_build_sha=None
+    ) is False
+    assert _health_matches_expected(
+        HttpProbeResponse(200, {}, b'{"status":"ok","revision":"rev-1","build_sha":"abc"}'),
+        expected_revision="rev-1",
+        expected_build_sha="abc",
+    ) is True
+
+    # 3. Runtime /health revision + build_sha sanitization in argus_verify.server (100% diff coverage)
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from argus_verify.server import _sanitize_runtime_tag, create_sidecar_app
+
+    assert _sanitize_runtime_tag(None) is None
+    assert _sanitize_runtime_tag("   ") is None
+    assert _sanitize_runtime_tag("bad\nheader-inject") is None
+    assert _sanitize_runtime_tag("x" * 129) is None
+    assert _sanitize_runtime_tag("  argus-verify-api-62xhee--0000006  ") == "argus-verify-api-62xhee--0000006"
+
+    monkeypatch.setenv("CONTAINER_APP_REVISION", "argus-verify-api-62xhee--0000006")
+    monkeypatch.setenv("ARGUS_BUILD_SHA", "9" * 40)
+    client = TestClient(create_sidecar_app())
+    h_body = client.get("/health").json()
+    assert h_body["revision"] == "argus-verify-api-62xhee--0000006"
+    assert h_body["build_sha"] == "9" * 40
+
+    monkeypatch.setenv("CONTAINER_APP_REVISION", "evil\r\nrev")
+    monkeypatch.delenv("ARGUS_BUILD_SHA", raising=False)
+    h_sanitized = client.get("/health").json()
+    assert h_sanitized["revision"] is None
+    assert h_sanitized["build_sha"] is None
+
+    # 4. Real loopback server proving stale-revision rejection AND mid-rollout cutover convergence
+    probe_state = {"health_hits": 0, "flip_after": 99}
+
+    class _RolloutHealthHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                probe_state["health_hits"] += 1
+                is_new = probe_state["health_hits"] >= probe_state["flip_after"]
+                payload = json.dumps(
+                    {
+                        "status": "ok",
+                        "version": "1.1.0",
+                        "compiler_key_id": "ed25519:0123456789abcdef",
+                        "revision": "rev-new" if is_new else "rev-old",
+                        "build_sha": ("b" * 40) if is_new else ("a" * 40),
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RolloutHealthHandler)
+    port = int(srv.server_address[1])
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # Stale revision with zero convergence budget MUST fail with revision + build_sha mismatch
+        rep_stale = verify_live_or_local_target(
+            f"http://127.0.0.1:{port}",
+            mode="sidecar",
+            timeout_s=2.0,
+            cold_start_wait_s=0.0,
+            expected_revision="rev-new",
+            expected_build_sha="b" * 40,
+        )
+        assert rep_stale.passed is False
+        assert rep_stale.observed_revision == "rev-old"
+        assert rep_stale.observed_build_sha == "a" * 40
+        assert any("HEALTH_REVISION_MISMATCH" in f for f in rep_stale.failures)
+        assert any("HEALTH_BUILD_SHA_MISMATCH" in f for f in rep_stale.failures)
+
+        # Mid-rollout flip from rev-old -> rev-new on poll #2 MUST converge cleanly
+        probe_state["health_hits"] = 0
+        probe_state["flip_after"] = 2
+        rep_conv = verify_live_or_local_target(
+            f"http://127.0.0.1:{port}",
+            mode="sidecar",
+            timeout_s=2.0,
+            cold_start_wait_s=4.0,
+            expected_revision="rev-new",
+            expected_build_sha="b" * 40,
+        )
+        assert probe_state["health_hits"] >= 2
+        assert rep_conv.observed_revision == "rev-new"
+        assert rep_conv.observed_build_sha == "b" * 40
+        assert "sidecar:revision-converged" in rep_conv.checks_passed
+        assert "sidecar:build-sha-verified" in rep_conv.checks_passed
+        assert not any("HEALTH_REVISION_MISMATCH" in f or "HEALTH_BUILD_SHA_MISMATCH" in f for f in rep_conv.failures)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
 

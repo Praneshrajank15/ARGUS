@@ -172,8 +172,19 @@ from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
 
 DEFAULT_MAX_REQUEST_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MiB = 10,485,760 bytes
 _CONTENT_LENGTH_RE = re.compile(r"^[0-9]{1,20}$")
+_RUNTIME_TAG_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
 _OPEN_HEALTH_PATHS: frozenset[str] = frozenset({"/health", "/api/health"})
 _AGENT_CONTENT_SIGNAL = "ai-train=no, search=no, ai-input=yes"
+
+
+def _sanitize_runtime_tag(raw: str | None) -> str | None:
+    """Normalize a non-secret runtime deployment identifier (Azure revision or immutable git SHA)."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not _RUNTIME_TAG_RE.fullmatch(cleaned):
+        return None
+    return cleaned
 
 
 class _RequestBodyTooLargeError(Exception):
@@ -1164,6 +1175,10 @@ def create_sidecar_app(
             return replay_workpapers.get(rep_id)
 
     def _health_payload() -> dict[str, Any]:
+        runtime_revision = _sanitize_runtime_tag(
+            os.environ.get("CONTAINER_APP_REVISION") or os.environ.get("ARGUS_RUNTIME_REVISION")
+        )
+        build_sha = _sanitize_runtime_tag(os.environ.get("ARGUS_BUILD_SHA"))
         return {
             "status": "ok",
             "version": __version__,
@@ -1174,6 +1189,8 @@ def create_sidecar_app(
             "log_id": tlog.log_id,
             "log_key_id": tlog.signer.key_id,
             "scitt_tree_size": tlog.tree_size,
+            "revision": runtime_revision,
+            "build_sha": build_sha,
         }
 
     def _discover_live_endpoints() -> list[str]:

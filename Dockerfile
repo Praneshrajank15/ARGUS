@@ -98,6 +98,10 @@ RUN groupadd --gid 1000 appuser \
     && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin appuser \
     && chown -R appuser:appuser /app
 
+# Stamp immutable git commit SHA late in Dockerfile so heavy wheel/Z3 layers stay cached across commits
+ARG ARGUS_BUILD_SHA=local
+ENV ARGUS_BUILD_SHA=${ARGUS_BUILD_SHA}
+
 USER appuser
 
 EXPOSE 8000

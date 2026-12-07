@@ -5,6 +5,18 @@ The package and wire protocol maintain backward-compatible SemVer **`1.1.0`** (`
 
 ---
 
+## [v2.8.2 — Sovereign Cloud CD Hardening: Environment-Scoped Immutable Azure OIDC (`production`) & Two-Layer Revision-Identity Convergence] — 2026-12-07
+
+### Added & Hardened
+- **Tag-Safe Immutable Azure OIDC (`ADR-010`, `.github/workflows/release-and-deploy.yml`, `scripts/verify_deployment.py`):**
+  - Scoped `deploy-azure-aca` to a branch/tag-restricted GitHub `production` environment (allowing only `main` and `v*` tags) bound to an immutable Entra ID Federated Identity Credential (`environment:production`), eliminating `AADSTS700213` on `v*` release tag pushes so all 5 release/CD jobs execute end-to-end in a single tag push.
+- **Two-Layer Control-Plane + Data-Plane Revision Convergence (`argus_verify/server.py`, `Dockerfile`, `scripts/verify_deployment.py`, `.github/workflows/release-and-deploy.yml`):**
+  - Exposed strictly sanitized non-secret `revision` (`CONTAINER_APP_REVISION` / `ARGUS_RUNTIME_REVISION`) and `build_sha` (`ARGUS_BUILD_SHA`, stamped late in `Dockerfile` to preserve buildx cache layers) on `/health`.
+  - Added a control-plane `latestReadyRevisionName == latestRevisionName && provisioningState == Succeeded` readiness barrier in `deploy-azure-aca` paired with active data-plane convergence polling (`--expected-revision`, `--expected-build-sha`) in `scripts/verify_deployment.py` (enforced across both the pre-push `--read-only` container loopback gate and live Azure Container Apps HTTPS verification).
+  - Added static `audit_release_workflow_policy` and `DOCKERFILE_MISSING_BUILD_SHA_STAMP` guards under `scripts/verify_deployment.py --audit-iac` plus zero-mock loopback rollout convergence tests in `tests/test_per_module_90_closure_and_mcp_pinning.py`.
+
+---
+
 ## [v2.8.1 — Sovereign Supply-Chain Closure, OWASP MCP03:2025 Signed Tool-Manifest Pinning, Stratum S0 Cross-OS Path Invariant & Strict 58/58 >= 90.0% Per-Module Coverage Ratchet] — 2026-12-07
 
 ### Added & Hardened
