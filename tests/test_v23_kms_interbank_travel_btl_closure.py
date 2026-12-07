@@ -1456,9 +1456,10 @@ def test_v22_v23_comprehensive_mcp_kms_tms_interbank_and_4dep_btl_parity(
     assert mcp_srv.signer is signer
     assert mcp_srv.transparency_log.log_id == "argus-mcp-scitt-log"
 
-    # Resources list & read all 4 URIs + unknown URI error
+    # Resources list & read all 5 URIs (including signed MCP03:2025 tool manifest) + unknown URI error
     res_list = mcp_srv.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
-    assert res_list is not None and len(res_list["result"]["resources"]) == 4
+    assert res_list is not None and len(res_list["result"]["resources"]) == 5
+    assert any(r["uri"] == "argus://manifest/tools" for r in res_list["result"]["resources"])
     for r_item in res_list["result"]["resources"]:
         read_res = mcp_srv.handle_jsonrpc_message(
             {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": r_item["uri"]}}

@@ -34,7 +34,13 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from .federation import FederatedDirectoryProof, WitnessQuorumPolicy
 
-from .canonical import canonical_digest, decimal_string, parse_utc_timestamp, wilson_score_interval
+from .canonical import (
+    canonical_digest,
+    decimal_string,
+    parse_utc_timestamp,
+    safe_existing_file,
+    wilson_score_interval,
+)
 from .completeness import DEFAULT_FX_RATES_TO_USD, convert_amount_to_usd_exact
 from .crypto import AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 from .ledger import CanonicalLedger
@@ -173,7 +179,8 @@ def audit_forecast_registry(
     errors: list[str] = []
 
     if isinstance(forecasts_source, Path):
-        if not forecasts_source.is_file():
+        resolved_fc = safe_existing_file(forecasts_source)
+        if resolved_fc is None:
             return ForecastRegistryAudit(
                 valid=False,
                 as_of_utc=as_of_iso,
@@ -183,9 +190,10 @@ def audit_forecast_registry(
                 errors=(f"FORECASTS.md not found: {forecasts_source}",),
                 entries=(),
             )
-        raw_text = forecasts_source.read_text(encoding="utf-8")
+        raw_text = resolved_fc.read_text(encoding="utf-8")
     else:
-        raw_text = forecasts_source
+        resolved_fc = safe_existing_file(forecasts_source)
+        raw_text = resolved_fc.read_text(encoding="utf-8") if resolved_fc is not None else forecasts_source
 
     match = _FORECAST_JSON_BLOCK_RE.search(raw_text)
     if match is None:

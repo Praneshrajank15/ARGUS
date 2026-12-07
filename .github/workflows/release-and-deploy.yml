@@ -6,6 +6,11 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      verify_only:
+        description: "Verify reproducible wheel, SBOM/CBOM, SCITT/PQC provenance, and --read-only container loopback perimeter WITHOUT pushing to GHCR or deploying to Azure"
+        required: false
+        type: boolean
+        default: true
       deploy_swa:
         description: "Upload zero-CDN Glass Proof Inspector bundle to Azure Static Web Apps (requires AZURE_STATIC_WEB_APPS_API_TOKEN secret)"
         required: false
@@ -102,13 +107,49 @@ jobs:
           echo "image_name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
           echo "tags=${TAGS}" >> "${GITHUB_OUTPUT}"
       - uses: docker/setup-buildx-action@v3
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build hardened multi-stage OCI image locally for pre-push loopback verification
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: argus-verify:ci-loopback
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+      - name: Boot --read-only container on 127.0.0.1 and verify HTTP/MCP security perimeter before push
+        run: |
+          ARGUS_LOOPBACK_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(24))')"
+          export ARGUS_LOOPBACK_TOKEN
+          docker run -d --name argus-verify-loopback \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            -p 127.0.0.1:8000:8000 \
+            -e ARGUS_API_TOKEN="${ARGUS_LOOPBACK_TOKEN}" \
+            argus-verify:ci-loopback
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then docker logs argus-verify-loopback || true; fi; docker rm -f argus-verify-loopback >/dev/null 2>&1 || true; exit "$rc"' EXIT
+          python -B scripts/verify_deployment.py \
+            --url http://127.0.0.1:8000 \
+            --mode sidecar \
+            --api-token-env ARGUS_LOOPBACK_TOKEN \
+            --cold-start-wait-seconds 25
       - uses: docker/login-action@v3
+        if: github.event_name != 'workflow_dispatch' || inputs.verify_only != true
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push hardened multi-stage OCI image to GHCR (Zero ACR)
+      - name: Push verified hardened multi-stage OCI image to GHCR (Zero ACR)
         id: build
+        if: github.event_name != 'workflow_dispatch' || inputs.verify_only != true
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -116,17 +157,22 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
           provenance: false
           sbom: false
       - name: Attest SLSA v1.0 Build Provenance for OCI image (Sigstore OIDC, public/enterprise repos)
-        if: github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true'
+        if: >-
+          (github.event_name != 'workflow_dispatch' || inputs.verify_only != true) &&
+          (github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true')
         uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ steps.meta.outputs.image_name }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
       - name: Attest CycloneDX 1.6 SBOM + CBOM for OCI image (Sigstore OIDC, public/enterprise repos)
-        if: github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true'
+        if: >-
+          (github.event_name != 'workflow_dispatch' || inputs.verify_only != true) &&
+          (github.event.repository.visibility == 'public' || vars.ARGUS_ENABLE_GITHUB_ATTESTATIONS == 'true')
         uses: actions/attest-sbom@v4
         with:
           subject-name: ${{ steps.meta.outputs.image_name }}
@@ -139,8 +185,9 @@ jobs:
     timeout-minutes: 10
     needs: [build-wheel-sbom-attest]
     if: >-
-      vars.AZURE_SWA_ENABLED == 'true' ||
-      (github.event_name == 'workflow_dispatch' && inputs.deploy_swa == true)
+      (github.event_name != 'workflow_dispatch' || inputs.verify_only != true) &&
+      (vars.AZURE_SWA_ENABLED == 'true' ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy_swa == true))
     permissions:
       contents: read
     steps:
@@ -174,6 +221,7 @@ jobs:
     timeout-minutes: 15
     needs: [publish-hardened-image]
     if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.verify_only != true) &&
       vars.AZURE_CLIENT_ID != '' &&
       vars.AZURE_TENANT_ID != '' &&
       vars.AZURE_SUBSCRIPTION_ID != '' &&

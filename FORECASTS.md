@@ -170,6 +170,16 @@
     "status": "ACTIVE"
   },
   {
+    "forecast_id": "FC-15",
+    "epistemic_label": "TREND_WITH_EVIDENCE",
+    "statement": "Enterprise AI compliance orchestrators adopting Model Context Protocol (MCP) will require cryptographic tool-manifest pinning (OWASP MCP03:2025) to defeat tool-description prompt-injection and schema-loosening rug-pull attacks across VPC gateways.",
+    "evidence": "OWASP MCP Top 10 (MCP03:2025 Tool Poisoning / Rug-Pull & MCP06:2025 Prompt Injection via Tool Outputs); enterprise zero-trust AI gateway adoption pinning immutable JSON-RPC tool definitions out-of-band.",
+    "failure_condition": "Zero regulated financial institutions or enterprise MCP gateways enforce cryptographic tool-manifest digest/signature pinning against MCP03:2025 rug-pull mutations through 2028-03-31.",
+    "review_by_utc": "2028-03-31T00:00:00Z",
+    "justified_change": "Implemented RFC-8785 tool-manifest digest & Ed25519/FIPS-204 ML-DSA-65 signed attestation (compute_mcp_tool_manifest_digest, build_signed_mcp_tool_manifest, verify_mcp_tool_manifest) exposed on MCP initialize, argus://manifest/tools, argus --schema mcp, and live Sidecar POST /mcp deployment probes (ADR-009).",
+    "status": "ACTIVE"
+  },
+  {
     "forecast_id": "FC-HYPE-01",
     "epistemic_label": "HYPE_REJECTED",
     "statement": "Rejected embedding zero-knowledge SNARK/STARK circuits inside argus-verify core because they break 4-dep purity, blow up prover RAM/latency, and reduce examiner auditability compared to Q=2 HMAC-SHA256 SaltedClaimTree.",

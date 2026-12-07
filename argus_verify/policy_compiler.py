@@ -23,7 +23,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from .canonical import sha256_hex
+from .canonical import safe_existing_file, sha256_hex
 from .policy import (
     ALL_POLICY_METRICS,
     BankPolicyPack,
@@ -668,19 +668,26 @@ def compile_sop_policy(
 ) -> CompiledPolicyArtifact:
     """Unified Zero-Token Policy-Compiler entrypoint auto-detecting JSON, CSV, or YAML SOPs."""
     detected_fmt = fmt
+    resolved_path: Path | None = None
     if isinstance(source, Path):
         if not source.exists():
             raise PolicyCompilationError(f"SOP file not found: {source}")
+        resolved_path = source
+    elif isinstance(source, str):
+        resolved_path = safe_existing_file(source)
+
+    if resolved_path is not None:
         if detected_fmt is None:
-            suf = source.suffix.lower()
+            suf = resolved_path.suffix.lower()
             if suf == ".json":
                 detected_fmt = "JSON"
             elif suf == ".csv":
                 detected_fmt = "CSV"
             elif suf in (".yaml", ".yml"):
                 detected_fmt = "YAML"
-        raw: str | bytes = source.read_bytes()
+        raw: str | bytes = resolved_path.read_bytes()
     else:
+        assert not isinstance(source, Path)
         raw = source
 
     if detected_fmt is None:

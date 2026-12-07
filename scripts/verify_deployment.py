@@ -28,6 +28,7 @@ Verifies:
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import hashlib
 import http.client
@@ -50,6 +51,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 _BICEP_LINE_COMMENT_RE = re.compile(r"(?m)//.*$")
 _BICEP_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _DOCKER_FROM_RE = re.compile(r"(?im)^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)")
+_PYTHON_C_START_RE = re.compile(r"\bpython(?:3(?:\.\d+)?)?\s+(?:-[A-Za-z]+\s+)*-c\s+")
 _SHA256_PIN_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 _WILDCARD_FORWARDED_RE = re.compile(r"--forwarded-allow-ips(?:=|\s+)['\"]?\*['\"]?")
 _HTML_LINK_CSS_RE = re.compile(r"<link\b[^>]*rel=[\"']stylesheet[\"'][^>]*>", re.IGNORECASE)
@@ -246,6 +248,133 @@ def audit_dockerfile_hardening_policy(
     if repo_root is not None and (repo_root / "render.yaml").exists():
         errors.append("LEGACY_RENDER_YAML_PRESENT: render.yaml must be retired")
 
+    errors.extend(_audit_embedded_python_in_dockerfile(dockerfile_text, repo_root=repo_root))
+
+    return errors
+
+
+def _discover_tuple_bool_verifiers(repo_root: Path | None) -> frozenset[str]:
+    """Discover `argus_verify` functions returning `tuple[bool, ...]` whose bare truthiness is always True."""
+    root = repo_root if repo_root is not None else REPO_ROOT
+    pkg_dir = root / "argus_verify"
+    if not pkg_dir.is_dir():
+        return frozenset({"verify_hybrid_ed25519_mldsa65_signature", "verify_ed25519_signature"})
+    names: set[str] = set()
+    for py_path in sorted(pkg_dir.rglob("*.py")):
+        try:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.returns is None:
+                continue
+            ret = node.returns
+            if (
+                isinstance(ret, ast.Subscript)
+                and isinstance(ret.value, ast.Name)
+                and ret.value.id in ("tuple", "Tuple")
+                and isinstance(ret.slice, ast.Tuple)
+                and ret.slice.elts
+                and isinstance(ret.slice.elts[0], ast.Name)
+                and ret.slice.elts[0].id == "bool"
+            ):
+                names.add(node.name)
+    return frozenset(names)
+
+
+def _extract_python_c_snippets(text: str) -> list[str]:
+    """Extract shell-quoted `python -c '...'` / `python -c \"...\"` scripts after collapsing line continuations."""
+    collapsed = re.sub(r"\\\r?\n", "", text)
+    snippets: list[str] = []
+    for match in _PYTHON_C_START_RE.finditer(collapsed):
+        pos = match.end()
+        if pos >= len(collapsed):
+            continue
+        quote = collapsed[pos]
+        if quote not in ('"', "'"):
+            continue
+        pos += 1
+        buf: list[str] = []
+        while pos < len(collapsed):
+            ch = collapsed[pos]
+            if quote == '"' and ch == "\\" and pos + 1 < len(collapsed):
+                nxt = collapsed[pos + 1]
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                else:
+                    buf.append("\\")
+                    buf.append(nxt)
+                pos += 2
+                continue
+            if ch == quote:
+                snippets.append("".join(buf))
+                break
+            buf.append(ch)
+            pos += 1
+    return snippets
+
+
+def _call_target_name(node: ast.AST) -> str | None:
+    if not isinstance(node, ast.Call):
+        return None
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return None
+
+
+def _find_vacuous_tuple_bool_calls(expr: ast.AST, tuple_bool_fns: frozenset[str]) -> list[str]:
+    hits: list[str] = []
+    name = _call_target_name(expr)
+    if name is not None and name in tuple_bool_fns:
+        hits.append(name)
+    elif isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        hits.extend(_find_vacuous_tuple_bool_calls(expr.operand, tuple_bool_fns))
+    elif isinstance(expr, ast.BoolOp):
+        for val in expr.values:
+            hits.extend(_find_vacuous_tuple_bool_calls(val, tuple_bool_fns))
+    elif (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "bool"
+        and len(expr.args) == 1
+    ):
+        hits.extend(_find_vacuous_tuple_bool_calls(expr.args[0], tuple_bool_fns))
+    return hits
+
+
+def _audit_embedded_python_in_dockerfile(
+    dockerfile_text: str,
+    *,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """Parse every `python -c` block in Dockerfile and reject vacuous tuple-truthiness checks."""
+    errors: list[str] = []
+    tuple_bool_fns = _discover_tuple_bool_verifiers(repo_root)
+    for idx, snippet in enumerate(_extract_python_c_snippets(dockerfile_text), start=1):
+        try:
+            tree = ast.parse(snippet, filename=f"Dockerfile:python-c#{idx}")
+        except SyntaxError as exc:
+            errors.append(f"DOCKERFILE_EMBEDDED_PYTHON_SYNTAX_ERROR(#{idx}): {exc.msg}")
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assert, ast.If, ast.IfExp)):
+                for fn_name in _find_vacuous_tuple_bool_calls(node.test, tuple_bool_fns):
+                    errors.append(
+                        f"DOCKERFILE_VACUOUS_TUPLE_ASSERT(#{idx}): bare truthiness check on "
+                        f"tuple[bool, ...] function {fn_name}() is always True; unpack `(ok, err)` explicitly"
+                    )
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "bool"
+                and len(node.args) == 1
+            ):
+                for fn_name in _find_vacuous_tuple_bool_calls(node.args[0], tuple_bool_fns):
+                    errors.append(
+                        f"DOCKERFILE_VACUOUS_TUPLE_ASSERT(#{idx}): bool({fn_name}(...)) on tuple[bool, ...] is always True"
+                    )
     return errors
 
 
@@ -316,6 +445,133 @@ def _probe_oversized_content_length(
         return int(resp.status)
     finally:
         conn.close()
+
+
+def _probe_sidecar_mcp_manifest(
+    root: str,
+    *,
+    auth_headers: Mapping[str, str],
+    timeout_s: float,
+    checks_passed: list[str],
+    failures: list[str],
+) -> None:
+    """Pure-stdlib active POST /mcp JSON-RPC 2.0 + OWASP MCP03:2025 tool-manifest integrity probe."""
+    mcp_headers = {
+        **auth_headers,
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+    init_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "deploy-init",
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    init_resp = _http_request(
+        f"{root}/mcp",
+        method="POST",
+        headers=mcp_headers,
+        body=init_body,
+        timeout_s=timeout_s,
+    )
+    if init_resp.status != 200:
+        failures.append(f"MCP_INIT_STATUS: expected 200, got {init_resp.status}")
+        return
+    _check_security_headers(init_resp, "/mcp(initialize)", failures)
+    _check_zero_secret_leaks(init_resp, "/mcp(initialize)", failures)
+    try:
+        init_json = json.loads(init_resp.text())
+        sinfo = init_json.get("result", {}).get("serverInfo", {})
+        init_digest = str(sinfo.get("toolManifestDigest") or "")
+    except (json.JSONDecodeError, AttributeError) as exc:
+        failures.append(f"MCP_INIT_JSON_ERROR: {exc}")
+        return
+    if not re.fullmatch(r"[0-9a-f]{64}", init_digest):
+        failures.append(f"MCP_INIT_MANIFEST_DIGEST_MISSING: observed={init_digest!r}")
+        return
+
+    res_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "deploy-manifest",
+            "method": "resources/read",
+            "params": {"uri": "argus://manifest/tools"},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    res_resp = _http_request(
+        f"{root}/mcp",
+        method="POST",
+        headers=mcp_headers,
+        body=res_body,
+        timeout_s=timeout_s,
+    )
+    if res_resp.status != 200:
+        failures.append(f"MCP_MANIFEST_RESOURCE_STATUS: expected 200, got {res_resp.status}")
+        return
+    _check_security_headers(res_resp, "/mcp(manifest)", failures)
+    _check_zero_secret_leaks(res_resp, "/mcp(manifest)", failures)
+    try:
+        res_json = json.loads(res_resp.text())
+        contents = res_json.get("result", {}).get("contents", [])
+        manifest_obj = json.loads(str(contents[0]["text"])) if contents else {}
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        failures.append(f"MCP_MANIFEST_PARSE_ERROR: {exc}")
+        return
+
+    if manifest_obj.get("tool_manifest_digest") != init_digest:
+        failures.append(
+            f"MCP_MANIFEST_DIGEST_DRIFT: init={init_digest!r} resource={manifest_obj.get('tool_manifest_digest')!r}"
+        )
+        return
+    tools = manifest_obj.get("tools")
+    if not isinstance(tools, list) or len(tools) != 10:
+        failures.append(f"MCP_MANIFEST_TOOL_COUNT_INVALID: expected 10, got {len(tools) if isinstance(tools, list) else type(tools).__name__}")
+        return
+    for t in tools:
+        schema = t.get("inputSchema") if isinstance(t, dict) else None
+        ann = t.get("annotations") if isinstance(t, dict) else None
+        if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
+            failures.append(f"MCP_TOOL_SCHEMA_UNPINNED: {t.get('name') if isinstance(t, dict) else t!r}")
+            return
+        if not isinstance(ann, dict) or ann.get("openWorldHint") is not False:
+            failures.append(f"MCP_TOOL_OPEN_WORLD_UNPINNED: {t.get('name') if isinstance(t, dict) else t!r}")
+            return
+    if not isinstance(manifest_obj.get("signature"), dict) or not manifest_obj.get("signer_public_key_pem"):
+        failures.append("MCP_MANIFEST_SIGNATURE_MISSING")
+        return
+
+    # Optional full offline cryptographic verification when argus_verify is installed in the probe env
+    try:
+        from argus_verify.mcp_server import verify_mcp_tool_manifest
+
+        ok_m, errs_m = verify_mcp_tool_manifest(
+            manifest_obj,
+            expected_digest=init_digest,
+            public_key_pem=str(manifest_obj["signer_public_key_pem"]).encode("utf-8"),
+        )
+        if not ok_m:
+            failures.append(f"MCP_MANIFEST_CRYPTO_VERIFY_FAILED: {errs_m}")
+            return
+    except ImportError:
+        pass
+
+    # Active DNS-rebinding Origin defense check on POST /mcp (expected 403)
+    bad_origin = _http_request(
+        f"{root}/mcp",
+        method="POST",
+        headers={**mcp_headers, "Origin": "https://evil-rugpull.example"},
+        body=init_body,
+        timeout_s=timeout_s,
+    )
+    if bad_origin.status != 403:
+        failures.append(f"MCP_DNS_REBIND_403_BYPASS: expected 403 on untrusted Origin, got {bad_origin.status}")
+        return
+
+    checks_passed.append("sidecar:mcp:mcp03-manifest+403-origin")
 
 
 def _compute_sri_sha384(raw: bytes) -> str:
@@ -634,6 +890,15 @@ def verify_live_or_local_target(
                 checks_passed.append("sidecar:413:body-cap")
         except (http.client.HTTPException, ssl.SSLError, TimeoutError, OSError) as exc:
             failures.append(f"BODY_CAP_413_PROBE_ERROR: {exc}")
+
+        # Active Pure-Stdlib POST /mcp OWASP MCP03:2025 Tool-Manifest Pinning Probe
+        _probe_sidecar_mcp_manifest(
+            root,
+            auth_headers=auth_headers,
+            timeout_s=timeout_s,
+            checks_passed=checks_passed,
+            failures=failures,
+        )
 
     return DeploymentVerificationReport(
         target_url=root,

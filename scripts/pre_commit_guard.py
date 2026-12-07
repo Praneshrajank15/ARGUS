@@ -148,6 +148,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _UNITTEST_MOCK_RE = re.compile(r"(?m)^\s*(?:from\s+unittest(?:\.mock)?\s+import|import\s+unittest\.mock)\b")
+_PYTHON_C_START_RE = re.compile(r"\bpython(?:3(?:\.\d+)?)?\s+(?:-[A-Za-z]+\s+)*-c\s+")
 _BLANKET_TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*ignore(?!\[[A-Za-z0-9_,\s-]+\])")
 _FORECAST_BLOCK_RE = re.compile(
     r"<!--\s*ARGUS-FORECASTS-JSON-START\s*-->\s*```json\s*(.*?)\s*```\s*<!--\s*ARGUS-FORECASTS-JSON-END\s*-->",
@@ -206,6 +207,119 @@ def _is_archive_path(path: Path) -> bool:
     return any(part.lower() == "archive" for part in rel_parts)
 
 
+def _discover_tuple_bool_functions(repo_root: Path = REPO_ROOT) -> frozenset[str]:
+    """AST-discover `argus_verify` functions returning `tuple[bool, ...]`."""
+    pkg_dir = repo_root / "argus_verify"
+    if not pkg_dir.is_dir():
+        return frozenset()
+    names: set[str] = set()
+    for py_path in sorted(pkg_dir.rglob("*.py")):
+        try:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.returns is None:
+                continue
+            ret = node.returns
+            if (
+                isinstance(ret, ast.Subscript)
+                and isinstance(ret.value, ast.Name)
+                and ret.value.id in ("tuple", "Tuple")
+                and isinstance(ret.slice, ast.Tuple)
+                and ret.slice.elts
+                and isinstance(ret.slice.elts[0], ast.Name)
+                and ret.slice.elts[0].id == "bool"
+            ):
+                names.add(node.name)
+    return frozenset(names)
+
+
+def _extract_embedded_python_snippets(text: str) -> list[str]:
+    collapsed = re.sub(r"\\\r?\n", "", text)
+    snippets: list[str] = []
+    for match in _PYTHON_C_START_RE.finditer(collapsed):
+        pos = match.end()
+        if pos >= len(collapsed):
+            continue
+        quote = collapsed[pos]
+        if quote not in ('"', "'"):
+            continue
+        pos += 1
+        buf: list[str] = []
+        while pos < len(collapsed):
+            ch = collapsed[pos]
+            if quote == '"' and ch == "\\" and pos + 1 < len(collapsed):
+                nxt = collapsed[pos + 1]
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                else:
+                    buf.append("\\")
+                    buf.append(nxt)
+                pos += 2
+                continue
+            if ch == quote:
+                snippets.append("".join(buf))
+                break
+            buf.append(ch)
+            pos += 1
+    return snippets
+
+
+def _vacuous_tuple_bool_hits(expr: ast.AST, tuple_bool_fns: frozenset[str]) -> list[str]:
+    hits: list[str] = []
+    if isinstance(expr, ast.Call):
+        fn_name: str | None = None
+        if isinstance(expr.func, ast.Name):
+            fn_name = expr.func.id
+        elif isinstance(expr.func, ast.Attribute):
+            fn_name = expr.func.attr
+        if fn_name is not None and fn_name in tuple_bool_fns:
+            hits.append(fn_name)
+        elif fn_name == "bool" and len(expr.args) == 1:
+            hits.extend(_vacuous_tuple_bool_hits(expr.args[0], tuple_bool_fns))
+    elif isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        hits.extend(_vacuous_tuple_bool_hits(expr.operand, tuple_bool_fns))
+    elif isinstance(expr, ast.BoolOp):
+        for val in expr.values:
+            hits.extend(_vacuous_tuple_bool_hits(val, tuple_bool_fns))
+    return hits
+
+
+def _scan_ast_for_vacuous_tuple_bool(
+    source_code: str,
+    *,
+    label: str,
+    tuple_bool_fns: frozenset[str],
+) -> list[str]:
+    if not tuple_bool_fns:
+        return []
+    try:
+        tree = ast.parse(source_code, filename=label)
+    except SyntaxError:
+        return []
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assert, ast.If, ast.IfExp)):
+            for fn_name in _vacuous_tuple_bool_hits(node.test, tuple_bool_fns):
+                found.append(
+                    f"VACUOUS_TUPLE_BOOL_CHECK: {label} evaluates tuple[bool, ...] function "
+                    f"{fn_name}() directly as bool (always True); unpack `(ok, ...)` explicitly"
+                )
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "bool"
+            and len(node.args) == 1
+        ):
+            for fn_name in _vacuous_tuple_bool_hits(node.args[0], tuple_bool_fns):
+                found.append(
+                    f"VACUOUS_TUPLE_BOOL_CHECK: {label} wraps tuple[bool, ...] function "
+                    f"{fn_name}() in bool() (always True)"
+                )
+    return found
+
+
 def check_files_hygiene(
     files: Sequence[Path],
     *,
@@ -214,6 +328,7 @@ def check_files_hygiene(
     """Validate strict LF, zero secrets/archive resurrection/mocks/blanket ignores, and 4-dep purity."""
     violations: list[str] = []
     self_resolved = Path(__file__).resolve()
+    tuple_bool_fns: frozenset[str] | None = None
 
     for path in files:
         if _is_archive_path(path):
@@ -263,6 +378,12 @@ def check_files_hygiene(
                 if _BLANKET_TYPE_IGNORE_RE.search(text):
                     violations.append(f"BLANKET_TYPE_IGNORE_FORBIDDEN: {path}")
                 is_test_file = path.name.startswith("test_") or any(p.lower() == "tests" for p in path.parts)
+                if not is_test_file:
+                    if tuple_bool_fns is None:
+                        tuple_bool_fns = _discover_tuple_bool_functions(REPO_ROOT)
+                    violations.extend(
+                        _scan_ast_for_vacuous_tuple_bool(text, label=str(path), tuple_bool_fns=tuple_bool_fns)
+                    )
                 if is_test_file and _UNITTEST_MOCK_RE.search(text):
                     violations.append(f"MOCK_FORBIDDEN_IN_TESTS: {path}")
                 if (
@@ -273,6 +394,20 @@ def check_files_hygiene(
                     violations.append(
                         f"SINGLE_CONFIDENTIALITY_AUTHORITY_VIOLATION: ad-hoc salt/key guard table in {path} "
                         "(use argus_verify.confidentiality)"
+                    )
+            elif path.name == "Dockerfile" or (
+                path.suffix.lower() in (".yml", ".yaml")
+                and any(p.lower() == "workflows" for p in path.parts)
+            ):
+                if tuple_bool_fns is None:
+                    tuple_bool_fns = _discover_tuple_bool_functions(REPO_ROOT)
+                for idx, snippet in enumerate(_extract_embedded_python_snippets(text), start=1):
+                    violations.extend(
+                        _scan_ast_for_vacuous_tuple_bool(
+                            snippet,
+                            label=f"{path}:python-c#{idx}",
+                            tuple_bool_fns=tuple_bool_fns,
+                        )
                     )
 
     if pyproject_path is not None and pyproject_path.exists():

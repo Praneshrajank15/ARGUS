@@ -36,6 +36,7 @@ from .adapters.tms_intake import (
     ingest_external_tms_export,
 )
 from .bundle import VerificationFailedError, compile_signed_bundle
+from .canonical import canonical_digest
 from .claim_ir import (
     ClaimIR,
     ClearanceRefutedError,
@@ -48,7 +49,14 @@ from .confidentiality import (
     ConfidentialityViolationError,
     assert_zero_privileged_material,
 )
-from .crypto import AnySigner, Ed25519Signer, Signer
+from .crypto import (
+    HYBRID_PQC_ALGORITHM,
+    AnySigner,
+    Ed25519Signer,
+    Signer,
+    serialize_signature_envelope,
+    verify_any_signature_envelope,
+)
 from .drift import (
     audit_forecast_registry,
     evaluate_operational_drift,
@@ -104,6 +112,9 @@ MCP_PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-06-18", "2024-11-05")
 MCP_SERVER_NAME = "argus-verify"
 MCP_SERVER_VERSION = "1.1.0"
+MCP_TOOL_MANIFEST_VERSION = "argus-mcp-tool-manifest-v1"
+MCP_TOOL_MANIFEST_DOMAIN: bytes = b"argus.mcp.tools.manifest.v1"
+MCP_TOOL_MANIFEST_SIG_DOMAIN: bytes = b"argus.mcp.tools.manifest.sig.v1"
 MAX_MCP_MESSAGE_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard JSON-RPC frame cap
 
 ToolProvider = Literal["mcp", "openai", "anthropic", "gemini"]
@@ -609,6 +620,167 @@ def export_agent_tool_schemas(provider: ToolProvider = "mcp") -> list[dict[str, 
     raise ValueError(f"Unsupported tool provider: {provider!r}")
 
 
+def compute_mcp_tool_manifest_digest(
+    tools: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    protocol_version: str = MCP_PROTOCOL_VERSION,
+    server_name: str = MCP_SERVER_NAME,
+    server_version: str = MCP_SERVER_VERSION,
+) -> str:
+    """Compute canonical RFC-8785 JCS domain-separated SHA-256 pinning MCP tool schemas (OWASP MCP03:2025)."""
+    eff_tools = _mcp_tool_definitions() if tools is None else [dict(t) for t in tools]
+    payload: dict[str, Any] = {
+        "manifest_version": MCP_TOOL_MANIFEST_VERSION,
+        "server_name": str(server_name),
+        "server_version": str(server_version),
+        "protocol_version": str(protocol_version),
+        "tools": eff_tools,
+    }
+    return canonical_digest(payload, domain=MCP_TOOL_MANIFEST_DOMAIN)
+
+
+def build_signed_mcp_tool_manifest(
+    signer: AnySigner,
+    *,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Emit a signed Ed25519 / Hybrid ML-DSA-65 MCP tool manifest defeating MCP03:2025 Rug-Pull attacks."""
+    eff_tools = _mcp_tool_definitions() if tools is None else [dict(t) for t in tools]
+    digest = compute_mcp_tool_manifest_digest(eff_tools)
+    sig_env = serialize_signature_envelope(signer, MCP_TOOL_MANIFEST_SIG_DOMAIN, digest)
+    manifest: dict[str, Any] = {
+        "manifest_version": MCP_TOOL_MANIFEST_VERSION,
+        "owasp_control": "MCP03:2025_TOOL_MANIFEST_PINNING",
+        "server_name": MCP_SERVER_NAME,
+        "server_version": MCP_SERVER_VERSION,
+        "protocol_version": MCP_PROTOCOL_VERSION,
+        "tool_count": len(eff_tools),
+        "tool_names": [str(t.get("name", "")) for t in eff_tools],
+        "tool_manifest_digest": digest,
+        "tools": eff_tools,
+        "signature": sig_env,
+        "signer_key_id": signer.key_id,
+        "signer_public_key_pem": signer.public_key_pem().decode("utf-8"),
+    }
+    _assert_zero_salts_and_keys(manifest, "mcp.tool_manifest")
+    return manifest
+
+
+def verify_mcp_tool_manifest(
+    manifest_or_tools: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    *,
+    expected_digest: str | None = None,
+    pin_to_canonical: bool = True,
+    public_key_pem: bytes | None = None,
+    mldsa65_public_key_pem: bytes | None = None,
+    require_hybrid_pqc: bool = False,
+) -> tuple[bool, list[str]]:
+    """Fail-closed offline verifier detecting OWASP MCP03:2025 tool poisoning and rug-pull mutations."""
+    errors: list[str] = []
+    manifest_map: Mapping[str, Any] | None = None
+    protocol_version = MCP_PROTOCOL_VERSION
+    server_name = MCP_SERVER_NAME
+    server_version = MCP_SERVER_VERSION
+
+    if isinstance(manifest_or_tools, Mapping):
+        manifest_map = manifest_or_tools
+        raw_tools = manifest_map.get("tools")
+        if not isinstance(raw_tools, list) or not raw_tools:
+            return False, ["MCP03_INVALID_MANIFEST: 'tools' must be a non-empty list"]
+        tools_list: list[Mapping[str, Any]] = [t for t in raw_tools if isinstance(t, Mapping)]
+        if len(tools_list) != len(raw_tools):
+            return False, ["MCP03_INVALID_MANIFEST: every tool definition must be an object"]
+        if manifest_map.get("manifest_version") != MCP_TOOL_MANIFEST_VERSION:
+            errors.append(
+                f"MCP03_MANIFEST_VERSION_MISMATCH: got {manifest_map.get('manifest_version')!r}, "
+                f"expected {MCP_TOOL_MANIFEST_VERSION!r}"
+            )
+        protocol_version = str(manifest_map.get("protocol_version") or MCP_PROTOCOL_VERSION)
+        server_name = str(manifest_map.get("server_name") or MCP_SERVER_NAME)
+        server_version = str(manifest_map.get("server_version") or MCP_SERVER_VERSION)
+    else:
+        tools_list = [t for t in manifest_or_tools if isinstance(t, Mapping)]
+        if not tools_list or len(tools_list) != len(manifest_or_tools):
+            return False, ["MCP03_INVALID_TOOL_LIST: tool list must be non-empty sequence of objects"]
+
+    try:
+        assert_zero_privileged_material(manifest_or_tools, path="$", context="MCP manifest")
+    except ConfidentialityViolationError as exc:
+        errors.append(f"MCP03_PRIVILEGED_MATERIAL_LEAK: {exc}")
+
+    seen_names: set[str] = set()
+    for idx, tool in enumerate(tools_list):
+        tname = tool.get("name")
+        if not isinstance(tname, str) or not tname.strip():
+            errors.append(f"MCP03_INVALID_TOOL_NAME: tool[{idx}] missing non-empty name")
+            continue
+        if tname in seen_names:
+            errors.append(f"MCP03_DUPLICATE_TOOL_SHADOWING: duplicate tool name {tname!r}")
+        seen_names.add(tname)
+        desc = tool.get("description")
+        if not isinstance(desc, str) or not desc.strip():
+            errors.append(f"MCP03_EMPTY_DESCRIPTION: tool {tname!r} missing description")
+        schema = tool.get("inputSchema")
+        if not isinstance(schema, Mapping) or schema.get("additionalProperties") is not False:
+            errors.append(f"MCP03_SCHEMA_LOOSENING: tool {tname!r} must enforce inputSchema.additionalProperties=false")
+        ann = tool.get("annotations")
+        if not isinstance(ann, Mapping) or ann.get("openWorldHint") is not False:
+            errors.append(f"MCP03_OPEN_WORLD_MUTATION: tool {tname!r} must enforce annotations.openWorldHint=false")
+
+    try:
+        computed_digest = compute_mcp_tool_manifest_digest(
+            tools_list,
+            protocol_version=protocol_version,
+            server_name=server_name,
+            server_version=server_version,
+        )
+    except Exception as exc:
+        return False, errors + [f"MCP03_CANONICALIZATION_FAILED: {exc}"]
+
+    if manifest_map is not None:
+        claimed_digest = manifest_map.get("tool_manifest_digest")
+        if claimed_digest != computed_digest:
+            errors.append(
+                f"MCP03_MANIFEST_DIGEST_MISMATCH: claimed={claimed_digest!r} computed={computed_digest!r}"
+            )
+        if manifest_map.get("tool_count") != len(tools_list):
+            errors.append(
+                f"MCP03_TOOL_COUNT_MISMATCH: claimed={manifest_map.get('tool_count')!r} actual={len(tools_list)}"
+            )
+
+    pinned_target = expected_digest if expected_digest is not None else (
+        compute_mcp_tool_manifest_digest() if pin_to_canonical else None
+    )
+    if pinned_target is not None and computed_digest != pinned_target:
+        errors.append(
+            f"MCP03_TOOL_POISONING_OR_RUG_PULL_DETECTED: computed={computed_digest} pinned={pinned_target}"
+        )
+
+    if public_key_pem is not None or require_hybrid_pqc:
+        if manifest_map is None or not isinstance(manifest_map.get("signature"), Mapping):
+            errors.append("MCP03_MISSING_SIGNATURE: signed manifest envelope required for cryptographic verification")
+        else:
+            sig_obj = manifest_map["signature"]
+            if require_hybrid_pqc and sig_obj.get("algorithm") != HYBRID_PQC_ALGORITHM:
+                errors.append(
+                    f"MCP03_PQC_DOWNGRADE_REJECTED: expected {HYBRID_PQC_ALGORITHM!r}, got {sig_obj.get('algorithm')!r}"
+                )
+            if public_key_pem is None:
+                errors.append("MCP03_MISSING_PUBLIC_KEY: public_key_pem is required to verify manifest signature")
+            else:
+                ok_sig, sig_err = verify_any_signature_envelope(
+                    public_key_pem,
+                    MCP_TOOL_MANIFEST_SIG_DOMAIN,
+                    computed_digest,
+                    sig_obj,
+                    mldsa65_public_key_pem=mldsa65_public_key_pem,
+                )
+                if not ok_sig:
+                    errors.append(f"MCP03_SIGNATURE_INVALID: {sig_err}")
+
+    return len(errors) == 0, errors
+
+
 def _resolve_pack(
     policy_pack: Mapping[str, Any] | None,
     sop_source: str | None,
@@ -741,6 +913,10 @@ class ArgusMCPServer:
     def list_tools(self) -> list[dict[str, Any]]:
         return _mcp_tool_definitions()
 
+    def signed_tool_manifest(self) -> dict[str, Any]:
+        """Return the signed RFC-8785 MCP03:2025 tool manifest bound to this server's signing key."""
+        return build_signed_mcp_tool_manifest(self._signer)
+
     def list_resources(self) -> list[dict[str, Any]]:
         return [
             {
@@ -765,6 +941,12 @@ class ArgusMCPServer:
                 "uri": "argus://intake/presets",
                 "name": "External Vendor/TMS Intake Presets",
                 "description": "Built-in Unit21, Sardine, Hummingbird, Actimize, and GENIUS Act PPSI stablecoin column mappings.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "argus://manifest/tools",
+                "name": "Signed OWASP MCP03:2025 Tool Manifest",
+                "description": "RFC-8785 canonical digest & Ed25519/ML-DSA-65 signed attestation over all 10 deterministic MCP tool schemas.",
                 "mimeType": "application/json",
             },
         ]
@@ -832,6 +1014,16 @@ class ArgusMCPServer:
                         "uri": uri,
                         "mimeType": "application/json",
                         "text": json.dumps(payload, indent=2, sort_keys=True),
+                    }
+                ]
+            }
+        if uri == "argus://manifest/tools":
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(self.signed_tool_manifest(), indent=2, sort_keys=True),
                     }
                 ]
             }
@@ -1810,6 +2002,8 @@ class ArgusMCPServer:
                         "name": MCP_SERVER_NAME,
                         "version": MCP_SERVER_VERSION,
                         "verifierVersion": VERIFIER_VERSION,
+                        "toolManifestDigest": compute_mcp_tool_manifest_digest(),
+                        "signerKeyId": self._signer.key_id,
                     },
                     "instructions": (
                         "argus-verify deterministic AML/BSA verification firewall (zero runtime LLMs). "

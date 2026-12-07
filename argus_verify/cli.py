@@ -3262,7 +3262,7 @@ def _build_cli_schema(verb: str | None = None, *, topic: str | None = None) -> d
                 "starter_workspace_command": "argus demo --workspace ./pilot",
             }
         if topic == "mcp":
-            from .mcp_server import export_agent_tool_schemas
+            from .mcp_server import compute_mcp_tool_manifest_digest, export_agent_tool_schemas
 
             return {
                 "cli_schema_version": "argus-cli-schema-v2.0",
@@ -3270,6 +3270,7 @@ def _build_cli_schema(verb: str | None = None, *, topic: str | None = None) -> d
                 "version": __version__,
                 "topic": "mcp",
                 "stdio_command": "argus serve --mcp-stdio",
+                "tool_manifest_digest": compute_mcp_tool_manifest_digest(),
                 "mcp_tools": export_agent_tool_schemas("mcp"),
             }
         if topic == "queue":

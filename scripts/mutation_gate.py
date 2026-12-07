@@ -2992,6 +2992,30 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement="            if False and k_norm in FORBIDDEN_PRIVILEGED_FIELD_KEYS:",
         fast_tests=("tests/test_architecture_invariants.py::test_single_confidentiality_authority_no_split_guards",),
     ),
+    ComplianceMutant(
+        mutant_id="M286",
+        module="argus_verify.canonical",
+        description="ADR-008 cross-OS path boundary regression: disable POSIX NAME_MAX=255 segment length guard in is_plausible_os_path_str",
+        target='        if len(segment.encode("utf-8")) > _POSIX_NAME_MAX_BYTES:',
+        replacement='        if len(segment.encode("utf-8")) > 1_000_000:',
+        fast_tests=("tests/test_per_module_90_closure_and_mcp_pinning.py::test_p2_stratum_s0_cross_os_path_probes_and_four_repaired_consumers",),
+    ),
+    ComplianceMutant(
+        mutant_id="M287",
+        module="argus_verify.mcp_server",
+        description="ADR-009 OWASP MCP03:2025 regression: ignore loosened inputSchema.additionalProperties in verify_mcp_tool_manifest",
+        target='        if not isinstance(schema, Mapping) or schema.get("additionalProperties") is not False:',
+        replacement='        if False and (not isinstance(schema, Mapping) or schema.get("additionalProperties") is not False):',
+        fast_tests=("tests/test_per_module_90_closure_and_mcp_pinning.py::test_p3_owasp_mcp03_signed_tool_manifest_pinning_and_tamper_rejection",),
+    ),
+    ComplianceMutant(
+        mutant_id="M288",
+        module="argus_verify.mcp_server",
+        description="ADR-009 OWASP MCP03:2025 regression: bypass canonical/expected tool_manifest_digest pin comparison",
+        target="    if pinned_target is not None and computed_digest != pinned_target:",
+        replacement="    if False and pinned_target is not None and computed_digest != pinned_target:",
+        fast_tests=("tests/test_per_module_90_closure_and_mcp_pinning.py::test_p3_owasp_mcp03_signed_tool_manifest_pinning_and_tamper_rejection",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""

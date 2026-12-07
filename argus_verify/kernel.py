@@ -17,6 +17,12 @@ from typing import Any
 from .adapters.csv_intake import load_canonical_csv_dir
 from .adapters.tms_intake import TMSMappingSpec, ingest_external_tms_export
 from .bundle import CompiledBundle, compile_signed_bundle, write_bundle_zip
+from .canonical import (
+    safe_existing_dir as safe_existing_dir,
+)
+from .canonical import (
+    safe_existing_file as safe_existing_file,
+)
 from .cohort_types import HistoricalCohortCase
 from .crypto import AnySigner, Ed25519Signer
 from .federation import WitnessCosignature
@@ -34,19 +40,6 @@ from .sql_proof import SQLAuditConfig, audit_sql_query, load_csv_tables_to_reado
 from .trajectory import AgentInvestigationTrace
 from .transparency import TransparencyLog
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
-
-
-def safe_existing_file(source: Path | str) -> Path | None:
-    """Safely check if a path string points to an existing file without ENAMETOOLONG/WinError 123."""
-    if isinstance(source, Path):
-        return source if source.is_file() else None
-    if "\n" in source or "\r" in source or "\x00" in source or len(source) > 1024:
-        return None
-    p = Path(source)
-    try:
-        return p if p.is_file() else None
-    except OSError:
-        return None
 
 
 def coerce_ledger(
@@ -81,10 +74,15 @@ def coerce_ledger(
             signer=intake_signer,
         ).ledger
     if isinstance(ledger, (str, Path)):
-        p = Path(ledger)
-        if p.is_dir():
-            return load_canonical_csv_dir(p, namespace)
-        return CanonicalLedger.from_dict(json.loads(p.read_text(encoding="utf-8")))
+        existing_dir = safe_existing_dir(ledger)
+        if existing_dir is not None:
+            return load_canonical_csv_dir(existing_dir, namespace)
+        existing_file = safe_existing_file(ledger)
+        if existing_file is not None:
+            return CanonicalLedger.from_dict(json.loads(existing_file.read_text(encoding="utf-8")))
+        if isinstance(ledger, str) and ledger.lstrip().startswith("{"):
+            return CanonicalLedger.from_dict(json.loads(ledger))
+        raise FileNotFoundError(f"Ledger file or directory not found: {ledger}")
     return CanonicalLedger.from_dict(dict(ledger))
 
 
@@ -112,11 +110,16 @@ def coerce_proposal(
         compiled, _ = compile_claim_ir_to_proposal(proposal, ledger)
         return compiled
 
-    raw_obj: Any = (
-        json.loads(Path(proposal).read_text(encoding="utf-8"))
-        if isinstance(proposal, (str, Path))
-        else dict(proposal)
-    )
+    if isinstance(proposal, (str, Path)):
+        existing_prop = safe_existing_file(proposal)
+        if existing_prop is not None:
+            raw_obj: Any = json.loads(existing_prop.read_text(encoding="utf-8"))
+        elif isinstance(proposal, str) and proposal.lstrip().startswith("{"):
+            raw_obj = json.loads(proposal)
+        else:
+            raise FileNotFoundError(f"Proposal file not found: {proposal}")
+    else:
+        raw_obj = dict(proposal)
     if isinstance(raw_obj, dict) and "sections" not in raw_obj:
         if "claim_ir" in raw_obj:
             if ledger is None:
@@ -235,14 +238,18 @@ def audit_sql(
     if isinstance(warehouse, Mapping):
         csv_mapping = warehouse
     elif isinstance(warehouse, (str, Path)):
-        wh_path = Path(warehouse)
-        if wh_path.is_dir():
-            csv_mapping = {p.stem: p for p in sorted(wh_path.glob("*.csv"))}
+        wh_dir = safe_existing_dir(warehouse)
+        if wh_dir is not None:
+            csv_mapping = {p.stem: p for p in sorted(wh_dir.glob("*.csv"))}
             if not csv_mapping:
-                raise ValueError(f"No .csv tables found in warehouse directory: {wh_path}")
-        elif wh_path.is_file() and wh_path.suffix.lower() == ".csv":
-            table_name = (config.base_table if config is not None and config.base_table else None) or wh_path.stem
-            csv_mapping = {table_name: wh_path}
+                raise ValueError(f"No .csv tables found in warehouse directory: {wh_dir}")
+        else:
+            wh_file = safe_existing_file(warehouse)
+            if wh_file is not None and wh_file.suffix.lower() == ".csv":
+                table_name = (
+                    config.base_table if config is not None and config.base_table else None
+                ) or wh_file.stem
+                csv_mapping = {table_name: wh_file}
 
     if csv_mapping is not None:
         conn = load_csv_tables_to_readonly_sqlite(csv_mapping)

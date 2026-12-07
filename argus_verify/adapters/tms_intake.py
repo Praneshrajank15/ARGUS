@@ -40,6 +40,7 @@ from ..canonical import (
     exact_sum,
     parse_positive_money,
     parse_utc_timestamp,
+    safe_existing_file,
     sha256_hex,
 )
 from ..cohort_types import (
@@ -593,19 +594,13 @@ def load_tms_mapping_spec(spec_or_preset: TMSMappingSpec | Mapping[str, Any] | P
         key = spec_or_preset.strip().lower()
         if key in TMS_PRESETS:
             return TMS_PRESETS[key]
-        path = Path(spec_or_preset)
-    else:
-        path = spec_or_preset
-
-    try:
-        is_existing_file = path.is_file()
-    except OSError:
-        is_existing_file = False
-    if not is_existing_file:
+    resolved_path = safe_existing_file(spec_or_preset)
+    if resolved_path is None:
         raise TMSIntakeError(
             f"Unknown TMS preset or missing mapping spec file: {spec_or_preset!r} "
             f"(built-in presets: {list(TMS_PRESET_NAMES)}, or 'auto')"
         )
+    path = resolved_path
     raw_bytes = path.read_bytes()
     if len(raw_bytes) > MAX_SPEC_BYTES or b"\x00" in raw_bytes:
         raise TMSIntakeError(f"TMS mapping spec exceeds size cap or contains NUL bytes: {path}")
@@ -885,15 +880,8 @@ def ingest_external_tms_export(
         raw_bytes = source
         filename = source_filename or "tms_export.csv"
     else:
-        is_file_path = False
-        maybe_path: Path | None = None
-        if "\n" not in source and "\r" not in source and "\x00" not in source and len(source) <= 512:
-            maybe_path = Path(source)
-            try:
-                is_file_path = maybe_path.is_file()
-            except OSError:
-                is_file_path = False
-        if is_file_path and maybe_path is not None:
+        maybe_path = safe_existing_file(source)
+        if maybe_path is not None:
             raw_bytes = maybe_path.read_bytes()
             filename = source_filename or maybe_path.name
         else:

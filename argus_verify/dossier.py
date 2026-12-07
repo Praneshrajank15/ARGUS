@@ -29,6 +29,8 @@ from .canary import CanaryEvaluationReport
 from .canonical import (
     canonical_digest,
     parse_utc_timestamp,
+    safe_existing_dir,
+    safe_existing_file,
     sha256_hex,
     uuid7_from_digest,
 )
@@ -753,15 +755,16 @@ def verify_mrm_examination_dossier(
         manifest = dict(source)
         in_memory_payloads = None
     else:
-        p = Path(source)
-        if p.is_dir():
-            dossier_root = p.resolve()
-            mf_path = dossier_root / "dossier_manifest.json"
+        existing_dir = safe_existing_dir(source)
+        if existing_dir is not None:
+            dossier_root = existing_dir.resolve()
+            mf_path: Path | None = dossier_root / "dossier_manifest.json"
         else:
-            mf_path = p.resolve()
-            dossier_root = mf_path.parent
-        if not mf_path.is_file():
-            return False, [f"dossier_manifest.json not found at {mf_path}"], {}
+            existing_file = safe_existing_file(source)
+            mf_path = existing_file.resolve() if existing_file is not None else None
+            dossier_root = mf_path.parent if mf_path is not None else None
+        if mf_path is None or not mf_path.is_file():
+            return False, [f"dossier_manifest.json not found at {source}"], {}
         try:
             manifest = json.loads(mf_path.read_text(encoding="utf-8"))
         except Exception as exc:

@@ -1180,6 +1180,15 @@ if TYPE_CHECKING:
         MCP_PROTOCOL_VERSION as MCP_PROTOCOL_VERSION,
     )
     from .mcp_server import (
+        MCP_TOOL_MANIFEST_DOMAIN as MCP_TOOL_MANIFEST_DOMAIN,
+    )
+    from .mcp_server import (
+        MCP_TOOL_MANIFEST_SIG_DOMAIN as MCP_TOOL_MANIFEST_SIG_DOMAIN,
+    )
+    from .mcp_server import (
+        MCP_TOOL_MANIFEST_VERSION as MCP_TOOL_MANIFEST_VERSION,
+    )
+    from .mcp_server import (
         SUPPORTED_MCP_PROTOCOL_VERSIONS as SUPPORTED_MCP_PROTOCOL_VERSIONS,
     )
     from .mcp_server import (
@@ -1187,6 +1196,12 @@ if TYPE_CHECKING:
     )
     from .mcp_server import (
         MCPProtocolError as MCPProtocolError,
+    )
+    from .mcp_server import (
+        build_signed_mcp_tool_manifest as build_signed_mcp_tool_manifest,
+    )
+    from .mcp_server import (
+        compute_mcp_tool_manifest_digest as compute_mcp_tool_manifest_digest,
     )
     from .mcp_server import (
         dispatch_agent_tool_call as dispatch_agent_tool_call,
@@ -1202,6 +1217,9 @@ if TYPE_CHECKING:
     )
     from .mcp_server import (
         run_mcp_stdio_server as run_mcp_stdio_server,
+    )
+    from .mcp_server import (
+        verify_mcp_tool_manifest as verify_mcp_tool_manifest,
     )
     from .policy import (
         ALL_POLICY_ATTRIBUTES as ALL_POLICY_ATTRIBUTES,
@@ -2547,14 +2565,20 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ".mcp_server": (
         "MAX_MCP_MESSAGE_BYTES",
         "MCP_PROTOCOL_VERSION",
+        "MCP_TOOL_MANIFEST_DOMAIN",
+        "MCP_TOOL_MANIFEST_SIG_DOMAIN",
+        "MCP_TOOL_MANIFEST_VERSION",
         "SUPPORTED_MCP_PROTOCOL_VERSIONS",
         "ArgusMCPServer",
         "MCPProtocolError",
+        "build_signed_mcp_tool_manifest",
+        "compute_mcp_tool_manifest_digest",
         "dispatch_agent_tool_call",
         "export_agent_tool_schemas",
         "list_mcp_tool_names",
         "parse_mcp_json_strict",
         "run_mcp_stdio_server",
+        "verify_mcp_tool_manifest",
     ),
     ".policy": (
         "ALL_POLICY_ATTRIBUTES",

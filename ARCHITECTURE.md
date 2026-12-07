@@ -1,6 +1,6 @@
 # Architecture Decision Records (`ARCHITECTURE.md`) — `argus-verify`
 
-> Canonical architectural record of the structural invariants, stratified module DAG (`S0..S6`), single-authority boundaries, and revisit conditions governing `argus-verify`. All structural rules recorded here are machine-enforced on every commit by `scripts/pre_commit_guard.py` (`Exit Code 2`), `tests/test_architecture_invariants.py`, and `scripts/mutation_gate.py` (`285/285`).
+> Canonical architectural record of the structural invariants, stratified module DAG (`S0..S6`), single-authority boundaries, and revisit conditions governing `argus-verify`. All structural rules recorded here are machine-enforced on every commit by `scripts/pre_commit_guard.py` (`Exit Code 2`), `tests/test_architecture_invariants.py`, and `scripts/mutation_gate.py` (`288/288`).
 
 ---
 
@@ -90,9 +90,9 @@ S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py
 
 - **Status:** Accepted & Enforced (`tests/test_architecture_invariants.py::test_all_compliance_mutants_statically_competent`, `AGENTS.md`, `.github/workflows/test.yml`)
 - **Context & Evidence:** Baseline inspection caught pre-existing incompetent mutant `M160` in `HEAD` (broken after a variable rename in `bundle.py` went undetected locally because full `mutation_gate.py` is too heavy for a 14 GB RAM laptop).
-- **Decision:** Enforce a `< 0.3s` static competence test over all `285` `MUTANTS` (`count == 1` + valid `ast.parse` on mutated source) inside `pytest`, run only targeted lightweight checks locally (`ruff`, `mypy --strict`, targeted `pytest`, `pre_commit_guard.py`, 1–3 `--workers 1 --only MXX` spot checks), and execute the full `pytest --cov`, `285/285` mutation gate, `30/30` E2E journeys, and container/wheel builds in GitHub Actions CI/CD.
+- **Decision:** Enforce a `< 0.3s` static competence test over all `288` `MUTANTS` (`count == 1` + valid `ast.parse` on mutated source) inside `pytest`, run only targeted lightweight checks locally (`ruff`, `mypy --strict`, targeted `pytest`, `pre_commit_guard.py`, 1–3 `--workers 1 --only MXX` spot checks), and execute the full `pytest --cov`, `288/288` mutation gate, `30/30` E2E journeys, and container/wheel builds in GitHub Actions CI/CD.
 - **Rejected Alternatives:** Skipping mutant checks locally altogether (allows silent target drift like `M160`) or running full mutation sweeps locally (overloads 14 GB RAM workstation).
-- **Sacrifice:** Static competence verifies unique target match and AST validity locally, while dynamic kill proof (`rc == 1`) for all 285 mutants completes asynchronously in GitHub Actions (with local single-worker `--only` spot checks for newly added/edited mutants).
+- **Sacrifice:** Static competence verifies unique target match and AST validity locally, while dynamic kill proof (`rc == 1`) for all 288 mutants completes asynchronously in GitHub Actions (with local single-worker `--only` spot checks for newly added/edited mutants).
 - **Condition for Revisiting:** Revisit if a dedicated CI runner or higher-memory workstation replaces the 14 GB laptop constraint.
 
 ---
@@ -107,3 +107,25 @@ S0 Foundation         argus_verify/_version.py, canonical.py, confidentiality.py
 - **Rejected Alternatives:** Flipping `VerificationPolicy.allow_exact_policy_fallback` default globally to `True` (would silently downgrade callers explicitly invoking low-level formal verification or sidecar SMT endpoints expecting fail-closed `SMTUnavailableError` / HTTP `503`).
 - **Sacrifice:** Maintainers adding new user-facing entrypoints must opt into `allow_exact_policy_fallback=True` (or reuse `kernel.coerce_verification_policy`) and verify behavior under a `no-Z3` subprocess guard.
 - **Condition for Revisiting:** Revisit if `z3-solver` is ever promoted into core dependencies (currently forbidden by `ADR-005` air-gapped 4-dep purity).
+
+---
+
+## ADR-008: Stratum-`S0` Cross-OS Polymorphic Path-vs-Payload Boundary Unification (`canonical.py`)
+
+- **Status:** Accepted & Enforced (`M286`, `tests/test_per_module_90_closure_and_mcp_pinning.py`)
+- **Context & Evidence:** Placing `safe_existing_file` inside Stratum-`S4` (`kernel.py`) prevented lower strata (`S1` `tms_intake`, `S2` `policy_compiler`, `S3` `replay`/`drift`, `S4` `dossier`) from reusing it under `ADR-001`. Lower-stratum `isinstance(x, Path)` branches broke `argus.replay("cohort.csv")`, `audit_forecast_registry("FORECASTS.md")`, and `compile_sop_policy("sop.yaml")` for `str` paths, while raw `Path(str).is_dir()`/`is_file()` raised `WinError 123` on Windows (`<>:"|?*`) and `Errno 36` (`ENAMETOOLONG`) on Linux CPython `3.11`–`3.13` (`> 255`-byte segments).
+- **Decision:** Promote `is_plausible_os_path_str`, `safe_existing_file`, and `safe_existing_dir` to Stratum-`S0` (`argus_verify/canonical.py`, re-exported in `kernel.py`), deterministically rejecting NUL/CR/LF, `> 1024`-char payloads, `> 255`-byte POSIX `NAME_MAX` path components, and Windows reserved characters uniformly across all OSes, and route `S1..S4` polymorphic `Path | str` consumers through `S0`.
+- **Rejected Alternatives:** Catching `OSError` ad-hoc in each module (still leaves `str`-path bugs in `replay.py`/`drift.py`/`policy_compiler.py` and OS-specific drift across Python versions).
+- **Sacrifice:** Paths containing non-drive colons or segments `> 255` UTF-8 bytes are treated uniformly as inline payloads rather than OS filenames.
+- **Condition for Revisiting:** Revisit only if a future POSIX/Windows filesystem lifts `NAME_MAX=255` across all supported CI platforms.
+
+---
+
+## ADR-009: OWASP `MCP03:2025` Signed Tool-Manifest Pinning & Embedded-Python Sovereignty AST Guard
+
+- **Status:** Accepted & Enforced (`M287`, `M288`, `scripts/verify_deployment.py`, `scripts/pre_commit_guard.py`, `scripts/check_diff_coverage.py`)
+- **Context & Evidence:** Unchecked embedded `python -c` assertions in `Dockerfile:80` hid a vacuous `assert verify_hybrid_ed25519_mldsa65_signature(...)` tuple-truthiness check outside `mypy --strict`, while `ArgusMCPServer` had no RFC-8785 cryptographic pin defending `tools/list` against OWASP `MCP03:2025` Tool Poisoning / Rug-Pull proxy mutations, and aggregate-only coverage allowed localized cold-spot drift.
+- **Decision:** (1) Enforce AST parsing of embedded `python -c` blocks in `Dockerfile` and `.github/workflows/*.yml` (plus `.py` modules) rejecting bare truthiness checks on any `tuple[bool, ...]` verifier, paired with a contrastive positive + negative FIPS 204 ML-DSA-65 check in `Dockerfile` and a pre-push `--read-only` container loopback gate (`verify_only` input) in `release-and-deploy.yml`; (2) Pin all 10 MCP tools via RFC-8785 `b"argus.mcp.tools.manifest.v1"` + signed `b"argus.mcp.tools.manifest.sig.v1"` (`compute_mcp_tool_manifest_digest`, `build_signed_mcp_tool_manifest`, `verify_mcp_tool_manifest`) across `initialize`, `argus://manifest/tools`, `argus --schema mcp`, and pure-stdlib `verify_deployment.py` `POST /mcp` probes; (3) Enforce `>= 90.0%` differential patch coverage + `>= 88.0%` per-module coverage floor (`scripts/check_diff_coverage.py`) and PEP 669 `COVERAGE_CORE=sysmon` on Python `3.12+`.
+- **Rejected Alternatives:** Relying solely on static code review for `Dockerfile` shell assertions or pinning only MCP tool names without descriptions/annotations/`inputSchema`.
+- **Sacrifice:** Any intentional change to an MCP tool schema deterministically changes `toolManifestDigest`, requiring pinned gateways to update their expected digest on release upgrades.
+- **Condition for Revisiting:** Revisit if MCP standardizes a native server-signed tool-manifest protocol header replacing `serverInfo.toolManifestDigest` + `argus://manifest/tools`.

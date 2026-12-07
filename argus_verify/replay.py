@@ -27,6 +27,8 @@ from .canonical import (
     canonical_digest,
     decimal_string,
     parse_utc_timestamp,
+    safe_existing_dir,
+    safe_existing_file,
     uuid7_from_digest,
     wilson_score_interval,
 )
@@ -327,11 +329,13 @@ def _format_rate(numerator: int, denominator: int) -> str:
 
 def load_historical_cohort_csv(csv_source: Path | bytes | str) -> list[HistoricalCohortCase]:
     """Load read-only historical bank disposition records from a CSV path, bytes, or text."""
-    raw_text = (
-        csv_source.read_text(encoding="utf-8-sig")
-        if isinstance(csv_source, Path)
-        else (csv_source.decode("utf-8-sig") if isinstance(csv_source, bytes) else csv_source)
-    )
+    if isinstance(csv_source, Path):
+        raw_text = csv_source.read_text(encoding="utf-8-sig")
+    elif isinstance(csv_source, bytes):
+        raw_text = csv_source.decode("utf-8-sig")
+    else:
+        resolved_csv = safe_existing_file(csv_source)
+        raw_text = resolved_csv.read_text(encoding="utf-8-sig") if resolved_csv is not None else csv_source
     reader = csv.DictReader(io.StringIO(raw_text, newline=""))
     headers = set(reader.fieldnames or [])
     required = {"case_id", "subject_id", "legacy_disposition"}
@@ -1042,16 +1046,16 @@ class NearMissBTLCase:
 
 def _collect_volume_thresholds(expr: PolicyExpr, out: list[tuple[str, Decimal]]) -> None:
     if isinstance(expr, MetricComparison):
-        if expr.metric in ("total_volume", "electronic_rail_volume") and expr.op in (">=", ">"):
+        if expr.metric in ("total_volume", "eft_rail_volume", "electronic_rail_volume") and expr.op in (">=", ">"):
             val = Decimal(expr.value)
             if val > 0:
                 out.append((expr.metric, val))
         return
-    if hasattr(expr, "operands"):
-        for sub in expr.operands:
+    if hasattr(expr, "children"):
+        for sub in expr.children:
             _collect_volume_thresholds(sub, out)
-    elif hasattr(expr, "operand"):
-        _collect_volume_thresholds(expr.operand, out)
+    elif hasattr(expr, "child"):
+        _collect_volume_thresholds(expr.child, out)
     elif hasattr(expr, "antecedent") and hasattr(expr, "consequent"):
         _collect_volume_thresholds(expr.antecedent, out)
         _collect_volume_thresholds(expr.consequent, out)
@@ -1117,7 +1121,7 @@ def synthesize_btl_counterexample_witness(
     attrs: dict[str, bool] = {aname: bool(raw_attrs.get(aname, False)) for aname in ALL_POLICY_ATTRIBUTES}
     total_dec = Decimal(metrics["total_volume"]) if isinstance(metrics["total_volume"], Decimal) else Decimal(str(metrics["total_volume"]))
     if total_dec <= 0:
-        for alt_m in ("electronic_rail_volume", "rapid_pass_through_outflow", "max_tx_amount", "outbound_volume", "inbound_volume"):
+        for alt_m in ("eft_rail_volume", "rapid_pass_through_outflow", "max_tx_amount", "total_outflow", "total_inflow"):
             alt_v = Decimal(str(metrics.get(alt_m, "0")))
             if alt_v > total_dec:
                 total_dec = alt_v
@@ -1798,12 +1802,17 @@ def _coerce_replay_ledger(
             source_format="JSON",
         ).ledger
     if isinstance(ledger, (str, Path)):
-        p = Path(ledger)
-        if p.is_dir():
+        existing_dir = safe_existing_dir(ledger)
+        if existing_dir is not None:
             from .adapters.csv_intake import load_canonical_csv_dir
 
-            return load_canonical_csv_dir(p, namespace)
-        return CanonicalLedger.from_dict(json.loads(p.read_text(encoding="utf-8")))
+            return load_canonical_csv_dir(existing_dir, namespace)
+        existing_file = safe_existing_file(ledger)
+        if existing_file is not None:
+            return CanonicalLedger.from_dict(json.loads(existing_file.read_text(encoding="utf-8")))
+        if isinstance(ledger, str) and ledger.lstrip().startswith("{"):
+            return CanonicalLedger.from_dict(json.loads(ledger))
+        raise FileNotFoundError(f"Ledger file or directory not found: {ledger}")
     return CanonicalLedger.from_dict(dict(ledger))
 
 

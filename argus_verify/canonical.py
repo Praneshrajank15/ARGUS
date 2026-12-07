@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
+from pathlib import Path
 from typing import Any, Literal
 
 import rfc8785
@@ -297,3 +298,66 @@ def compute_result_set_digest(
         "totals_by_currency": norm_totals,
     }
     return "AGGREGATE_SUMMARY_V1", canonical_digest(agg_payload, domain=SQL_RESULTSET_DIGEST_DOMAIN)
+
+
+# ── Stratum-S0 Cross-OS Polymorphic Path-vs-Payload Boundary Probes (ADR-008) ──
+
+_MAX_OS_PATH_CHARS: int = 1024
+_POSIX_NAME_MAX_BYTES: int = 255
+_WINDOWS_INVALID_PATH_CHARS: frozenset[str] = frozenset('<>"|?*')
+
+
+def is_plausible_os_path_str(source: str) -> bool:
+    """Return True iff `source` can safely be probed as an OS path across POSIX and Windows.
+
+    Rejects NUL/CR/LF bytes, inline payloads (`> 1024` chars), POSIX `NAME_MAX` (`> 255` UTF-8
+    bytes per path segment, preventing Linux CPython 3.11-3.13 `ENAMETOOLONG` discrepancies),
+    and Windows reserved path characters (`<>\"|?*` or `:` outside a drive-letter prefix).
+    """
+    if not source or len(source) > _MAX_OS_PATH_CHARS:
+        return False
+    if "\x00" in source or "\n" in source or "\r" in source:
+        return False
+    if any(ch in _WINDOWS_INVALID_PATH_CHARS for ch in source):
+        return False
+    colon_idx = source.find(":")
+    if colon_idx != -1:
+        # Only permit a single Windows drive letter prefix (`C:\...` or `C:/...`).
+        if colon_idx != 1 or not source[0].isascii() or not source[0].isalpha() or ":" in source[2:]:
+            return False
+    for segment in source.replace("\\", "/").split("/"):
+        if len(segment.encode("utf-8")) > _POSIX_NAME_MAX_BYTES:
+            return False
+    return True
+
+
+def safe_existing_file(source: Path | str) -> Path | None:
+    """Safely check if `source` points to an existing regular file without WinError 123/ENAMETOOLONG."""
+    if isinstance(source, Path):
+        try:
+            return source if source.is_file() else None
+        except OSError:
+            return None
+    if not is_plausible_os_path_str(source):
+        return None
+    candidate = Path(source)
+    try:
+        return candidate if candidate.is_file() else None
+    except OSError:
+        return None
+
+
+def safe_existing_dir(source: Path | str) -> Path | None:
+    """Safely check if `source` points to an existing directory without WinError 123/ENAMETOOLONG."""
+    if isinstance(source, Path):
+        try:
+            return source if source.is_dir() else None
+        except OSError:
+            return None
+    if not is_plausible_os_path_str(source):
+        return None
+    candidate = Path(source)
+    try:
+        return candidate if candidate.is_dir() else None
+    except OSError:
+        return None

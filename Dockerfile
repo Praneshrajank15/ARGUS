@@ -77,7 +77,10 @@ from argus_verify.crypto import HybridEd25519MLDSA65Signer, is_mldsa65_available
 assert is_mldsa65_available(); \
 hs = HybridEd25519MLDSA65Signer.generate(); \
 env = hs.sign_digest(b'argus.release.provenance.v1', '0' * 64); \
-assert verify_hybrid_ed25519_mldsa65_signature(env, b'argus.release.provenance.v1', '0' * 64, ed25519_public_key_pem=hs.ed25519_public_key_pem(), mldsa65_public_key_pem=hs.mldsa65_public_key_pem()); \
+ok_hyb, err_hyb = verify_hybrid_ed25519_mldsa65_signature(env, b'argus.release.provenance.v1', '0' * 64, ed25519_public_key_pem=hs.ed25519_public_key_pem(), mldsa65_public_key_pem=hs.mldsa65_public_key_pem()); \
+assert ok_hyb is True and err_hyb is None, f'FIPS 204 ML-DSA-65 verification failed: {err_hyb}'; \
+bad_ok, _ = verify_hybrid_ed25519_mldsa65_signature(env, b'argus.release.provenance.v1', 'f' * 64, ed25519_public_key_pem=hs.ed25519_public_key_pem(), mldsa65_public_key_pem=hs.mldsa65_public_key_pem()); \
+assert bad_ok is False, 'FIPS 204 ML-DSA-65 negative tamper check failed to reject forged digest'; \
 from argus_verify.canary import run_canary_evaluation; \
 from argus_verify.settlement_anchor import keccak256; \
 assert keccak256(b'').hex() == 'c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470'; \
