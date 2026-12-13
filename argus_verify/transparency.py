@@ -435,7 +435,7 @@ def _advisory_file_lock(lock_path: Path) -> Iterator[None]:
     """Cross-process advisory file lock on a companion .lock file (never locks the data file against readers)."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as lfh:
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # pragma: no cover - Windows-only advisory lock branch
             import msvcrt
 
             lfh.seek(0)

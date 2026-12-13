@@ -225,6 +225,7 @@ jobs:
         id: build
         if: github.event_name != 'workflow_dispatch' || inputs.verify_only != true
         env:
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           IFS=',' read -ra TAG_ARR <<< "${IMAGE_TAGS}"
@@ -233,7 +234,10 @@ jobs:
             docker tag argus-verify:ci-loopback "${tag}"
             docker push "${tag}"
           done
-          IMAGE_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${PRIMARY_TAG}" | awk -F'@' '{print $2}')"
+          IMAGE_DIGEST="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${PRIMARY_TAG}" | grep -F "${IMAGE_NAME}@" | head -n 1 | awk -F'@' '{print $2}')"
+          if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            IMAGE_DIGEST="$(docker buildx imagetools inspect "${PRIMARY_TAG}" --format '{{.Manifest.Digest}}')"
+          fi
           echo "Pushed verified single-build OCI digest: ${IMAGE_DIGEST}"
           [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=${IMAGE_DIGEST}" >> "${GITHUB_OUTPUT}"

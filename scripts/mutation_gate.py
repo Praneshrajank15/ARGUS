@@ -3202,7 +3202,7 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.interbank",
         description="v2.9 Travel Rule FX regression: silently skip unmapped foreign-currency transfers instead of emitting TRAVEL_RULE_UNMAPPED_CURRENCY",
         target='            l_usd = _to_usd_amount(Decimal(tx.amount), tx.currency, fx_rates_to_usd)\n            if l_usd is None:',
-        replacement='            l_usd = _to_usd_amount(Decimal(tx.amount), tx.currency, fx_rates_to_usd)\n            if False and l_usd is None:',
+        replacement='            l_usd = _to_usd_amount(Decimal(tx.amount), tx.currency, fx_rates_to_usd)\n            if l_usd is None:\n                continue\n            if False:',
         fast_tests=("tests/test_v29_frontier_closure.py::test_m309_travel_rule_foreign_currency_and_314b_responder_tipping_off",),
     ),
     ComplianceMutant(

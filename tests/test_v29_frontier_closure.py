@@ -20,11 +20,14 @@ compliance mutants `M296`–`M310`:
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import sqlite3
+from collections.abc import MutableMapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1282,3 +1285,504 @@ def test_audit_blocker5_malformed_host_origin_403_strict_v1_telemetry_and_reserv
     for reserved_addr in ("::169.254.169.254", "::ffff:0:169.254.169.254"):
         with pytest.raises(LLMAdapterConfigError):
             _validate_ip_address(reserved_addr, allow_loopback=True, allow_private_network=True)
+
+
+def test_ci39_canonical_strict_json_and_xml_edge_coverage() -> None:
+    """Cover every Stratum-S0 strict JSON & XML decoding guard in canonical.py."""
+    with pytest.raises(StrictJsonError, match="max_bytes"):
+        loads_strict_json(b'{"a":1}', max_bytes=2)
+    with pytest.raises(StrictJsonError, match="Invalid UTF-8"):
+        loads_strict_json(b"\xff\xfe")
+    with pytest.raises(StrictJsonError, match="NUL character"):
+        loads_strict_json('{"a":"\x00"}')
+    with pytest.raises(StrictJsonError, match="max_bytes"):
+        loads_strict_json('{"a":1}', max_bytes=2)
+    with pytest.raises(StrictJsonError, match="Expected str or bytes"):
+        loads_strict_json(cast(Any, 123))
+
+    for empty_xml in (b"", b"   \n\t "):
+        with pytest.raises(CanonicalError, match="empty"):
+            decode_safe_xml_text(empty_xml)
+    assert decode_safe_xml_text("<ok/>".encode("utf-32")) == "<ok/>"
+    with pytest.raises(CanonicalError, match="Invalid UTF-32"):
+        decode_safe_xml_text(b"\xff\xfe\x00\x00\xff")
+    with pytest.raises(CanonicalError, match="Invalid UTF-16"):
+        decode_safe_xml_text(b"\xff\xfe\x00")
+    # Odd-length NUL-interleaved XXE fails UTF-16/UTF-32 decoding and hits the stripped fallback XXE guard
+    with pytest.raises(CanonicalError, match="XXE/DTD"):
+        decode_safe_xml_text(b"<\x00!\x00\x00DOCTYPE foo><r/>")
+    with pytest.raises(CanonicalError, match="Invalid UTF-8"):
+        decode_safe_xml_text(b"\xff<r/>")
+
+
+def test_ci39_transparency_jsonl_rollback_and_external_mod(tmp_path: Path) -> None:
+    """Prove JsonlFileLogStore crash rollback on torn write and concurrent external append rejection without mocks."""
+    from argus_verify.transparency import TransparencyError
+
+    log_path = tmp_path / "crash_safe.jsonl"
+    store = JsonlFileLogStore(log_path, fsync=True)
+    assert store.append_entry(b'{"seq":1}') == 0
+
+    class _TornWriteHandle:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> _TornWriteHandle:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def write(self, data: bytes) -> int:
+            self._inner.write(data[:3])
+            self._inner.flush()
+            raise OSError("simulated ENOSPC during JSONL write")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    class _FaultInjectingLogPath:
+        def __init__(self, real: Path, fault: str) -> None:
+            self._real = real
+            self._fault = fault
+
+        def exists(self) -> bool:
+            return self._real.exists()
+
+        def stat(self) -> Any:
+            return self._real.stat()
+
+        def read_bytes(self) -> bytes:
+            return self._real.read_bytes()
+
+        def open(self, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if mode == "r+b" and self._fault == "torn_write":
+                return _TornWriteHandle(self._real.open(mode, *args, **kwargs))
+            if mode == "r+b" and self._fault == "concurrent_append":
+                with self._real.open("ab") as rogue_fh:
+                    rogue_fh.write(b'{"rogue":99}\n')
+                    rogue_fh.flush()
+            return self._real.open(mode, *args, **kwargs)
+
+        def __str__(self) -> str:
+            return str(self._real)
+
+    # 1. Torn write MUST roll back to pre_offset via seek+truncate+flush+fsync and preserve disk integrity
+    store.path = cast(Path, _FaultInjectingLogPath(log_path, "torn_write"))
+    with pytest.raises(OSError, match="simulated ENOSPC"):
+        store.append_entry(b'{"seq":2}')
+    store.path = log_path
+    assert store.verify_disk_integrity() == (True, None)
+    assert log_path.read_bytes() == b'{"seq":1}\n'
+    assert store.entry_count() == 1
+
+    # 2. External concurrent append after _sync_from_disk MUST raise TransparencyError fail-closed
+    store.path = cast(Path, _FaultInjectingLogPath(log_path, "concurrent_append"))
+    with pytest.raises(TransparencyError, match="Concurrent external modification"):
+        store.append_entry(b'{"seq":3}')
+    store.path = log_path
+
+
+def test_ci39_witness_pre_revocation_archival_rescue_and_dossier_subartifact_gates() -> None:
+    """Verify positive witness-quorum pre-revocation rescue (JSON & COSE), pi_QUEUE witness governance, & dossier gates."""
+    from argus_verify.bundle import BUNDLE_QUORUM_DOMAIN
+    from argus_verify.canonical import canonical_digest
+    from argus_verify.crypto import RECEIPT_SIG_DOMAIN
+    from argus_verify.dossier import DossierError, compile_mrm_examination_dossier, verify_mrm_examination_dossier
+    from argus_verify.policy import us_bsa_institutional_policy_pack
+
+    gov = Ed25519Signer.generate()
+    comp = Ed25519Signer.generate()
+    log_s = Ed25519Signer.generate()
+    wit_s = Ed25519Signer.generate()
+    dos_s = Ed25519Signer.generate()
+    q_s = Ed25519Signer.generate()
+    w1 = SCITTWitness("w-rescue", wit_s)
+    qpol = WitnessQuorumPolicy("qpol-rescue", 1, (w1.descriptor(),))
+
+    tlog = TransparencyLog("log-rescue", log_s)
+    led = _minimal_structuring_ledger("ns_rescue")
+    prop = _clean_proposal(case_id="CASE-RESCUE")
+    bun = compile_signed_bundle(prop, led, comp, compiled_at_utc="2026-06-01T10:00:00Z", transparency_log=tlog)
+    assert bun.scitt_inclusion_proof is not None
+    assert bun.scitt_inclusion_proof.cose_receipt_bytes is not None
+    honest_sth = bun.scitt_inclusion_proof.sth
+    cosig = w1.cosign_sth(honest_sth, log_public_key_pem=log_s.public_key_pem(), cosigned_at_unix=1_780_308_300)
+
+    q_body = {
+        "bundle_id": bun.bundle_id,
+        "payload_digest": bun.payload_digest,
+        "sth": honest_sth.to_dict(),
+        "witness_cosignatures": [cosig.to_dict()],
+    }
+    q_bytes = canonical_json({**q_body, "quorum_digest": canonical_digest(q_body, domain=BUNDLE_QUORUM_DOMAIN)})
+
+    tr_rev_log = InstitutionalTrustRoot.build(
+        "BANK-RESCUE",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=comp.public_key_pem(),
+                principal_id="svc-comp",
+                allowed_roles=("COMPILER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                revoked_at_utc="2026-06-10T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=log_s.public_key_pem(),
+                principal_id="svc-log",
+                allowed_roles=("SCITT_LOG",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                revoked_at_utc="2026-06-10T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=wit_s.public_key_pem(),
+                principal_id="svc-wit",
+                allowed_roles=("WITNESS",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=dos_s.public_key_pem(),
+                principal_id="svc-dos",
+                allowed_roles=("MRM_DOSSIER_SIGNER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=q_s.public_key_pem(),
+                principal_id="svc-qaud",
+                allowed_roles=("QUEUE_AUDITOR",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+
+    # 1a. Pre-revocation archival rescue with JSON SCITT receipt + witness quorum MUST PASS
+    rep_json = verify_bundle_files(
+        narrative_bytes=bun.narrative_bytes,
+        manifest_bytes=bun.manifest_bytes,
+        signatures_bytes=bun.signatures_bytes,
+        fincen_xml_bytes=bun.fincen_xml_bytes,
+        audit_receipt_bytes=bun.audit_receipt_bytes,
+        scitt_receipt_bytes=canonical_json(bun.scitt_inclusion_proof.to_dict()),
+        scitt_quorum_bytes=q_bytes,
+        witness_quorum_policy=qpol,
+        require_scitt=True,
+        require_witness_quorum=True,
+        trust_root=tr_rev_log,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-15T00:00:00Z",
+    )
+    assert rep_json.verified, rep_json.errors
+    assert rep_json.witness_quorum_status == "VERIFIED"
+
+    # 1b. Pre-revocation archival rescue with COSE-only SCITT receipt + witness quorum MUST PASS
+    rep_cose = verify_bundle_files(
+        narrative_bytes=bun.narrative_bytes,
+        manifest_bytes=bun.manifest_bytes,
+        signatures_bytes=bun.signatures_bytes,
+        fincen_xml_bytes=bun.fincen_xml_bytes,
+        audit_receipt_bytes=bun.audit_receipt_bytes,
+        scitt_cose_bytes=bun.scitt_inclusion_proof.cose_receipt_bytes,
+        scitt_quorum_bytes=q_bytes,
+        witness_quorum_policy=qpol,
+        require_scitt=True,
+        require_witness_quorum=True,
+        trust_root=tr_rev_log,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-15T00:00:00Z",
+    )
+    assert rep_cose.verified, rep_cose.errors
+    assert rep_cose.witness_quorum_status == "VERIFIED"
+
+    # 2. pi_QUEUE witness quorum governance (unrevoked witness passes, revoked witness fails, bad timestamp fails)
+    tree = SaltedClaimTree.from_salts_dict(loads_strict_json(bun.salts_bytes))
+    sd = create_selective_disclosure(
+        bun.bundle_id,
+        tree,
+        list(REQUIRED_QUEUE_DISCLOSURE_FIELDS),
+        scitt_leaf_payload=bun.audit_receipt,
+        scitt_inclusion_proof=bun.scitt_inclusion_proof,
+        audience="INTERNAL_MRM_VALIDATOR",
+    )
+    manifest = AlertQueueManifest(
+        queue_id="Q-RESCUE",
+        window_start_utc="2026-05-30T00:00:00Z",
+        window_end_utc="2026-06-05T00:00:00Z",
+        alerts=(
+            AlertQueueEntry(
+                case_id="CASE-RESCUE",
+                alerted_at_utc="2026-05-31T10:00:00Z",
+                expected_ledger_digest=led.ledger_digest(),
+            ),
+        ),
+    )
+    tr_active = InstitutionalTrustRoot.build(
+        "BANK-RESCUE-ACT",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=comp.public_key_pem(),
+                principal_id="svc-comp",
+                allowed_roles=("COMPILER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=log_s.public_key_pem(),
+                principal_id="svc-log",
+                allowed_roles=("SCITT_LOG",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=wit_s.public_key_pem(),
+                principal_id="svc-wit",
+                allowed_roles=("WITNESS",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+    qcert_ok = prove_alert_queue_completeness(
+        manifest,
+        [QueueCaseProofEntry(disclosure_proof=sd)],
+        trust_root=tr_active,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        evaluation_time_utc="2026-06-15T00:00:00Z",
+        witness_quorum_policy=qpol,
+        witness_cosignatures=[cosig],
+    )
+    assert qcert_ok.status == "VERIFIED", qcert_ok.violations
+
+    tr_rev_wit = InstitutionalTrustRoot.build(
+        "BANK-RESCUE-RW",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=comp.public_key_pem(),
+                principal_id="svc-comp",
+                allowed_roles=("COMPILER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=log_s.public_key_pem(),
+                principal_id="svc-log",
+                allowed_roles=("SCITT_LOG",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=wit_s.public_key_pem(),
+                principal_id="svc-wit",
+                allowed_roles=("WITNESS",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                revoked_at_utc="2026-06-10T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+    qcert_rw = prove_alert_queue_completeness(
+        manifest,
+        [QueueCaseProofEntry(disclosure_proof=sd)],
+        trust_root=tr_rev_wit,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        evaluation_time_utc="2026-06-15T00:00:00Z",
+        witness_quorum_policy=qpol,
+        witness_cosignatures=[cosig],
+    )
+    assert qcert_rw.status == "FAILED"
+    assert any(v.code == "QUEUE_WITNESS_QUORUM_FAILED" for v in qcert_rw.violations)
+
+    # Malformed compiled_at_utc in signed receipt MUST fail with QUEUE_MISSING_COMPILED_TIMESTAMP
+    bad_ts_body = {
+        **{k: v for k, v in bun.audit_receipt.items() if k not in ("receipt_digest", "receipt_signature")},
+        "compiled_at_utc": "not-an-iso-timestamp",
+    }
+    bad_ts_dig = canonical_digest(bad_ts_body, domain=RECEIPT_DIGEST_DOMAIN)
+    bad_ts_rcpt = {
+        **bad_ts_body,
+        "receipt_digest": bad_ts_dig,
+        "receipt_signature": serialize_signature_envelope(comp, RECEIPT_SIG_DOMAIN, bad_ts_dig),
+    }
+    _, inc_bad_ts = tlog.append_digest_leaf(bad_ts_rcpt, timestamp_utc="2026-06-01T10:10:00Z")
+    sd_bad_ts = create_selective_disclosure(
+        bun.bundle_id,
+        tree,
+        list(REQUIRED_QUEUE_DISCLOSURE_FIELDS),
+        scitt_leaf_payload=bad_ts_rcpt,
+        scitt_inclusion_proof=inc_bad_ts,
+        audience="INTERNAL_MRM_VALIDATOR",
+    )
+    qcert_bad_ts = prove_alert_queue_completeness(
+        manifest,
+        [QueueCaseProofEntry(disclosure_proof=sd_bad_ts)],
+        log_public_key_pem=log_s.public_key_pem(),
+        compiler_public_key_pem=comp.public_key_pem(),
+    )
+    assert qcert_bad_ts.status == "FAILED"
+    assert any(v.code == "QUEUE_MISSING_COMPILED_TIMESTAMP" for v in qcert_bad_ts.violations)
+
+    # 3. Unsigned queue_completeness_cert rejected at BOTH compile & verify when trust_root governs QUEUE_AUDITOR
+    pack = us_bsa_institutional_policy_pack()
+    with pytest.raises(DossierError, match="QueueCompletenessCertificate"):
+        compile_mrm_examination_dossier(
+            institution_id="BANK-RESCUE",
+            policy_pack=pack,
+            queue_completeness_cert=qcert_ok,
+            signer=dos_s,
+            trust_root=tr_rev_log,
+            governance_root_public_key_pem=gov.public_key_pem(),
+            trust_evaluation_time_utc="2026-06-15T00:00:00Z",
+            audience="INTERNAL_MRM_VALIDATOR",
+        )
+    dos_with_unsigned_q = compile_mrm_examination_dossier(
+        institution_id="BANK-RESCUE",
+        policy_pack=pack,
+        queue_completeness_cert=qcert_ok,
+        signer=dos_s,
+        audience="INTERNAL_MRM_VALIDATOR",
+    )
+    ok_dq, errs_dq, _ = verify_mrm_examination_dossier(
+        dos_with_unsigned_q,
+        trust_root=tr_rev_log,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-15T00:00:00Z",
+    )
+    assert not ok_dq and any("Queue completeness artifact" in e for e in errs_dq)
+
+
+def test_ci39_ps01_duplicate_cusip_redemption_ipv6_ssrf_and_sidecar_health_invariants() -> None:
+    """Cover PS-01 duplicate collateral/redemption, IPv6 transition/Teredo/NAT64 SSRF, and sidecar /health probes."""
+    # 1. OCC Part 15 Form PS-01 duplicate (custodian, CUSIP) and duplicate redemption_id
+    att = audit_occ_part15_ps01_reserves(
+        "PPSI-CI39",
+        "1000000",
+        [
+            {
+                "holding_id": "H-1",
+                "asset_class": "CASH_DEPOSIT_FED_OR_INSURED_BANK",
+                "market_value": "600000",
+                "currency": "USD",
+                "custodian": "BNY",
+                "cusip_or_account_id": "CUSIP-912797",
+                "days_to_maturity": 0,
+            },
+            {
+                "holding_id": "H-2",
+                "asset_class": "CASH_DEPOSIT_FED_OR_INSURED_BANK",
+                "market_value": "600000",
+                "currency": "USD",
+                "custodian": "BNY",
+                "cusip_or_account_id": "CUSIP-912797",
+                "days_to_maturity": 0,
+            },
+        ],
+        redemption_records=[
+            {
+                "redemption_id": "RED-DUP",
+                "holder_id": "HOLDER-1",
+                "requested_at_utc": "2026-06-15T10:00:00Z",
+                "settled_at_utc": "2026-06-15T12:00:00Z",
+                "redeemed_token_amount": "10000",
+                "fiat_paid_amount": "10000",
+                "currency": "USD",
+            },
+            {
+                "redemption_id": "RED-DUP",
+                "holder_id": "HOLDER-1",
+                "requested_at_utc": "2026-06-15T10:05:00Z",
+                "settled_at_utc": "2026-06-15T12:05:00Z",
+                "redeemed_token_amount": "10000",
+                "fiat_paid_amount": "10000",
+                "currency": "USD",
+            },
+        ],
+    )
+    assert att.status == "BREACH_DETECTED"
+    codes = {b.code for b in att.breaks}
+    assert "DUPLICATE_RESERVE_COLLATERAL_CUSIP" in codes
+    assert "DUPLICATE_REDEMPTION_ID" in codes
+
+    # 2. IPv6 transition (NAT64, RFC 8215, 6to4, Teredo) SSRF matrix across both kms.py and llm_adapter.py
+    nat64_pub = "64:ff9b::8.8.8.8"
+    nat64_local = "64:ff9b:1::8.8.8.8"
+    sixtofour_pub = "2002:0808:0808::1"
+    teredo_imds = "2001:0000:4136:e378:8000:63bf:5601:5601"
+    teredo_pub = "2001:0000:4136:e378:8000:63bf:f7f7:f7f7"
+
+    for addr in (nat64_pub, nat64_local, sixtofour_pub, teredo_imds, teredo_pub):
+        assert _is_forbidden_kms_ip(ipaddress.ip_address(addr), allow_private_or_loopback=False)[0]
+        with pytest.raises(LLMAdapterConfigError):
+            _validate_ip_address(addr, allow_loopback=False, allow_private_network=False)
+
+    # RFC 8215 & Teredo-wrapping-IMDS MUST remain blocked even when allow_private_network=True
+    for always_blocked in (nat64_local, teredo_imds):
+        assert _is_forbidden_kms_ip(ipaddress.ip_address(always_blocked), allow_private_or_loopback=True)[0]
+        with pytest.raises(LLMAdapterConfigError):
+            _validate_ip_address(always_blocked, allow_loopback=True, allow_private_network=True)
+
+    # RFC 6052 NAT64 wrapping public IP is allowed only when allow_private_network=True
+    _validate_ip_address(nat64_pub, allow_loopback=False, allow_private_network=True)
+
+    # 3. Sidecar /health == /api/health probe idempotency, telemetry exclusion, asset bucket, & duplicate Host 403
+    app = create_sidecar_app()
+    client = TestClient(app)
+    h1 = client.get("/health")
+    h2 = client.get("/api/health")
+    assert h1.status_code == 200 and h2.status_code == 200
+    assert h1.json() == h2.json()
+    assert "uptime_seconds" not in h1.json()["runtime_telemetry"]
+
+    # Health probes MUST NOT pollute runtime telemetry request counts
+    rt_before = client.get("/v1/telemetry/runtime").json()
+    assert "uptime_seconds" in rt_before
+    count_before = rt_before["requests_total"]
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/health").status_code == 200
+    rt_after = client.get("/v1/telemetry/runtime").json()
+    # Only the intermediate GET /v1/telemetry/runtime itself increments requests_total (+1)
+    assert rt_after["requests_total"] == count_before + 1
+
+    # Missing inspector asset collapses into /inspector/assets/{asset}
+    r_asset = client.get("/inspector/assets/missing-secret-name.js")
+    assert r_asset.status_code == 404
+    rt_asset = client.get("/v1/telemetry/runtime").json()
+    assert "missing-secret-name.js" not in str(rt_asset)
+    assert any(err["route_bucket"] == "/inspector/assets/{asset}" for err in rt_asset["recent_errors"])
+
+    # Wire-level duplicate Host headers sent directly through ASGI MUST fail closed with 403 DUPLICATE_HOST_HEADER
+    async def _call_duplicate_host() -> tuple[int, dict[str, Any]]:
+        status_code = 0
+        body_chunks: list[bytes] = []
+
+        async def _receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(message: MutableMapping[str, Any]) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+            elif message["type"] == "http.response.body":
+                body_chunks.append(bytes(message.get("body", b"")))
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/v1/public-key",
+            "raw_path": b"/v1/public-key",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"127.0.0.1:8000"),
+                (b"host", b"evil.example"),
+            ],
+            "server": ("127.0.0.1", 8000),
+            "client": ("127.0.0.1", 55555),
+        }
+        await app(scope, _receive, _send)
+        return status_code, cast(dict[str, Any], loads_strict_json(b"".join(body_chunks)))
+
+    dup_status, dup_body = asyncio.run(_call_duplicate_host())
+    assert dup_status == 403
+    assert dup_body["error_code"] == "DUPLICATE_HOST_HEADER"

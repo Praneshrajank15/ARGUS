@@ -976,18 +976,6 @@ def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
                     "claim_id": "CLM-OWN-1",
                 }
             ],
-            "typed_holes": [
-                {
-                    "hole_id": "HOLE-MLRO-01",
-                    "hole_kind": "QUALITATIVE_SUSPICION_OVERRIDE",
-                    "section": "WHY",
-                    "summary": "MLRO confirmation of intentional sub-CTR wire fragmentation under 31 U.S.C. 5324.",
-                    "required_approver_role": "MLRO",
-                    "statutory_basis": "31 U.S.C. 5324",
-                    "resolved_by": "mlro-independent-alice",
-                    "resolution_rationale": "Independent MLRO confirmed no trade invoice justifies three same-day $9,500 wires.",
-                }
-            ],
             "methodology_note": "Deterministic ClaimIR structuring proof over Unit21 wire export.",
         },
     }
@@ -1073,7 +1061,7 @@ def materialize_starter_workspace(out_dir: Path) -> dict[str, Any]:
         raise DemoIntegrityError(f"Starter workspace self-verification failed: {audit.errors}")
 
     quickstart = "\n".join([
-        "argus-verify v2.8 — 60-Second BYO-Data 7-Morphism Starter Workspace",
+        "argus-verify v2.9 — 60-Second BYO-Data 7-Morphism Starter Workspace",
         "====================================================================",
         "",
         "1. Dry-run TMS CSV intake conservation (auto-detects Unit21, Sardine, Hummingbird, Actimize, PPSI, Chainalysis, Stripe):",

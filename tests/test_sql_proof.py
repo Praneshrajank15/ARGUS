@@ -1091,12 +1091,19 @@ def test_advanced_sql_dialects_bounds_and_bundle_pinning_edges(
     assert "SQL_LIMIT_TRUNCATION" in _codes(cert_in)
     assert cert_in.omitted_row_count > 0
 
-    # INTERSECT, CTE column lists + MATERIALIZED / NOT MATERIALIZED, schema.table, named :param, scientific number
+    # INTERSECT fails closed with SQL_SET_INTERSECT_OMISSION (v2.9 M305); clean schema.table passes
     cert_int = audit_sql_query(
         "SELECT id, amount, currency FROM main.transactions INTERSECT SELECT id, amount, currency FROM transactions",
         aml_conn,
     )
-    assert cert_int.passed is True, cert_int.violations
+    assert cert_int.status == "INCOMPLETE_FAIL_CLOSED"
+    assert "SQL_SET_INTERSECT_OMISSION" in _codes(cert_int)
+
+    cert_schema = audit_sql_query(
+        "SELECT id, amount, currency FROM main.transactions",
+        aml_conn,
+    )
+    assert cert_schema.passed is True, cert_schema.violations
 
     cert_cte_mat = audit_sql_query(
         """

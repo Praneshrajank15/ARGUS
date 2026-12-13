@@ -3743,7 +3743,7 @@ def _journey_j28_pi_queue_completeness_and_dossier(
     inject_fault: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """J28: BSA/IT Auditor proves 100% SCITT alert queue completeness (pi_QUEUE) with zero tipping-off leak."""
-    from argus_verify.bundle import compile_signed_bundle, write_bundle_zip
+    from argus_verify.bundle import compile_signed_bundle, sign_approval_envelope, write_bundle_zip
     from argus_verify.claim_ir import (
         AggregateMetricBinding,
         ClaimIR,
@@ -3765,6 +3765,7 @@ def _journey_j28_pi_queue_completeness_and_dossier(
     from argus_verify.verifier import VerificationPolicy
 
     comp = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
     log_s = Ed25519Signer.generate()
     tlog = TransparencyLog("j28-queue-scitt", log_s)
     pack = us_bsa_institutional_policy_pack()
@@ -3824,8 +3825,15 @@ def _journey_j28_pi_queue_completeness_and_dossier(
 
     b1 = compile_signed_bundle(prop_sar, led_sar, comp, policy=vpol, include_fincen_xml=False, transparency_log=tlog, compiled_at_utc="2026-06-16T09:00:00Z")
     b2 = compile_signed_bundle(prop_ben, led_ben, comp, policy=vpol, include_fincen_xml=False, transparency_log=tlog, compiled_at_utc="2026-06-16T10:00:00Z")
+    approval_b1 = sign_approval_envelope(
+        b1,
+        reviewer_id="mlro-j28",
+        reviewer_signer=mlro,
+        current_ledger_digest=b1.ledger_digest,
+        review_note="Independent MLRO cryptographic resolution of J28 TypedHole H1.",
+    )
     bdir = tmp / "bundles"
-    z1 = write_bundle_zip(b1, bdir / "c1.zip")
+    z1 = write_bundle_zip(b1, bdir / "c1.zip", approval=approval_b1)
     z2 = write_bundle_zip(b2, bdir / "c2.zip")
     if inject_fault:
         z2.unlink()  # Simulate advisory-mode bypass dropping alert J28-CASE-2
@@ -3873,12 +3881,18 @@ def _journey_j28_pi_queue_completeness_and_dossier(
         audience="PUBLIC_SCITT_VERIFIER",
         bundle_zip_paths=(z1, z2),
         compiler_public_key_pem=comp.public_key_pem(),
+        reviewer_public_key_pem=mlro.public_key_pem(),
         queue_completeness_cert=qcert_obj,
         signer=comp,
     )
     dos_dir = tmp / "j28_dossier"
     export_mrm_examination_dossier(dos, dos_dir)
-    ok_d, errs_d, _ = verify_mrm_examination_dossier(dos_dir, public_key_pem=comp.public_key_pem(), expected_audience="PUBLIC_SCITT_VERIFIER")
+    ok_d, errs_d, _ = verify_mrm_examination_dossier(
+        dos_dir,
+        public_key_pem=comp.public_key_pem(),
+        reviewer_public_key_pem=mlro.public_key_pem(),
+        expected_audience="PUBLIC_SCITT_VERIFIER",
+    )
     assert ok_d and not errs_d
 
     return (
@@ -4289,9 +4303,12 @@ def _journey_j33_hybrid_pqc_sidecar_flight_recorder_and_queue_sla(
     app = create_sidecar_app(compiler_signer=signer)
     client = TestClient(app)
 
-    # Verify independent witness + Host DNS-rebinding + zero-PII runtime telemetry
+    # Verify independent witness, deterministic /health == /api/health parity, Host DNS-rebinding & zero-PII telemetry
     assert app.state.witness.signer.key_id != signer.key_id
-    assert client.get("/health").status_code == 200
+    r_h1 = client.get("/health")
+    r_h2 = client.get("/api/health")
+    assert r_h1.status_code == 200 and r_h1.json() == r_h2.json()
+    assert client.get("/v1/public-key").status_code == 200
     r_bad_host = client.get("/v1/public-key", headers={"Host": "attacker.rebind.invalid", "X-Request-ID": "j33-req-1"})
     assert r_bad_host.status_code == 403 and r_bad_host.json()["error_code"] == "UNTRUSTED_HOST_HEADER"
     rt = client.get("/v1/telemetry/runtime").json()

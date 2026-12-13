@@ -279,7 +279,6 @@ class _RuntimeTelemetry:
         with self._lock:
             samples = list(self._latency_samples_ms)
             return {
-                "uptime_seconds": round(max(0.0, time.monotonic() - self._started_monotonic), 2),
                 "requests_total": self._requests_total,
                 "errors_total": self._errors_total,
                 "p95_latency_ms": self._percentile(samples, 0.95),
@@ -697,7 +696,10 @@ class _HardenedSidecarASGIMiddleware:
                     started_monotonic=started_monotonic,
                 )
         finally:
-            if not sent_too_large and self.telemetry is not None:
+            is_ok_health_probe = (
+                method in ("GET", "HEAD") and path in _OPEN_HEALTH_PATHS and observed_status_code < 400
+            )
+            if not sent_too_large and not is_ok_health_probe and self.telemetry is not None:
                 err_code_val: str | None = None
                 if observed_status_code >= 400 and isinstance(scope_state, dict):
                     raw_ec = scope_state.get("error_code")
