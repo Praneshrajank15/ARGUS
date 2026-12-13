@@ -11,7 +11,6 @@ Pure Python stdlib `xml.etree.ElementTree` implementation (zero extra dependenci
 """
 from __future__ import annotations
 
-import json
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
@@ -21,7 +20,16 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
-from .canonical import canonical_digest, decimal_string, exact_sum, parse_utc_timestamp, sha256_hex
+from .canonical import (
+    CanonicalError,
+    canonical_digest,
+    decimal_string,
+    decode_safe_xml_text,
+    exact_sum,
+    loads_strict_json,
+    parse_utc_timestamp,
+    sha256_hex,
+)
 from .fincen_xml import is_digital_wallet_address
 from .ledger import CanonicalLedger
 from .proposer import ProposedInvestigation
@@ -75,12 +83,6 @@ TYPOLOGY_TO_GOAML_INDICATORS: dict[str, str] = {
     "STABLECOIN_LAYERING": "STR_CRYPTO_LAYERING",
     "OTHER_SUSPICIOUS": "STR_OTHER_SUSPICIOUS",
 }
-
-
-def _reject_goaml_float(raw: str) -> Any:
-    raise ValueError(
-        f"Binary IEEE-754 float {raw!r} rejected in GoAMLReportingEntityConfig: encode numeric strings explicitly"
-    )
 
 
 def _is_placeholder_rentity_id(raw_id: str | None) -> bool:
@@ -198,14 +200,7 @@ def load_goaml_reporting_entity_config(
         return source
     if isinstance(source, Mapping):
         return GoAMLReportingEntityConfig.from_dict(source)
-    raw_bytes = Path(source).read_bytes()
-    if b"\x00" in raw_bytes:
-        raise ValueError("NUL byte rejected in goAML config JSON")
-    parsed = json.loads(
-        raw_bytes.decode("utf-8"),
-        parse_float=_reject_goaml_float,
-        parse_constant=_reject_goaml_float,
-    )
+    parsed = loads_strict_json(Path(source).read_bytes())
     if not isinstance(parsed, Mapping):
         raise ValueError("goAML reporting entity config JSON must decode to an object")
     return GoAMLReportingEntityConfig.from_dict(parsed)
@@ -467,28 +462,20 @@ def validate_goaml_str_xml(
             filing_readiness="DRAFT_PLACEHOLDER_RENTITY",
             placeholder_warnings=("Empty payload",),
         )
-    if b"\x00" in raw:
+    # Hard XXE / DTD defense across UTF-8, UTF-16, UTF-32 & NUL smuggling (M281 target)
+    try:
+        xml_text = decode_safe_xml_text(raw)
+    except CanonicalError as exc:
         return GoAMLValidationResult(
             valid=False,
-            errors=("NUL byte rejected in goAML STR XML payload",),
-            warnings=(),
-            filing_readiness="DRAFT_PLACEHOLDER_RENTITY",
-            placeholder_warnings=(),
-        )
-
-    # Hard XXE / DTD defense (M281 target)
-    upper_raw = raw.upper()
-    if b"<!DOCTYPE" in upper_raw or b"<!ENTITY" in upper_raw:
-        return GoAMLValidationResult(
-            valid=False,
-            errors=("XXE/DTD declaration (<!DOCTYPE or <!ENTITY) strictly forbidden in goAML STR XML",),
+            errors=(str(exc),),
             warnings=(),
             filing_readiness="DRAFT_PLACEHOLDER_RENTITY",
             placeholder_warnings=(),
         )
 
     try:
-        root = ET.fromstring(raw)
+        root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         return GoAMLValidationResult(
             valid=False,

@@ -590,6 +590,8 @@ def verify_314b_exchange(
             errors.append(
                 f"Responder Section 314(b) registration {res_c.fincen_314b_notice_id} expired/inactive at {resp.issued_at_utc}"
             )
+        if resp.responder_institution_id != res_c.institution_id or resp.responder_notice_id != res_c.fincen_314b_notice_id:
+            errors.append("Response responder identity/notice_id diverges from responder_cert")
         if resp.inquiry_digest != recomputed_inq or resp.inquiry_id != inq.inquiry_id:
             errors.append("Section 314(b) response is not cryptographically bound to inquiry_digest")
         if not set(resp.matched_subject_tokens).issubset(set(inq.blinded_subject_tokens)):
@@ -608,6 +610,8 @@ def verify_314b_exchange(
             errors.append(f"Section 314(b) response signature invalid: {err_rsig or 'signed_digest mismatch'}")
         try:
             _assert_no_sar_tipping_off_text(resp.response_summary, field_label="response.response_summary")
+            for typ in resp.corroborated_typologies:
+                _assert_no_sar_tipping_off_text(typ, field_label="response.corroborated_typologies")
         except TippingOffViolationError as exc:
             errors.append(str(exc))
 
@@ -941,7 +945,19 @@ def audit_travel_rule_ivms101(
             if not elig or tx.event_type != "TRANSFER":
                 continue
             l_usd = _to_usd_amount(Decimal(tx.amount), tx.currency, fx_rates_to_usd)
-            if l_usd is not None and l_usd >= threshold and tx_id not in seen_tx_ids:
+            if l_usd is None:
+                violations.append(
+                    TravelRuleViolation(
+                        code="TRAVEL_RULE_UNMAPPED_CURRENCY",
+                        tx_id=tx_id,
+                        citation=citation,
+                        message=(
+                            f"Cannot compute USD Travel Rule threshold for unmapped ledger transfer "
+                            f"currency '{tx.currency}' (supply explicit fx_rates_to_usd)"
+                        ),
+                    )
+                )
+            elif l_usd >= threshold and tx_id not in seen_tx_ids:
                 violations.append(
                     TravelRuleViolation(
                         code="TRAVEL_RULE_UNCOVERED_LEDGER_TRANSFER",

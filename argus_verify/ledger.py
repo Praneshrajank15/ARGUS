@@ -653,15 +653,62 @@ def verify_sql_certificate_ledger_parity(
 ) -> None:
     """Verify exact row-count, currency-total, and ROW_MULTISET_V1 parity between a SQL proof and ledger transactions."""
     has_collapsed_paired = any(tx.posting_leg == "PAIRED" for tx in transactions)
+    collapsed_buckets: dict[str, list[Decimal]] = {}
+    row_tuples: list[tuple[str, str, str]] = []
+    for tx in transactions:
+        tx_amt = Decimal(tx.amount)
+        collapsed_buckets.setdefault(tx.currency, []).append(tx_amt)
+        row_tuples.append((tx.id, tx.currency, decimal_string(tx_amt)))
+    collapsed_totals = {
+        ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(collapsed_buckets.items())
+    }
+
     if has_collapsed_paired:
-        max_uncollapsed = sum(2 if tx.posting_leg == "PAIRED" else 1 for tx in transactions)
-        if not (len(transactions) <= cert_obj.returned_row_count <= max_uncollapsed):
-            raise LedgerIntegrityError(
-                f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
-                f"certificate returned {cert_obj.returned_row_count} row(s), "
-                f"incompatible with {len(transactions)} collapsed transaction(s) (max {max_uncollapsed} raw legs)"
-            )
-        return
+        uncollapsed_row_count = sum(2 if tx.posting_leg == "PAIRED" else 1 for tx in transactions)
+        uncollapsed_buckets: dict[str, list[Decimal]] = {}
+        for tx in transactions:
+            tx_amt = Decimal(tx.amount)
+            uncollapsed_buckets.setdefault(tx.currency, []).append(tx_amt)
+            if tx.posting_leg == "PAIRED":
+                if tx.fx_counter_currency and tx.fx_counter_amount:
+                    uncollapsed_buckets.setdefault(tx.fx_counter_currency, []).append(
+                        Decimal(tx.fx_counter_amount)
+                    )
+                else:
+                    uncollapsed_buckets.setdefault(tx.currency, []).append(tx_amt)
+        uncollapsed_totals = {
+            ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(uncollapsed_buckets.items())
+        }
+        matches_uncollapsed = (
+            cert_obj.returned_row_count == uncollapsed_row_count
+            and cert_obj.returned_amount_by_currency == uncollapsed_totals
+        )
+        matches_collapsed = (
+            cert_obj.returned_row_count == len(transactions)
+            and cert_obj.returned_amount_by_currency == collapsed_totals
+        )
+        if matches_uncollapsed:
+            return
+        if matches_collapsed:
+            if cert_obj.result_set_mode == "ROW_MULTISET_V1":
+                _, ledger_rs_digest = compute_result_set_digest(
+                    row_count=len(transactions),
+                    totals_by_currency=collapsed_totals,
+                    row_tuples=row_tuples,
+                )
+                if ledger_rs_digest != cert_obj.result_set_digest:
+                    raise LedgerIntegrityError(
+                        "SQL-to-Ledger parity violation (bait-and-switch blocked): "
+                        "collapsed PAIRED ROW_MULTISET_V1 digest diverges from SQLCompletenessCertificate"
+                    )
+            return
+        raise LedgerIntegrityError(
+            f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
+            f"certificate returned {cert_obj.returned_row_count} row(s) with totals "
+            f"{cert_obj.returned_amount_by_currency}, incompatible with {len(transactions)} collapsed "
+            f"PAIRED transaction(s) (expected raw {uncollapsed_row_count} rows / {uncollapsed_totals} "
+            f"or pre-collapsed {len(transactions)} rows / {collapsed_totals})"
+        )
 
     if len(transactions) != cert_obj.returned_row_count:
         raise LedgerIntegrityError(
@@ -669,25 +716,16 @@ def verify_sql_certificate_ledger_parity(
             f"certificate returned {cert_obj.returned_row_count} row(s), "
             f"but CanonicalLedger received {len(transactions)} transaction(s)"
         )
-    raw_buckets: dict[str, list[Decimal]] = {}
-    row_tuples: list[tuple[str, str, str]] = []
-    for tx in transactions:
-        tx_amt = Decimal(tx.amount)
-        raw_buckets.setdefault(tx.currency, []).append(tx_amt)
-        row_tuples.append((tx.id, tx.currency, decimal_string(tx_amt)))
-    raw_totals = {
-        ccy: decimal_string(exact_sum(vals)) for ccy, vals in sorted(raw_buckets.items())
-    }
-    if raw_totals != cert_obj.returned_amount_by_currency:
+    if collapsed_totals != cert_obj.returned_amount_by_currency:
         raise LedgerIntegrityError(
             f"SQL-to-Ledger parity violation (bait-and-switch blocked): "
             f"certificate totals {cert_obj.returned_amount_by_currency} do not match "
-            f"ingested transaction totals {raw_totals}"
+            f"ingested transaction totals {collapsed_totals}"
         )
     if cert_obj.result_set_mode == "ROW_MULTISET_V1":
         _, ledger_rs_digest = compute_result_set_digest(
             row_count=len(transactions),
-            totals_by_currency=raw_totals,
+            totals_by_currency=collapsed_totals,
             row_tuples=row_tuples,
         )
         if ledger_rs_digest != cert_obj.result_set_digest:

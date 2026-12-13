@@ -456,21 +456,29 @@ def prove_alert_queue_completeness(
             )
             continue
 
-        # Verify receipt signature via InstitutionalTrustRoot or explicit compiler_public_key_pem
+        # Always verify audit_receipt structural digest & signature envelope presence (fail closed on unsigned fake receipts)
         receipt = proof.scitt_leaf_payload
-        if compiler_public_key_pem is not None or trust_root is not None:
-            rec_body = {k: v for k, v in receipt.items() if k not in ("receipt_digest", "receipt_signature")}
-            rec_digest = canonical_digest(rec_body, domain=RECEIPT_DIGEST_DOMAIN)
-            rec_sig = receipt.get("receipt_signature")
-            if rec_digest != receipt.get("receipt_digest") or not isinstance(rec_sig, Mapping):
-                violations.append(
-                    QueueViolation(
-                        code="QUEUE_RECEIPT_SIGNATURE_INVALID",
-                        case_id=label_case,
-                        message="Audit receipt digest or signature structure invalid",
-                    )
+        rec_body = {k: v for k, v in receipt.items() if k not in ("receipt_digest", "receipt_signature")}
+        rec_digest = canonical_digest(rec_body, domain=RECEIPT_DIGEST_DOMAIN)
+        rec_sig = receipt.get("receipt_signature")
+        if (
+            rec_digest != receipt.get("receipt_digest")
+            or not isinstance(rec_sig, Mapping)
+            or not str(rec_sig.get("key_id") or "").strip()
+            or not (
+                str(rec_sig.get("signature_b64") or "").strip()
+                or str(rec_sig.get("ed25519_signature_b64") or "").strip()
+            )
+        ):
+            violations.append(
+                QueueViolation(
+                    code="QUEUE_RECEIPT_SIGNATURE_INVALID",
+                    case_id=label_case,
+                    message="Audit receipt digest or cryptographic signature envelope missing or invalid",
                 )
-                continue
+            )
+            continue
+        if compiler_public_key_pem is not None or trust_root is not None:
             sig_dict = {str(k): str(v) for k, v in rec_sig.items()}
             if trust_root is not None:
                 t_ver = trust_root.verify_role_signature(
@@ -636,6 +644,7 @@ def prove_alert_queue_completeness(
             "ledger_digest": disclosed_ledger_digest,
             "policy_digest": disclosed_policy_digest,
             "compiled_at_utc": receipt.get("compiled_at_utc"),
+            "sth_timestamp_utc": inc.sth.timestamp_utc,
             "bundle_id": proof.bundle_id,
             "leaf_index": inc.leaf_index,
         }
@@ -749,42 +758,72 @@ def prove_alert_queue_completeness(
                 )
                 continue
 
-        # 31 CFR § 1020.320(b)(3) 30-day statutory clock check (M274 target)
+        # 31 CFR § 1020.320(b)(3) 30-day statutory clock check (M274 target — mandatory compiled_at_utc + SCITT STH bound)
         comp_raw = rec_info.get("compiled_at_utc")
-        if isinstance(comp_raw, str) and comp_raw.strip():
+        sth_raw = rec_info.get("sth_timestamp_utc")
+        if not isinstance(comp_raw, str) or not comp_raw.strip():
+            violations.append(
+                QueueViolation(
+                    code="QUEUE_MISSING_COMPILED_TIMESTAMP",
+                    case_id=case_id,
+                    message=(
+                        f"Case '{case_id}' audit receipt omits mandatory compiled_at_utc; "
+                        "cannot verify 31 CFR 1020.320(b)(3) 30-day statutory SLA"
+                    ),
+                    expected="ISO-8601 UTC compiled_at_utc",
+                    observed="MISSING",
+                )
+            )
+            continue
+        try:
             alert_dt = parse_utc_timestamp(alert.alerted_at_utc)
             comp_dt = parse_utc_timestamp(comp_raw)
-            delta = comp_dt - alert_dt
-            if delta.total_seconds() < 0:
-                violations.append(
-                    QueueViolation(
-                        code="DECISION_PRECEDES_ALERT_TIMESTAMP",
-                        case_id=case_id,
-                        message=(
-                            f"Decision timestamp ({comp_raw}) precedes upstream alert timestamp ({alert.alerted_at_utc})"
-                        ),
-                        expected=f">= {alert.alerted_at_utc}",
-                        observed=comp_raw,
-                    )
+            sth_dt = parse_utc_timestamp(str(sth_raw)) if isinstance(sth_raw, str) and sth_raw.strip() else comp_dt
+        except Exception as exc:
+            violations.append(
+                QueueViolation(
+                    code="QUEUE_MISSING_COMPILED_TIMESTAMP",
+                    case_id=case_id,
+                    message=f"Case '{case_id}' carries invalid decision/SCITT timestamp: {exc}",
+                    expected="Valid ISO-8601 UTC timestamp",
+                    observed=str(comp_raw),
                 )
-                continue
-            if delta > max_delta:
-                obs_hours = round(delta.total_seconds() / 3600.0, 2)
-                max_latency_s = max(max_latency_s, delta.total_seconds())
-                violations.append(
-                    QueueViolation(
-                        code="STATUTORY_30_DAY_SLA_BREACH",
-                        case_id=case_id,
-                        message=(
-                            f"Case '{case_id}' decision latency ({obs_hours}h) exceeds statutory SLA "
-                            f"({max_decision_latency_hours}h / 31 CFR 1020.320(b)(3))"
-                        ),
-                        expected=f"<= {max_decision_latency_hours}h",
-                        observed=f"{obs_hours}h",
-                    )
+            )
+            continue
+        delta_comp = comp_dt - alert_dt
+        delta_sth = sth_dt - alert_dt
+        if delta_comp.total_seconds() < 0 or delta_sth.total_seconds() < 0:
+            earliest_obs = comp_raw if delta_comp <= delta_sth else str(sth_raw)
+            violations.append(
+                QueueViolation(
+                    code="DECISION_PRECEDES_ALERT_TIMESTAMP",
+                    case_id=case_id,
+                    message=(
+                        f"Decision/SCITT timestamp ({earliest_obs}) precedes upstream alert timestamp ({alert.alerted_at_utc})"
+                    ),
+                    expected=f">= {alert.alerted_at_utc}",
+                    observed=earliest_obs,
                 )
-                continue
-            max_latency_s = max(max_latency_s, delta.total_seconds())
+            )
+            continue
+        eff_delta = max(delta_comp, delta_sth)
+        if eff_delta > max_delta:
+            obs_hours = round(eff_delta.total_seconds() / 3600.0, 2)
+            max_latency_s = max(max_latency_s, eff_delta.total_seconds())
+            violations.append(
+                QueueViolation(
+                    code="STATUTORY_30_DAY_SLA_BREACH",
+                    case_id=case_id,
+                    message=(
+                        f"Case '{case_id}' decision/SCITT latency ({obs_hours}h) exceeds statutory SLA "
+                        f"({max_decision_latency_hours}h / 31 CFR 1020.320(b)(3))"
+                    ),
+                    expected=f"<= {max_decision_latency_hours}h",
+                    observed=f"{obs_hours}h",
+                )
+            )
+            continue
+        max_latency_s = max(max_latency_s, eff_delta.total_seconds())
 
         verified_count += 1
 

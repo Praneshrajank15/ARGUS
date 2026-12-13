@@ -308,6 +308,7 @@ class VerificationPolicy:
     agent_trace: AgentInvestigationTrace | Mapping[str, Any] | None = None
     agent_trace_public_key_pem: bytes | None = None
     require_signed_agent_trace: bool = False
+    authenticated_mlro_reviewer_id: str | None = None
     allowed_reference_amounts: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {
             "USD": ("10000",),
@@ -716,6 +717,7 @@ def _verify_claim_ir_trace_and_holes(
             pol.agent_trace,
             public_key_pem=pol.agent_trace_public_key_pem,
             require_signature=pol.require_signed_agent_trace,
+            authenticated_mlro_reviewer_id=pol.authenticated_mlro_reviewer_id,
         ):
             violations.append(
                 Violation(

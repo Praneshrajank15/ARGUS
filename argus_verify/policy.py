@@ -1261,15 +1261,12 @@ def extract_subject_policy_metrics(
     completeness_report: CompletenessReport | None = None,
 ) -> dict[str, SubjectMetricSnapshot]:
     """Deterministically extract exact-Decimal subject metrics per currency + USD_EQUIV from pinned ledger."""
-    w_start = proposal.declared_window_start_utc
-    w_end = proposal.declared_window_end_utc
-    subject_accts = resolve_subject_accounts(
-        proposal.subject_id, ledger, window_start=w_start, window_end=w_end
-    )
+    # Resolve full-history subject & UBO account universes; `_acct_active_for_subject` and
+    # `_acct_active_for_ubo` enforce exact per-transaction `owners_at(aid, ev_dt)` temporal ownership
+    # so declaring an out-of-relationship or inverted window can never erase statutory floor activity.
+    subject_accts = resolve_subject_accounts(proposal.subject_id, ledger)
     subject_acct_set = set(subject_accts)
-    ubo_accts, owner_entities = resolve_ubo_cluster_accounts(
-        proposal.subject_id, ledger, window_start=w_start, window_end=w_end
-    )
+    ubo_accts, owner_entities = resolve_ubo_cluster_accounts(proposal.subject_id, ledger)
 
     subj_txs_by_cur: dict[str, list[tuple[TransactionRecord, Decimal]]] = {}
     ubo_txs_by_cur: dict[str, list[tuple[TransactionRecord, Decimal]]] = {}

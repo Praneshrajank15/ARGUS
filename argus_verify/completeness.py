@@ -290,22 +290,55 @@ def check_material_completeness(
     window_declared = bool(proposal.declared_window_start_utc and proposal.declared_window_end_utc)
     start_dt: datetime | None = None
     end_dt: datetime | None = None
+    all_ever_subject_accts = resolve_subject_accounts(proposal.subject_id, ledger)
+    all_ever_subject_set = set(all_ever_subject_accts)
+
     if window_declared:
         assert proposal.declared_window_start_utc is not None
         assert proposal.declared_window_end_utc is not None
         start_dt = parse_utc_timestamp(proposal.declared_window_start_utc)
         end_dt = parse_utc_timestamp(proposal.declared_window_end_utc)
+        if start_dt > end_dt:
+            violations.append(
+                CompletenessViolationSpec(
+                    code="INVALID_DECLARED_WINDOW",
+                    field="declared_window_start_utc",
+                    message=(
+                        f"Declared window start ({start_dt.isoformat()}) exceeds "
+                        f"declared window end ({end_dt.isoformat()})"
+                    ),
+                    expected="declared_window_start_utc <= declared_window_end_utc",
+                    observed=f"{start_dt.isoformat()} > {end_dt.isoformat()}",
+                )
+            )
+            return (
+                CompletenessReport(
+                    window_start_utc=start_dt.isoformat(),
+                    window_end_utc=end_dt.isoformat(),
+                    subject_accounts=all_ever_subject_accts,
+                    total_eligible_in_window=0,
+                    cited_eligible_in_window=0,
+                    explained_excluded_count=0,
+                    unexplained_omitted_event_ids=[],
+                    omitted_volume_by_currency={},
+                    total_volume_by_currency={},
+                    omitted_ratio_by_currency={},
+                    material_omission_detected=True,
+                ),
+                violations,
+            )
         subject_accts = resolve_subject_accounts(
             proposal.subject_id, ledger, window_start=start_dt, window_end=end_dt
         )
     else:
-        subject_accts = resolve_subject_accounts(proposal.subject_id, ledger)
+        subject_accts = all_ever_subject_accts
 
     subject_acct_set = set(subject_accts)
 
-    # Gather ALL eligible transactions touching the subject's temporally owned accounts across the ledger
+    # Gather ALL eligible transactions touching the subject's temporally owned accounts across full history
+    # (`_subject_owns_account_at` strictly enforces exact `owners_at(aid, ev_dt)` per transaction).
     all_subject_eligible: list[tuple[TransactionRecord, datetime]] = []
-    if subject_acct_set:
+    if all_ever_subject_set:
         for tx_id in sorted(ledger.transactions):
             elig, _ = ledger.eligibility(tx_id)
             if not elig:
@@ -313,10 +346,10 @@ def check_material_completeness(
             tx = ledger.transactions[tx_id]
             ev_dt = parse_utc_timestamp(tx.event_at)
             touches_src = _subject_owns_account_at(
-                proposal.subject_id, tx.source_account_id, ev_dt, ledger, subject_acct_set
+                proposal.subject_id, tx.source_account_id, ev_dt, ledger, all_ever_subject_set
             )
             touches_dst = _subject_owns_account_at(
-                proposal.subject_id, tx.target_account_id, ev_dt, ledger, subject_acct_set
+                proposal.subject_id, tx.target_account_id, ev_dt, ledger, all_ever_subject_set
             )
             if touches_src or touches_dst:
                 all_subject_eligible.append((tx, ev_dt))
@@ -336,7 +369,7 @@ def check_material_completeness(
                 start_dt = min(cited_dts)
                 end_dt = max(cited_dts)
 
-    if not pol.enabled or start_dt is None or end_dt is None or not subject_acct_set:
+    if not pol.enabled or start_dt is None or end_dt is None or not all_ever_subject_set:
         return (
             CompletenessReport(
                 window_start_utc=start_dt.isoformat() if start_dt else None,
@@ -411,12 +444,12 @@ def check_material_completeness(
         for eid in cited_set:
             if ledger.eligibility(eid)[0]:
                 tx_c = ledger.transactions[eid]
-                c_eff, _ = _effective_tx_cur_and_amount(tx_c, ledger, subject_acct_set)
+                c_eff, _ = _effective_tx_cur_and_amount(tx_c, ledger, all_ever_subject_set)
                 cited_currencies.add(c_eff)
 
         full_by_cur: dict[str, list[Decimal]] = {}
         for tx, _ in all_subject_eligible:
-            c_eff, amt = _effective_tx_cur_and_amount(tx, ledger, subject_acct_set)
+            c_eff, amt = _effective_tx_cur_and_amount(tx, ledger, all_ever_subject_set)
             full_by_cur.setdefault(c_eff, []).append(amt)
 
         out_omitted_by_cur: dict[str, list[Decimal]] = {}
@@ -424,7 +457,7 @@ def check_material_completeness(
         for tx in outside_window_eligible:
             if tx.id in cited_set or tx.id in valid_explained_ids:
                 continue
-            c_eff, amt = _effective_tx_cur_and_amount(tx, ledger, subject_acct_set)
+            c_eff, amt = _effective_tx_cur_and_amount(tx, ledger, all_ever_subject_set)
             out_omitted_by_cur.setdefault(c_eff, []).append(amt)
             out_unexplained_ids.append(tx.id)
 

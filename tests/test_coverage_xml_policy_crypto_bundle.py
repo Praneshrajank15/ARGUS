@@ -69,7 +69,6 @@ from argus_verify.fincen_xml import FINCEN_NS, FilingInstitutionConfig
 from argus_verify.goaml_xml import (
     _has_placeholder_entity_name,
     _is_placeholder_rentity_id,
-    _reject_goaml_float,
     load_goaml_reporting_entity_config,
 )
 from argus_verify.policy import PolicyRule, parse_policy_expr
@@ -190,8 +189,6 @@ def _structuring_case(
 
 def test_goaml_config_compiler_and_validator_all_error_paths(tmp_path: Path) -> None:
     """Exercise every config, compiler, XXE, schema, wallet, and total guard in goaml_xml.py."""
-    with pytest.raises(ValueError, match="IEEE-754"):
-        _reject_goaml_float("1.5")
     assert _is_placeholder_rentity_id("") is True
     assert _is_placeholder_rentity_id("0000000") is True
     assert _is_placeholder_rentity_id("DE-BANK-42") is False

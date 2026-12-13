@@ -2304,7 +2304,8 @@ class _ReadOnlyWarehouseRunner:
             else:
                 if not path_obj.exists():
                     raise SQLProofError(f"SQLite database file not found: {path_obj}")
-                uri = f"file:{path_obj.resolve().as_posix()}?mode=ro"
+                escaped = path_obj.resolve().as_posix().replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+                uri = f"file:{escaped}?mode=ro"
                 self._sqlite_conn = sqlite3.connect(uri, uri=True)
                 self._owns_conn = True
         elif type(warehouse).__module__.startswith("duckdb"):
@@ -2580,7 +2581,8 @@ def load_csv_tables_to_readonly_sqlite(
 
     if db_path is not None:
         conn.close()
-        ro_uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+        escaped_db = db_path.resolve().as_posix().replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+        ro_uri = f"file:{escaped_db}?mode=ro"
         ro_conn = sqlite3.connect(ro_uri, uri=True)
         ro_conn.execute("PRAGMA query_only = ON")
         return ro_conn
@@ -3825,7 +3827,9 @@ def audit_sql_query(
             signer=signer,
         )
 
-    if "EXCEPT" in set_ops:
+    if "EXCEPT" in set_ops or "INTERSECT" in set_ops:
+        op_name = "EXCEPT" if "EXCEPT" in set_ops else "INTERSECT"
+        viol_code = "SQL_UNVERIFIABLE_COMPLEX_QUERY" if op_name == "EXCEPT" else "SQL_SET_INTERSECT_OMISSION"
         return _build_certificate(
             status="INCOMPLETE_FAIL_CLOSED",
             audited_at_utc=audit_ts,
@@ -3834,7 +3838,13 @@ def audit_sql_query(
             warehouse_schema_digest=fallback_schema_digest,
             base_table=cfg.base_table or "UNKNOWN",
             pk_column=cfg.pk_column,
-            violations=[SQLProofViolation(code="SQL_UNVERIFIABLE_COMPLEX_QUERY", severity="HIGH", message="EXCEPT set-difference queries can silently subtract transaction evidence (fail closed)")],
+            violations=[
+                SQLProofViolation(
+                    code=viol_code,
+                    severity="HIGH",
+                    message=f"{op_name} set-operation queries can silently subtract transaction evidence (fail closed)",
+                )
+            ],
             signer=signer,
         )
 

@@ -1680,11 +1680,16 @@ def resolve_typed_holes_and_reseal(
             "parent_bundle_digest": prior_payload_digest,
         })
 
+    reseal_policy = (
+        replace(ver_policy, authenticated_mlro_reviewer_id=reviewer_id)
+        if ver_policy is not None
+        else VerificationPolicy(authenticated_mlro_reviewer_id=reviewer_id)
+    )
     resealed = compile_signed_bundle(
         updated_proposal,
         embedded_ledger,
         compiler_signer,
-        policy=ver_policy,
+        policy=reseal_policy,
         agent_trace=embedded_trace,
         include_fincen_xml=include_fincen_xml,
         institution=institution,
@@ -1740,6 +1745,7 @@ class _BundleAuditState:
     compiler_principal_id: str | None = None
     resolved_compiler_public_key_pem: bytes | None = None
     reviewer_sig_status: str = "NOT_SUPPLIED"
+    verified_reviewer_id: str | None = None
     claim_status: str = "FAILED"
     claims_checked: int = 0
     rechecked_totals: dict[str, str] | None = None
@@ -2368,9 +2374,15 @@ def _verify_bundle_compiler_and_reviewer(
                     f"SCITT RFC 9943 Transparent Statement verification failed: {err_stmt or 'statement payload diverges from audit_receipt.json'}"
                 )
 
-    # 3. Independent Reviewer signature (mandatory whenever unresolved MLRO TypedHoles exist)
+    # 3. Independent Reviewer signature (mandatory whenever ANY TypedHole — open OR resolved — exists)
     unresolved_hole_count = _resolve_manifest_unresolved_hole_count(manifest, errors, record_error=True)
-    effective_require_approval = require_approval or (unresolved_hole_count > 0)
+    manifest_typed_holes = [
+        h for h in ((manifest.get("case") or {}).get("typed_holes") or []) if isinstance(h, Mapping)
+    ]
+    total_typed_hole_count = len(manifest_typed_holes)
+    effective_require_approval = (
+        require_approval or (unresolved_hole_count > 0) or (total_typed_hole_count > 0)
+    )
     if approval_bytes is None:
         if effective_require_approval:
             state.reviewer_sig_status = "MISSING"
@@ -2378,6 +2390,11 @@ def _verify_bundle_compiler_and_reviewer(
                 errors.append(
                     f"Independent MLRO/BSA reviewer approval envelope is mandatory: "
                     f"bundle carries {unresolved_hole_count} unresolved TypedHole(s)"
+                )
+            elif total_typed_hole_count > 0 and not require_approval:
+                errors.append(
+                    f"Independent MLRO/BSA reviewer approval envelope is mandatory: "
+                    f"bundle carries {total_typed_hole_count} TypedHole(s) requiring cryptographic reviewer binding"
                 )
             else:
                 errors.append("Independent reviewer approval envelope is required but missing")
@@ -2411,6 +2428,16 @@ def _verify_bundle_compiler_and_reviewer(
         if not norm_rev_id or norm_rev_id in all_contribs:
             approval_failed = True
             errors.append("Reviewer independence violated: reviewer is listed as a material contributor")
+        for hole_rec in manifest_typed_holes:
+            raw_res_by = hole_rec.get("resolved_by")
+            if isinstance(raw_res_by, str) and raw_res_by.strip():
+                if raw_res_by.strip() != norm_rev_id:
+                    approval_failed = True
+                    errors.append(
+                        f"TYPED_HOLE_REVIEWER_MISMATCH: TypedHole '{hole_rec.get('hole_id')}' claims "
+                        f"resolved_by={raw_res_by.strip()!r}, mismatching cryptographically signed "
+                        f"approval reviewer_id={norm_rev_id!r}"
+                    )
         same_key_reuse = bool(_sig_dict_key_ids(env_sig) & _sig_dict_key_ids(compiler_sig))
         if compiler_public_key_pem is not None and reviewer_public_key_pem is not None:
             if _pem_spki_components(compiler_public_key_pem) & _pem_spki_components(reviewer_public_key_pem):
@@ -2456,6 +2483,8 @@ def _verify_bundle_compiler_and_reviewer(
                     rev_ok = False
                     errors.append(f"Reviewer signature invalid: {r_err or 'signed_digest mismatch'}")
             state.reviewer_sig_status = "FAILED" if (approval_failed or not rev_ok) else "VERIFIED"
+            if state.reviewer_sig_status == "VERIFIED" and norm_rev_id:
+                state.verified_reviewer_id = norm_rev_id
     except Exception as exc:
         state.reviewer_sig_status = "FAILED"
         errors.append(f"Malformed approval.json: {exc}")
@@ -3055,8 +3084,14 @@ def _reverify_bundle_ledger_and_claims(
                 knowledge_cutoff_utc=manifest_cutoff_utc,
                 agent_trace=raw_case_trace if isinstance(raw_case_trace, Mapping) else None,
                 agent_trace_public_key_pem=agent_trace_public_key_pem,
+                authenticated_mlro_reviewer_id=state.verified_reviewer_id,
             )
-            if (use_smt_recheck or manifest_cutoff_utc is not None or raw_case_trace is not None)
+            if (
+                use_smt_recheck
+                or manifest_cutoff_utc is not None
+                or raw_case_trace is not None
+                or state.verified_reviewer_id is not None
+            )
             else None
         )
         if raw_case_trace is not None and not isinstance(raw_case_trace, Mapping):

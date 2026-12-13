@@ -3159,7 +3159,9 @@ def _register_cohort_and_governance_routes(rt: _SidecarRuntime) -> None:
                 authorized_policy_digests=tuple(req.authorized_policy_digests) if req.authorized_policy_digests else None,
                 max_decision_latency_hours=req.max_decision_latency_hours,
                 compiler_public_key_pem=(
-                    req.compiler_public_key_pem.encode("utf-8") if req.compiler_public_key_pem else None
+                    req.compiler_public_key_pem.encode("utf-8")
+                    if req.compiler_public_key_pem
+                    else (None if trust_root_obj is not None else signer.public_key_pem())
                 ),
                 witness_quorum_policy=qpol,
                 signer=signer if req.sign else None,

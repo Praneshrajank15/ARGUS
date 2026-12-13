@@ -930,8 +930,39 @@ def audit_occ_part15_ps01_reserves(
     eligible_values: list[Decimal] = []
     daily_liquid_values: list[Decimal] = []
     cash_deposit_values: list[Decimal] = []
+    seen_holding_ids: set[str] = set()
+    seen_collateral_keys: set[tuple[str, str]] = set()
 
     for h in holdings:
+        h_id_norm = h.holding_id.strip()
+        if h_id_norm in seen_holding_ids:
+            breaks.append(
+                OCCPart15Break(
+                    code="DUPLICATE_RESERVE_HOLDING_ID",
+                    reference_id=h.holding_id,
+                    expected="Unique reserve holding_id per Form PS-01 schedule",
+                    observed=h.holding_id,
+                    message=f"Duplicate reserve holding_id '{h.holding_id}' rejected (double-counting defense)",
+                )
+            )
+            continue
+        seen_holding_ids.add(h_id_norm)
+        collat_key = (h.custodian.strip().upper(), h.cusip_or_account_id.strip().upper())
+        if collat_key in seen_collateral_keys:
+            breaks.append(
+                OCCPart15Break(
+                    code="DUPLICATE_RESERVE_COLLATERAL_CUSIP",
+                    reference_id=h.holding_id,
+                    expected="Unique (custodian, cusip_or_account_id) per Form PS-01 schedule",
+                    observed=f"{collat_key[0]}:{collat_key[1]}",
+                    message=(
+                        f"Duplicate collateral position ({collat_key[0]} / {collat_key[1]}) in holding "
+                        f"'{h.holding_id}' rejected (double-counting defense)"
+                    ),
+                )
+            )
+            continue
+        seen_collateral_keys.add(collat_key)
         h_cls = h.asset_class.strip().upper()
         h_ccy = h.currency.strip().upper()
         h_val = parse_positive_money(h.market_value)
@@ -1072,7 +1103,36 @@ def audit_occ_part15_ps01_reserves(
                     )
                 )
 
+    seen_redemption_ids: set[str] = set()
     for r in redemptions:
+        r_id_norm = r.redemption_id.strip()
+        if r_id_norm in seen_redemption_ids:
+            breaks.append(
+                OCCPart15Break(
+                    code="DUPLICATE_REDEMPTION_ID",
+                    reference_id=r.redemption_id,
+                    expected="Unique redemption_id per Form PS-01 reporting period",
+                    observed=r.redemption_id,
+                    message=f"Duplicate redemption_id '{r.redemption_id}' rejected",
+                )
+            )
+            continue
+        seen_redemption_ids.add(r_id_norm)
+        r_ccy = r.currency.strip().upper()
+        if r_ccy != ccy:
+            breaks.append(
+                OCCPart15Break(
+                    code="REDEMPTION_CURRENCY_MISMATCH",
+                    reference_id=r.redemption_id,
+                    expected=ccy,
+                    observed=r_ccy,
+                    message=(
+                        f"Redemption '{r.redemption_id}' settled in {r_ccy}, mismatching "
+                        f"OCC Form PS-01 token par currency {ccy}"
+                    ),
+                )
+            )
+            continue
         req_dt = parse_utc_timestamp(r.requested_at_utc)
         set_dt = parse_utc_timestamp(r.settled_at_utc)
         if set_dt < req_dt:

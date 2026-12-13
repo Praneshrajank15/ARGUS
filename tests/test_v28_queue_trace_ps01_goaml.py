@@ -261,7 +261,15 @@ def test_v28_stage1_pi_queue_completeness_tipping_off_sla_and_dossier(
         transparency_log=tlog,
         compiled_at_utc="2026-06-16T12:00:00Z",
     )
-    z1 = write_bundle_zip(b1, tmp_path / "bundles" / "case1.zip")
+    mlro_signer = Ed25519Signer.generate()
+    app1 = sign_approval_envelope(
+        b1,
+        reviewer_id="mlro-independent-carol",
+        reviewer_signer=mlro_signer,
+        current_ledger_digest=b1.ledger_digest,
+        reviewed_at_utc="2026-06-16T10:15:00Z",
+    )
+    z1 = write_bundle_zip(b1, tmp_path / "bundles" / "case1.zip", approval=app1)
     z2 = write_bundle_zip(b2, tmp_path / "bundles" / "case2.zip")
 
     p1 = build_queue_case_proof_from_bundle_zip(z1)
@@ -389,6 +397,7 @@ def test_v28_stage1_pi_queue_completeness_tipping_off_sla_and_dossier(
         audience="PUBLIC_SCITT_VERIFIER",
         bundle_zip_paths=(z1, z2),
         compiler_public_key_pem=compiler_signer.public_key_pem(),
+        reviewer_public_key_pem=mlro_signer.public_key_pem(),
         queue_completeness_cert=cert_ok,
         signer=compiler_signer,
     )
@@ -560,13 +569,30 @@ def test_v28_stage2_pi_trace_anti_rationalization_and_faq4_zero_token_no_sar(
         agent_trace=clean_trace,
         include_fincen_xml=False,
     )
-    z_tr = write_bundle_zip(bundle, tmp_path / "traced.zip")
-    rep_tr = verify_bundle_zip(
-        z_tr,
+    z_tr_unapproved = write_bundle_zip(bundle, tmp_path / "traced_unapproved.zip")
+    rep_tr_unapp = verify_bundle_zip(
+        z_tr_unapproved,
         compiler_public_key_pem=signer.public_key_pem(),
         agent_trace_public_key_pem=signer.public_key_pem(),
     )
-    assert rep_tr.verified is True
+    assert rep_tr_unapp.verified is False
+    assert any("TypedHole" in e for e in rep_tr_unapp.errors)
+
+    mlro_signer = Ed25519Signer.generate()
+    tr_approval = sign_approval_envelope(
+        bundle,
+        reviewer_id="mlro-independent-carol",
+        reviewer_signer=mlro_signer,
+        current_ledger_digest=bundle.ledger_digest,
+    )
+    z_tr = write_bundle_zip(bundle, tmp_path / "traced.zip", approval=tr_approval)
+    rep_tr = verify_bundle_zip(
+        z_tr,
+        compiler_public_key_pem=signer.public_key_pem(),
+        reviewer_public_key_pem=mlro_signer.public_key_pem(),
+        agent_trace_public_key_pem=signer.public_key_pem(),
+    )
+    assert rep_tr.verified is True, rep_tr.errors
 
     # 6. Stateful MCP session tracker catches rationalization after upstream SQL_AUDIT failure + supports auto_clear_no_sar
     mcp_srv = ArgusMCPServer()

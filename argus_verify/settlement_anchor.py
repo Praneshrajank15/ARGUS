@@ -1100,6 +1100,706 @@ def _read_warehouse_tx_index(
     return out
 
 
+@dataclass
+class _SettlementAuditCtx:
+    """Internal mutable accumulator shared by modular per-rail settlement provers."""
+
+    ledger: CanonicalLedger
+    warehouse_index: dict[str, tuple[Decimal, str, str | None, str | None]] | None
+    warehouse_table: str
+    max_clock_skew_seconds: int
+    check_relationship_valid_from: bool
+    violations: list[SettlementViolation]
+    rails_verified: list[str]
+    anchored_tx_ids: set[str]
+    camt_summaries: list[dict[str, Any]]
+    evm_verified: list[dict[str, Any]]
+    auto_fedwire_imads: list[str]
+    instant_rail_recalls: list[dict[str, Any]]
+
+    def check_warehouse_row(
+        self,
+        rail: str,
+        ref_id: str,
+        exp_amt: Decimal,
+        exp_ccy: str,
+        *,
+        expected_source_account_id: str | None = None,
+        expected_target_account_id: str | None = None,
+    ) -> None:
+        if self.warehouse_index is None:
+            return
+        wh_row = self.warehouse_index.get(ref_id)
+        if wh_row is None:
+            self.violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_ETL_ROW_DROPPED",
+                    rail=rail,
+                    reference_id=ref_id,
+                    message=(
+                        f"External {rail} entry '{ref_id}' ({exp_ccy} {decimal_string(exp_amt)}) "
+                        f"missing from warehouse table '{self.warehouse_table}'"
+                    ),
+                    expected=f"{exp_ccy} {decimal_string(exp_amt)}",
+                    observed="MISSING_IN_WAREHOUSE",
+                )
+            )
+            return
+        wh_amt, wh_ccy, wh_src, wh_dst = wh_row
+        if wh_amt != exp_amt or wh_ccy != exp_ccy:
+            self.violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
+                    rail=rail,
+                    reference_id=ref_id,
+                    message=(
+                        f"Warehouse row '{ref_id}' ({wh_ccy} {decimal_string(wh_amt)}) diverges from "
+                        f"external {rail} settlement ({exp_ccy} {decimal_string(exp_amt)})"
+                    ),
+                    expected=f"{exp_ccy} {decimal_string(exp_amt)}",
+                    observed=f"{wh_ccy} {decimal_string(wh_amt)}",
+                )
+            )
+        if expected_source_account_id is not None and wh_src is not None and wh_src != expected_source_account_id:
+            self.violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                    rail=rail,
+                    reference_id=ref_id,
+                    message=(
+                        f"Warehouse row '{ref_id}' source_account_id '{wh_src}' diverges from "
+                        f"external {rail} debtor/debit account '{expected_source_account_id}'"
+                    ),
+                    expected=expected_source_account_id,
+                    observed=wh_src,
+                )
+            )
+        if expected_target_account_id is not None and wh_dst is not None and wh_dst != expected_target_account_id:
+            self.violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                    rail=rail,
+                    reference_id=ref_id,
+                    message=(
+                        f"Warehouse row '{ref_id}' target_account_id '{wh_dst}' diverges from "
+                        f"external {rail} creditor/credit account '{expected_target_account_id}'"
+                    ),
+                    expected=expected_target_account_id,
+                    observed=wh_dst,
+                )
+            )
+
+    def check_clock_and_valid_from(self, rail: str, ref_id: str, expected_dt: datetime) -> None:
+        tx = self.ledger.transactions.get(ref_id)
+        if tx is None:
+            return
+        obs_dt = parse_utc_timestamp(tx.event_at)
+        skew = abs((obs_dt - expected_dt).total_seconds())
+        if skew > self.max_clock_skew_seconds:
+            self.violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_TIMESTAMP_OR_VALID_FROM_DRIFT",
+                    rail=rail,
+                    reference_id=ref_id,
+                    message=(
+                        f"Ledger event_at ({tx.event_at}) drifts {int(skew)}s from authoritative {rail} "
+                        f"settlement timestamp ({expected_dt.isoformat()}); max allowed={self.max_clock_skew_seconds}s"
+                    ),
+                    expected=expected_dt.isoformat(),
+                    observed=tx.event_at,
+                )
+            )
+        if self.check_relationship_valid_from:
+            for aid in (tx.source_account_id, tx.target_account_id):
+                if aid is None:
+                    continue
+                acct_rels = [r for r in self.ledger.relationships if r.account_id == aid]
+                if acct_rels and not self.ledger.owners_at(aid, obs_dt):
+                    earliest_vf = min(parse_utc_timestamp(r.valid_from) for r in acct_rels)
+                    if obs_dt < earliest_vf:
+                        self.violations.append(
+                            SettlementViolation(
+                                code="UPSTREAM_TIMESTAMP_OR_VALID_FROM_DRIFT",
+                                rail=rail,
+                                reference_id=ref_id,
+                                message=(
+                                    f"Upstream KYC valid_from drift on account '{aid}': settled {rail} event "
+                                    f"'{ref_id}' at {tx.event_at} precedes earliest relationship valid_from "
+                                    f"({earliest_vf.isoformat()})"
+                                ),
+                                expected=f"valid_from <= {tx.event_at}",
+                                observed=earliest_vf.isoformat(),
+                            )
+                        )
+
+
+def _audit_camt053_rail(ctx: _SettlementAuditCtx, camt053_statements: Sequence[Camt053Statement]) -> None:
+    if not camt053_statements:
+        return
+    ctx.rails_verified.append("ISO20022_CAMT053")
+    for stmt in camt053_statements:
+        ctx.camt_summaries.append({
+            "statement_id": stmt.statement_id,
+            "account_id": stmt.account_id,
+            "currency": stmt.currency,
+            "opening_balance": stmt.opening_balance,
+            "booked_credits_total": stmt.booked_credits_total,
+            "booked_debits_total": stmt.booked_debits_total,
+            "expected_closing_balance": stmt.expected_closing_balance,
+            "closing_balance": stmt.closing_balance,
+            "internal_balance_delta": stmt.internal_balance_delta,
+            "internally_balanced": stmt.internally_balanced,
+        })
+        if not stmt.internally_balanced:
+            ctx.violations.append(
+                SettlementViolation(
+                    code="STATEMENT_BALANCE_CONSERVATION_BREAK",
+                    rail="ISO20022_CAMT053",
+                    reference_id=stmt.statement_id,
+                    message=(
+                        f"camt.053 statement {stmt.statement_id} fails OPBD+CRDT-DBIT==CLBD "
+                        f"(delta={stmt.internal_balance_delta})"
+                    ),
+                    expected=stmt.expected_closing_balance,
+                    observed=stmt.closing_balance,
+                )
+            )
+        for entry in stmt.entries:
+            if entry.status != "BOOK":
+                continue
+            if entry.clearing_system_ref and _IMAD_22_RE.fullmatch(entry.clearing_system_ref.strip().upper()):
+                ctx.auto_fedwire_imads.append(entry.clearing_system_ref.strip().upper())
+            if not entry.reference_id:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_ETL_ROW_DROPPED",
+                        rail="ISO20022_CAMT053",
+                        reference_id=f"{stmt.statement_id}#entry-{entry.entry_index}",
+                        message="Booked camt.053 entry lacks reference_id and cannot be anchored to ledger",
+                        expected="Non-empty UETR/TxId/EndToEndId reference_id",
+                        observed="NONE",
+                    )
+                )
+                continue
+            ref_id = entry.reference_id
+            exp_amt = Decimal(entry.amount)
+            exp_src = stmt.account_id if (stmt.account_id and entry.credit_debit == "DBIT") else None
+            exp_dst = stmt.account_id if (stmt.account_id and entry.credit_debit == "CRDT") else None
+            ctx.check_warehouse_row(
+                "ISO20022_CAMT053",
+                ref_id,
+                exp_amt,
+                entry.currency,
+                expected_source_account_id=exp_src,
+                expected_target_account_id=exp_dst,
+            )
+            tx = ctx.ledger.transactions.get(ref_id)
+            if tx is None:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_ETL_ROW_DROPPED",
+                        rail="ISO20022_CAMT053",
+                        reference_id=ref_id,
+                        message=(
+                            f"Booked camt.053 entry '{ref_id}' ({entry.credit_debit} {entry.currency} {entry.amount}) "
+                            "was dropped by upstream ETL before reaching CanonicalLedger"
+                        ),
+                        expected=f"{entry.currency} {entry.amount}",
+                        observed="MISSING_IN_LEDGER",
+                    )
+                )
+                continue
+            ctx.anchored_tx_ids.add(ref_id)
+            if tx.status != "POSTED":
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_EVENT_TYPE_MISLABELED",
+                        rail="ISO20022_CAMT053",
+                        reference_id=ref_id,
+                        message=f"Booked camt.053 entry '{ref_id}' was ingested with non-POSTED status '{tx.status}'",
+                        expected="POSTED",
+                        observed=tx.status,
+                    )
+                )
+            if Decimal(tx.amount) != exp_amt or tx.currency != entry.currency:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
+                        rail="ISO20022_CAMT053",
+                        reference_id=ref_id,
+                        message=(
+                            f"Ledger transaction '{ref_id}' ({tx.currency} {tx.amount}) mismatches "
+                            f"camt.053 entry ({entry.currency} {entry.amount})"
+                        ),
+                        expected=f"{entry.currency} {entry.amount}",
+                        observed=f"{tx.currency} {tx.amount}",
+                    )
+                )
+            if exp_src is not None and tx.source_account_id != exp_src:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                        rail="ISO20022_CAMT053",
+                        reference_id=ref_id,
+                        message=(
+                            f"Booked camt.053 DBIT entry '{ref_id}' on account '{exp_src}' mismatches "
+                            f"ledger source_account_id '{tx.source_account_id}' (target='{tx.target_account_id}')"
+                        ),
+                        expected=f"DBIT source_account_id={exp_src}",
+                        observed=f"source={tx.source_account_id}, target={tx.target_account_id}",
+                    )
+                )
+            if exp_dst is not None and tx.target_account_id != exp_dst:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                        rail="ISO20022_CAMT053",
+                        reference_id=ref_id,
+                        message=(
+                            f"Booked camt.053 CRDT entry '{ref_id}' on account '{exp_dst}' mismatches "
+                            f"ledger target_account_id '{tx.target_account_id}' (source='{tx.source_account_id}')"
+                        ),
+                        expected=f"CRDT target_account_id={exp_dst}",
+                        observed=f"source={tx.source_account_id}, target={tx.target_account_id}",
+                    )
+                )
+            if entry.booking_date:
+                bk_iso = f"{entry.booking_date}T00:00:00Z" if len(entry.booking_date) == 10 else entry.booking_date
+                ctx.check_clock_and_valid_from("ISO20022_CAMT053", ref_id, parse_utc_timestamp(bk_iso))
+
+
+def _audit_pacs008_rail(ctx: _SettlementAuditCtx, pacs008_ledgers: Sequence[CanonicalLedger]) -> None:
+    if not pacs008_ledgers:
+        return
+    ctx.rails_verified.append("ISO20022_PACS008")
+    for p_led in pacs008_ledgers:
+        raw_imads = p_led.reconciliation.get("fedwire_imads")
+        if isinstance(raw_imads, Mapping):
+            for _tid, imad_val in sorted(raw_imads.items()):
+                if isinstance(imad_val, str) and imad_val.strip():
+                    ctx.auto_fedwire_imads.append(imad_val.strip().upper())
+        for tx_id, p_tx in sorted(p_led.transactions.items()):
+            exp_amt = Decimal(p_tx.amount)
+            ctx.check_warehouse_row(
+                "ISO20022_PACS008",
+                tx_id,
+                exp_amt,
+                p_tx.currency,
+                expected_source_account_id=p_tx.source_account_id,
+                expected_target_account_id=p_tx.target_account_id,
+            )
+            l_tx = ctx.ledger.transactions.get(tx_id)
+            if l_tx is None:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_ETL_ROW_DROPPED",
+                        rail="ISO20022_PACS008",
+                        reference_id=tx_id,
+                        message=f"Settled pacs.008 credit transfer '{tx_id}' ({p_tx.currency} {p_tx.amount}) missing from CanonicalLedger",
+                        expected=f"{p_tx.currency} {p_tx.amount}",
+                        observed="MISSING_IN_LEDGER",
+                    )
+                )
+                continue
+            ctx.anchored_tx_ids.add(tx_id)
+            if l_tx.event_type != "TRANSFER" or l_tx.status != "POSTED":
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_EVENT_TYPE_MISLABELED",
+                        rail="ISO20022_PACS008",
+                        reference_id=tx_id,
+                        message=(
+                            f"Settled pacs.008 credit transfer '{tx_id}' mislabeled in ledger as "
+                            f"event_type={l_tx.event_type}, status={l_tx.status}"
+                        ),
+                        expected="TRANSFER / POSTED",
+                        observed=f"{l_tx.event_type} / {l_tx.status}",
+                    )
+                )
+            if Decimal(l_tx.amount) != exp_amt or l_tx.currency != p_tx.currency:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
+                        rail="ISO20022_PACS008",
+                        reference_id=tx_id,
+                        message=(
+                            f"Ledger wire '{tx_id}' ({l_tx.currency} {l_tx.amount}) mismatches "
+                            f"pacs.008 settlement ({p_tx.currency} {p_tx.amount})"
+                        ),
+                        expected=f"{p_tx.currency} {p_tx.amount}",
+                        observed=f"{l_tx.currency} {l_tx.amount}",
+                    )
+                )
+            if (l_tx.source_account_id, l_tx.target_account_id) != (
+                p_tx.source_account_id,
+                p_tx.target_account_id,
+            ):
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
+                        rail="ISO20022_PACS008",
+                        reference_id=tx_id,
+                        message=(
+                            f"Ledger wire '{tx_id}' endpoints ({l_tx.source_account_id} -> {l_tx.target_account_id}) "
+                            f"diverge from settled pacs.008 endpoints ({p_tx.source_account_id} -> {p_tx.target_account_id})"
+                        ),
+                        expected=f"{p_tx.source_account_id} -> {p_tx.target_account_id}",
+                        observed=f"{l_tx.source_account_id} -> {l_tx.target_account_id}",
+                    )
+                )
+            ctx.check_clock_and_valid_from("ISO20022_PACS008", tx_id, parse_utc_timestamp(p_tx.event_at))
+
+
+def _audit_pacs004_rail(ctx: _SettlementAuditCtx, pacs004_batches: Sequence[Pacs004Batch]) -> None:
+    if not pacs004_batches:
+        return
+    ctx.rails_verified.append("ISO20022_PACS004")
+    for batch in pacs004_batches:
+        for ret in batch.returns:
+            if ret.clearing_system_ref and _IMAD_22_RE.fullmatch(ret.clearing_system_ref.strip().upper()):
+                ctx.auto_fedwire_imads.append(ret.clearing_system_ref.strip().upper())
+            exp_amt = Decimal(ret.returned_amount)
+            ctx.check_warehouse_row("ISO20022_PACS004", ret.return_id, exp_amt, ret.currency)
+            l_tx = ctx.ledger.transactions.get(ret.return_id)
+            if l_tx is None:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_ETL_ROW_DROPPED",
+                        rail="ISO20022_PACS004",
+                        reference_id=ret.return_id,
+                        message=(
+                            f"Settled pacs.004 payment return '{ret.return_id}' "
+                            f"(original={ret.original_reference_id}, {ret.currency} {ret.returned_amount}) "
+                            "missing from CanonicalLedger"
+                        ),
+                        expected=f"REVERSAL -> {ret.original_reference_id}",
+                        observed="MISSING_IN_LEDGER",
+                    )
+                )
+                continue
+            ctx.anchored_tx_ids.add(ret.return_id)
+            if l_tx.event_type != "REVERSAL" or l_tx.related_event_id != ret.original_reference_id or l_tx.status != "POSTED":
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_EVENT_TYPE_MISLABELED",
+                        rail="ISO20022_PACS004",
+                        reference_id=ret.return_id,
+                        message=(
+                            f"Settled pacs.004 payment return '{ret.return_id}' mislabeled in ledger as "
+                            f"event_type={l_tx.event_type}, related_event_id={l_tx.related_event_id}, status={l_tx.status}"
+                        ),
+                        expected=f"REVERSAL(related_event_id={ret.original_reference_id}, status=POSTED)",
+                        observed=f"{l_tx.event_type}(related_event_id={l_tx.related_event_id}, status={l_tx.status})",
+                    )
+                )
+            if Decimal(l_tx.amount) != exp_amt or l_tx.currency != ret.currency:
+                ctx.violations.append(
+                    SettlementViolation(
+                        code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
+                        rail="ISO20022_PACS004",
+                        reference_id=ret.return_id,
+                        message=(
+                            f"Ledger reversal '{ret.return_id}' ({l_tx.currency} {l_tx.amount}) mismatches "
+                            f"pacs.004 return ({ret.currency} {ret.returned_amount})"
+                        ),
+                        expected=f"{ret.currency} {ret.returned_amount}",
+                        observed=f"{l_tx.currency} {l_tx.amount}",
+                    )
+                )
+            ctx.check_clock_and_valid_from(
+                "ISO20022_PACS004",
+                ret.return_id,
+                parse_utc_timestamp(ret.settlement_datetime_utc),
+            )
+
+
+def _audit_evm_mpt_rail(
+    ctx: _SettlementAuditCtx,
+    evm_anchors: Sequence[tuple[EvmBlockAnchor, EvmReceiptInclusionProof]],
+) -> None:
+    if not evm_anchors:
+        return
+    ctx.rails_verified.append("EVM_EIP2718_MPT_RECEIPT")
+    seen_evm_receipt_logs: dict[tuple[int, int, int, int], str] = {}
+    for block_anchor, receipt_proof in evm_anchors:
+        try:
+            verified = verify_evm_receipt_mpt_proof(block_anchor, receipt_proof)
+        except SettlementAnchorError as exc:
+            err_txt = str(exc)
+            if "EVM_REVERTED_RECEIPT_REJECTED" in err_txt:
+                code = "EVM_REVERTED_RECEIPT_REJECTED"
+            elif "EVM_AMBIGUOUS_MULTI_TRANSFER_RECEIPT" in err_txt:
+                code = "EVM_AMBIGUOUS_MULTI_TRANSFER_RECEIPT"
+            elif "EVM_MALFORMED_ERC20_TOPIC_PADDING" in err_txt:
+                code = "EVM_MALFORMED_ERC20_TOPIC_PADDING"
+            elif "EVM_COUNTERPARTY_MISMATCH" in err_txt:
+                code = "EVM_COUNTERPARTY_MISMATCH"
+            else:
+                code = "EVM_MPT_PROOF_INVALID"
+            ctx.violations.append(
+                SettlementViolation(
+                    code=code,
+                    rail="EVM_EIP2718_MPT_RECEIPT",
+                    reference_id=receipt_proof.ledger_tx_id,
+                    message=err_txt,
+                    expected=block_anchor.receipts_root.lower(),
+                    observed="INVALID_OR_REVERTED_RECEIPT",
+                )
+            )
+            continue
+
+        evm_receipt_key = (
+            verified.chain_id,
+            verified.block_number,
+            verified.tx_index,
+            verified.log_index,
+        )
+        prior_tx_id = seen_evm_receipt_logs.get(evm_receipt_key)
+        if prior_tx_id is not None:
+            ctx.violations.append(
+                SettlementViolation(
+                    code="EVM_DUPLICATE_RECEIPT_REPLAY",
+                    rail="EVM_EIP2718_MPT_RECEIPT",
+                    reference_id=verified.ledger_tx_id,
+                    message=(
+                        f"EVM ERC-20 transfer receipt (chain={verified.chain_id}, block={verified.block_number}, "
+                        f"tx_index={verified.tx_index}, log_index={verified.log_index}) already anchored "
+                        f"ledger transaction '{prior_tx_id}' and cannot be replayed for '{verified.ledger_tx_id}'"
+                    ),
+                    expected="Unique 1:1 on-chain ERC-20 Transfer log per ledger transaction",
+                    observed=f"Replayed from {prior_tx_id}",
+                )
+            )
+            continue
+        seen_evm_receipt_logs[evm_receipt_key] = verified.ledger_tx_id
+
+        ctx.evm_verified.append(verified.to_dict())
+        exp_amt = Decimal(verified.amount)
+        ctx.check_warehouse_row("EVM_EIP2718_MPT_RECEIPT", verified.ledger_tx_id, exp_amt, verified.currency)
+        l_tx = ctx.ledger.transactions.get(verified.ledger_tx_id)
+        if l_tx is None:
+            ctx.violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_ETL_ROW_DROPPED",
+                    rail="EVM_EIP2718_MPT_RECEIPT",
+                    reference_id=verified.ledger_tx_id,
+                    message=(
+                        f"MPT-proven on-chain {verified.currency} {verified.amount} transfer "
+                        f"(block #{verified.block_number}, tx_index={verified.tx_index}) missing from CanonicalLedger"
+                    ),
+                    expected=f"{verified.currency} {verified.amount}",
+                    observed="MISSING_IN_LEDGER",
+                )
+            )
+            continue
+        ctx.anchored_tx_ids.add(verified.ledger_tx_id)
+        if l_tx.status != "POSTED" or l_tx.event_type != "TRANSFER":
+            ctx.violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_EVENT_TYPE_MISLABELED",
+                    rail="EVM_EIP2718_MPT_RECEIPT",
+                    reference_id=verified.ledger_tx_id,
+                    message=(
+                        f"MPT-proven on-chain transfer '{verified.ledger_tx_id}' mislabeled as "
+                        f"event_type={l_tx.event_type}, status={l_tx.status}"
+                    ),
+                    expected="TRANSFER / POSTED",
+                    observed=f"{l_tx.event_type} / {l_tx.status}",
+                )
+            )
+        if Decimal(l_tx.amount) != exp_amt or l_tx.currency != verified.currency:
+            ctx.violations.append(
+                SettlementViolation(
+                    code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
+                    rail="EVM_EIP2718_MPT_RECEIPT",
+                    reference_id=verified.ledger_tx_id,
+                    message=(
+                        f"Ledger transaction '{verified.ledger_tx_id}' ({l_tx.currency} {l_tx.amount}) mismatches "
+                        f"MPT-proven ERC-20 transfer ({verified.currency} {verified.amount})"
+                    ),
+                    expected=f"{verified.currency} {verified.amount}",
+                    observed=f"{l_tx.currency} {l_tx.amount}",
+                )
+            )
+        ctx.check_clock_and_valid_from(
+            "EVM_EIP2718_MPT_RECEIPT",
+            verified.ledger_tx_id,
+            parse_utc_timestamp(verified.block_timestamp_utc),
+        )
+
+
+def _audit_instant_recall_and_pacs002_rails(
+    ctx: _SettlementAuditCtx,
+    *,
+    pacs004_batches: Sequence[Pacs004Batch],
+    camt056_batches: Sequence[Camt056RecallBatch],
+    camt029_batches: Sequence[Camt029ResolutionBatch],
+    pacs002_batches: Sequence[Pacs002StatusBatch],
+    require_fraud_recall_escalation: bool,
+) -> None:
+    settled_pacs004_refs: set[str] = set()
+    for p4_batch in pacs004_batches:
+        for p4_ret in p4_batch.returns:
+            settled_pacs004_refs.add(p4_ret.return_id)
+            for opt_ref in (
+                p4_ret.original_reference_id,
+                p4_ret.original_uetr,
+                p4_ret.original_tx_id,
+                p4_ret.original_end_to_end_id,
+            ):
+                if opt_ref:
+                    settled_pacs004_refs.add(opt_ref)
+
+    camt029_by_ref: dict[str, tuple[str, str | None]] = {}
+    if camt029_batches:
+        ctx.rails_verified.append("ISO20022_CAMT029")
+        for c29_batch in camt029_batches:
+            for c29_res in c29_batch.resolutions:
+                for opt_ref in (
+                    c29_res.original_reference_id,
+                    c29_res.original_uetr,
+                    c29_res.original_tx_id,
+                    c29_res.original_end_to_end_id,
+                ):
+                    if opt_ref:
+                        camt029_by_ref[opt_ref] = (c29_res.investigation_status, c29_res.status_reason_code)
+
+    fraud_recall_codes: frozenset[str] = frozenset({"FRAD", "UPAY", "FOCR"})
+    if camt056_batches:
+        ctx.rails_verified.append("ISO20022_CAMT056")
+        for c56_batch in camt056_batches:
+            for req in c56_batch.requests:
+                cand_refs = {
+                    ref
+                    for ref in (
+                        req.original_reference_id,
+                        req.original_uetr,
+                        req.original_tx_id,
+                        req.original_end_to_end_id,
+                    )
+                    if ref
+                }
+                has_settled_return = any(ref in settled_pacs004_refs for ref in cand_refs)
+                res_status: str | None = None
+                res_reason: str | None = None
+                for ref in cand_refs:
+                    if ref in camt029_by_ref:
+                        res_status, res_reason = camt029_by_ref[ref]
+                        break
+                recall_rejected_or_pending = res_status in ("RJCR", "PDCR")
+                is_fraud = (req.reason_code or "") in fraud_recall_codes
+
+                # Block ETLs that book an administrative camt.056 recall (or camt.029 RJCR) as a REVERSAL without a settled pacs.004 (M258 target)
+                for l_tx_id, l_tx in sorted(ctx.ledger.transactions.items()):
+                    if l_tx.event_type != "REVERSAL":
+                        continue
+                    matches_recall = (l_tx_id == req.cancellation_id) or (
+                        l_tx.related_event_id is not None and l_tx.related_event_id in cand_refs
+                    )
+                    if matches_recall and (not has_settled_return or recall_rejected_or_pending):
+                        ctx.violations.append(
+                            SettlementViolation(
+                                code="CAMT056_UNEXECUTED_RECALL_MISLABELED_AS_REVERSAL",
+                                rail="ISO20022_CAMT056",
+                                reference_id=req.original_reference_id,
+                                message=(
+                                    f"Administrative camt.056 recall '{req.cancellation_id}' (reason={req.reason_code}, "
+                                    f"camt.029={res_status or 'NONE'}) booked as ledger REVERSAL '{l_tx_id}' without a "
+                                    "settled pacs.004 return; instant-rail recall requests move zero funds"
+                                ),
+                                expected="Settled pacs.004 return before posting REVERSAL",
+                                observed=f"REVERSAL({l_tx_id}) with has_settled_pacs004={has_settled_return}, camt029={res_status}",
+                            )
+                        )
+
+                if require_fraud_recall_escalation and is_fraud and not has_settled_return:
+                    ctx.violations.append(
+                        SettlementViolation(
+                            code="INSTANT_RAIL_FRAUD_RECALL_UNRESOLVED",
+                            rail="ISO20022_CAMT056",
+                            reference_id=req.original_reference_id,
+                            message=(
+                                f"Unreturned instant-rail fraud recall ({req.reason_code}) on '{req.original_reference_id}' "
+                                f"(camt.029={res_status or 'PENDING'}) requires human escalation"
+                            ),
+                            expected="Settled pacs.004 recovery or SAR escalation",
+                            observed=f"reason={req.reason_code}, camt029={res_status or 'PENDING'}",
+                        )
+                    )
+
+                ctx.instant_rail_recalls.append({
+                    "cancellation_id": req.cancellation_id,
+                    "original_reference_id": req.original_reference_id,
+                    "reason_code": req.reason_code,
+                    "is_fraud_recall": is_fraud,
+                    "has_settled_pacs004": has_settled_return,
+                    "camt029_status": res_status,
+                    "camt029_reason": res_reason,
+                })
+
+    if pacs002_batches:
+        ctx.rails_verified.append("ISO20022_PACS002")
+        for p2_batch in pacs002_batches:
+            for sts_entry in p2_batch.entries:
+                p2_tx = None
+                matched_id: str | None = None
+                for cand_id in (
+                    sts_entry.original_reference_id,
+                    sts_entry.original_uetr,
+                    sts_entry.original_tx_id,
+                    sts_entry.original_end_to_end_id,
+                ):
+                    if cand_id and cand_id in ctx.ledger.transactions:
+                        p2_tx = ctx.ledger.transactions[cand_id]
+                        matched_id = cand_id
+                        break
+                if sts_entry.transaction_status == "RJCT":
+                    # Catch rejected instant payments misbooked as POSTED in CanonicalLedger (M259 target)
+                    if p2_tx is not None and p2_tx.status == "POSTED":
+                        ctx.violations.append(
+                            SettlementViolation(
+                                code="PACS002_REJECTED_PAYMENT_BOOKED_AS_POSTED",
+                                rail="ISO20022_PACS002",
+                                reference_id=matched_id or sts_entry.original_reference_id,
+                                message=(
+                                    f"pacs.002 reported transaction '{sts_entry.original_reference_id}' as RJCT "
+                                    f"(reason={sts_entry.status_reason_code}), but ledger booked status='POSTED'"
+                                ),
+                                expected="CANCELLED or absent",
+                                observed="POSTED",
+                            )
+                        )
+                elif sts_entry.transaction_status in ("ACSC", "ACCC"):
+                    if p2_tx is None:
+                        ctx.violations.append(
+                            SettlementViolation(
+                                code="PACS002_SETTLED_PAYMENT_DROPPED",
+                                rail="ISO20022_PACS002",
+                                reference_id=sts_entry.original_reference_id,
+                                message=(
+                                    f"pacs.002 settled payment '{sts_entry.original_reference_id}' "
+                                    f"({sts_entry.transaction_status}) missing from CanonicalLedger"
+                                ),
+                                expected="POSTED in CanonicalLedger",
+                                observed="MISSING_IN_LEDGER",
+                            )
+                        )
+                    elif p2_tx.status != "POSTED":
+                        ctx.violations.append(
+                            SettlementViolation(
+                                code="UPSTREAM_EVENT_TYPE_MISLABELED",
+                                rail="ISO20022_PACS002",
+                                reference_id=matched_id or sts_entry.original_reference_id,
+                                message=(
+                                    f"pacs.002 settled payment '{sts_entry.original_reference_id}' "
+                                    f"({sts_entry.transaction_status}) booked with non-POSTED status '{p2_tx.status}'"
+                                ),
+                                expected="POSTED",
+                                observed=p2_tx.status,
+                            )
+                        )
+
+
 def prove_upstream_settlement_completeness(
     ledger: CanonicalLedger,
     *,
@@ -1135,677 +1835,59 @@ def prove_upstream_settlement_completeness(
     ):
         raise SettlementAnchorError("At least one external settlement rail anchor must be supplied")
 
-    violations: list[SettlementViolation] = []
-    rails_verified: list[str] = []
-    anchored_tx_ids: set[str] = set()
-    camt_summaries: list[dict[str, Any]] = []
-    evm_verified: list[dict[str, Any]] = []
-
-    warehouse_index: dict[str, tuple[Decimal, str, str | None, str | None]] | None = (
+    warehouse_index = (
         _read_warehouse_tx_index(warehouse_conn, table_name=warehouse_table)
         if warehouse_conn is not None
         else None
     )
+    ctx = _SettlementAuditCtx(
+        ledger=ledger,
+        warehouse_index=warehouse_index,
+        warehouse_table=warehouse_table,
+        max_clock_skew_seconds=max_clock_skew_seconds,
+        check_relationship_valid_from=check_relationship_valid_from,
+        violations=[],
+        rails_verified=[],
+        anchored_tx_ids=set(),
+        camt_summaries=[],
+        evm_verified=[],
+        auto_fedwire_imads=list(fedwire_imads),
+        instant_rail_recalls=[],
+    )
 
-    def _check_warehouse_row(
-        rail: str,
-        ref_id: str,
-        exp_amt: Decimal,
-        exp_ccy: str,
-        *,
-        expected_source_account_id: str | None = None,
-        expected_target_account_id: str | None = None,
-    ) -> None:
-        if warehouse_index is None:
-            return
-        wh_row = warehouse_index.get(ref_id)
-        if wh_row is None:
-            violations.append(
-                SettlementViolation(
-                    code="UPSTREAM_ETL_ROW_DROPPED",
-                    rail=rail,
-                    reference_id=ref_id,
-                    message=f"External {rail} entry '{ref_id}' ({exp_ccy} {decimal_string(exp_amt)}) missing from warehouse table '{warehouse_table}'",
-                    expected=f"{exp_ccy} {decimal_string(exp_amt)}",
-                    observed="MISSING_IN_WAREHOUSE",
-                )
-            )
-            return
-        wh_amt, wh_ccy, wh_src, wh_dst = wh_row
-        if wh_amt != exp_amt or wh_ccy != exp_ccy:
-            violations.append(
-                SettlementViolation(
-                    code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
-                    rail=rail,
-                    reference_id=ref_id,
-                    message=(
-                        f"Warehouse row '{ref_id}' ({wh_ccy} {decimal_string(wh_amt)}) diverges from "
-                        f"external {rail} settlement ({exp_ccy} {decimal_string(exp_amt)})"
-                    ),
-                    expected=f"{exp_ccy} {decimal_string(exp_amt)}",
-                    observed=f"{wh_ccy} {decimal_string(wh_amt)}",
-                )
-            )
-        if expected_source_account_id is not None and wh_src is not None and wh_src != expected_source_account_id:
-            violations.append(
-                SettlementViolation(
-                    code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
-                    rail=rail,
-                    reference_id=ref_id,
-                    message=(
-                        f"Warehouse row '{ref_id}' source_account_id '{wh_src}' diverges from "
-                        f"external {rail} debtor/debit account '{expected_source_account_id}'"
-                    ),
-                    expected=expected_source_account_id,
-                    observed=wh_src,
-                )
-            )
-        if expected_target_account_id is not None and wh_dst is not None and wh_dst != expected_target_account_id:
-            violations.append(
-                SettlementViolation(
-                    code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
-                    rail=rail,
-                    reference_id=ref_id,
-                    message=(
-                        f"Warehouse row '{ref_id}' target_account_id '{wh_dst}' diverges from "
-                        f"external {rail} creditor/credit account '{expected_target_account_id}'"
-                    ),
-                    expected=expected_target_account_id,
-                    observed=wh_dst,
-                )
-            )
+    _audit_camt053_rail(ctx, camt053_statements)
+    _audit_pacs008_rail(ctx, pacs008_ledgers)
+    _audit_pacs004_rail(ctx, pacs004_batches)
 
-    def _check_clock_and_valid_from(rail: str, ref_id: str, expected_dt: datetime) -> None:
-        tx = ledger.transactions.get(ref_id)
-        if tx is None:
-            return
-        obs_dt = parse_utc_timestamp(tx.event_at)
-        skew = abs((obs_dt - expected_dt).total_seconds())
-        if skew > max_clock_skew_seconds:
-            violations.append(
-                SettlementViolation(
-                    code="UPSTREAM_TIMESTAMP_OR_VALID_FROM_DRIFT",
-                    rail=rail,
-                    reference_id=ref_id,
-                    message=(
-                        f"Ledger event_at ({tx.event_at}) drifts {int(skew)}s from authoritative {rail} "
-                        f"settlement timestamp ({expected_dt.isoformat()}); max allowed={max_clock_skew_seconds}s"
-                    ),
-                    expected=expected_dt.isoformat(),
-                    observed=tx.event_at,
-                )
-            )
-        if check_relationship_valid_from:
-            for aid in (tx.source_account_id, tx.target_account_id):
-                if aid is None:
-                    continue
-                acct_rels = [r for r in ledger.relationships if r.account_id == aid]
-                if acct_rels and not ledger.owners_at(aid, obs_dt):
-                    earliest_vf = min(parse_utc_timestamp(r.valid_from) for r in acct_rels)
-                    if obs_dt < earliest_vf:
-                        violations.append(
-                            SettlementViolation(
-                                code="UPSTREAM_TIMESTAMP_OR_VALID_FROM_DRIFT",
-                                rail=rail,
-                                reference_id=ref_id,
-                                message=(
-                                    f"Upstream KYC valid_from drift on account '{aid}': settled {rail} event "
-                                    f"'{ref_id}' at {tx.event_at} precedes earliest relationship valid_from "
-                                    f"({earliest_vf.isoformat()})"
-                                ),
-                                expected=f"valid_from <= {tx.event_at}",
-                                observed=earliest_vf.isoformat(),
-                            )
-                        )
-
-    # 1. ISO 20022 camt.053 statements
-    auto_fedwire_imads: list[str] = list(fedwire_imads)
-    if camt053_statements:
-        rails_verified.append("ISO20022_CAMT053")
-        for stmt in camt053_statements:
-            camt_summaries.append({
-                "statement_id": stmt.statement_id,
-                "account_id": stmt.account_id,
-                "currency": stmt.currency,
-                "opening_balance": stmt.opening_balance,
-                "booked_credits_total": stmt.booked_credits_total,
-                "booked_debits_total": stmt.booked_debits_total,
-                "expected_closing_balance": stmt.expected_closing_balance,
-                "closing_balance": stmt.closing_balance,
-                "internal_balance_delta": stmt.internal_balance_delta,
-                "internally_balanced": stmt.internally_balanced,
-            })
-            if not stmt.internally_balanced:
-                violations.append(
-                    SettlementViolation(
-                        code="STATEMENT_BALANCE_CONSERVATION_BREAK",
-                        rail="ISO20022_CAMT053",
-                        reference_id=stmt.statement_id,
-                        message=(
-                            f"camt.053 statement {stmt.statement_id} fails OPBD+CRDT-DBIT==CLBD "
-                            f"(delta={stmt.internal_balance_delta})"
-                        ),
-                        expected=stmt.expected_closing_balance,
-                        observed=stmt.closing_balance,
-                    )
-                )
-            for entry in stmt.entries:
-                if entry.status != "BOOK":
-                    continue
-                if entry.clearing_system_ref and _IMAD_22_RE.fullmatch(entry.clearing_system_ref.strip().upper()):
-                    auto_fedwire_imads.append(entry.clearing_system_ref.strip().upper())
-                if not entry.reference_id:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_ETL_ROW_DROPPED",
-                            rail="ISO20022_CAMT053",
-                            reference_id=f"{stmt.statement_id}#entry-{entry.entry_index}",
-                            message="Booked camt.053 entry lacks reference_id and cannot be anchored to ledger",
-                            expected="Non-empty UETR/TxId/EndToEndId reference_id",
-                            observed="NONE",
-                        )
-                    )
-                    continue
-                ref_id = entry.reference_id
-                exp_amt = Decimal(entry.amount)
-                exp_src = stmt.account_id if (stmt.account_id and entry.credit_debit == "DBIT") else None
-                exp_dst = stmt.account_id if (stmt.account_id and entry.credit_debit == "CRDT") else None
-                _check_warehouse_row(
-                    "ISO20022_CAMT053",
-                    ref_id,
-                    exp_amt,
-                    entry.currency,
-                    expected_source_account_id=exp_src,
-                    expected_target_account_id=exp_dst,
-                )
-                tx = ledger.transactions.get(ref_id)
-                if tx is None:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_ETL_ROW_DROPPED",
-                            rail="ISO20022_CAMT053",
-                            reference_id=ref_id,
-                            message=(
-                                f"Booked camt.053 entry '{ref_id}' ({entry.credit_debit} {entry.currency} {entry.amount}) "
-                                "was dropped by upstream ETL before reaching CanonicalLedger"
-                            ),
-                            expected=f"{entry.currency} {entry.amount}",
-                            observed="MISSING_IN_LEDGER",
-                        )
-                    )
-                    continue
-                anchored_tx_ids.add(ref_id)
-                if tx.status != "POSTED":
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_EVENT_TYPE_MISLABELED",
-                            rail="ISO20022_CAMT053",
-                            reference_id=ref_id,
-                            message=f"Booked camt.053 entry '{ref_id}' was ingested with non-POSTED status '{tx.status}'",
-                            expected="POSTED",
-                            observed=tx.status,
-                        )
-                    )
-                if Decimal(tx.amount) != exp_amt or tx.currency != entry.currency:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
-                            rail="ISO20022_CAMT053",
-                            reference_id=ref_id,
-                            message=(
-                                f"Ledger transaction '{ref_id}' ({tx.currency} {tx.amount}) mismatches "
-                                f"camt.053 entry ({entry.currency} {entry.amount})"
-                            ),
-                            expected=f"{entry.currency} {entry.amount}",
-                            observed=f"{tx.currency} {tx.amount}",
-                        )
-                    )
-                if exp_src is not None and tx.source_account_id != exp_src:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
-                            rail="ISO20022_CAMT053",
-                            reference_id=ref_id,
-                            message=(
-                                f"Booked camt.053 DBIT entry '{ref_id}' on account '{exp_src}' mismatches "
-                                f"ledger source_account_id '{tx.source_account_id}' (target='{tx.target_account_id}')"
-                            ),
-                            expected=f"DBIT source_account_id={exp_src}",
-                            observed=f"source={tx.source_account_id}, target={tx.target_account_id}",
-                        )
-                    )
-                if exp_dst is not None and tx.target_account_id != exp_dst:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
-                            rail="ISO20022_CAMT053",
-                            reference_id=ref_id,
-                            message=(
-                                f"Booked camt.053 CRDT entry '{ref_id}' on account '{exp_dst}' mismatches "
-                                f"ledger target_account_id '{tx.target_account_id}' (source='{tx.source_account_id}')"
-                            ),
-                            expected=f"CRDT target_account_id={exp_dst}",
-                            observed=f"source={tx.source_account_id}, target={tx.target_account_id}",
-                        )
-                    )
-                if entry.booking_date:
-                    bk_iso = f"{entry.booking_date}T00:00:00Z" if len(entry.booking_date) == 10 else entry.booking_date
-                    _check_clock_and_valid_from("ISO20022_CAMT053", ref_id, parse_utc_timestamp(bk_iso))
-
-    # 2. ISO 20022 pacs.008 credit transfer messages
-    if pacs008_ledgers:
-        rails_verified.append("ISO20022_PACS008")
-        for p_led in pacs008_ledgers:
-            raw_imads = p_led.reconciliation.get("fedwire_imads")
-            if isinstance(raw_imads, Mapping):
-                for _tid, imad_val in sorted(raw_imads.items()):
-                    if isinstance(imad_val, str) and imad_val.strip():
-                        auto_fedwire_imads.append(imad_val.strip().upper())
-            for tx_id, p_tx in sorted(p_led.transactions.items()):
-                exp_amt = Decimal(p_tx.amount)
-                _check_warehouse_row(
-                    "ISO20022_PACS008",
-                    tx_id,
-                    exp_amt,
-                    p_tx.currency,
-                    expected_source_account_id=p_tx.source_account_id,
-                    expected_target_account_id=p_tx.target_account_id,
-                )
-                l_tx = ledger.transactions.get(tx_id)
-                if l_tx is None:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_ETL_ROW_DROPPED",
-                            rail="ISO20022_PACS008",
-                            reference_id=tx_id,
-                            message=f"Settled pacs.008 credit transfer '{tx_id}' ({p_tx.currency} {p_tx.amount}) missing from CanonicalLedger",
-                            expected=f"{p_tx.currency} {p_tx.amount}",
-                            observed="MISSING_IN_LEDGER",
-                        )
-                    )
-                    continue
-                anchored_tx_ids.add(tx_id)
-                if l_tx.event_type != "TRANSFER" or l_tx.status != "POSTED":
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_EVENT_TYPE_MISLABELED",
-                            rail="ISO20022_PACS008",
-                            reference_id=tx_id,
-                            message=(
-                                f"Settled pacs.008 credit transfer '{tx_id}' mislabeled in ledger as "
-                                f"event_type={l_tx.event_type}, status={l_tx.status}"
-                            ),
-                            expected="TRANSFER / POSTED",
-                            observed=f"{l_tx.event_type} / {l_tx.status}",
-                        )
-                    )
-                if Decimal(l_tx.amount) != exp_amt or l_tx.currency != p_tx.currency:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
-                            rail="ISO20022_PACS008",
-                            reference_id=tx_id,
-                            message=(
-                                f"Ledger wire '{tx_id}' ({l_tx.currency} {l_tx.amount}) mismatches "
-                                f"pacs.008 settlement ({p_tx.currency} {p_tx.amount})"
-                            ),
-                            expected=f"{p_tx.currency} {p_tx.amount}",
-                            observed=f"{l_tx.currency} {l_tx.amount}",
-                        )
-                    )
-                if (l_tx.source_account_id, l_tx.target_account_id) != (
-                    p_tx.source_account_id,
-                    p_tx.target_account_id,
-                ):
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_COUNTERPARTY_OR_DIRECTION_MUTATED",
-                            rail="ISO20022_PACS008",
-                            reference_id=tx_id,
-                            message=(
-                                f"Ledger wire '{tx_id}' endpoints ({l_tx.source_account_id} -> {l_tx.target_account_id}) "
-                                f"diverge from settled pacs.008 endpoints ({p_tx.source_account_id} -> {p_tx.target_account_id})"
-                            ),
-                            expected=f"{p_tx.source_account_id} -> {p_tx.target_account_id}",
-                            observed=f"{l_tx.source_account_id} -> {l_tx.target_account_id}",
-                        )
-                    )
-                _check_clock_and_valid_from("ISO20022_PACS008", tx_id, parse_utc_timestamp(p_tx.event_at))
-
-    # 3. ISO 20022 pacs.004 payment returns (catches return mislabeled as TRANSFER or dropped)
-    if pacs004_batches:
-        rails_verified.append("ISO20022_PACS004")
-        for batch in pacs004_batches:
-            for ret in batch.returns:
-                if ret.clearing_system_ref and _IMAD_22_RE.fullmatch(ret.clearing_system_ref.strip().upper()):
-                    auto_fedwire_imads.append(ret.clearing_system_ref.strip().upper())
-                exp_amt = Decimal(ret.returned_amount)
-                _check_warehouse_row("ISO20022_PACS004", ret.return_id, exp_amt, ret.currency)
-                l_tx = ledger.transactions.get(ret.return_id)
-                if l_tx is None:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_ETL_ROW_DROPPED",
-                            rail="ISO20022_PACS004",
-                            reference_id=ret.return_id,
-                            message=(
-                                f"Settled pacs.004 payment return '{ret.return_id}' "
-                                f"(original={ret.original_reference_id}, {ret.currency} {ret.returned_amount}) "
-                                "missing from CanonicalLedger"
-                            ),
-                            expected=f"REVERSAL -> {ret.original_reference_id}",
-                            observed="MISSING_IN_LEDGER",
-                        )
-                    )
-                    continue
-                anchored_tx_ids.add(ret.return_id)
-                if l_tx.event_type != "REVERSAL" or l_tx.related_event_id != ret.original_reference_id or l_tx.status != "POSTED":
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_EVENT_TYPE_MISLABELED",
-                            rail="ISO20022_PACS004",
-                            reference_id=ret.return_id,
-                            message=(
-                                f"Settled pacs.004 payment return '{ret.return_id}' mislabeled in ledger as "
-                                f"event_type={l_tx.event_type}, related_event_id={l_tx.related_event_id}, status={l_tx.status}"
-                            ),
-                            expected=f"REVERSAL(related_event_id={ret.original_reference_id}, status=POSTED)",
-                            observed=f"{l_tx.event_type}(related_event_id={l_tx.related_event_id}, status={l_tx.status})",
-                        )
-                    )
-                if Decimal(l_tx.amount) != exp_amt or l_tx.currency != ret.currency:
-                    violations.append(
-                        SettlementViolation(
-                            code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
-                            rail="ISO20022_PACS004",
-                            reference_id=ret.return_id,
-                            message=(
-                                f"Ledger reversal '{ret.return_id}' ({l_tx.currency} {l_tx.amount}) mismatches "
-                                f"pacs.004 return ({ret.currency} {ret.returned_amount})"
-                            ),
-                            expected=f"{ret.currency} {ret.returned_amount}",
-                            observed=f"{l_tx.currency} {l_tx.amount}",
-                        )
-                    )
-                _check_clock_and_valid_from(
-                    "ISO20022_PACS004",
-                    ret.return_id,
-                    parse_utc_timestamp(ret.settlement_datetime_utc),
-                )
-
-    # 4. Fedwire 22-char IMAD / OMAD continuity check
     fedwire_report: FedwireContinuityReport | None = None
-    # Deduplicate exact IMADs harvested redundantly across camt.053 & pacs.008 ONLY when user didn't pass duplicates explicitly
     effective_imads: list[str] = list(fedwire_imads)
-    if not effective_imads and auto_fedwire_imads:
-        effective_imads = list(dict.fromkeys(auto_fedwire_imads))
+    if not effective_imads and ctx.auto_fedwire_imads:
+        effective_imads = list(dict.fromkeys(ctx.auto_fedwire_imads))
     if effective_imads or fedwire_expected_windows:
-        rails_verified.append("FEDWIRE_IMAD_SEQUENCE")
+        ctx.rails_verified.append("FEDWIRE_IMAD_SEQUENCE")
         fedwire_report = audit_fedwire_imad_continuity(
             effective_imads,
             expected_windows=fedwire_expected_windows,
         )
-        violations.extend(fedwire_report.violations)
+        ctx.violations.extend(fedwire_report.violations)
 
-    # 5. Ethereum EIP-2718 Receipt Merkle Patricia Trie anchors (`GENIUS Act` USDC/PYUSD)
-    if evm_anchors:
-        rails_verified.append("EVM_EIP2718_MPT_RECEIPT")
-        for block_anchor, receipt_proof in evm_anchors:
-            try:
-                verified = verify_evm_receipt_mpt_proof(block_anchor, receipt_proof)
-            except SettlementAnchorError as exc:
-                err_txt = str(exc)
-                if "EVM_REVERTED_RECEIPT_REJECTED" in err_txt:
-                    code = "EVM_REVERTED_RECEIPT_REJECTED"
-                elif "EVM_AMBIGUOUS_MULTI_TRANSFER_RECEIPT" in err_txt:
-                    code = "EVM_AMBIGUOUS_MULTI_TRANSFER_RECEIPT"
-                elif "EVM_MALFORMED_ERC20_TOPIC_PADDING" in err_txt:
-                    code = "EVM_MALFORMED_ERC20_TOPIC_PADDING"
-                elif "EVM_COUNTERPARTY_MISMATCH" in err_txt:
-                    code = "EVM_COUNTERPARTY_MISMATCH"
-                else:
-                    code = "EVM_MPT_PROOF_INVALID"
-                violations.append(
-                    SettlementViolation(
-                        code=code,
-                        rail="EVM_EIP2718_MPT_RECEIPT",
-                        reference_id=receipt_proof.ledger_tx_id,
-                        message=err_txt,
-                        expected=block_anchor.receipts_root.lower(),
-                        observed="INVALID_OR_REVERTED_RECEIPT",
-                    )
-                )
-                continue
+    _audit_evm_mpt_rail(ctx, evm_anchors)
+    _audit_instant_recall_and_pacs002_rails(
+        ctx,
+        pacs004_batches=pacs004_batches,
+        camt056_batches=camt056_batches,
+        camt029_batches=camt029_batches,
+        pacs002_batches=pacs002_batches,
+        require_fraud_recall_escalation=require_fraud_recall_escalation,
+    )
 
-            evm_verified.append(verified.to_dict())
-            exp_amt = Decimal(verified.amount)
-            _check_warehouse_row("EVM_EIP2718_MPT_RECEIPT", verified.ledger_tx_id, exp_amt, verified.currency)
-            l_tx = ledger.transactions.get(verified.ledger_tx_id)
-            if l_tx is None:
-                violations.append(
-                    SettlementViolation(
-                        code="UPSTREAM_ETL_ROW_DROPPED",
-                        rail="EVM_EIP2718_MPT_RECEIPT",
-                        reference_id=verified.ledger_tx_id,
-                        message=(
-                            f"MPT-proven on-chain {verified.currency} {verified.amount} transfer "
-                            f"(block #{verified.block_number}, tx_index={verified.tx_index}) missing from CanonicalLedger"
-                        ),
-                        expected=f"{verified.currency} {verified.amount}",
-                        observed="MISSING_IN_LEDGER",
-                    )
-                )
-                continue
-            anchored_tx_ids.add(verified.ledger_tx_id)
-            if l_tx.status != "POSTED" or l_tx.event_type != "TRANSFER":
-                violations.append(
-                    SettlementViolation(
-                        code="UPSTREAM_EVENT_TYPE_MISLABELED",
-                        rail="EVM_EIP2718_MPT_RECEIPT",
-                        reference_id=verified.ledger_tx_id,
-                        message=(
-                            f"MPT-proven on-chain transfer '{verified.ledger_tx_id}' mislabeled as "
-                            f"event_type={l_tx.event_type}, status={l_tx.status}"
-                        ),
-                        expected="TRANSFER / POSTED",
-                        observed=f"{l_tx.event_type} / {l_tx.status}",
-                    )
-                )
-            if Decimal(l_tx.amount) != exp_amt or l_tx.currency != verified.currency:
-                violations.append(
-                    SettlementViolation(
-                        code="UPSTREAM_AMOUNT_OR_CURRENCY_MUTATED",
-                        rail="EVM_EIP2718_MPT_RECEIPT",
-                        reference_id=verified.ledger_tx_id,
-                        message=(
-                            f"Ledger transaction '{verified.ledger_tx_id}' ({l_tx.currency} {l_tx.amount}) mismatches "
-                            f"MPT-proven ERC-20 transfer ({verified.currency} {verified.amount})"
-                        ),
-                        expected=f"{verified.currency} {verified.amount}",
-                        observed=f"{l_tx.currency} {l_tx.amount}",
-                    )
-                )
-            _check_clock_and_valid_from(
-                "EVM_EIP2718_MPT_RECEIPT",
-                verified.ledger_tx_id,
-                parse_utc_timestamp(verified.block_timestamp_utc),
-            )
-
-    # 5b. Instant-Rail ISO 20022 camt.056 / camt.029 Recall & Finality Conservation (FedNow / TCH RTP)
-    instant_rail_recalls: list[dict[str, Any]] = []
-    settled_pacs004_refs: set[str] = set()
-    for p4_batch in pacs004_batches:
-        for p4_ret in p4_batch.returns:
-            settled_pacs004_refs.add(p4_ret.return_id)
-            for opt_ref in (
-                p4_ret.original_reference_id,
-                p4_ret.original_uetr,
-                p4_ret.original_tx_id,
-                p4_ret.original_end_to_end_id,
-            ):
-                if opt_ref:
-                    settled_pacs004_refs.add(opt_ref)
-
-    camt029_by_ref: dict[str, tuple[str, str | None]] = {}
-    if camt029_batches:
-        rails_verified.append("ISO20022_CAMT029")
-        for c29_batch in camt029_batches:
-            for c29_res in c29_batch.resolutions:
-                for opt_ref in (
-                    c29_res.original_reference_id,
-                    c29_res.original_uetr,
-                    c29_res.original_tx_id,
-                    c29_res.original_end_to_end_id,
-                ):
-                    if opt_ref:
-                        camt029_by_ref[opt_ref] = (c29_res.investigation_status, c29_res.status_reason_code)
-
-    fraud_recall_codes: frozenset[str] = frozenset({"FRAD", "UPAY", "FOCR"})
-    if camt056_batches:
-        rails_verified.append("ISO20022_CAMT056")
-        for c56_batch in camt056_batches:
-            for req in c56_batch.requests:
-                cand_refs = {
-                    ref
-                    for ref in (
-                        req.original_reference_id,
-                        req.original_uetr,
-                        req.original_tx_id,
-                        req.original_end_to_end_id,
-                    )
-                    if ref
-                }
-                has_settled_return = any(ref in settled_pacs004_refs for ref in cand_refs)
-                res_status: str | None = None
-                res_reason: str | None = None
-                for ref in cand_refs:
-                    if ref in camt029_by_ref:
-                        res_status, res_reason = camt029_by_ref[ref]
-                        break
-                recall_rejected_or_pending = res_status in ("RJCR", "PDCR")
-                is_fraud = (req.reason_code or "") in fraud_recall_codes
-
-                # Block ETLs that book an administrative camt.056 recall (or camt.029 RJCR) as a REVERSAL without a settled pacs.004 (M258 target)
-                for l_tx_id, l_tx in sorted(ledger.transactions.items()):
-                    if l_tx.event_type != "REVERSAL":
-                        continue
-                    matches_recall = (l_tx_id == req.cancellation_id) or (
-                        l_tx.related_event_id is not None and l_tx.related_event_id in cand_refs
-                    )
-                    if matches_recall and (not has_settled_return or recall_rejected_or_pending):
-                        violations.append(
-                            SettlementViolation(
-                                code="CAMT056_UNEXECUTED_RECALL_MISLABELED_AS_REVERSAL",
-                                rail="ISO20022_CAMT056",
-                                reference_id=req.original_reference_id,
-                                message=(
-                                    f"Administrative camt.056 recall '{req.cancellation_id}' (reason={req.reason_code}, "
-                                    f"camt.029={res_status or 'NONE'}) booked as ledger REVERSAL '{l_tx_id}' without a "
-                                    "settled pacs.004 return; instant-rail recall requests move zero funds"
-                                ),
-                                expected="Settled pacs.004 return before posting REVERSAL",
-                                observed=f"REVERSAL({l_tx_id}) with has_settled_pacs004={has_settled_return}, camt029={res_status}",
-                            )
-                        )
-
-                if require_fraud_recall_escalation and is_fraud and not has_settled_return:
-                    violations.append(
-                        SettlementViolation(
-                            code="INSTANT_RAIL_FRAUD_RECALL_UNRESOLVED",
-                            rail="ISO20022_CAMT056",
-                            reference_id=req.original_reference_id,
-                            message=(
-                                f"Unreturned instant-rail fraud recall ({req.reason_code}) on '{req.original_reference_id}' "
-                                f"(camt.029={res_status or 'PENDING'}) requires human escalation"
-                            ),
-                            expected="Settled pacs.004 recovery or SAR escalation",
-                            observed=f"reason={req.reason_code}, camt029={res_status or 'PENDING'}",
-                        )
-                    )
-
-                instant_rail_recalls.append({
-                    "cancellation_id": req.cancellation_id,
-                    "original_reference_id": req.original_reference_id,
-                    "reason_code": req.reason_code,
-                    "is_fraud_recall": is_fraud,
-                    "has_settled_pacs004": has_settled_return,
-                    "camt029_status": res_status,
-                    "camt029_reason": res_reason,
-                })
-
-    # 5c. Instant-Rail ISO 20022 pacs.002 Payment Status Report Finality (ACSC/ACCC vs RJCT)
-    if pacs002_batches:
-        rails_verified.append("ISO20022_PACS002")
-        for p2_batch in pacs002_batches:
-            for sts_entry in p2_batch.entries:
-                l_tx = None
-                matched_id: str | None = None
-                for cand_id in (
-                    sts_entry.original_reference_id,
-                    sts_entry.original_uetr,
-                    sts_entry.original_tx_id,
-                    sts_entry.original_end_to_end_id,
-                ):
-                    if cand_id and cand_id in ledger.transactions:
-                        l_tx = ledger.transactions[cand_id]
-                        matched_id = cand_id
-                        break
-                if sts_entry.transaction_status == "RJCT":
-                    # Catch rejected instant payments misbooked as POSTED in CanonicalLedger (M259 target)
-                    if l_tx is not None and l_tx.status == "POSTED":
-                        violations.append(
-                            SettlementViolation(
-                                code="PACS002_REJECTED_PAYMENT_BOOKED_AS_POSTED",
-                                rail="ISO20022_PACS002",
-                                reference_id=matched_id or sts_entry.original_reference_id,
-                                message=(
-                                    f"pacs.002 reported transaction '{sts_entry.original_reference_id}' as RJCT "
-                                    f"(reason={sts_entry.status_reason_code}), but ledger booked status='POSTED'"
-                                ),
-                                expected="CANCELLED or absent",
-                                observed="POSTED",
-                            )
-                        )
-                elif sts_entry.transaction_status in ("ACSC", "ACCC"):
-                    if l_tx is None:
-                        violations.append(
-                            SettlementViolation(
-                                code="PACS002_SETTLED_PAYMENT_DROPPED",
-                                rail="ISO20022_PACS002",
-                                reference_id=sts_entry.original_reference_id,
-                                message=(
-                                    f"pacs.002 settled payment '{sts_entry.original_reference_id}' "
-                                    f"({sts_entry.transaction_status}) missing from CanonicalLedger"
-                                ),
-                                expected="POSTED in CanonicalLedger",
-                                observed="MISSING_IN_LEDGER",
-                            )
-                        )
-                    elif l_tx.status != "POSTED":
-                        violations.append(
-                            SettlementViolation(
-                                code="UPSTREAM_EVENT_TYPE_MISLABELED",
-                                rail="ISO20022_PACS002",
-                                reference_id=matched_id or sts_entry.original_reference_id,
-                                message=(
-                                    f"pacs.002 settled payment '{sts_entry.original_reference_id}' "
-                                    f"({sts_entry.transaction_status}) booked with non-POSTED status '{l_tx.status}'"
-                                ),
-                                expected="POSTED",
-                                observed=l_tx.status,
-                            )
-                        )
-                    else:
-                        anchored_tx_ids.add(matched_id or sts_entry.original_reference_id)
-
-    # 6. Optional strict completeness: reject phantom unanchored ledger rows
     if require_no_unanchored_ledger_rows and (
         camt053_statements or pacs008_ledgers or pacs004_batches or pacs002_batches or evm_anchors
     ):
         for tx_id in sorted(ledger.transactions):
-            if tx_id not in anchored_tx_ids:
+            if tx_id not in ctx.anchored_tx_ids:
                 tx = ledger.transactions[tx_id]
-                violations.append(
+                ctx.violations.append(
                     SettlementViolation(
                         code="UPSTREAM_PHANTOM_UNANCHORED_ROW",
                         rail="MULTI_RAIL_CROSSCHECK",
@@ -1820,16 +1902,16 @@ def prove_upstream_settlement_completeness(
                 )
 
     ts = parse_utc_timestamp(anchored_at_utc).isoformat() if anchored_at_utc else datetime.now(UTC).isoformat()
-    status_lit: SettlementStatus = "VERIFIED" if not violations else "FAILED"
+    status_lit: SettlementStatus = "VERIFIED" if not ctx.violations else "FAILED"
     ledger_digest = ledger.base_ledger_digest()
 
     seed_digest = canonical_digest(
         {
             "ledger_digest": ledger_digest,
-            "rails": sorted(set(rails_verified)),
+            "rails": sorted(set(ctx.rails_verified)),
             "anchored_at_utc": ts,
             "status": status_lit,
-            "violation_count": len(violations),
+            "violation_count": len(ctx.violations),
         },
         domain=SETTLEMENT_ANCHOR_DIGEST_DOMAIN,
     )
@@ -1842,16 +1924,16 @@ def prove_upstream_settlement_completeness(
         status=status_lit,
         ledger_namespace=ledger.namespace,
         ledger_digest=ledger_digest,
-        rails_verified=tuple(sorted(set(rails_verified))),
-        anchored_event_count=len(anchored_tx_ids),
+        rails_verified=tuple(sorted(set(ctx.rails_verified))),
+        anchored_event_count=len(ctx.anchored_tx_ids),
         warehouse_checked=warehouse_conn is not None,
-        camt053_conservation=tuple(camt_summaries),
+        camt053_conservation=tuple(ctx.camt_summaries),
         fedwire_continuity=fedwire_report.to_dict() if fedwire_report is not None else None,
-        evm_verified_receipts=tuple(evm_verified),
-        violations=tuple(violations),
+        evm_verified_receipts=tuple(ctx.evm_verified),
+        violations=tuple(ctx.violations),
         anchor_digest="",
         signature=None,
-        instant_rail_recalls=tuple(instant_rail_recalls),
+        instant_rail_recalls=tuple(ctx.instant_rail_recalls),
     )
     anchor_digest = canonical_digest(body_cert.body_dict(), domain=SETTLEMENT_ANCHOR_DIGEST_DOMAIN)
     sig_dict = (

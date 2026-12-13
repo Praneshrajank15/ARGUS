@@ -16,7 +16,6 @@ Implements FinCEN BSA E-Filing XML Schema 2.0 conventions:
 from __future__ import annotations
 
 import ipaddress
-import json
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
@@ -26,7 +25,14 @@ from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from .canonical import decimal_string, exact_sum, parse_utc_timestamp
+from .canonical import (
+    CanonicalError,
+    decimal_string,
+    decode_safe_xml_text,
+    exact_sum,
+    loads_strict_json,
+    parse_utc_timestamp,
+)
 from .completeness import convert_amount_to_usd_exact
 from .ledger import CanonicalLedger
 from .proposer import ProposedInvestigation
@@ -65,12 +71,6 @@ def _has_placeholder_name_marker(raw_name: str | None) -> bool:
     if not upper:
         return True
     return any(marker in upper for marker in _PLACEHOLDER_NAME_MARKERS)
-
-
-def _reject_config_float(raw: str) -> Any:
-    raise ValueError(
-        f"Binary IEEE-754 float {raw!r} rejected in FilingInstitutionConfig: encode amounts as exact strings"
-    )
 
 
 def is_digital_wallet_address(identifier: str) -> bool:
@@ -297,7 +297,7 @@ def load_filing_institution_config(
     if isinstance(source, Mapping):
         return FilingInstitutionConfig.from_dict(source)
     p = Path(source)
-    raw = json.loads(p.read_text(encoding="utf-8"), parse_float=_reject_config_float)
+    raw = loads_strict_json(p.read_bytes())
     if not isinstance(raw, dict):
         raise ValueError(f"FilingInstitutionConfig file {p.name} must contain a JSON object")
     return FilingInstitutionConfig.from_dict(raw)
@@ -851,11 +851,13 @@ def validate_fincen_sar_xml(
 ) -> FinCENXMLValidationResult:
     """Strictly validate FinCEN SAR XML Schema 2.0 structure, XSD sequence, cardinality, and business rules."""
     errors: list[str] = []
-    if b"<!DOCTYPE" in xml_bytes or b"<!ENTITY" in xml_bytes:
-        return FinCENXMLValidationResult(valid=False, errors=["DTD/ENTITY declarations are forbidden (XXE defense)"])
+    try:
+        xml_text = decode_safe_xml_text(xml_bytes)
+    except CanonicalError as exc:
+        return FinCENXMLValidationResult(valid=False, errors=[str(exc)])
 
     try:
-        root = ET.fromstring(xml_bytes)
+        root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         return FinCENXMLValidationResult(valid=False, errors=[f"Malformed XML: {exc}"])
 

@@ -21,8 +21,10 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from ..canonical import (
+    CanonicalError,
     canonical_digest,
     decimal_string,
+    decode_safe_xml_text,
     exact_sum,
     parse_non_negative_money,
     parse_positive_money,
@@ -39,7 +41,6 @@ from ..ledger import (
     TransactionRecord,
 )
 
-_XXE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -48,13 +49,13 @@ class ISO20022Error(ValueError):
 
 
 def _parse_safe_xml(xml_bytes: bytes) -> ET.Element:
-    """Parse XML bytes while failing closed on any DTD / XXE declaration."""
-    if not xml_bytes or not xml_bytes.strip():
-        raise ISO20022Error("ISO 20022 XML payload is empty")
-    if _XXE_RE.search(xml_bytes):
-        raise ISO20022Error("XML security violation: DOCTYPE/ENTITY declarations are forbidden (XXE protection)")
+    """Parse XML bytes while failing closed on any DTD / XXE declaration across all encodings."""
     try:
-        return ET.fromstring(xml_bytes)
+        xml_text = decode_safe_xml_text(xml_bytes)
+    except CanonicalError as exc:
+        raise ISO20022Error(str(exc)) from exc
+    try:
+        return ET.fromstring(xml_text)
     except ET.ParseError as exc:
         raise ISO20022Error(f"Malformed ISO 20022 XML: {exc}") from exc
 

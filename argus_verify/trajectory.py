@@ -468,6 +468,7 @@ def audit_proposal_against_trajectory(
     *,
     public_key_pem: bytes | None = None,
     require_signature: bool = False,
+    authenticated_mlro_reviewer_id: str | None = None,
 ) -> list[TrajectoryViolation]:
     """Enforce monotonic session evidence lattice (`pi_TRACE`) over a ProposedInvestigation.
 
@@ -591,12 +592,22 @@ def audit_proposal_against_trajectory(
     contributor_set = {c.strip() for c in proposal.contributors if isinstance(c, str) and c.strip()}
     if proposal.agent_delegation is not None:
         contributor_set.add(proposal.agent_delegation.agent_id.strip())
-    has_independent_mlro_clearance = any(
-        h.is_resolved
-        and h.resolved_by is not None
-        and h.resolved_by.strip() not in contributor_set
-        and h.required_approver_role in _INDEPENDENT_MLRO_ROLES
-        for h in proposal.typed_holes
+    auth_mlro_norm = (
+        authenticated_mlro_reviewer_id.strip()
+        if isinstance(authenticated_mlro_reviewer_id, str) and authenticated_mlro_reviewer_id.strip()
+        else None
+    )
+    has_independent_mlro_clearance = (
+        proposal.revision_number >= 2
+        and auth_mlro_norm is not None
+        and auth_mlro_norm not in contributor_set
+        and any(
+            h.is_resolved
+            and h.resolved_by is not None
+            and h.resolved_by.strip() == auth_mlro_norm
+            and h.required_approver_role in _INDEPENDENT_MLRO_ROLES
+            for h in proposal.typed_holes
+        )
     )
     if red_flag_steps and proposal.disposition == "AUTO_DISPOSITION_NO_SAR" and not has_independent_mlro_clearance:
         step_desc = ", ".join(

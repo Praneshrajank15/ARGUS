@@ -954,6 +954,7 @@ def audit_ctr_cash_aggregation(
 
     # Separate buckets for (local_business_date, CASH_IN) vs (local_business_date, CASH_OUT) — NEVER net cash-in against cash-out!
     buckets: dict[tuple[str, CTRDirection], list[tuple[str, str, Decimal]]] = {}
+    violations: list[LongitudinalViolation] = []
 
     for tx_id in sorted(ledger.transactions):
         elig, _ = ledger.eligibility(tx_id)
@@ -985,6 +986,18 @@ def audit_ctr_cash_aggregation(
 
         usd_eq = convert_amount_to_usd_exact(net_amt, tx.currency, rates)
         if usd_eq is None:
+            violations.append(
+                LongitudinalViolation(
+                    code="CTR_UNMAPPED_CURRENCY",
+                    field=f"transactions.{tx_id}.currency",
+                    message=(
+                        f"Cannot convert {direction} cash transaction '{tx_id}' in unmapped currency "
+                        f"'{tx.currency}' to USD for 31 CFR 1010.311 CTR aggregation"
+                    ),
+                    expected="Mapped currency in fx_rates_to_usd",
+                    observed=tx.currency,
+                )
+            )
             continue
         local_date_iso = ev_dt.astimezone(tz).date().isoformat()
         buckets.setdefault((local_date_iso, direction), []).append((tx_id, touched_acct, usd_eq))
@@ -992,7 +1005,6 @@ def audit_ctr_cash_aggregation(
     summaries: list[CTRBusinessDaySummary] = []
     required_keys: list[str] = []
     undeclared_keys: list[str] = []
-    violations: list[LongitudinalViolation] = []
 
     for (day_iso, direction), items in sorted(buckets.items()):
         day_total = exact_sum(amt for _, _, amt in items)

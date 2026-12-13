@@ -89,6 +89,55 @@ def loads_strict_json(
         raise StrictJsonError(f"Malformed strict JSON payload: {exc}") from exc
 
 
+_XML_FORBIDDEN_DTD_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def decode_safe_xml_text(xml_bytes: bytes | bytearray) -> str:
+    """Decode XML bytes (UTF-8/UTF-16/UTF-32) and reject any DOCTYPE/ENTITY XXE declaration fail-closed."""
+    raw = bytes(xml_bytes)
+    if not raw or not raw.strip():
+        raise CanonicalError("XML payload is empty")
+    decoded: str | None = None
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        try:
+            decoded = raw.decode("utf-32")
+        except UnicodeDecodeError as exc:
+            raise CanonicalError(f"Invalid UTF-32 XML payload: {exc}") from exc
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            decoded = raw.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise CanonicalError(f"Invalid UTF-16 XML payload: {exc}") from exc
+    elif b"\x00" in raw:
+        # Handle BOM-less UTF-16LE/BE or UTF-32LE/BE / NUL-interleaved smuggling fail-closed
+        for enc in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+            try:
+                cand = raw.decode(enc)
+                if _XML_FORBIDDEN_DTD_RE.search(cand):
+                    raise CanonicalError(
+                        "XML security violation: XXE/DTD declarations (<!DOCTYPE / <!ENTITY) are forbidden"
+                    )
+            except UnicodeDecodeError:
+                continue
+        stripped = raw.replace(b"\x00", b"").decode("latin-1", errors="ignore")
+        if _XML_FORBIDDEN_DTD_RE.search(stripped):
+            raise CanonicalError(
+                "XML security violation: XXE/DTD declarations (<!DOCTYPE / <!ENTITY) are forbidden"
+            )
+        raise CanonicalError("NUL byte or non-UTF-8 encoding rejected in XML payload")
+    else:
+        try:
+            decoded = raw.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise CanonicalError(f"Invalid UTF-8 XML payload: {exc}") from exc
+
+    if _XML_FORBIDDEN_DTD_RE.search(decoded):
+        raise CanonicalError(
+            "XML security violation: XXE/DTD declarations (<!DOCTYPE / <!ENTITY) are forbidden"
+        )
+    return decoded
+
+
 def canonical_json(payload: Any) -> bytes:
     """Serialize payload into deterministic RFC-8785 (JCS) UTF-8 bytes.
 
