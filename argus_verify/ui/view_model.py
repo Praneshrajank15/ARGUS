@@ -40,6 +40,7 @@ from ..federation import WitnessQuorumPolicy
 from ..ledger import CanonicalLedger, SourceFileMeta
 from ..policy import BankPolicyPack, evaluate_policy_pack_exact, extract_subject_policy_metrics
 from ..proposer import ProposedInvestigation
+from ..trust_root import InstitutionalTrustRoot
 from .demo_seeds import build_raw_showcase_seeds
 from .security import make_safe_dom_id, validate_inspector_id
 from .spans import ResolvedProofSpan, SectionSegment, resolve_section_proof_spans
@@ -226,6 +227,8 @@ class SealedInspectorArtifact:
     intake_public_key_pem: bytes | None = None
     agent_trace_public_key_pem: bytes | None = None
     witness_quorum_policy: WitnessQuorumPolicy | None = None
+    trust_root: InstitutionalTrustRoot | None = None
+    trust_evaluation_time_utc: str | None = None
     require_approval: bool = False
     require_scitt: bool = False
     require_witness_quorum: bool = False
@@ -247,6 +250,8 @@ class SealedInspectorArtifact:
         intake_public_key_pem: bytes | None = None,
         agent_trace_public_key_pem: bytes | None = None,
         witness_quorum_policy: WitnessQuorumPolicy | None = None,
+        trust_root: InstitutionalTrustRoot | None = None,
+        trust_evaluation_time_utc: str | None = None,
         require_approval: bool = False,
         require_scitt: bool = False,
         require_witness_quorum: bool = False,
@@ -286,6 +291,8 @@ class SealedInspectorArtifact:
             intake_public_key_pem=intake_public_key_pem,
             agent_trace_public_key_pem=agent_trace_public_key_pem,
             witness_quorum_policy=witness_quorum_policy,
+            trust_root=trust_root,
+            trust_evaluation_time_utc=trust_evaluation_time_utc,
             require_approval=require_approval,
             require_scitt=require_scitt,
             require_witness_quorum=require_witness_quorum,
@@ -1088,6 +1095,8 @@ def build_inspector_view_model(
             intake_public_key_pem=artifact.intake_public_key_pem,
             agent_trace_public_key_pem=artifact.agent_trace_public_key_pem,
             witness_quorum_policy=artifact.witness_quorum_policy,
+            trust_root=artifact.trust_root,
+            trust_evaluation_time_utc=artifact.trust_evaluation_time_utc,
             require_approval=artifact.require_approval,
             require_scitt=artifact.require_scitt,
             require_witness_quorum=artifact.require_witness_quorum,
@@ -1700,16 +1709,30 @@ def build_inspector_view_model(
                 "signature": wsig_dict,
             })
 
+    def _resolve_public_pem_str(raw_pem: bytes | None, sig_dict: dict[str, str] | None) -> str | None:
+        direct = _safe_public_pem_str(raw_pem)
+        if direct is not None:
+            return direct
+        if artifact.trust_root is not None and isinstance(sig_dict, Mapping):
+            kid = sig_dict.get("key_id")
+            if isinstance(kid, str) and kid.strip():
+                rec = artifact.trust_root.record_for_key_id(kid)
+                if rec is not None:
+                    return _safe_public_pem_str(rec.public_key_bytes())
+        return None
+
+    compiler_sig_dict = _extract_public_sig_dict(compiler_sig)
+    approval_sig_dict = _extract_public_sig_dict(app_sig)
     webcrypto_envelope = WebCryptoEnvelopeVM(
         expected_payload_digest=expected_payload_digest,
-        compiler_public_key_pem=_safe_public_pem_str(artifact.compiler_public_key_pem),
-        compiler_signature=_extract_public_sig_dict(compiler_sig),
-        reviewer_public_key_pem=_safe_public_pem_str(artifact.reviewer_public_key_pem),
+        compiler_public_key_pem=_resolve_public_pem_str(artifact.compiler_public_key_pem, compiler_sig_dict),
+        compiler_signature=compiler_sig_dict,
+        reviewer_public_key_pem=_resolve_public_pem_str(artifact.reviewer_public_key_pem, approval_sig_dict),
         approval_payload_digest=str(app_env["payload_digest"]) if app_env.get("payload_digest") else None,
         approval_envelope_digest=(
             str(approval_doc["envelope_digest"]) if approval_doc.get("envelope_digest") else None
         ),
-        approval_signature=_extract_public_sig_dict(app_sig),
+        approval_signature=approval_sig_dict,
         audit_receipt_payload_digest=(
             str(audit_receipt["payload_digest"]) if audit_receipt.get("payload_digest") else None
         ),
@@ -1718,16 +1741,16 @@ def build_inspector_view_model(
         ),
         audit_receipt_signature=_extract_public_sig_dict(audit_receipt.get("receipt_signature")),
         archive_security_error=artifact.archive_security_error,
-        sql_public_key_pem=_safe_public_pem_str(artifact.sql_public_key_pem),
+        sql_public_key_pem=_resolve_public_pem_str(artifact.sql_public_key_pem, sql_sig_raw),
         sql_proof_digest=sql_digest_raw,
         sql_proof_signature=sql_sig_raw,
-        settlement_public_key_pem=_safe_public_pem_str(artifact.settlement_public_key_pem),
+        settlement_public_key_pem=_resolve_public_pem_str(artifact.settlement_public_key_pem, settle_sig_raw),
         settlement_anchor_digest=settle_digest_raw,
         settlement_anchor_signature=settle_sig_raw,
-        intake_public_key_pem=_safe_public_pem_str(artifact.intake_public_key_pem),
+        intake_public_key_pem=_resolve_public_pem_str(artifact.intake_public_key_pem, intake_sig_raw),
         intake_mapping_digest=intake_digest_raw,
         intake_mapping_signature=intake_sig_raw,
-        agent_trace_public_key_pem=_safe_public_pem_str(artifact.agent_trace_public_key_pem),
+        agent_trace_public_key_pem=_resolve_public_pem_str(artifact.agent_trace_public_key_pem, agent_trace_sig_raw),
         agent_trace_digest=agent_trace_digest_raw,
         agent_trace_signature=agent_trace_sig_raw,
         witness_cosignatures=tuple(witness_wc_entries),

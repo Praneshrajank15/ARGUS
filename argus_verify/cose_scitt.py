@@ -140,6 +140,20 @@ def inspect_cose_inclusion_metadata(receipt_bytes: bytes) -> tuple[str | None, i
     if isinstance((u := _unpack_sign1(receipt_bytes)), str) or isinstance((v := _extract_vdp(u[1], u[2], VDP_INCLUSION_PROOF, None)), str):
         return None
     return (u[1][COSE_HDR_CWT_CLAIMS].get(1) if isinstance(u[1].get(COSE_HDR_CWT_CLAIMS), dict) and isinstance(u[1][COSE_HDR_CWT_CLAIMS].get(1), str) else None), v[0], v[1]
+def extract_cose_scitt_receipt_metadata(receipt_bytes: bytes) -> dict[str, Any] | None:
+    """Extract COSE kid, alg, CWT log_id/iat timestamp, and RFC 9162 (tree_size, leaf_index) in Stratum S0."""
+    if isinstance((u := _unpack_sign1(receipt_bytes)), str) or isinstance((v := _extract_vdp(u[1], u[2], VDP_INCLUSION_PROOF, None)), str):
+        return None
+    cwt = u[1].get(COSE_HDR_CWT_CLAIMS)
+    log_id = cwt.get(1) if isinstance(cwt, dict) and isinstance(cwt.get(1), str) else None
+    raw_iat = cwt.get(6) if isinstance(cwt, dict) else None
+    ts_utc: str | None = None
+    if isinstance(raw_iat, int) and not isinstance(raw_iat, bool):
+        try:
+            ts_utc = datetime.fromtimestamp(raw_iat, tz=UTC).isoformat()
+        except (OSError, OverflowError, ValueError):
+            ts_utc = None
+    return {"kid": u[5], "alg": u[1].get(COSE_HDR_ALG), "log_id": log_id, "tree_size": v[0], "leaf_index": v[1], "timestamp_utc": ts_utc}
 def _rfc9162_walk(fn: int, sn: int, r1: bytes, r2: bytes | None, nodes: list[bytes]) -> tuple[bytes, bytes | None] | None:
     for p in nodes:
         if sn == 0:

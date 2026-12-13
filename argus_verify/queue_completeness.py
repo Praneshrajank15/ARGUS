@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -33,7 +32,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .bundle import RECEIPT_DIGEST_DOMAIN, read_hardened_bundle_zip
-from .canonical import canonical_digest, parse_utc_timestamp, sha256_hex, uuid7_from_digest
+from .canonical import canonical_digest, loads_strict_json, parse_utc_timestamp, sha256_hex, uuid7_from_digest
 from .crypto import RECEIPT_SIG_DOMAIN, AnySigner, serialize_signature_envelope, verify_any_signature_envelope
 from .federation import (
     WitnessCosignature,
@@ -47,7 +46,7 @@ from .selective_disclosure import (
     verify_selective_disclosure,
 )
 from .transparency import InclusionProof, SignedTreeHead
-from .trust_root import InstitutionalTrustRoot
+from .trust_root import InstitutionalTrustRoot, verify_institutional_trust_root
 
 QUEUE_COMPLETENESS_VERSION = "argus-queue-completeness-v1"
 QUEUE_MANIFEST_DOMAIN = b"argus.queue.manifest.v1"
@@ -259,7 +258,7 @@ def load_alert_queue_manifest(source: Path | str | Mapping[str, Any]) -> AlertQu
             alerts=tuple(entries),
             source_sha256=src_hash,
         )
-    obj = json.loads(raw_bytes.decode("utf-8"))
+    obj = loads_strict_json(raw_bytes)
     if not isinstance(obj, Mapping):
         raise QueueCompletenessError("Queue manifest JSON must be an object")
     data = dict(obj)
@@ -282,10 +281,10 @@ def build_queue_case_proof_from_bundle_zip(
             raise QueueCompletenessError(
                 f"Bundle '{bundle_zip_path}' missing required member '{req}' for pi_QUEUE proof generation"
             )
-    salts = json.loads(members["salts.json"].decode("utf-8"))
-    sigs = json.loads(members["signatures.json"].decode("utf-8"))
-    receipt = json.loads(members["audit_receipt.json"].decode("utf-8"))
-    scitt_raw = json.loads(members["scitt_receipt.json"].decode("utf-8"))
+    salts = loads_strict_json(members["salts.json"])
+    sigs = loads_strict_json(members["signatures.json"])
+    receipt = loads_strict_json(members["audit_receipt.json"])
+    scitt_raw = loads_strict_json(members["scitt_receipt.json"])
 
     tree = SaltedClaimTree.from_salts_dict(salts)
     proof = create_selective_disclosure(
@@ -315,6 +314,7 @@ def prove_alert_queue_completeness(
     require_finalized_decisions: bool = True,
     allow_legacy_unfinalized_receipts: bool = False,
     trust_root: InstitutionalTrustRoot | None = None,
+    governance_root_public_key_pem: bytes | None = None,
     evaluation_time_utc: str | None = None,
     signer: AnySigner | None = None,
     audited_at_utc: str | None = None,
@@ -324,6 +324,14 @@ def prove_alert_queue_completeness(
         raise QueueCompletenessError("max_decision_latency_hours must be >= 1")
     if log_public_key_pem is None and trust_root is None:
         raise QueueCompletenessError("log_public_key_pem or trust_root is required for pi_QUEUE verification")
+    if trust_root is not None:
+        ok_tr, tr_errs = verify_institutional_trust_root(
+            trust_root,
+            governance_root_public_key_pem=governance_root_public_key_pem,
+            require_root_key_if_signed=governance_root_public_key_pem is not None,
+        )
+        if not ok_tr:
+            raise QueueCompletenessError(f"Invalid InstitutionalTrustRoot: {'; '.join(tr_errs)}")
     manifest = (
         queue_manifest
         if isinstance(queue_manifest, AlertQueueManifest)
@@ -416,6 +424,7 @@ def prove_alert_queue_completeness(
             log_rec, log_verdict = trust_root.resolve_key_for_role(
                 "SCITT_LOG",
                 key_id=proof.scitt_inclusion_proof.sth.key_id,
+                trusted_scitt_timestamp_utc=proof.scitt_inclusion_proof.sth.timestamp_utc,
                 evaluation_time_utc=evaluation_time_utc,
             )
             if not log_verdict.verified or log_rec is None:
@@ -653,6 +662,7 @@ def prove_alert_queue_completeness(
                 q_log_rec, q_log_ver = trust_root.resolve_key_for_role(
                     "SCITT_LOG",
                     key_id=latest_sth.key_id,
+                    trusted_scitt_timestamp_utc=latest_sth.timestamp_utc,
                     evaluation_time_utc=evaluation_time_utc,
                 )
                 if q_log_ver.verified and q_log_rec is not None:
@@ -661,12 +671,32 @@ def prove_alert_queue_completeness(
                 q_ok = False
                 q_errs = ["Unable to resolve authorized SCITT_LOG public key for witness quorum verification"]
             else:
-                q_ok, _verified_wids, q_errs = verify_witness_quorum(
+                q_ok, verified_wids, q_errs = verify_witness_quorum(
                     latest_sth,
                     parsed_cosigs,
                     witness_quorum_policy,
                     log_public_key_pem=eff_quorum_log_pub,
                 )
+                if q_ok and trust_root is not None:
+                    has_gov_w = bool(trust_root.records_for_role("WITNESS"))
+                    vid_set = set(verified_wids)
+                    for pc in parsed_cosigs:
+                        if pc.witness_id not in vid_set:
+                            continue
+                        w_kid = pc.signature.get("key_id") if isinstance(pc.signature, Mapping) else None
+                        if has_gov_w or (w_kid and trust_root.record_for_key_id(str(w_kid)) is not None):
+                            w_ts = datetime.fromtimestamp(pc.cosigned_at_unix, tz=UTC).isoformat()
+                            _, w_ver = trust_root.resolve_key_for_role(
+                                "WITNESS",
+                                key_id=str(w_kid) if w_kid else None,
+                                trusted_scitt_timestamp_utc=w_ts,
+                                evaluation_time_utc=evaluation_time_utc,
+                            )
+                            if not w_ver.verified:
+                                q_ok = False
+                                q_errs.append(
+                                    f"InstitutionalTrustRoot rejected WITNESS key [{w_ver.code}]: {w_ver.detail or 'unauthorized'}"
+                                )
             quorum_ok = q_ok
             if not q_ok:
                 violations.append(

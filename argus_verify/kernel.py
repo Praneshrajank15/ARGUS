@@ -18,6 +18,9 @@ from .adapters.csv_intake import load_canonical_csv_dir
 from .adapters.tms_intake import TMSMappingSpec, ingest_external_tms_export
 from .bundle import CompiledBundle, compile_signed_bundle, write_bundle_zip
 from .canonical import (
+    loads_strict_json,
+)
+from .canonical import (
     safe_existing_dir as safe_existing_dir,
 )
 from .canonical import (
@@ -80,9 +83,9 @@ def coerce_ledger(
             return load_canonical_csv_dir(existing_dir, namespace)
         existing_file = safe_existing_file(ledger)
         if existing_file is not None:
-            return CanonicalLedger.from_dict(json.loads(existing_file.read_text(encoding="utf-8")))
+            return CanonicalLedger.from_dict(loads_strict_json(existing_file.read_bytes()))
         if isinstance(ledger, str) and ledger.lstrip().startswith("{"):
-            return CanonicalLedger.from_dict(json.loads(ledger))
+            return CanonicalLedger.from_dict(loads_strict_json(ledger))
         raise FileNotFoundError(f"Ledger file or directory not found: {ledger}")
     return CanonicalLedger.from_dict(dict(ledger))
 
@@ -114,9 +117,9 @@ def coerce_proposal(
     if isinstance(proposal, (str, Path)):
         existing_prop = safe_existing_file(proposal)
         if existing_prop is not None:
-            raw_obj: Any = json.loads(existing_prop.read_text(encoding="utf-8"))
+            raw_obj: Any = loads_strict_json(existing_prop.read_bytes())
         elif isinstance(proposal, str) and proposal.lstrip().startswith("{"):
-            raw_obj = json.loads(proposal)
+            raw_obj = loads_strict_json(proposal)
         else:
             raise FileNotFoundError(f"Proposal file not found: {proposal}")
     else:
@@ -164,9 +167,9 @@ def coerce_surface_proposal(
         if isinstance(claim_ir_input, (str, Path)):
             existing_ir = safe_existing_file(claim_ir_input)
             if existing_ir is not None:
-                raw_ir: Any = json.loads(existing_ir.read_text(encoding="utf-8"))
+                raw_ir: Any = loads_strict_json(existing_ir.read_bytes())
             elif isinstance(claim_ir_input, str) and claim_ir_input.lstrip().startswith("{"):
-                raw_ir = json.loads(claim_ir_input)
+                raw_ir = loads_strict_json(claim_ir_input)
             else:
                 raise FileNotFoundError(f"ClaimIR file not found: {claim_ir_input}")
         else:

@@ -29,6 +29,7 @@ from .canonical import (
     canonical_digest,
     canonical_json,
     domain_sha256,
+    loads_strict_json,
     parse_utc_timestamp,
     sha256_hex,
     uuid7_from_digest,
@@ -41,6 +42,7 @@ from .claim_ir import (
 )
 from .cose_scitt import (
     encode_scitt_transparent_statement,
+    extract_cose_scitt_receipt_metadata,
     inspect_cose_inclusion_metadata,
     verify_cose_inclusion_receipt,
     verify_scitt_transparent_statement,
@@ -113,7 +115,7 @@ from .trajectory import (
     verify_agent_trace_integrity,
 )
 from .transparency import InclusionProof, SignedTreeHead, TransparencyLog, verify_inclusion_proof
-from .trust_root import InstitutionalTrustRoot
+from .trust_root import InstitutionalTrustRoot, verify_institutional_trust_root
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
 PAYLOAD_DIGEST_DOMAIN = b"argus.bundle.payload.v1"
@@ -1730,6 +1732,7 @@ class _BundleAuditState:
     verified_scitt_sth: SignedTreeHead | None = None
     verified_cose_meta: tuple[str | None, int, int] | None = None
     trusted_scitt_timestamp_utc: str | None = None
+    scitt_timestamp_skew_seconds: int = 0
     resolved_log_public_key_pem: bytes | None = None
     witness_quorum_status: str = "NOT_PINNED"
     witness_cosignature_count: int = 0
@@ -1823,7 +1826,7 @@ def _verify_bundle_receipt_salts_and_policy(
     manifest_hole_cnt = _resolve_manifest_unresolved_hole_count(manifest, errors, record_error=False)
     if audit_receipt_bytes is not None:
         try:
-            _rcpt_check = json.loads(audit_receipt_bytes.decode("utf-8"))
+            _rcpt_check = loads_strict_json(audit_receipt_bytes)
             if not isinstance(_rcpt_check, dict):
                 raise ValueError("audit_receipt.json must decode to a JSON object")
             state.receipt_doc_parsed = _rcpt_check
@@ -1863,7 +1866,7 @@ def _verify_bundle_receipt_salts_and_policy(
 
     if salts_bytes is not None and salts_bytes != b"{}":
         try:
-            salts_obj = json.loads(salts_bytes.decode("utf-8"))
+            salts_obj = loads_strict_json(salts_bytes)
             salts_tree = SaltedClaimTree.from_salts_dict(salts_obj)
             ok_salts, salts_errs = verify_salted_claim_tree(
                 salts_tree,
@@ -1893,7 +1896,7 @@ def _verify_bundle_receipt_salts_and_policy(
             errors.append("Unpinned policy_pack.json present in bundle without manifest policy_pack_sha256")
         else:
             try:
-                raw_pack_obj = json.loads(policy_pack_bytes.decode("utf-8"))
+                raw_pack_obj = loads_strict_json(policy_pack_bytes)
                 if canonical_json(raw_pack_obj) != policy_pack_bytes:
                     state.policy_status = "FAILED"
                     errors.append("Embedded policy_pack.json bytes are not canonical RFC-8785")
@@ -1965,19 +1968,103 @@ def _verify_bundle_scitt_and_quorum(
     parsed_json_inc: InclusionProof | None = None
     if eff_json_scitt_bytes is not None:
         try:
-            parsed_json_inc = InclusionProof.from_dict(json.loads(eff_json_scitt_bytes.decode("utf-8")))
+            parsed_json_inc = InclusionProof.from_dict(loads_strict_json(eff_json_scitt_bytes))
         except Exception:
             parsed_json_inc = None
 
-    # Resolve SCITT_LOG key from InstitutionalTrustRoot when needed (or validate log key role/revocation)
+    cose_meta_full = (
+        extract_cose_scitt_receipt_metadata(eff_cose_bytes)
+        if eff_cose_bytes is not None
+        else None
+    )
+    preview_q_sth: SignedTreeHead | None = None
+    preview_q_cosigs: list[WitnessCosignature] = []
+    if scitt_quorum_bytes is not None:
+        try:
+            _q_pre = loads_strict_json(scitt_quorum_bytes)
+            if isinstance(_q_pre, Mapping) and isinstance(_q_pre.get("sth"), Mapping):
+                preview_q_sth = SignedTreeHead.from_dict(_q_pre["sth"])
+            if isinstance(_q_pre, Mapping) and isinstance(_q_pre.get("witness_cosignatures"), list):
+                preview_q_cosigs = [WitnessCosignature.from_dict(c) for c in _q_pre["witness_cosignatures"]]
+        except Exception:
+            preview_q_sth = None
+            preview_q_cosigs = []
+
+    # Resolve SCITT_LOG key from InstitutionalTrustRoot when needed (supporting multi-key COSE-only rotation
+    # and witness-quorum pre-revocation archival survival without breaking non-revoked Year 2-10 audits).
     if eff_log_pub is None and trust_root is not None and (
         eff_cose_bytes is not None or eff_json_scitt_bytes is not None or scitt_statement_bytes is not None or scitt_quorum_bytes is not None
     ):
-        hint_log_kid = parsed_json_inc.sth.key_id if parsed_json_inc is not None else None
+        hint_log_kid: str | None = None
+        if parsed_json_inc is not None:
+            hint_log_kid = parsed_json_inc.sth.key_id
+        elif cose_meta_full is not None and isinstance(cose_meta_full.get("kid"), str):
+            hint_log_kid = str(cose_meta_full["kid"])
+        elif preview_q_sth is not None:
+            hint_log_kid = preview_q_sth.key_id
+
+        hint_log_ts: str | None = None
+        cose_ts_only = False
+        if parsed_json_inc is not None:
+            hint_log_ts = parsed_json_inc.sth.timestamp_utc
+        elif cose_meta_full is not None and isinstance(cose_meta_full.get("timestamp_utc"), str):
+            hint_log_ts = str(cose_meta_full["timestamp_utc"])
+            cose_ts_only = True
+        elif preview_q_sth is not None:
+            hint_log_ts = preview_q_sth.timestamp_utc
+
+        trusted_witness_ts: str | None = None
+        cand_log_rec = (
+            trust_root.record_for_key_id(hint_log_kid)
+            if hint_log_kid
+            else (
+                trust_root.records_for_role("SCITT_LOG")[0]
+                if len(trust_root.records_for_role("SCITT_LOG")) == 1
+                else None
+            )
+        )
+        if (
+            cand_log_rec is not None
+            and cand_log_rec.revoked_at_utc is not None
+            and preview_q_sth is not None
+            and preview_q_cosigs
+            and witness_quorum_policy is not None
+        ):
+            ok_wq_pre, wq_ver_ids, _ = verify_witness_quorum(
+                preview_q_sth,
+                preview_q_cosigs,
+                witness_quorum_policy,
+                log_public_key_pem=cand_log_rec.public_key_bytes(),
+            )
+            if ok_wq_pre and wq_ver_ids:
+                ver_id_set = set(wq_ver_ids)
+                verified_cosig_objs = [c for c in preview_q_cosigs if c.witness_id in ver_id_set]
+                witness_roles_ok = True
+                for vc in verified_cosig_objs:
+                    vc_kid = vc.signature.get("key_id") if isinstance(vc.signature, Mapping) else None
+                    w_ts = datetime.fromtimestamp(vc.cosigned_at_unix, tz=UTC).isoformat()
+                    if trust_root.records_for_role("WITNESS") or (vc_kid and trust_root.record_for_key_id(str(vc_kid)) is not None):
+                        _, w_ver = trust_root.resolve_key_for_role(
+                            "WITNESS",
+                            key_id=str(vc_kid) if vc_kid else None,
+                            trusted_scitt_timestamp_utc=w_ts,
+                            evaluation_time_utc=trust_evaluation_time_utc,
+                        )
+                        if not w_ver.verified:
+                            witness_roles_ok = False
+                            break
+                if witness_roles_ok and verified_cosig_objs:
+                    trusted_witness_ts = datetime.fromtimestamp(
+                        max(c.cosigned_at_unix for c in verified_cosig_objs), tz=UTC
+                    ).isoformat()
+
         log_rec, log_ver = trust_root.resolve_key_for_role(
             "SCITT_LOG",
             key_id=hint_log_kid,
+            trusted_scitt_timestamp_utc=hint_log_ts,
+            trusted_witness_timestamp_utc=trusted_witness_ts,
             evaluation_time_utc=trust_evaluation_time_utc,
+            clock_skew_tolerance_seconds=1 if cose_ts_only else 0,
         )
         if log_ver.verified and log_rec is not None:
             eff_log_pub = log_rec.public_key_bytes()
@@ -2022,9 +2109,16 @@ def _verify_bundle_scitt_and_quorum(
                 else:
                     cose_meta = inspect_cose_inclusion_metadata(eff_cose_bytes)
                     state.verified_cose_meta = cose_meta
+                    if (
+                        eff_json_scitt_bytes is None
+                        and cose_meta_full is not None
+                        and isinstance(cose_meta_full.get("timestamp_utc"), str)
+                    ):
+                        state.trusted_scitt_timestamp_utc = str(cose_meta_full["timestamp_utc"])
+                        state.scitt_timestamp_skew_seconds = 1
             if scitt_ok and eff_json_scitt_bytes is not None:
                 try:
-                    inc = parsed_json_inc or InclusionProof.from_dict(json.loads(eff_json_scitt_bytes.decode("utf-8")))
+                    inc = parsed_json_inc or InclusionProof.from_dict(loads_strict_json(eff_json_scitt_bytes))
                     if expected_log_id is not None and inc.log_id != expected_log_id:
                         scitt_ok = False
                         errors.append(
@@ -2048,6 +2142,7 @@ def _verify_bundle_scitt_and_quorum(
                     else:
                         state.verified_scitt_sth = inc.sth
                         state.trusted_scitt_timestamp_utc = inc.sth.timestamp_utc
+                        state.scitt_timestamp_skew_seconds = 0
                 except Exception as exc:
                     scitt_ok = False
                     errors.append(f"Malformed legacy SCITT JSON receipt: {exc}")
@@ -2060,7 +2155,7 @@ def _verify_bundle_scitt_and_quorum(
             errors.append("SCITT witness quorum attestation (scitt_quorum.json) is required but missing")
     else:
         try:
-            q_doc = json.loads(scitt_quorum_bytes.decode("utf-8"))
+            q_doc = loads_strict_json(scitt_quorum_bytes)
             if not isinstance(q_doc, dict):
                 raise ValueError("scitt_quorum.json must decode to a JSON object")
             q_local_errs: list[str] = []
@@ -2107,7 +2202,7 @@ def _verify_bundle_scitt_and_quorum(
                 if eff_log_pub is None:
                     q_local_errs.append("Transparency log public key required to verify SCITT witness quorum")
                 else:
-                    ok_q, _, q_errs = verify_witness_quorum(
+                    ok_q, q_ver_ids, q_errs = verify_witness_quorum(
                         q_sth,
                         cosig_objs,
                         witness_quorum_policy,
@@ -2115,6 +2210,25 @@ def _verify_bundle_scitt_and_quorum(
                     )
                     if not ok_q:
                         q_local_errs.extend(f"SCITT witness quorum failed: {qe}" for qe in q_errs)
+                    elif trust_root is not None:
+                        has_governed_witnesses = bool(trust_root.records_for_role("WITNESS"))
+                        ver_id_set = set(q_ver_ids)
+                        for cosig in cosig_objs:
+                            if cosig.witness_id not in ver_id_set:
+                                continue
+                            c_kid = cosig.signature.get("key_id") if isinstance(cosig.signature, Mapping) else None
+                            if has_governed_witnesses or (c_kid and trust_root.record_for_key_id(str(c_kid)) is not None):
+                                w_ts = datetime.fromtimestamp(cosig.cosigned_at_unix, tz=UTC).isoformat()
+                                _, w_ver = trust_root.resolve_key_for_role(
+                                    "WITNESS",
+                                    key_id=str(c_kid) if c_kid else None,
+                                    trusted_scitt_timestamp_utc=w_ts,
+                                    evaluation_time_utc=trust_evaluation_time_utc,
+                                )
+                                if not w_ver.verified:
+                                    q_local_errs.append(
+                                        f"InstitutionalTrustRoot rejected WITNESS key [{w_ver.code}]: {w_ver.detail or 'unauthorized'}"
+                                    )
                 if q_local_errs:
                     state.witness_quorum_status = "FAILED"
                     errors.extend(q_local_errs)
@@ -2172,6 +2286,7 @@ def _verify_bundle_compiler_and_reviewer(
                 trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
                 self_asserted_timestamp_utc=compiled_at_self,
                 evaluation_time_utc=trust_evaluation_time_utc,
+                clock_skew_tolerance_seconds=state.scitt_timestamp_skew_seconds,
             )
             if not t_comp.verified:
                 comp_ok = False
@@ -2217,6 +2332,7 @@ def _verify_bundle_compiler_and_reviewer(
                         trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
                         self_asserted_timestamp_utc=compiled_at_self,
                         evaluation_time_utc=trust_evaluation_time_utc,
+                        clock_skew_tolerance_seconds=state.scitt_timestamp_skew_seconds,
                     )
                     if not t_rcpt.verified:
                         errors.append(
@@ -2268,7 +2384,7 @@ def _verify_bundle_compiler_and_reviewer(
         return
 
     try:
-        approval_doc = json.loads(approval_bytes.decode("utf-8"))
+        approval_doc = loads_strict_json(approval_bytes)
         envelope = approval_doc["envelope"]
         env_sig = approval_doc["signature"]
         approval_failed = False
@@ -2317,6 +2433,7 @@ def _verify_bundle_compiler_and_reviewer(
                     trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
                     self_asserted_timestamp_utc=str(envelope["reviewed_at_utc"]) if envelope.get("reviewed_at_utc") else None,
                     evaluation_time_utc=trust_evaluation_time_utc,
+                    clock_skew_tolerance_seconds=state.scitt_timestamp_skew_seconds,
                 )
                 if not t_rev.verified:
                     rev_ok = False
@@ -2384,7 +2501,7 @@ def _verify_bundle_sql_proof(
         errors.append("signatures.json sql_proof_digest does not match manifest ledger.reconciliation.sql_proof")
     if audit_receipt_bytes is not None:
         try:
-            _rcpt_sql = json.loads(audit_receipt_bytes.decode("utf-8"))
+            _rcpt_sql = loads_strict_json(audit_receipt_bytes)
             if "sql_proof_digest" in _rcpt_sql or manifest_sql_digest is not None:
                 if _rcpt_sql.get("sql_proof_digest") != manifest_sql_digest:
                     state.sql_proof_status = "FAILED"
@@ -2448,6 +2565,7 @@ def _verify_bundle_sql_proof(
                     trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
                     self_asserted_timestamp_utc=emb_cert_obj.audited_at_utc,
                     evaluation_time_utc=trust_evaluation_time_utc,
+                    clock_skew_tolerance_seconds=state.scitt_timestamp_skew_seconds,
                 )
                 if not t_sql.verified:
                     state.sql_proof_status = "FAILED"
@@ -2456,6 +2574,12 @@ def _verify_bundle_sql_proof(
                     )
                 elif state.sql_proof_status != "FAILED":
                     state.sql_proof_status = "VERIFIED"
+            elif sql_certificate is None and trust_root is not None and emb_cert_obj.signature is None:
+                if trust_root.records_for_role("SQL_PROVER"):
+                    state.sql_proof_status = "FAILED"
+                    errors.append(
+                        "Embedded SQLCompletenessCertificate is unsigned, but InstitutionalTrustRoot governs SQL_PROVER"
+                    )
             elif sql_certificate is None and emb_cert_obj.signature is not None:
                 ok_emb_struct, emb_struct_errs = verify_sql_certificate_signature(
                     emb_cert_obj,
@@ -2539,19 +2663,25 @@ def _verify_bundle_embedded_subproofs(
                 public_key_pem=agent_trace_public_key_pem,
             )
             at_local_errs: list[str] = []
-            if trust_root is not None and at_obj.signature is not None:
-                t_at = trust_root.verify_role_signature(
-                    at_obj.signature,
-                    required_role="AGENT_TRACE_SIGNER",
-                    domain=AGENT_TRACE_SIG_DOMAIN,
-                    signed_digest=at_obj.trace_digest,
-                    trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
-                    self_asserted_timestamp_utc=at_obj.created_at_utc,
-                    evaluation_time_utc=trust_evaluation_time_utc,
-                )
-                if not t_at.verified:
+            if trust_root is not None:
+                if at_obj.signature is not None:
+                    t_at = trust_root.verify_role_signature(
+                        at_obj.signature,
+                        required_role="AGENT_TRACE_SIGNER",
+                        domain=AGENT_TRACE_SIG_DOMAIN,
+                        signed_digest=at_obj.trace_digest,
+                        trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                        self_asserted_timestamp_utc=at_obj.created_at_utc,
+                        evaluation_time_utc=trust_evaluation_time_utc,
+                        clock_skew_tolerance_seconds=state.scitt_timestamp_skew_seconds,
+                    )
+                    if not t_at.verified:
+                        at_local_errs.append(
+                            f"Trust-root AGENT_TRACE_SIGNER check failed [{t_at.code}]: {t_at.detail}"
+                        )
+                elif trust_root.records_for_role("AGENT_TRACE_SIGNER"):
                     at_local_errs.append(
-                        f"Trust-root AGENT_TRACE_SIGNER check failed [{t_at.code}]: {t_at.detail}"
+                        "Embedded agent_trace is unsigned, but InstitutionalTrustRoot governs AGENT_TRACE_SIGNER"
                     )
             if sig_at_digest is not None and sig_at_digest != at_obj.trace_digest:
                 at_local_errs.append(
@@ -2573,7 +2703,11 @@ def _verify_bundle_embedded_subproofs(
             if ok_at and not at_local_errs and not recheck_trace_failed:
                 state.agent_trace_status = (
                     "VERIFIED"
-                    if (agent_trace_public_key_pem is not None or trust_root is not None or at_obj.signature is None)
+                    if (
+                        agent_trace_public_key_pem is not None
+                        or (trust_root is not None and at_obj.signature is not None)
+                        or (trust_root is None and at_obj.signature is None)
+                    )
                     else "PINNED_NOT_RECHECKED"
                 )
             else:
@@ -2623,19 +2757,25 @@ def _verify_bundle_embedded_subproofs(
                 public_key_pem=settlement_public_key_pem,
             )
             sa_local_errs: list[str] = list(sa_errs)
-            if trust_root is not None and sa_cert.signature is not None:
-                t_sa = trust_root.verify_role_signature(
-                    sa_cert.signature,
-                    required_role="SETTLEMENT_PROVER",
-                    domain=SETTLEMENT_ANCHOR_SIG_DOMAIN,
-                    signed_digest=sa_cert.anchor_digest,
-                    trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
-                    self_asserted_timestamp_utc=sa_cert.anchored_at_utc,
-                    evaluation_time_utc=trust_evaluation_time_utc,
-                )
-                if not t_sa.verified:
+            if trust_root is not None:
+                if sa_cert.signature is not None:
+                    t_sa = trust_root.verify_role_signature(
+                        sa_cert.signature,
+                        required_role="SETTLEMENT_PROVER",
+                        domain=SETTLEMENT_ANCHOR_SIG_DOMAIN,
+                        signed_digest=sa_cert.anchor_digest,
+                        trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                        self_asserted_timestamp_utc=sa_cert.anchored_at_utc,
+                        evaluation_time_utc=trust_evaluation_time_utc,
+                        clock_skew_tolerance_seconds=state.scitt_timestamp_skew_seconds,
+                    )
+                    if not t_sa.verified:
+                        sa_local_errs.append(
+                            f"Trust-root SETTLEMENT_PROVER check failed [{t_sa.code}]: {t_sa.detail}"
+                        )
+                elif trust_root.records_for_role("SETTLEMENT_PROVER"):
                     sa_local_errs.append(
-                        f"Trust-root SETTLEMENT_PROVER check failed [{t_sa.code}]: {t_sa.detail}"
+                        "Embedded settlement_anchor is unsigned, but InstitutionalTrustRoot governs SETTLEMENT_PROVER"
                     )
             if sa_cert.status != "VERIFIED":
                 sa_local_errs.append(f"Embedded settlement_anchor status is {sa_cert.status}")
@@ -2662,7 +2802,11 @@ def _verify_bundle_embedded_subproofs(
             if ok_sa and not sa_local_errs:
                 state.settlement_anchor_status = (
                     "VERIFIED"
-                    if (settlement_public_key_pem is not None or trust_root is not None or expected_settlement_anchor_digest is not None)
+                    if (
+                        settlement_public_key_pem is not None
+                        or (trust_root is not None and sa_cert.signature is not None)
+                        or expected_settlement_anchor_digest is not None
+                    )
                     else "PINNED_NOT_RECHECKED"
                 )
             else:
@@ -2689,19 +2833,25 @@ def _verify_bundle_embedded_subproofs(
                 public_key_pem=intake_public_key_pem,
             )
             im_local_errs: list[str] = list(im_errs)
-            if trust_root is not None and im_cert.signature is not None:
-                t_im = trust_root.verify_role_signature(
-                    im_cert.signature,
-                    required_role="INTAKE_PROVER",
-                    domain=INTAKE_MAPPING_SIG_DOMAIN,
-                    signed_digest=im_cert.certificate_digest,
-                    trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
-                    self_asserted_timestamp_utc=None,
-                    evaluation_time_utc=trust_evaluation_time_utc,
-                )
-                if not t_im.verified:
+            if trust_root is not None:
+                if im_cert.signature is not None:
+                    t_im = trust_root.verify_role_signature(
+                        im_cert.signature,
+                        required_role="INTAKE_PROVER",
+                        domain=INTAKE_MAPPING_SIG_DOMAIN,
+                        signed_digest=im_cert.certificate_digest,
+                        trusted_scitt_timestamp_utc=state.trusted_scitt_timestamp_utc,
+                        self_asserted_timestamp_utc=None,
+                        evaluation_time_utc=trust_evaluation_time_utc,
+                        clock_skew_tolerance_seconds=state.scitt_timestamp_skew_seconds,
+                    )
+                    if not t_im.verified:
+                        im_local_errs.append(
+                            f"Trust-root INTAKE_PROVER check failed [{t_im.code}]: {t_im.detail}"
+                        )
+                elif trust_root.records_for_role("INTAKE_PROVER"):
                     im_local_errs.append(
-                        f"Trust-root INTAKE_PROVER check failed [{t_im.code}]: {t_im.detail}"
+                        "Embedded intake_mapping is unsigned, but InstitutionalTrustRoot governs INTAKE_PROVER"
                     )
             if sig_im_digest is not None and sig_im_digest != im_cert.certificate_digest:
                 im_local_errs.append("signatures.json intake_mapping_digest does not match manifest intake_mapping")
@@ -2721,7 +2871,12 @@ def _verify_bundle_embedded_subproofs(
             if ok_im and not im_local_errs:
                 state.intake_mapping_status = (
                     "VERIFIED"
-                    if (intake_public_key_pem is not None or trust_root is not None or im_cert.signature is None or expected_intake_mapping_digest is not None)
+                    if (
+                        intake_public_key_pem is not None
+                        or (trust_root is not None and im_cert.signature is not None)
+                        or (trust_root is None and im_cert.signature is None)
+                        or expected_intake_mapping_digest is not None
+                    )
                     else "PINNED_NOT_RECHECKED"
                 )
             else:
@@ -3112,6 +3267,7 @@ def verify_bundle_files(
     require_embedded_policy_file: bool = False,
     expected_knowledge_cutoff_utc: str | None = None,
     trust_root: InstitutionalTrustRoot | None = None,
+    governance_root_public_key_pem: bytes | None = None,
     trust_evaluation_time_utc: str | None = None,
 ) -> OfflineAuditReport:
     """Offline auditor verifier: checks signatures, trust root, SCITT, RFC-8785, claims, FinCEN XML & CSVs."""
@@ -3121,8 +3277,16 @@ def verify_bundle_files(
     computed_payload_digest = compute_bundle_payload_digest(narrative_hash, manifest_hash, fincen_hash)
 
     init_errors: list[str] = []
+    if trust_root is not None:
+        ok_tr, tr_errs = verify_institutional_trust_root(
+            trust_root,
+            governance_root_public_key_pem=governance_root_public_key_pem,
+            require_root_key_if_signed=governance_root_public_key_pem is not None,
+        )
+        if not ok_tr:
+            init_errors.extend(f"InstitutionalTrustRoot integrity check failed: {e}" for e in tr_errs)
     try:
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        manifest = loads_strict_json(manifest_bytes)
         if canonical_json(manifest) != manifest_bytes:
             init_errors.append("Manifest bytes are not canonical RFC-8785")
     except Exception as exc:
@@ -3146,7 +3310,7 @@ def verify_bundle_files(
         )
 
     try:
-        signatures = json.loads(signatures_bytes.decode("utf-8"))
+        signatures = loads_strict_json(signatures_bytes)
     except Exception as exc:
         signatures = {}
         init_errors.append(f"Invalid signatures.json: {exc}")
@@ -3302,6 +3466,7 @@ def verify_bundle_zip(
     strict_raise: bool = False,
     expected_knowledge_cutoff_utc: str | None = None,
     trust_root: InstitutionalTrustRoot | None = None,
+    governance_root_public_key_pem: bytes | None = None,
     trust_evaluation_time_utc: str | None = None,
 ) -> OfflineAuditReport:
     """Verify an exported .zip Evidence Bundle offline with ZIP-bomb, allowlist, & embedded policy hardening."""
@@ -3345,7 +3510,7 @@ def verify_bundle_zip(
     source_map: dict[str, bytes] | None = None
     if source_dir is not None:
         source_map = {}
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        manifest = loads_strict_json(manifest_bytes)
         for sf in (manifest.get("source_files") or []):
             cand = source_dir / f"{sf['source_file_id']}.csv"
             if not cand.exists() and sf.get("filename"):
@@ -3390,6 +3555,7 @@ def verify_bundle_zip(
         require_embedded_policy_file=True,
         expected_knowledge_cutoff_utc=expected_knowledge_cutoff_utc,
         trust_root=trust_root,
+        governance_root_public_key_pem=governance_root_public_key_pem,
         trust_evaluation_time_utc=trust_evaluation_time_utc,
     )
 

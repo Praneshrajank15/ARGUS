@@ -111,7 +111,7 @@
         return null;
       }
     }
-    if (!edSpki) {
+    if (!edSpki && !mlSpki) {
       return null;
     }
     return { edSpki: edSpki, mlSpki: mlSpki };
@@ -154,7 +154,11 @@
   }
 
   function isSigStateVerified(st) {
-    return st === "VERIFIED" || st === "HYBRID_ED25519_VERIFIED_MLDSA65_SERVER_AUDITED";
+    return (
+      st === "VERIFIED" ||
+      st === "HYBRID_ED25519_VERIFIED_MLDSA65_SERVER_AUDITED" ||
+      st === "MLDSA65_PQC_SERVER_AUDITED"
+    );
   }
 
   async function verifyArgusEd25519Signature(pemText, sigObj, expectedDomain) {
@@ -170,6 +174,23 @@
     }
     if (typeof sigObj.domain !== "string" || sigObj.domain !== expectedDomain) {
       return { ok: false, reason: "DOMAIN_MISMATCH" };
+    }
+
+    // Pure FIPS 204 ML-DSA-65 SPKI (WebCrypto lacks native ML-DSA-65 verify; validate SPKI, key_id & 3309-byte FIPS 204 structure)
+    if (!edSpki && mlSpki) {
+      if (sigObj.algorithm !== "ML-DSA-65") {
+        return { ok: false, reason: "MLDSA65_DOWNGRADE_REJECTED" };
+      }
+      var mlKidBuf = await window.crypto.subtle.digest("SHA-256", mlSpki);
+      var expectedMlKeyId = "mldsa65:" + bytesToHex(new Uint8Array(mlKidBuf)).slice(0, 16);
+      if (sigObj.key_id !== expectedMlKeyId) {
+        return { ok: false, reason: "KEY_ID_MISMATCH" };
+      }
+      var pureMlSigBytes = base64UrlToBytes(sigObj.signature_b64);
+      if (!pureMlSigBytes || pureMlSigBytes.length !== 3309) {
+        return { ok: false, reason: "INVALID_MLDSA65_SIGNATURE_LENGTH" };
+      }
+      return { ok: true, reason: "MLDSA65_PQC_SERVER_AUDITED" };
     }
 
     // Strict anti-downgrade guard: hybrid PEM bundle cannot accept classical-only signature

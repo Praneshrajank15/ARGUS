@@ -28,6 +28,7 @@ from .bundle import verify_bundle_zip
 from .canary import CanaryEvaluationReport
 from .canonical import (
     canonical_digest,
+    loads_strict_json,
     parse_utc_timestamp,
     safe_existing_dir,
     safe_existing_file,
@@ -65,7 +66,7 @@ from .queue_completeness import (
 from .reconciliation import OCCFormPS01Attestation, verify_occ_ps01_attestation
 from .replay import BelowTheLineGovernanceReport, verify_btl_governance_report
 from .selective_disclosure import AUDIENCE_ALLOWED_FIELDS
-from .trust_root import InstitutionalTrustRoot, verify_institutional_trust_root
+from .trust_root import InstitutionalTrustRoot, KeyRole, verify_institutional_trust_root
 from .ui.security import (
     HTML_META_CSP,
     compute_sri_sha384,
@@ -344,7 +345,7 @@ def compile_mrm_examination_dossier(
             # 31 U.S.C. § 5318(g)(2) redaction: NEVER embed salts.json, fincen_sar.xml, narrative.txt, or SAR disposition
             with zipfile.ZipFile(zp, "r") as zf:
                 receipt_raw = zf.read("audit_receipt.json")
-            receipt_obj = json.loads(receipt_raw.decode("utf-8"))
+            receipt_obj = loads_strict_json(receipt_raw)
             allowed_keys = AUDIENCE_ALLOWED_FIELDS[eff_audience]
             redacted_view: dict[str, Any] = {
                 "audience": eff_audience,
@@ -386,9 +387,19 @@ def compile_mrm_examination_dossier(
     sub_pub_pem: bytes | None = compiler_public_key_pem or (signer.public_key_pem() if signer is not None else None)
     btl_passed: bool | None = None
     if btl_report is not None:
+        btl_pub, btl_tr_err = _resolve_dossier_sub_pub_checked(
+            btl_report.signature,
+            sub_pub_pem,
+            trust_root,
+            allowed_roles=("MRM_DOSSIER_SIGNER", "GOVERNANCE_ROOT"),
+            self_asserted_timestamp_utc=btl_report.generated_at_utc,
+            evaluation_time_utc=trust_evaluation_time_utc,
+        )
+        if btl_tr_err:
+            raise DossierError(f"Invalid BelowTheLineGovernanceReport: {btl_tr_err}")
         ok_btl, btl_errs = verify_btl_governance_report(
             btl_report,
-            public_key_pem=_resolve_dossier_sub_pub(btl_report.signature, sub_pub_pem, trust_root),
+            public_key_pem=btl_pub,
         )
         if not ok_btl:
             raise DossierError(f"Invalid BelowTheLineGovernanceReport: {'; '.join(btl_errs)}")
@@ -411,9 +422,19 @@ def compile_mrm_examination_dossier(
     # 4. Optional Operational Drift Report
     drift_status: str | None = None
     if drift_report is not None:
+        dr_pub, dr_tr_err = _resolve_dossier_sub_pub_checked(
+            drift_report.signature,
+            sub_pub_pem,
+            trust_root,
+            allowed_roles=("MRM_DOSSIER_SIGNER", "GOVERNANCE_ROOT"),
+            self_asserted_timestamp_utc=drift_report.evaluated_at_utc,
+            evaluation_time_utc=trust_evaluation_time_utc,
+        )
+        if dr_tr_err:
+            raise DossierError(f"Invalid OperationalDriftReport: {dr_tr_err}")
         ok_dr, dr_errs = verify_operational_drift_report(
             drift_report,
-            public_key_pem=_resolve_dossier_sub_pub(drift_report.signature, sub_pub_pem, trust_root),
+            public_key_pem=dr_pub,
         )
         if not ok_dr:
             raise DossierError(f"Invalid OperationalDriftReport: {'; '.join(dr_errs)}")
@@ -433,9 +454,19 @@ def compile_mrm_examination_dossier(
     # 5. Optional Federated Drift Consensus Report
     fed_regime: str | None = None
     if federated_consensus is not None:
+        fc_pub, fc_tr_err = _resolve_dossier_sub_pub_checked(
+            federated_consensus.signature,
+            sub_pub_pem,
+            trust_root,
+            allowed_roles=("MRM_DOSSIER_SIGNER", "GOVERNANCE_ROOT"),
+            self_asserted_timestamp_utc=federated_consensus.evaluated_at_utc,
+            evaluation_time_utc=trust_evaluation_time_utc,
+        )
+        if fc_tr_err:
+            raise DossierError(f"Invalid FederatedDriftConsensusReport: {fc_tr_err}")
         ok_fc, fc_errs = verify_federated_drift_consensus_report(
             federated_consensus,
-            public_key_pem=_resolve_dossier_sub_pub(federated_consensus.signature, sub_pub_pem, trust_root),
+            public_key_pem=fc_pub,
         )
         if not ok_fc:
             raise DossierError(f"Invalid FederatedDriftConsensusReport: {'; '.join(fc_errs)}")
@@ -510,9 +541,19 @@ def compile_mrm_examination_dossier(
     # 8b. Optional 7th-Morphism pi_QUEUE Population Alert Queue Completeness Certificate (0 SAR bits -> safe for all audiences)
     queue_status: str | None = None
     if queue_completeness_cert is not None:
+        qc_pub, qc_tr_err = _resolve_dossier_sub_pub_checked(
+            queue_completeness_cert.signature,
+            sub_pub_pem,
+            trust_root,
+            allowed_roles=("QUEUE_AUDITOR",),
+            self_asserted_timestamp_utc=queue_completeness_cert.audited_at_utc,
+            evaluation_time_utc=trust_evaluation_time_utc,
+        )
+        if qc_tr_err:
+            raise DossierError(f"Invalid or failed QueueCompletenessCertificate: {qc_tr_err}")
         ok_qc, qc_errs = verify_queue_completeness_certificate(
             queue_completeness_cert,
-            public_key_pem=_resolve_dossier_sub_pub(queue_completeness_cert.signature, sub_pub_pem, trust_root),
+            public_key_pem=qc_pub,
         )
         if not ok_qc or queue_completeness_cert.status != "VERIFIED":
             raise DossierError(
@@ -774,18 +815,42 @@ def _verify_restricted_bytes_clean(raw: bytes, label: str) -> list[str]:
     return find_restricted_audience_token_violations(raw, label=label)
 
 
-def _resolve_dossier_sub_pub(
+def _resolve_dossier_sub_pub_checked(
     sig_obj: Any,
     fallback_pub_pem: bytes | None,
     trust_root: InstitutionalTrustRoot | None,
-) -> bytes | None:
+    *,
+    allowed_roles: tuple[KeyRole, ...],
+    self_asserted_timestamp_utc: str | None = None,
+    evaluation_time_utc: str | None = None,
+) -> tuple[bytes | None, str | None]:
+    """Resolve and strictly authorize a dossier sub-artifact signing key via InstitutionalTrustRoot."""
     if not isinstance(sig_obj, Mapping):
-        return None
-    if trust_root is not None and isinstance(sig_obj.get("key_id"), str):
-        rec = trust_root.record_for_key_id(str(sig_obj["key_id"]))
-        if rec is not None:
-            return rec.public_key_bytes()
-    return fallback_pub_pem
+        return None, None
+    if trust_root is not None:
+        raw_kid = sig_obj.get("key_id")
+        kid = raw_kid.strip() if isinstance(raw_kid, str) and raw_kid.strip() else None
+        if kid is None:
+            return None, "Sub-artifact signature missing required key_id for InstitutionalTrustRoot verification"
+        last_code = "TRUST_KEY_ROLE_UNAUTHORIZED"
+        last_detail = "unauthorized"
+        for role in allowed_roles:
+            rec, verdict = trust_root.resolve_key_for_role(
+                role,
+                key_id=kid,
+                self_asserted_timestamp_utc=self_asserted_timestamp_utc,
+                evaluation_time_utc=evaluation_time_utc,
+            )
+            if verdict.verified and rec is not None:
+                return rec.public_key_bytes(), None
+            last_code = verdict.code
+            last_detail = verdict.detail or "unauthorized"
+        return (
+            None,
+            f"InstitutionalTrustRoot rejected sub-artifact signer '{kid}' for role(s) {list(allowed_roles)} "
+            f"[{last_code}]: {last_detail}",
+        )
+    return fallback_pub_pem, None
 
 
 def verify_mrm_examination_dossier(
@@ -804,18 +869,33 @@ def verify_mrm_examination_dossier(
     trust_root: InstitutionalTrustRoot | None = None,
     governance_root_public_key_pem: bytes | None = None,
     trust_evaluation_time_utc: str | None = None,
+    artifact_payloads: Mapping[str, bytes] | None = None,
+    require_artifact_payloads: bool = False,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Independently verify an exported or in-memory MRM Examination Dossier 100% offline."""
     errors: list[str] = []
     dossier_root: Path | None = None
     manifest: dict[str, Any]
 
+    if trust_root is not None:
+        ok_top_tr, top_tr_errs = verify_institutional_trust_root(
+            trust_root,
+            governance_root_public_key_pem=governance_root_public_key_pem,
+            require_root_key_if_signed=governance_root_public_key_pem is not None,
+        )
+        if not ok_top_tr:
+            errors.extend(f"InstitutionalTrustRoot integrity check failed: {e}" for e in top_tr_errs)
+
     if isinstance(source, MRMExaminationDossier):
         manifest = source.to_dict()
         in_memory_payloads: Mapping[str, bytes] | None = source._artifact_payloads
     elif isinstance(source, Mapping):
         manifest = dict(source)
-        in_memory_payloads = None
+        in_memory_payloads = dict(artifact_payloads) if artifact_payloads is not None else None
+        if in_memory_payloads is None and require_artifact_payloads:
+            errors.append(
+                "Bare dossier manifest dict cannot verify embedded artifact payloads when require_artifact_payloads=True"
+            )
     else:
         existing_dir = safe_existing_dir(source)
         if existing_dir is not None:
@@ -828,7 +908,7 @@ def verify_mrm_examination_dossier(
         if mf_path is None or not mf_path.is_file():
             return False, [f"dossier_manifest.json not found at {source}"], {}
         try:
-            manifest = json.loads(mf_path.read_text(encoding="utf-8"))
+            manifest = loads_strict_json(mf_path.read_bytes())
         except Exception as exc:
             return False, [f"Malformed dossier_manifest.json: {exc}"], {}
         in_memory_payloads = None
@@ -891,6 +971,7 @@ def verify_mrm_examination_dossier(
 
     is_restricted = audience_str in RESTRICTED_TIPPING_OFF_AUDIENCES
     saw_policy = False
+    artifacts_verified_count = 0
 
     for raw_art in raw_artifacts:
         if not isinstance(raw_art, Mapping):
@@ -933,7 +1014,10 @@ def verify_mrm_examination_dossier(
             saw_policy = True
 
         if raw_bytes is None:
+            if in_memory_payloads is not None:
+                errors.append(f"Missing in-memory dossier artifact payload: {safe_rel}")
             continue
+        artifacts_verified_count += 1
 
         if len(raw_bytes) != art.size_bytes or sha256_hex(raw_bytes) != art.sha256:
             errors.append(f"Artifact integrity mismatch for '{safe_rel}': SHA-256 or size differs from manifest")
@@ -949,7 +1033,7 @@ def verify_mrm_examination_dossier(
         # Deep semantic cross-binding verification of constituent artifacts
         if art.kind == "BANK_POLICY_PACK":
             try:
-                pol = BankPolicyPack.model_validate(json.loads(raw_bytes.decode("utf-8")))
+                pol = BankPolicyPack.model_validate(loads_strict_json(raw_bytes))
                 if pol.policy_digest() != pinned_policy_digest:
                     errors.append(
                         f"Policy pack digest mismatch: file digest {pol.policy_digest()} != manifest {pinned_policy_digest}"
@@ -958,8 +1042,17 @@ def verify_mrm_examination_dossier(
                 errors.append(f"Invalid embedded policy_pack.json: {exc}")
         elif art.kind == "BTL_GOVERNANCE_REPORT":
             try:
-                btl_data = json.loads(raw_bytes.decode("utf-8"))
-                sub_pub = _resolve_dossier_sub_pub(btl_data.get("signature"), public_key_pem, trust_root)
+                btl_data = loads_strict_json(raw_bytes)
+                sub_pub, tr_err = _resolve_dossier_sub_pub_checked(
+                    btl_data.get("signature"),
+                    public_key_pem,
+                    trust_root,
+                    allowed_roles=("MRM_DOSSIER_SIGNER", "GOVERNANCE_ROOT"),
+                    self_asserted_timestamp_utc=str(btl_data["generated_at_utc"]) if btl_data.get("generated_at_utc") else None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if tr_err:
+                    errors.append(f"BTL artifact: {tr_err}")
                 ok_b, b_errs = verify_btl_governance_report(btl_data, public_key_pem=sub_pub)
                 if not ok_b:
                     errors.extend(f"BTL artifact: {e}" for e in b_errs)
@@ -975,8 +1068,17 @@ def verify_mrm_examination_dossier(
                 errors.append(f"Invalid embedded btl_report.json: {exc}")
         elif art.kind == "OPERATIONAL_DRIFT_REPORT":
             try:
-                dr_data = json.loads(raw_bytes.decode("utf-8"))
-                sub_pub = _resolve_dossier_sub_pub(dr_data.get("signature"), public_key_pem, trust_root)
+                dr_data = loads_strict_json(raw_bytes)
+                sub_pub, tr_err = _resolve_dossier_sub_pub_checked(
+                    dr_data.get("signature"),
+                    public_key_pem,
+                    trust_root,
+                    allowed_roles=("MRM_DOSSIER_SIGNER", "GOVERNANCE_ROOT"),
+                    self_asserted_timestamp_utc=str(dr_data["evaluated_at_utc"]) if dr_data.get("evaluated_at_utc") else None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if tr_err:
+                    errors.append(f"Drift artifact: {tr_err}")
                 ok_d, d_errs = verify_operational_drift_report(dr_data, public_key_pem=sub_pub)
                 if not ok_d:
                     errors.extend(f"Drift artifact: {e}" for e in d_errs)
@@ -986,8 +1088,17 @@ def verify_mrm_examination_dossier(
                 errors.append(f"Invalid embedded drift_report.json: {exc}")
         elif art.kind == "FEDERATED_DRIFT_CONSENSUS":
             try:
-                fc_data = json.loads(raw_bytes.decode("utf-8"))
-                sub_pub = _resolve_dossier_sub_pub(fc_data.get("signature"), public_key_pem, trust_root)
+                fc_data = loads_strict_json(raw_bytes)
+                sub_pub, tr_err = _resolve_dossier_sub_pub_checked(
+                    fc_data.get("signature"),
+                    public_key_pem,
+                    trust_root,
+                    allowed_roles=("MRM_DOSSIER_SIGNER", "GOVERNANCE_ROOT"),
+                    self_asserted_timestamp_utc=str(fc_data["evaluated_at_utc"]) if fc_data.get("evaluated_at_utc") else None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if tr_err:
+                    errors.append(f"Federated drift consensus artifact: {tr_err}")
                 ok_fc, fc_errs = verify_federated_drift_consensus_report(fc_data, public_key_pem=sub_pub)
                 if not ok_fc:
                     errors.extend(f"Federated drift consensus artifact: {e}" for e in fc_errs)
@@ -995,15 +1106,24 @@ def verify_mrm_examination_dossier(
                 errors.append(f"Invalid embedded federated_drift_consensus.json: {exc}")
         elif art.kind == "CANARY_EVALUATION_REPORT":
             try:
-                can_data = json.loads(raw_bytes.decode("utf-8"))
+                can_data = loads_strict_json(raw_bytes, allow_floats=True)
                 if can_data.get("gate_passed") is not True or can_data.get("false_rejections") != 0 or can_data.get("false_acceptances") != 0:
                     errors.append("Embedded canary_report.json fails FP==0 & FN==0 gate")
             except Exception as exc:
                 errors.append(f"Invalid embedded canary_report.json: {exc}")
         elif art.kind == "LONGITUDINAL_CONTINUITY_CERT":
             try:
-                lc_data = json.loads(raw_bytes.decode("utf-8"))
-                sub_pub = _resolve_dossier_sub_pub(lc_data.get("signature"), public_key_pem, trust_root)
+                lc_data = loads_strict_json(raw_bytes)
+                sub_pub, tr_err = _resolve_dossier_sub_pub_checked(
+                    lc_data.get("signature"),
+                    public_key_pem,
+                    trust_root,
+                    allowed_roles=("MRM_DOSSIER_SIGNER", "COMPILER", "QUEUE_AUDITOR"),
+                    self_asserted_timestamp_utc=str(lc_data["evaluated_at_utc"]) if lc_data.get("evaluated_at_utc") else None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if tr_err:
+                    errors.append(f"Longitudinal cert artifact: {tr_err}")
                 ok_lc, lc_errs = verify_longitudinal_continuity_certificate(lc_data, public_key_pem=sub_pub)
                 if not ok_lc or lc_data.get("status") != "VERIFIED":
                     errors.extend(f"Longitudinal cert artifact: {e}" for e in lc_errs)
@@ -1013,8 +1133,17 @@ def verify_mrm_examination_dossier(
                 errors.append(f"Invalid embedded longitudinal_cert.json: {exc}")
         elif art.kind == "CTR_AGGREGATION_CERT":
             try:
-                ctr_data = json.loads(raw_bytes.decode("utf-8"))
-                sub_pub = _resolve_dossier_sub_pub(ctr_data.get("signature"), public_key_pem, trust_root)
+                ctr_data = loads_strict_json(raw_bytes)
+                sub_pub, tr_err = _resolve_dossier_sub_pub_checked(
+                    ctr_data.get("signature"),
+                    public_key_pem,
+                    trust_root,
+                    allowed_roles=("MRM_DOSSIER_SIGNER", "COMPILER", "QUEUE_AUDITOR"),
+                    self_asserted_timestamp_utc=str(ctr_data["evaluated_at_utc"]) if ctr_data.get("evaluated_at_utc") else None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if tr_err:
+                    errors.append(f"CTR cert artifact: {tr_err}")
                 ok_c, c_errs = verify_ctr_aggregation_certificate(ctr_data, public_key_pem=sub_pub)
                 if not ok_c:
                     errors.extend(f"CTR cert artifact: {e}" for e in c_errs)
@@ -1022,8 +1151,17 @@ def verify_mrm_examination_dossier(
                 errors.append(f"Invalid embedded ctr_cert.json: {exc}")
         elif art.kind == "QUEUE_COMPLETENESS_CERT":
             try:
-                qc_data = json.loads(raw_bytes.decode("utf-8"))
-                sub_pub = _resolve_dossier_sub_pub(qc_data.get("signature"), public_key_pem, trust_root)
+                qc_data = loads_strict_json(raw_bytes)
+                sub_pub, tr_err = _resolve_dossier_sub_pub_checked(
+                    qc_data.get("signature"),
+                    public_key_pem,
+                    trust_root,
+                    allowed_roles=("QUEUE_AUDITOR",),
+                    self_asserted_timestamp_utc=str(qc_data["audited_at_utc"]) if qc_data.get("audited_at_utc") else None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if tr_err:
+                    errors.append(f"Queue completeness artifact: {tr_err}")
                 ok_q, q_errs = verify_queue_completeness_certificate(qc_data, public_key_pem=sub_pub)
                 if not ok_q:
                     errors.extend(f"Queue completeness artifact: {e}" for e in q_errs)
@@ -1038,8 +1176,17 @@ def verify_mrm_examination_dossier(
                 errors.append(f"Invalid embedded queue_completeness_cert.json: {exc}")
         elif art.kind == "OCC_FORM_PS01_ATTESTATION":
             try:
-                ps_data = json.loads(raw_bytes.decode("utf-8"))
-                sub_pub = _resolve_dossier_sub_pub(ps_data.get("signature"), public_key_pem, trust_root)
+                ps_data = loads_strict_json(raw_bytes)
+                sub_pub, tr_err = _resolve_dossier_sub_pub_checked(
+                    ps_data.get("signature"),
+                    public_key_pem,
+                    trust_root,
+                    allowed_roles=("MRM_DOSSIER_SIGNER", "COMPILER", "QUEUE_AUDITOR"),
+                    self_asserted_timestamp_utc=str(ps_data["reporting_period_end_utc"]) if ps_data.get("reporting_period_end_utc") else None,
+                    evaluation_time_utc=trust_evaluation_time_utc,
+                )
+                if tr_err:
+                    errors.append(f"OCC Form PS-01 artifact: {tr_err}")
                 ok_ps, ps_errs = verify_occ_ps01_attestation(
                     ps_data,
                     public_key_pem=sub_pub,
@@ -1053,7 +1200,7 @@ def verify_mrm_examination_dossier(
                 errors.append(f"Invalid embedded occ_ps01_attestation.json: {exc}")
         elif art.kind == "INSTITUTIONAL_TRUST_ROOT":
             try:
-                tr_data = json.loads(raw_bytes.decode("utf-8"))
+                tr_data = loads_strict_json(raw_bytes)
                 ok_tr, tr_errs = verify_institutional_trust_root(
                     tr_data,
                     governance_root_public_key_pem=governance_root_public_key_pem,
@@ -1081,6 +1228,7 @@ def verify_mrm_examination_dossier(
                 agent_trace_public_key_pem=agent_trace_public_key_pem,
                 witness_quorum_policy=witness_quorum_policy,
                 trust_root=trust_root,
+                governance_root_public_key_pem=governance_root_public_key_pem,
                 trust_evaluation_time_utc=trust_evaluation_time_utc,
             )
             if not b_rep.verified:
@@ -1097,6 +1245,12 @@ def verify_mrm_examination_dossier(
         "audience": audience_str,
         "policy_digest": pinned_policy_digest,
         "artifact_count": len(raw_artifacts),
+        "artifacts_verified_count": artifacts_verified_count,
+        "verification_scope": (
+            "FULL_ARTIFACTS"
+            if (in_memory_payloads is not None or dossier_root is not None)
+            else "MANIFEST_ONLY_UNVERIFIED_ARTIFACTS"
+        ),
         "errors": errors,
     }
     return len(errors) == 0, errors, summary

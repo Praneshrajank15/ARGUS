@@ -5,6 +5,7 @@ Never uses binary floating-point arithmetic for monetary quantities.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -25,6 +26,67 @@ _SIGNED_DECIMAL_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]{1,10})?$")
 
 class CanonicalError(ValueError):
     """Raised when authoritative data violates canonical serialization or exact math rules."""
+
+
+class StrictJsonError(CanonicalError):
+    """Raised when untrusted JSON contains duplicate keys, IEEE-754 floats, NULs, or NaN/Infinity."""
+
+
+def _strict_json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise StrictJsonError(f"Duplicate JSON object key rejected: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_json_float(token: str) -> Any:
+    raise StrictJsonError(
+        f"Forbidden IEEE-754 JSON float literal {token!r}; encode authoritative decimals as strings"
+    )
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise StrictJsonError(f"Forbidden non-finite JSON constant rejected: {token!r}")
+
+
+def loads_strict_json(
+    raw: str | bytes | bytearray,
+    *,
+    allow_floats: bool = False,
+    max_bytes: int | None = None,
+) -> Any:
+    """Single-authority Stratum-S0 strict JSON parser forbidding duplicate keys, NaN/Inf, NULs, and floats."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw_bytes = bytes(raw)
+        if max_bytes is not None and len(raw_bytes) > max_bytes:
+            raise StrictJsonError(f"JSON payload exceeds max_bytes limit ({len(raw_bytes)} > {max_bytes})")
+        if b"\x00" in raw_bytes:
+            raise StrictJsonError("NUL byte rejected in strict JSON payload")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise StrictJsonError(f"Invalid UTF-8 in strict JSON payload: {exc}") from exc
+    elif isinstance(raw, str):
+        if "\x00" in raw:
+            raise StrictJsonError("NUL character rejected in strict JSON payload")
+        if max_bytes is not None and len(raw.encode("utf-8")) > max_bytes:
+            raise StrictJsonError(f"JSON payload exceeds max_bytes limit ({max_bytes})")
+        text = raw
+    else:
+        raise StrictJsonError(f"Expected str or bytes for strict JSON decoding, got {type(raw).__name__}")
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_strict_json_object_pairs_hook,
+            parse_float=float if allow_floats else _reject_json_float,
+            parse_constant=_reject_json_constant,
+        )
+    except StrictJsonError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise StrictJsonError(f"Malformed strict JSON payload: {exc}") from exc
 
 
 def canonical_json(payload: Any) -> bytes:

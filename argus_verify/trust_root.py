@@ -14,14 +14,13 @@ Solves the 10-year statutory offline verification paradox (`31 CFR 1010.430`, `E
 """
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from .canonical import canonical_digest, parse_utc_timestamp, uuid7_from_digest
+from .canonical import canonical_digest, loads_strict_json, parse_utc_timestamp, uuid7_from_digest
 from .confidentiality import FORBIDDEN_PRIVATE_KEY_BYTE_MARKERS
 from .crypto import (
     AnySigner,
@@ -71,6 +70,9 @@ ALL_KEY_ROLES: frozenset[str] = frozenset(
 INCOMPATIBLE_SOD_ROLE_PAIRS: tuple[tuple[KeyRole, KeyRole], ...] = (
     ("COMPILER", "MLRO_REVIEWER"),
     ("COMPILER", "MRM_DOSSIER_SIGNER"),
+    ("COMPILER", "SCITT_LOG"),
+    ("SCITT_LOG", "WITNESS"),
+    ("COMPILER", "QUEUE_AUDITOR"),
 )
 
 
@@ -248,13 +250,16 @@ class TrustVerificationVerdict:
 
 
 def check_records_separation_of_duties(records: Sequence[KeyGovernanceRecord]) -> list[str]:
-    """Enforce SR 11-7 / SR 26-2 1st/2nd-line Separation of Duties across all trust records."""
+    """Enforce SR 11-7 / SR 26-2 1st/2nd-line Separation of Duties across principals and SPKI sub-keys."""
     errors: list[str] = []
     roles_by_principal: dict[str, set[str]] = {}
+    roles_by_spki_kid: dict[str, set[str]] = {}
     for rec in records:
         p_norm = rec.principal_id.strip()
         p_roles = roles_by_principal.setdefault(p_norm, set())
         p_roles.update(rec.allowed_roles)
+        for mkid in rec.matchable_key_ids():
+            roles_by_spki_kid.setdefault(mkid, set()).update(rec.allowed_roles)
         rec_role_set = set(rec.allowed_roles)
         for role_a, role_b in INCOMPATIBLE_SOD_ROLE_PAIRS:
             if role_a in rec_role_set and role_b in rec_role_set:
@@ -271,6 +276,15 @@ def check_records_separation_of_duties(records: Sequence[KeyGovernanceRecord]) -
                 )
                 if not any(principal_id in e and role_a in e and role_b in e for e in errors):
                     errors.append(msg)
+    for spki_kid, kset in sorted(roles_by_spki_kid.items()):
+        for role_a, role_b in INCOMPATIBLE_SOD_ROLE_PAIRS:
+            if role_a in kset and role_b in kset:
+                msg = (
+                    f"SOD_PRINCIPAL_CONFLICT: SPKI key material '{spki_kid}' holds incompatible "
+                    f"roles '{role_a}' and '{role_b}' across trust records"
+                )
+                if not any(spki_kid in e and role_a in e and role_b in e for e in errors):
+                    errors.append(msg)
     return errors
 
 
@@ -281,6 +295,8 @@ def _evaluate_record_temporal_validity(
     trusted_scitt_timestamp_utc: str | None,
     self_asserted_timestamp_utc: str | None,
     evaluation_time_utc: str | None,
+    trust_root_issued_at_utc: str | None = None,
+    trusted_witness_timestamp_utc: str | None = None,
     clock_skew_tolerance_seconds: int = 0,
 ) -> TrustVerificationVerdict:
     """Enforce Sigstore/SCITT Anti-Backdating Temporal Law over a matched KeyGovernanceRecord."""
@@ -293,9 +309,19 @@ def _evaluate_record_temporal_validity(
         if trusted_scitt_timestamp_utc is not None
         else None
     )
+    witness_dt = (
+        parse_utc_timestamp(trusted_witness_timestamp_utc)
+        if trusted_witness_timestamp_utc is not None
+        else None
+    )
     eval_dt = (
         parse_utc_timestamp(evaluation_time_utc)
         if evaluation_time_utc is not None
+        else None
+    )
+    issued_dt = (
+        parse_utc_timestamp(trust_root_issued_at_utc)
+        if trust_root_issued_at_utc is not None
         else None
     )
     self_dt = (
@@ -305,8 +331,11 @@ def _evaluate_record_temporal_validity(
     )
 
     # Anti-Backdating Law (M287 target): revoked keys NEVER pass on self-asserted timestamps alone.
+    # For a revoked SCITT_LOG key itself, only an independent WITNESS quorum timestamp strictly
+    # prior to revocation can establish pre-compromise validity (never the log's own STH clock).
     if revoked_at is not None:
-        if scitt_dt is None:
+        anchor_dt = witness_dt if required_role == "SCITT_LOG" else scitt_dt
+        if anchor_dt is None:
             return TrustVerificationVerdict(
                 verified=False,
                 code="TRUST_KEY_REVOKED_OR_UNANCHORED",
@@ -317,44 +346,48 @@ def _evaluate_record_temporal_validity(
                 anchored_by_scitt=False,
                 detail=(
                     f"Key '{rec.key_id}' was revoked at {rec.revoked_at_utc}; historical validity "
-                    "requires an independent SCITT log timestamp strictly prior to revocation"
+                    + (
+                        "for a revoked SCITT_LOG key requires an independent WITNESS quorum timestamp strictly prior to revocation"
+                        if required_role == "SCITT_LOG"
+                        else "requires an independent SCITT log timestamp strictly prior to revocation"
+                    )
                 ),
             )
-        if scitt_dt >= revoked_at:
+        if anchor_dt >= revoked_at or (required_role == "SCITT_LOG" and scitt_dt is not None and scitt_dt >= revoked_at):
             return TrustVerificationVerdict(
                 verified=False,
                 code="TRUST_KEY_REVOKED_BEFORE_SCITT",
                 required_role=required_role,
                 key_id=rec.key_id,
                 principal_id=rec.principal_id,
-                anchor_timestamp_utc=scitt_dt.isoformat(),
+                anchor_timestamp_utc=anchor_dt.isoformat(),
                 anchored_by_scitt=True,
                 detail=(
-                    f"SCITT timestamp ({scitt_dt.isoformat()}) is at or after key revocation "
+                    f"Anchor timestamp ({anchor_dt.isoformat()}) is at or after key revocation "
                     f"({rec.revoked_at_utc})"
                 ),
             )
-        if scitt_dt + skew < valid_from:
+        if anchor_dt + skew < valid_from:
             return TrustVerificationVerdict(
                 verified=False,
                 code="TRUST_KEY_NOT_YET_VALID",
                 required_role=required_role,
                 key_id=rec.key_id,
                 principal_id=rec.principal_id,
-                anchor_timestamp_utc=scitt_dt.isoformat(),
+                anchor_timestamp_utc=anchor_dt.isoformat(),
                 anchored_by_scitt=True,
-                detail=f"SCITT timestamp ({scitt_dt.isoformat()}) precedes key valid_from_utc ({rec.valid_from_utc})",
+                detail=f"Anchor timestamp ({anchor_dt.isoformat()}) precedes key valid_from_utc ({rec.valid_from_utc})",
             )
-        if valid_until is not None and scitt_dt - skew > valid_until:
+        if valid_until is not None and anchor_dt - skew > valid_until:
             return TrustVerificationVerdict(
                 verified=False,
                 code="TRUST_KEY_EXPIRED_AT_SCITT",
                 required_role=required_role,
                 key_id=rec.key_id,
                 principal_id=rec.principal_id,
-                anchor_timestamp_utc=scitt_dt.isoformat(),
+                anchor_timestamp_utc=anchor_dt.isoformat(),
                 anchored_by_scitt=True,
-                detail=f"SCITT timestamp ({scitt_dt.isoformat()}) exceeds key valid_until_utc ({rec.valid_until_utc})",
+                detail=f"Anchor timestamp ({anchor_dt.isoformat()}) exceeds key valid_until_utc ({rec.valid_until_utc})",
             )
         return TrustVerificationVerdict(
             verified=True,
@@ -362,12 +395,12 @@ def _evaluate_record_temporal_validity(
             required_role=required_role,
             key_id=rec.key_id,
             principal_id=rec.principal_id,
-            anchor_timestamp_utc=scitt_dt.isoformat(),
+            anchor_timestamp_utc=anchor_dt.isoformat(),
             anchored_by_scitt=True,
             detail=None,
         )
 
-    # Non-revoked key anchored in SCITT: evaluate directly against immutable SCITT timestamp.
+    # Non-revoked key anchored in SCITT (or non-revoked rotated SCITT_LOG evaluated at STH/COSE timestamp):
     if scitt_dt is not None:
         if scitt_dt + skew < valid_from:
             return TrustVerificationVerdict(
@@ -402,33 +435,37 @@ def _evaluate_record_temporal_validity(
             detail=None,
         )
 
-    # Unanchored (no SCITT timestamp): evaluation_time_utc always outranks self-asserted timestamps.
-    if eval_dt is not None:
-        if eval_dt + skew < valid_from:
-            return TrustVerificationVerdict(
-                verified=False,
-                code="TRUST_KEY_NOT_YET_VALID",
-                required_role=required_role,
-                key_id=rec.key_id,
-                principal_id=rec.principal_id,
-                anchor_timestamp_utc=eval_dt.isoformat(),
-                anchored_by_scitt=False,
-                detail=f"Evaluation time ({eval_dt.isoformat()}) precedes key valid_from_utc ({rec.valid_from_utc})",
-            )
-        if valid_until is not None and eval_dt - skew > valid_until:
-            return TrustVerificationVerdict(
-                verified=False,
-                code="TRUST_KEY_EXPIRED_UNANCHORED",
-                required_role=required_role,
-                key_id=rec.key_id,
-                principal_id=rec.principal_id,
-                anchor_timestamp_utc=eval_dt.isoformat(),
-                anchored_by_scitt=False,
-                detail=(
-                    f"Key '{rec.key_id}' expired at {rec.valid_until_utc} (evaluation time "
-                    f"{eval_dt.isoformat()}) and has no pre-expiry SCITT anchor"
-                ),
-            )
+    # Unanchored (no SCITT timestamp): raw eval_dt governs valid_from, while causal lower bound
+    # max(eval_dt, trust_root.issued_at_utc) governs upper-bound expiry so expired keys cannot
+    # pass unanchored via omitted evaluation_time_utc or backdated self-asserted timestamps.
+    if eval_dt is not None and eval_dt + skew < valid_from:
+        return TrustVerificationVerdict(
+            verified=False,
+            code="TRUST_KEY_NOT_YET_VALID",
+            required_role=required_role,
+            key_id=rec.key_id,
+            principal_id=rec.principal_id,
+            anchor_timestamp_utc=eval_dt.isoformat(),
+            anchored_by_scitt=False,
+            detail=f"Evaluation time ({eval_dt.isoformat()}) precedes key valid_from_utc ({rec.valid_from_utc})",
+        )
+    eff_expiry_dt: datetime | None = eval_dt
+    if issued_dt is not None:
+        eff_expiry_dt = issued_dt if eff_expiry_dt is None else max(eff_expiry_dt, issued_dt)
+    if eff_expiry_dt is not None and valid_until is not None and eff_expiry_dt - skew > valid_until:
+        return TrustVerificationVerdict(
+            verified=False,
+            code="TRUST_KEY_EXPIRED_UNANCHORED",
+            required_role=required_role,
+            key_id=rec.key_id,
+            principal_id=rec.principal_id,
+            anchor_timestamp_utc=eff_expiry_dt.isoformat(),
+            anchored_by_scitt=False,
+            detail=(
+                f"Key '{rec.key_id}' expired at {rec.valid_until_utc} (causal evaluation bound "
+                f"{eff_expiry_dt.isoformat()}) and has no pre-expiry SCITT anchor"
+            ),
+        )
     if self_dt is not None:
         if self_dt + skew < valid_from:
             return TrustVerificationVerdict(
@@ -516,9 +553,10 @@ class InstitutionalTrustRoot:
             raise TrustRootError("InstitutionalTrustRoot requires at least one KeyGovernanceRecord")
         seen_kids: set[str] = set()
         for rec in records:
-            if rec.key_id in seen_kids:
-                raise TrustRootError(f"Duplicate key_id '{rec.key_id}' in InstitutionalTrustRoot")
-            seen_kids.add(rec.key_id)
+            for mkid in rec.matchable_key_ids():
+                if mkid in seen_kids:
+                    raise TrustRootError(f"Duplicate key_id '{mkid}' in InstitutionalTrustRoot")
+                seen_kids.add(mkid)
         if enforce_separation_of_duties:
             sod_errs = check_records_separation_of_duties(records)
             if sod_errs:
@@ -600,6 +638,7 @@ class InstitutionalTrustRoot:
         trusted_scitt_timestamp_utc: str | None = None,
         self_asserted_timestamp_utc: str | None = None,
         evaluation_time_utc: str | None = None,
+        trusted_witness_timestamp_utc: str | None = None,
         clock_skew_tolerance_seconds: int = 0,
     ) -> tuple[KeyGovernanceRecord | None, TrustVerificationVerdict]:
         """Resolve and temporally validate a role-authorized key (e.g. SCITT_LOG or WITNESS)."""
@@ -669,6 +708,8 @@ class InstitutionalTrustRoot:
             trusted_scitt_timestamp_utc=trusted_scitt_timestamp_utc,
             self_asserted_timestamp_utc=self_asserted_timestamp_utc,
             evaluation_time_utc=evaluation_time_utc,
+            trust_root_issued_at_utc=self.issued_at_utc,
+            trusted_witness_timestamp_utc=trusted_witness_timestamp_utc,
             clock_skew_tolerance_seconds=clock_skew_tolerance_seconds,
         )
         return (rec if verdict.verified else None), verdict
@@ -744,6 +785,7 @@ def verify_institutional_trust_root(
     trust_root: InstitutionalTrustRoot | Mapping[str, Any],
     *,
     governance_root_public_key_pem: bytes | None = None,
+    require_root_key_if_signed: bool = True,
 ) -> tuple[bool, list[str]]:
     """Independently verify digest, Separation of Duties, key IDs, and optional root signature."""
     errors: list[str] = []
@@ -771,13 +813,15 @@ def verify_institutional_trust_root(
 
     seen_kids: set[str] = set()
     for rec in tr.records:
-        if rec.key_id in seen_kids:
-            errors.append(f"Duplicate key_id '{rec.key_id}' in InstitutionalTrustRoot")
-        seen_kids.add(rec.key_id)
+        for mkid in rec.matchable_key_ids():
+            if mkid in seen_kids:
+                errors.append(f"Duplicate key_id '{mkid}' in InstitutionalTrustRoot")
+            seen_kids.add(mkid)
 
     if tr.signature is not None:
         if governance_root_public_key_pem is None:
-            errors.append("governance_root_public_key_pem required to verify signed InstitutionalTrustRoot")
+            if require_root_key_if_signed:
+                errors.append("governance_root_public_key_pem required to verify signed InstitutionalTrustRoot")
         else:
             ok_s, err_s = verify_any_signature_envelope(
                 governance_root_public_key_pem,
@@ -804,8 +848,8 @@ def load_institutional_trust_root(
     if isinstance(source, Mapping):
         return InstitutionalTrustRoot.from_dict(source)
     if isinstance(source, Path):
-        return InstitutionalTrustRoot.from_dict(json.loads(source.read_text(encoding="utf-8")))
+        return InstitutionalTrustRoot.from_dict(loads_strict_json(source.read_text(encoding="utf-8")))
     s = str(source).strip()
     if s.startswith("{"):
-        return InstitutionalTrustRoot.from_dict(json.loads(s))
-    return InstitutionalTrustRoot.from_dict(json.loads(Path(s).read_text(encoding="utf-8")))
+        return InstitutionalTrustRoot.from_dict(loads_strict_json(s))
+    return InstitutionalTrustRoot.from_dict(loads_strict_json(Path(s).read_text(encoding="utf-8")))
