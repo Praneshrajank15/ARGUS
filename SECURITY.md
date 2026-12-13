@@ -1,6 +1,6 @@
-# Security Policy & Cryptographic Posture (`argus-verify` v2.8)
+# Security Policy & Cryptographic Posture (`argus-verify` v2.9)
 
-> **Wire Protocol / Package SemVer:** `1.1.0` (`argus-pc-sar-v1.1`) · **Architecture Release:** `v2.8` (7-Morphism Population Alert Queue Completeness `pi_QUEUE` + Anti-Rationalization Agent Trajectory `pi_TRACE` & FinCEN FAQ-4 Zero-Token `NO_SAR` + Enacted `OCC 12 CFR Part 15` `Form PS-01` + Transatlantic UNODC `goAML` 5.0 / EU `AMLR` Art. 69 STR XML + RFC 9964 PQC COSE + Federated C2SP Quorum/Tiles/Zero-PII Drift Consensus + MRM Examination Dossiers)
+> **Wire Protocol / Package SemVer:** `1.1.0` (`argus-pc-sar-v1.1`) · **Architecture Release:** `v2.9` (Decadal `InstitutionalTrustRoot` Archival Semantics + Two-Tier Cryptographic `TypedHole` Law + Unified Strict JSON / UTF-16 XXE Boundary + Hybrid PQC SCITT Continuity & Zero-PII 3 a.m. Sidecar Flight Recorder + Single-Build Wheel-to-OCI Promotion & Exercised Rollback + 7-Morphism `pi_QUEUE`/`pi_TRACE`/`OCC PS-01`/`goAML 5.0`)
 > **Machine-Readable SBOM + CBOM:** [sbom.cdx.json](sbom.cdx.json) (CycloneDX `1.6`, verified via `python -B scripts/generate_sbom.py --check`)
 > **Dated Forecast Registry:** [FORECASTS.md](FORECASTS.md) (machine-checked via `scripts/pre_commit_guard.py` and `argus verify --drift-check`)
 
@@ -48,8 +48,8 @@ When deployed on Azure Container Apps Consumption (`minReplicas: 0`, `maxReplica
 
 | Series | Status | Notes |
 | :--- | :---: | :--- |
-| **`v2.8` Architecture (`argus-verify 1.1.0` / `argus-pc-sar-v1.1`)** | **Supported** | Active frontier release (7-Morphism Population Alert Queue Completeness `pi_QUEUE` + `pi_TRACE` Anti-Rationalization & FinCEN FAQ-4 Zero-Token `NO_SAR` + Enacted `OCC 12 CFR Part 15` `Form PS-01` + Transatlantic UNODC `goAML` 5.0 / EU `AMLR` Art. 69 STR XML + RFC 9964 PQC COSE + Federated Quorum/Tiles/Zero-PII Consensus + MRM Dossiers, Python `3.11`–`3.14`). |
-| Pre-`v2.8` snapshots | Unsupported | Upgrade to the latest attested `v2.8` release commit/tag. |
+| **`v2.9` Architecture (`argus-verify 1.1.0` / `argus-pc-sar-v1.1`)** | **Supported** | Active frontier release (Decadal `InstitutionalTrustRoot` Archival + Two-Tier `TypedHole` Law + Hybrid PQC SCITT Continuity + Zero-PII Sidecar Telemetry + Single-Build Wheel-to-OCI Promotion & Exercised Rollback + 7-Morphism `pi_QUEUE`/`pi_TRACE`/`OCC PS-01`/`goAML 5.0`, Python `3.11`–`3.14`). |
+| Pre-`v2.9` snapshots | Unsupported | Upgrade to the latest attested `v2.9` release commit/tag. |
 
 - **Reporting a Vulnerability:** Please report security or cryptographic findings privately via GitHub Security Advisories on `Praneshrajank15/ARGUS` rather than opening a public issue. Never include real customer PII, SAR narratives, live `salts.json`, or private PEM keys in bug reports.
 - **Response Target:** Acknowledgment within 72 hours; reproducible proofs of concept are converted into permanent regression tests and `scripts/mutation_gate.py` compliance mutants before patch release.

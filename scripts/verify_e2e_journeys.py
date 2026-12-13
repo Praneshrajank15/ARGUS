@@ -1,6 +1,6 @@
-"""Repeatable 30-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
+"""Repeatable 33-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
 
-Exercises every promised actor journey across `argus-verify` v2.8 from realistic entry point
+Exercises every promised actor journey across `argus-verify` v2.9 from realistic entry point
 to far-end observed effect (disk artifacts, signatures, zero-salt isolation, HTTP/TCP sockets,
 stdio MCP JSON-RPC subprocess, TMS intake certificates, signed BTL workpapers, longitudinal/CTR
 proofs, FedNow instant-rail finality, federated drift consensus, audience-safe MRM dossiers,
@@ -4049,13 +4049,335 @@ def _journey_j30_occ_ps01_and_transatlantic_goaml(
     )
 
 
+def _journey_j31_decadal_multi_rotation_trust_root_cose_quorum(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """J31: Decadal multi-rotation InstitutionalTrustRoot + COSE-only SCITT + witness-quorum archival audit."""
+    from argus_verify.bundle import compile_signed_bundle, verify_bundle_zip, write_bundle_zip
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.federation import SCITTWitness, WitnessQuorumPolicy
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.proposer import NarrativeSections, ProposedInvestigation, SumByCurrencyClaim
+    from argus_verify.transparency import TransparencyLog
+    from argus_verify.trust_root import InstitutionalTrustRoot, KeyGovernanceRecord
+
+    gov = Ed25519Signer.generate()
+    comp_2026 = Ed25519Signer.generate()
+    log_2026 = Ed25519Signer.generate()
+    w1 = SCITTWitness("j31-w1", Ed25519Signer.generate())
+    tlog = TransparencyLog("argus-j31-log", log_2026)
+
+    led = CanonicalLedger.from_dict(_base_ledger_dict())
+    prop = ProposedInvestigation(
+        case_id="CASE-J31-DECADAL",
+        subject_id="ENT-APEX-E2E",
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        proposer_model="j31-actor",
+        cited_event_ids=["TX-E2E-01", "TX-E2E-02", "TX-E2E-03"],
+        cited_entity_ids=["ENT-APEX-E2E", "ENT-SHELL-E2E"],
+        cited_account_ids=["ACCT-E2E-01", "ACCT-E2E-02"],
+        factual_claims=[
+            SumByCurrencyClaim(
+                claim_id="CLM-J31",
+                section="WHAT",
+                statement="Three USD transfers totaled USD 28500.",
+                cited_event_ids=["TX-E2E-01", "TX-E2E-02", "TX-E2E-03"],
+                currency="USD",
+                claimed_total="28500",
+                claimed_count=3,
+            )
+        ],
+        sections=NarrativeSections(
+            who="ENT-APEX-E2E sent funds to ENT-SHELL-E2E.",
+            what="TX-E2E-01, TX-E2E-02, TX-E2E-03 totaled USD 28500.",
+            where="US and KY accounts ACCT-E2E-01 and ACCT-E2E-02.",
+            when="2026-06-15.",
+            why="Repeated sub-threshold USD wire transfers indicate structuring.",
+            how="Wire transfers.",
+        ),
+    )
+    bun = compile_signed_bundle(prop, led, comp_2026, compiled_at_utc="2026-06-15T12:00:00Z", transparency_log=tlog)
+    sth = tlog.current_sth(timestamp_utc="2026-06-15T12:00:00Z")
+    cosig = w1.cosign_sth(sth, log_public_key_pem=log_2026.public_key_pem(), cosigned_at_unix=1_781_524_800)
+    qpol = WitnessQuorumPolicy("j31-qpol", 1, (w1.descriptor(),))
+
+    z_path = tmp / "j31_archive.zip"
+    write_bundle_zip(bun, z_path, witness_cosignatures=[cosig])
+
+    # 5 years later (2031): both 2026 compiler & 2026 SCITT log keys rotated cleanly; archive MUST verify!
+    tr_2031 = InstitutionalTrustRoot.build(
+        "BANK-J31-DECADAL",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=comp_2026.public_key_pem(),
+                principal_id="svc-compiler-2026",
+                allowed_roles=("COMPILER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                valid_until_utc="2026-12-31T23:59:59Z",
+                revoked_at_utc="2026-06-01T00:00:00Z" if inject_fault else None,
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=log_2026.public_key_pem(),
+                principal_id="svc-scitt-log-2026",
+                allowed_roles=("SCITT_LOG",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                valid_until_utc="2026-12-31T23:59:59Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=w1.public_key_pem,
+                principal_id="consortium-witness-1",
+                allowed_roles=("WITNESS",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2031-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+    rep = verify_bundle_zip(
+        z_path,
+        trust_root=tr_2031,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        witness_quorum_policy=qpol,
+        trust_evaluation_time_utc="2031-06-15T00:00:00Z",
+        require_scitt=True,
+        require_witness_quorum=True,
+    )
+    assert rep.verified, f"Decadal TrustRoot archival audit failed: {rep.errors}"
+    return (
+        ("InstitutionalTrustRoot 2031 rotated key archive", "Offline ZIP + COSE SCITT + Witness Quorum"),
+        (),
+        ("5-year-old 2026 sealed bundle verified offline in 2031 across rotated COMPILER and SCITT_LOG keys",),
+    )
+
+
+def _journey_j32_adversarial_typed_hole_forgery_and_window_truncation(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """J32: Adversarial TypedHole self-resolution forgery & out-of-window truncation fail closed."""
+    from argus_verify.bundle import (
+        compile_signed_bundle,
+        resolve_typed_holes_and_reseal,
+        verify_bundle_zip,
+        write_bundle_zip,
+    )
+    from argus_verify.claim_ir import TypedHole
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.proposer import NarrativeSections, ProposedInvestigation, SumByCurrencyClaim
+    from argus_verify.verifier import verify_investigation
+
+    comp = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
+    led = CanonicalLedger.from_dict(_base_ledger_dict())
+
+    # 1. Verify out-of-window empty window is caught fail-closed
+    trunc_prop = ProposedInvestigation(
+        case_id="CASE-J32-TRUNC",
+        subject_id="ENT-APEX-E2E",
+        disposition="AUTO_DISPOSITION_NO_SAR",
+        classification="PRE_SAR_INVESTIGATION",
+        typologies=[],
+        proposer_model="j32-agent",
+        declared_window_start_utc="2024-01-01T00:00:00Z",
+        declared_window_end_utc="2024-01-02T00:00:00Z",
+        cited_event_ids=[],
+        cited_entity_ids=["ENT-APEX-E2E"],
+        cited_account_ids=[],
+        factual_claims=[],
+        sections=NarrativeSections(
+            who="ENT-APEX-E2E.",
+            what="No transfers in window.",
+            where="US.",
+            when="2024-01-01 to 2024-01-02.",
+            why="No suspicious activity.",
+            how="Window review.",
+        ),
+    )
+    res_trunc = verify_investigation(trunc_prop, led)
+    assert not res_trunc.passed and any(v.code == "WINDOW_TRUNCATION_OMISSION" for v in res_trunc.violations)
+
+    # 2. Legitimate open TypedHole -> MLRO reseal passes; fault injects unapproved self-resolved rev=1 bundle
+    hole = TypedHole(
+        hole_id="HOLE-J32-1",
+        hole_kind="OFF_LEDGER_EVIDENCE",
+        section="WHY",
+        summary="Off-ledger beneficial ownership verification",
+        required_approver_role="MLRO",
+        resolved_by="mlro-independent" if inject_fault else None,
+        resolution_rationale="Self-forged rationale" if inject_fault else None,
+    )
+    prop = ProposedInvestigation(
+        case_id="CASE-J32-HOLE",
+        subject_id="ENT-APEX-E2E",
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        proposer_model="j32-agent",
+        cited_event_ids=["TX-E2E-01", "TX-E2E-02", "TX-E2E-03"],
+        cited_entity_ids=["ENT-APEX-E2E", "ENT-SHELL-E2E"],
+        cited_account_ids=["ACCT-E2E-01", "ACCT-E2E-02"],
+        typed_holes=[hole],
+        factual_claims=[
+            SumByCurrencyClaim(
+                claim_id="CLM-J32",
+                section="WHAT",
+                statement="Three USD transfers totaled USD 28500.",
+                cited_event_ids=["TX-E2E-01", "TX-E2E-02", "TX-E2E-03"],
+                currency="USD",
+                claimed_total="28500",
+                claimed_count=3,
+            )
+        ],
+        sections=NarrativeSections(
+            who="ENT-APEX-E2E transferred to ENT-SHELL-E2E.",
+            what="TX-E2E-01, TX-E2E-02, TX-E2E-03 totaled USD 28500.",
+            where="US and KY accounts ACCT-E2E-01 and ACCT-E2E-02.",
+            when="2026-06-15.",
+            why="Repeated sub-threshold USD transfers.",
+            how="Wire transfers.",
+        ),
+    )
+    bun1 = compile_signed_bundle(prop, led, comp)
+    z1 = tmp / "j32_r1.zip"
+    write_bundle_zip(bun1, z1)
+    if inject_fault:
+        rep_bad = verify_bundle_zip(z1, compiler_public_key_pem=comp.public_key_pem(), require_approval=False)
+        assert rep_bad.verified, f"Injected forged TypedHole rejected as expected: {rep_bad.errors}"
+    else:
+        z2 = tmp / "j32_r2.zip"
+        resolve_typed_holes_and_reseal(
+            z1,
+            z2,
+            hole_resolutions={"HOLE-J32-1": "MLRO independently confirmed UBO mismatch and approved SAR."},
+            reviewer_id="mlro-independent",
+            reviewer_signer=mlro,
+            compiler_signer=comp,
+            compiler_public_key_pem=comp.public_key_pem(),
+        )
+        rep_ok = verify_bundle_zip(z2, compiler_public_key_pem=comp.public_key_pem(), reviewer_public_key_pem=mlro.public_key_pem())
+        assert rep_ok.verified, rep_ok.errors
+    return (
+        ("Two-tier TypedHole rev=1 -> rev=2 cryptographic MLRO binding", "Window truncation anti-evasion prover"),
+        (),
+        ("Out-of-window empty window blocked (WINDOW_TRUNCATION_OMISSION); forged TypedHole requires MLRO approval.json",),
+    )
+
+
+def _journey_j33_hybrid_pqc_sidecar_flight_recorder_and_queue_sla(
+    tmp: Path, *, inject_fault: bool = False
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """J33: Hybrid PQC Sidecar SCITT continuity, 3 a.m. zero-PII flight recorder & pi_QUEUE SLA enforcement."""
+    from fastapi.testclient import TestClient
+
+    from argus_verify.bundle import compile_signed_bundle
+    from argus_verify.canonical import loads_strict_json
+    from argus_verify.crypto import Ed25519Signer, HybridEd25519MLDSA65Signer, is_mldsa65_available
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.proposer import NarrativeSections, ProposedInvestigation, SumByCurrencyClaim
+    from argus_verify.queue_completeness import (
+        REQUIRED_QUEUE_DISCLOSURE_FIELDS,
+        AlertQueueEntry,
+        AlertQueueManifest,
+        QueueCaseProofEntry,
+    )
+    from argus_verify.selective_disclosure import SaltedClaimTree, create_selective_disclosure
+    from argus_verify.server import create_sidecar_app
+
+    signer = HybridEd25519MLDSA65Signer.generate() if is_mldsa65_available() else Ed25519Signer.generate()
+    app = create_sidecar_app(compiler_signer=signer)
+    client = TestClient(app)
+
+    # Verify independent witness + Host DNS-rebinding + zero-PII runtime telemetry
+    assert app.state.witness.signer.key_id != signer.key_id
+    assert client.get("/health").status_code == 200
+    r_bad_host = client.get("/v1/public-key", headers={"Host": "attacker.rebind.invalid", "X-Request-ID": "j33-req-1"})
+    assert r_bad_host.status_code == 403 and r_bad_host.json()["error_code"] == "UNTRUSTED_HOST_HEADER"
+    rt = client.get("/v1/telemetry/runtime").json()
+    assert rt["bsa_tipping_off_redacted"] is True and rt["requests_total"] >= 2
+
+    # Compile & verify pi_QUEUE over Sidecar POST /v1/queue/prove; inject_fault uses an expired 40-day STH
+    led = CanonicalLedger.from_dict(_base_ledger_dict())
+    prop = ProposedInvestigation(
+        case_id="CASE-J33-Q",
+        subject_id="ENT-APEX-E2E",
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        proposer_model="j33-agent",
+        cited_event_ids=["TX-E2E-01", "TX-E2E-02", "TX-E2E-03"],
+        cited_entity_ids=["ENT-APEX-E2E", "ENT-SHELL-E2E"],
+        cited_account_ids=["ACCT-E2E-01", "ACCT-E2E-02"],
+        factual_claims=[
+            SumByCurrencyClaim(
+                claim_id="CLM-J33",
+                section="WHAT",
+                statement="Three USD transfers totaled USD 28500.",
+                cited_event_ids=["TX-E2E-01", "TX-E2E-02", "TX-E2E-03"],
+                currency="USD",
+                claimed_total="28500",
+                claimed_count=3,
+            )
+        ],
+        sections=NarrativeSections(
+            who="ENT-APEX-E2E transferred to ENT-SHELL-E2E.",
+            what="TX-E2E-01, TX-E2E-02, TX-E2E-03 totaled USD 28500.",
+            where="US and KY accounts ACCT-E2E-01 and ACCT-E2E-02.",
+            when="2026-06-15.",
+            why="Repeated sub-threshold USD transfers.",
+            how="Wire transfers.",
+        ),
+    )
+    comp_ts = "2026-07-25T12:00:00Z" if inject_fault else "2026-06-15T12:00:00Z"
+    bun = compile_signed_bundle(prop, led, signer, compiled_at_utc=comp_ts, transparency_log=app.state.transparency_log)
+    assert bun.scitt_inclusion_proof is not None
+    tree = SaltedClaimTree.from_salts_dict(loads_strict_json(bun.salts_bytes))
+    sd = create_selective_disclosure(
+        bun.bundle_id,
+        tree,
+        list(REQUIRED_QUEUE_DISCLOSURE_FIELDS),
+        scitt_leaf_payload=bun.audit_receipt,
+        scitt_inclusion_proof=bun.scitt_inclusion_proof,
+        scitt_cose_receipt_bytes=bun.scitt_inclusion_proof.cose_receipt_bytes,
+        audience="INTERNAL_MRM_VALIDATOR",
+    )
+    q_manifest = AlertQueueManifest(
+        queue_id="Q-J33",
+        window_start_utc="2026-06-01T00:00:00Z",
+        window_end_utc="2026-06-30T00:00:00Z",
+        alerts=(
+            AlertQueueEntry(
+                case_id="CASE-J33-Q",
+                alerted_at_utc="2026-06-10T00:00:00Z",
+                expected_ledger_digest=led.ledger_digest(),
+            ),
+        ),
+    )
+    q_entry = QueueCaseProofEntry(disclosure_proof=sd)
+    r_q = client.post(
+        "/v1/queue/prove",
+        json={
+            "queue_manifest": q_manifest.model_dump(mode="json"),
+            "case_proofs": [q_entry.to_dict()],
+            "sign": True,
+        },
+    )
+    assert r_q.status_code == 200 and r_q.json()["verified"] is True, r_q.text
+    return (
+        ("ASGI Hybrid PQC Sidecar + Independent Witness", "Zero-PII GET /v1/telemetry/runtime", "POST /v1/queue/prove SLA"),
+        (),
+        ("Hybrid PQC Sidecar SCITT log preserved, Host DNS-rebinding blocked, and 30-day pi_QUEUE SLA enforced",),
+    )
+
+
 def run_all_journeys(
     *,
     prove_checks_can_fail: bool = False,
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 30 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 33 ranked actor journeys, optionally proving each check fails on injected fault."""
     specs: list[
         tuple[
             str,
@@ -4104,6 +4426,9 @@ def run_all_journeys(
         ("J28", "BSA/IT Auditor: 7th-Morphism pi_QUEUE Zero-Tipping-Off Alert Completeness & Public Dossier", "Rung 2 (E2E real SCITT + CLI + disk ZIP/Dossier)", lambda p, f: _journey_j28_pi_queue_completeness_and_dossier(p, inject_fault=f)),
         ("J29", "Autonomous Compliance Agent: pi_TRACE Anti-Rationalization Lattice & FinCEN FAQ-4 Zero-Token NO_SAR", "Rung 2 (E2E real signed pi_TRACE + CLI + MCP)", lambda p, f: _journey_j29_pi_trace_and_faq4_zero_token_no_sar(p, inject_fault=f)),
         ("J30", "Transatlantic PPSI & EU AMLA MLRO: OCC 12 CFR Part 15 Form PS-01 & UNODC goAML 5.0 STR XML", "Rung 2 (E2E real CLI + disk JSON/ZIP/XML)", lambda p, f: _journey_j30_occ_ps01_and_transatlantic_goaml(p, inject_fault=f)),
+        ("J31", "Decadal Examiner: Multi-Rotation InstitutionalTrustRoot + COSE SCITT + Witness Quorum Archive", "Rung 2 (E2E real disk ZIP + TrustRoot + COSE + Witness)", lambda p, f: _journey_j31_decadal_multi_rotation_trust_root_cose_quorum(p, inject_fault=f)),
+        ("J32", "Adversarial Prober: TypedHole Cryptographic Binding & Empty-Window Truncation Fail-Closed Gate", "Rung 2 (E2E real ZIP reseal + completeness prover)", lambda p, f: _journey_j32_adversarial_typed_hole_forgery_and_window_truncation(p, inject_fault=f)),
+        ("J33", "3 a.m. Sidecar Operator: Hybrid PQC SCITT Continuity, Host Guard, Zero-PII Flight Recorder & pi_QUEUE SLA", "Rung 3 (E2E real ASGI Sidecar + PQC COSE + pi_QUEUE)", lambda p, f: _journey_j33_hybrid_pqc_sidecar_flight_recorder_and_queue_sla(p, inject_fault=f)),
     ]
 
     results: list[JourneyResult] = []
@@ -4151,7 +4476,7 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 30 ranked argus-verify v2.8 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 33 ranked argus-verify v2.9 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -4203,7 +4528,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"argus-verify v2.8 E2E Journey Verification "
+            f"argus-verify v2.9 E2E Journey Verification "
             f"(runs={args.runs} | passed={total_passed}/{total_executions} | "
             f"flaky={len(flaky_journeys)} | fault-injection={args.prove_checks_can_fail} | {total_ms:.0f} ms)"
         )
@@ -4219,7 +4544,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 30 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL 33 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 

@@ -206,7 +206,7 @@ def resolve_subject_accounts(
         if inferred is not None:
             w_start, w_end = inferred
 
-    if w_start is not None and w_end is not None:
+    if w_start is not None and w_end is not None and w_start <= w_end:
         active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id, inclusive_end=True)
         for rel in active_rels:
             if rel.account_id in ledger.accounts:

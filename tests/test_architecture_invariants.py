@@ -505,7 +505,7 @@ def test_all_compliance_mutants_statically_competent() -> None:
             failures.append(f"{m.mutant_id} ({m.module}): mutated source SyntaxError: {exc}")
 
     assert failures == [], "Incompetent compliance mutants detected:\n" + "\n".join(failures)
-    assert len(MUTANTS) >= 295
+    assert len(MUTANTS) >= 310
 
 
 def test_phase2_complexity_ceiling_kernel_adoption_and_single_owner_trace_codes() -> None:
@@ -573,6 +573,10 @@ def test_governance_docs_and_ci_metric_parity() -> None:
         "ADR-012",
         "ADR-013",
         "ADR-014",
+        "ADR-015",
+        "ADR-016",
+        "ADR-017",
+        "ADR-018",
     ):
         assert adr in arch_text, f"{adr} missing from ARCHITECTURE.md"
 
@@ -580,7 +584,14 @@ def test_governance_docs_and_ci_metric_parity() -> None:
     assert len(claude_text.splitlines()) <= 79
     assert f"{n_mutants}/{n_mutants}" in claude_text
     assert f"{n_journeys}/{n_journeys}" in claude_text
+    assert "v2.9" in claude_text
+    assert "MAX_FUNCTION_LOC < 600" in claude_text
     assert "ARCHITECTURE.md" in claude_text
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"{n_mutants}/{n_mutants}" in readme_text
+    assert f"{n_journeys}/{n_journeys}" in readme_text
+    assert "v2.9" in readme_text
 
     fmap_text = (REPO_ROOT / "FEATURE_MAP.md").read_text(encoding="utf-8")
     assert f"{n_mutants}" in fmap_text
@@ -592,9 +603,11 @@ def test_governance_docs_and_ci_metric_parity() -> None:
     spec_text = (REPO_ROOT / "SPEC.md").read_text(encoding="utf-8")
     assert "11-file allowlist" not in spec_text
     assert f"{n_mutants}" in spec_text
+    assert "v2.9" in spec_text
 
     sec_text = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
     assert "8-domain" in sec_text
+    assert "v2.9" in sec_text
 
     ci_text = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
     assert f"{n_mutants}-mutant" in ci_text

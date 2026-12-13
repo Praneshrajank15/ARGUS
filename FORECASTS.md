@@ -192,6 +192,16 @@
     "status": "ACTIVE"
   },
   {
+    "forecast_id": "FC-17",
+    "epistemic_label": "ALREADY_TRUE",
+    "statement": "Decadal PQC-hardened compliance deployments require continuous Hybrid FIPS 204 ML-DSA-65 SCITT log signing, single-build attested wheel-to-OCI promotion with exercised automated rollback, and zero-PII 3 a.m. operational telemetry so on-call operators can diagnose incidents without violating 31 U.S.C. 5318(g)(2) tipping-off confidentiality.",
+    "evidence": "NIST IR 8547 / CNSA 2.0 post-quantum transition schedules, SLSA v1.0 single-build digest promotion standard, 31 U.S.C. 5318(g)(2) SAR non-disclosure law, and direct v2.9 audit uncovering silent Ed25519 SCITT downgrade, duplicate OCI rebuilds, and opaque HTTP errors.",
+    "failure_condition": "Zero regulated institutions require post-quantum SCITT log durability, attested wheel-to-OCI digest continuity, automated rollback verification, or BSA-redacted sidecar runtime telemetry through 2028-12-31.",
+    "review_by_utc": "2028-12-31T00:00:00Z",
+    "justified_change": "Preserved full Hybrid ML-DSA-65 AnySigner on TransparencyLog across Sidecar/MCP/CLI/release provenance, added zero-PII GET /v1/telemetry/runtime + X-Request-ID + structured error_code, and enforced single-build wheel-to-OCI promotion with exercised rollback (ADR-017, ADR-018).",
+    "status": "ACTIVE"
+  },
+  {
     "forecast_id": "FC-HYPE-01",
     "epistemic_label": "HYPE_REJECTED",
     "statement": "Rejected embedding zero-knowledge SNARK/STARK circuits inside argus-verify core because they break 4-dep purity, blow up prover RAM/latency, and reduce examiner auditability compared to Q=2 HMAC-SHA256 SaltedClaimTree.",

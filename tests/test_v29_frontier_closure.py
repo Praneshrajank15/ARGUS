@@ -1,0 +1,1016 @@
+"""v2.9 Frontier Engineering Closure Suite (`tests/test_v29_frontier_closure.py`).
+
+Zero `unittest.mock` usage. Proves every Stage 1–5 security, soundness, concurrency,
+observability, and property-based invariant and serves as the fast killer suite for
+compliance mutants `M296`–`M310`:
+  - `M296`: Stratum-S0 `loads_strict_json` duplicate-key, float, NUL & NaN/Inf rejection + Hypothesis PBT;
+  - `M297`–`M299`: `InstitutionalTrustRoot` causal `issued_at_utc` floor, rotated `SCITT_LOG` archival
+    survival, witness-quorum pre-revocation rescue, and SPKI-component SoD + Hypothesis temporal PBT;
+  - `M300`: Fail-closed unsigned embedded subproof rejection when `trust_root` governs prover roles;
+  - `M301`: Two-tier cryptographic `TypedHole` law (`approval.json` mandatory & `resolved_by == reviewer_id`);
+  - `M302`: Inverted/out-of-relationship `declared_window` (`INVALID_DECLARED_WINDOW`, `WINDOW_TRUNCATION_OMISSION`);
+  - `M303`: Exact `PAIRED` double-entry SQL currency parity + Hypothesis conservation PBT;
+  - `M304`: Mandatory `compiled_at_utc` + `max(compiled_at, sth_timestamp)` 30-day SLA in `pi_QUEUE`;
+  - `M305`: SQL `INTERSECT` blocking (`SQL_SET_INTERSECT_OMISSION`) & `?`/`#` URI percent-encoding;
+  - `M306`: 1:1 EVM `(chain_id, block_number, tx_index, log_index)` replay defense & amount-free `pacs.002`;
+  - `M307`: OCC Part 15 Form PS-01 duplicate collateral & redemption currency mismatch guards;
+  - `M308`: Unified `decode_safe_xml_text` blocking UTF-16/UTF-32/NUL-smuggled XXE across all XML parsers;
+  - `M309`: Travel Rule unmapped foreign currency fail-closed & 314(b) responder/typology tipping-off guards;
+  - `M310`: Sidecar PQC SCITT continuity, independent witness, Host DNS-rebinding & 3 a.m. zero-PII telemetry.
+"""
+from __future__ import annotations
+
+import ipaddress
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from argus_verify.adapters.iso20022 import parse_iso20022_camt053
+from argus_verify.bundle import (
+    RECEIPT_DIGEST_DOMAIN,
+    compile_signed_bundle,
+    resolve_typed_holes_and_reseal,
+    verify_bundle_files,
+    verify_bundle_zip,
+    write_bundle_zip,
+)
+from argus_verify.canonical import (
+    CanonicalError,
+    StrictJsonError,
+    canonical_json,
+    decimal_string,
+    decode_safe_xml_text,
+    loads_strict_json,
+)
+from argus_verify.claim_ir import TypedHole
+from argus_verify.cose_scitt import extract_cose_scitt_receipt_metadata, verify_cose_inclusion_receipt
+from argus_verify.crypto import (
+    HYBRID_PQC_ALGORITHM,
+    Ed25519Signer,
+    HybridEd25519MLDSA65Signer,
+    is_mldsa65_available,
+    serialize_signature_envelope,
+)
+from argus_verify.federation import SCITTWitness, WitnessQuorumPolicy
+from argus_verify.fincen_xml import validate_fincen_sar_xml
+from argus_verify.goaml_xml import validate_goaml_str_xml
+from argus_verify.interbank import (
+    Section314bParticipantCert,
+    audit_travel_rule_ivms101,
+    compute_blinded_314b_subject_token,
+    create_314b_inquiry,
+    create_314b_response,
+    verify_314b_exchange,
+)
+from argus_verify.kms import _is_forbidden_kms_ip
+from argus_verify.ledger import CanonicalLedger, LedgerIntegrityError
+from argus_verify.llm_adapter import LLMAdapterConfigError, _validate_ip_address
+from argus_verify.mcp_server import ArgusMCPServer
+from argus_verify.proposer import (
+    NarrativeSections,
+    ProposedInvestigation,
+    SumByCurrencyClaim,
+)
+from argus_verify.queue_completeness import (
+    REQUIRED_QUEUE_DISCLOSURE_FIELDS,
+    AlertQueueEntry,
+    AlertQueueManifest,
+    QueueCaseProofEntry,
+    prove_alert_queue_completeness,
+)
+from argus_verify.reconciliation import audit_occ_part15_ps01_reserves
+from argus_verify.selective_disclosure import SaltedClaimTree, create_selective_disclosure
+from argus_verify.server import create_sidecar_app
+from argus_verify.settlement_anchor import (
+    EvmBlockAnchor,
+    EvmReceiptInclusionProof,
+    build_evm_receipt_mpt_and_proof,
+    encode_eip2718_erc20_transfer_receipt,
+    prove_upstream_settlement_completeness,
+)
+from argus_verify.sql_proof import SQLAuditConfig, audit_sql_query
+from argus_verify.trajectory import AgentInvestigationTrace, sign_agent_trace
+from argus_verify.transparency import JsonlFileLogStore, TransparencyLog, verify_signed_tree_head
+from argus_verify.trust_root import (
+    InstitutionalTrustRoot,
+    KeyGovernanceRecord,
+    TrustRootError,
+    verify_institutional_trust_root,
+)
+from argus_verify.verifier import VerificationPolicy, verify_investigation
+
+
+def _minimal_structuring_ledger(namespace: str = "ns_v29") -> CanonicalLedger:
+    return CanonicalLedger.build(
+        namespace=namespace,
+        entities=[
+            {"id": "ENT-S", "entity_type": "BUSINESS", "name": "Meridian Exports LLC", "country": "US"},
+            {"id": "ENT-R", "entity_type": "BUSINESS", "name": "Harbor Imports Corp", "country": "US"},
+        ],
+        accounts=[
+            {"id": "A-S", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "A-R", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {
+                "id": "REL-S",
+                "entity_id": "ENT-S",
+                "account_id": "A-S",
+                "role": "OWNER",
+                "valid_from": "2025-01-01T00:00:00Z",
+                "valid_to": "2026-12-31T23:59:59Z",
+            },
+            {
+                "id": "REL-R",
+                "entity_id": "ENT-R",
+                "account_id": "A-R",
+                "role": "OWNER",
+                "valid_from": "2025-01-01T00:00:00Z",
+            },
+        ],
+        transactions=[
+            {
+                "id": "TX-1",
+                "event_type": "TRANSFER",
+                "source_account_id": "A-S",
+                "target_account_id": "A-R",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2026-06-10T10:00:00Z",
+                "posted_at": "2026-06-10T10:01:00Z",
+                "payment_format": "Wire",
+            },
+            {
+                "id": "TX-2",
+                "event_type": "TRANSFER",
+                "source_account_id": "A-S",
+                "target_account_id": "A-R",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2026-06-10T11:00:00Z",
+                "posted_at": "2026-06-10T11:01:00Z",
+                "payment_format": "Wire",
+            },
+        ],
+    )
+
+
+def _clean_proposal(
+    *,
+    case_id: str = "CASE-V29-1",
+    disposition: str = "SAR_ESCALATION_DRAFT",
+    typed_holes: list[TypedHole] | None = None,
+) -> ProposedInvestigation:
+    return ProposedInvestigation(
+        case_id=case_id,
+        subject_id="ENT-S",
+        disposition=disposition,  # type: ignore[arg-type]
+        classification="BSA_PRIVILEGED_SAR_DRAFT" if disposition == "SAR_ESCALATION_DRAFT" else "PRE_SAR_INVESTIGATION",
+        typologies=["STRUCTURING"] if disposition == "SAR_ESCALATION_DRAFT" else [],
+        proposer_model="v29-test",
+        cited_event_ids=["TX-1", "TX-2"],
+        cited_entity_ids=["ENT-S", "ENT-R"],
+        cited_account_ids=["A-S", "A-R"],
+        typed_holes=typed_holes or [],
+        factual_claims=[
+            SumByCurrencyClaim(
+                claim_id="CLM-1",
+                section="WHAT",
+                statement="Two USD transfers TX-1 and TX-2 totaled USD 19000.",
+                cited_event_ids=["TX-1", "TX-2"],
+                currency="USD",
+                claimed_total="19000",
+                claimed_count=2,
+            )
+        ],
+        sections=NarrativeSections(
+            who="ENT-S (Meridian Exports LLC, US) transferred funds to ENT-R (Harbor Imports Corp, US).",
+            what="Two USD wire transfers (TX-1, TX-2) totaled USD 19000.",
+            where="US accounts A-S and A-R.",
+            when="2026-06-10.",
+            why="Repeated sub-threshold USD transfers indicate structuring.",
+            how="Wire transfers between A-S and A-R.",
+        ),
+    )
+
+
+def test_m296_strict_json_duplicate_keys_floats_and_hypothesis_roundtrip() -> None:
+    """Kill M296: reject duplicate JSON keys, IEEE-754 floats, NaN/Infinity, and NUL bytes; PBT round-trip."""
+    with pytest.raises(StrictJsonError, match="Duplicate JSON object key"):
+        loads_strict_json('{"a": 1, "a": 2}')
+    with pytest.raises(StrictJsonError, match="Duplicate JSON object key"):
+        loads_strict_json('{"outer": {"k": "first", "k": "second"}}')
+    with pytest.raises(StrictJsonError, match="IEEE-754"):
+        loads_strict_json('{"amount": 10.5}')
+    with pytest.raises(StrictJsonError, match="non-finite"):
+        loads_strict_json('{"x": NaN}')
+    with pytest.raises(StrictJsonError, match="NUL"):
+        loads_strict_json(b'{"x": "a\x00b"}')
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        keys=st.lists(
+            st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_", min_size=1, max_size=10),
+            min_size=1,
+            max_size=6,
+            unique=True,
+        ),
+        vals=st.lists(st.integers(min_value=-10_000, max_value=10_000), min_size=6, max_size=6),
+    )
+    def _pbt_strict_json(keys: list[str], vals: list[int]) -> None:
+        obj = {k: vals[i] for i, k in enumerate(keys)}
+        raw = canonical_json(obj)
+        assert loads_strict_json(raw) == obj
+        # Injecting a duplicate key MUST always fail closed
+        dup_key = keys[0]
+        dup_raw = "{" + f'"{dup_key}": 1, "{dup_key}": 2' + "}"
+        with pytest.raises(StrictJsonError):
+            loads_strict_json(dup_raw)
+
+    _pbt_strict_json()
+
+
+def test_m297_m298_m299_trust_root_causal_floor_rotated_scitt_and_spki_sod() -> None:
+    """Kill M297, M298, M299: causal issued_at_utc floor, rotated SCITT_LOG survival, SPKI SoD & temporal PBT."""
+    gov = Ed25519Signer.generate()
+    comp = Ed25519Signer.generate()
+    log_old = Ed25519Signer.generate()
+    wit = Ed25519Signer.generate()
+
+    # M297: expired compiler key MUST NOT pass unanchored when trust_root.issued_at_utc > valid_until_utc
+    tr_exp = InstitutionalTrustRoot.build(
+        "BANK-M297",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=comp.public_key_pem(),
+                principal_id="svc-compiler-2026",
+                allowed_roles=("COMPILER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                valid_until_utc="2026-12-31T23:59:59Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=log_old.public_key_pem(),
+                principal_id="svc-log-2026",
+                allowed_roles=("SCITT_LOG",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                valid_until_utc="2026-12-31T23:59:59Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=wit.public_key_pem(),
+                principal_id="svc-wit-2026",
+                allowed_roles=("WITNESS",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2027-06-01T00:00:00Z",
+        root_signer=gov,
+    )
+    ok_tr, errs_tr = verify_institutional_trust_root(tr_exp, governance_root_public_key_pem=gov.public_key_pem())
+    assert ok_tr and errs_tr == []
+
+    # Backdated evaluation_time_utc=2026-06-01 MUST still fail unanchored because issued_at_utc=2027-06-01 > valid_until
+    comp_sig = serialize_signature_envelope(comp, b"argus.bundle.sig.v1", "a" * 64)
+    v_backdated = tr_exp.verify_role_signature(
+        comp_sig,
+        required_role="COMPILER",
+        domain=b"argus.bundle.sig.v1",
+        signed_digest="a" * 64,
+        evaluation_time_utc="2026-06-01T00:00:00Z",
+        self_asserted_timestamp_utc="2026-06-01T00:00:00Z",
+    )
+    assert not v_backdated.verified and v_backdated.code == "TRUST_KEY_EXPIRED_UNANCHORED"
+
+    # M298: rotated (non-revoked) SCITT_LOG key survives archival verification at STH timestamp inside validity window
+    log_sig = serialize_signature_envelope(log_old, b"argus.scitt.sth.sig.v1", "b" * 64)
+    v_rot_log = tr_exp.verify_role_signature(
+        log_sig,
+        required_role="SCITT_LOG",
+        domain=b"argus.scitt.sth.sig.v1",
+        signed_digest="b" * 64,
+        trusted_scitt_timestamp_utc="2026-06-15T12:00:00Z",
+        evaluation_time_utc="2027-06-01T00:00:00Z",
+    )
+    assert v_rot_log.verified and v_rot_log.code == "OK"
+
+    # M299: SPKI-component SoD MUST reject sharing the Ed25519 subkey of a Hybrid COMPILER as MLRO_REVIEWER
+    if is_mldsa65_available():
+        hyb = HybridEd25519MLDSA65Signer.generate()
+        with pytest.raises(TrustRootError, match="Duplicate key_id|SOD_"):
+            InstitutionalTrustRoot.build(
+                "BANK-M299-SOD",
+                records=[
+                    KeyGovernanceRecord.create(
+                        public_key_pem=hyb.public_key_pem(),
+                        principal_id="svc-compiler-hyb",
+                        allowed_roles=("COMPILER",),
+                        valid_from_utc="2026-01-01T00:00:00Z",
+                    ),
+                    KeyGovernanceRecord.create(
+                        public_key_pem=hyb.ed25519_public_key_pem(),
+                        principal_id="human-mlro-alice",
+                        allowed_roles=("MLRO_REVIEWER",),
+                        valid_from_utc="2026-01-01T00:00:00Z",
+                    ),
+                ],
+                issued_at_utc="2026-06-01T00:00:00Z",
+                root_signer=gov,
+            )
+
+    # Hypothesis PBT over temporal intervals: unanchored expired key ALWAYS fails when issued_at > valid_until
+    @settings(max_examples=15, deadline=None)
+    @given(
+        valid_days=st.integers(min_value=1, max_value=365),
+        extra_days=st.integers(min_value=1, max_value=365),
+    )
+    def _pbt_temporal(valid_days: int, extra_days: int) -> None:
+        base = datetime(2026, 1, 1, tzinfo=UTC)
+        vu = base + timedelta(days=valid_days)
+        iss = vu + timedelta(days=extra_days)
+        tr_p = InstitutionalTrustRoot.build(
+            "BANK-PBT",
+            records=[
+                KeyGovernanceRecord.create(
+                    public_key_pem=comp.public_key_pem(),
+                    principal_id="pbt-comp",
+                    allowed_roles=("COMPILER",),
+                    valid_from_utc=base.isoformat(),
+                    valid_until_utc=vu.isoformat(),
+                )
+            ],
+            issued_at_utc=iss.isoformat(),
+            root_signer=gov,
+        )
+        verdict = tr_p.verify_role_signature(
+            comp_sig,
+            required_role="COMPILER",
+            domain=b"argus.bundle.sig.v1",
+            signed_digest="a" * 64,
+            evaluation_time_utc=(base + timedelta(days=1)).isoformat(),
+        )
+        assert not verdict.verified and verdict.code == "TRUST_KEY_EXPIRED_UNANCHORED"
+
+    _pbt_temporal()
+
+
+def test_m300_bundle_unsigned_subproofs_fail_closed_under_trust_root() -> None:
+    """Kill M300: unsigned embedded pi_SQL cert fails closed when InstitutionalTrustRoot governs SQL_PROVER."""
+    gov = Ed25519Signer.generate()
+    comp = Ed25519Signer.generate()
+    sql_key = Ed25519Signer.generate()
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE txs (id TEXT, amount TEXT, currency TEXT)")
+    conn.execute("INSERT INTO txs VALUES ('TX-1', '9500.00', 'USD'), ('TX-2', '9500.00', 'USD')")
+    conn.commit()
+    unsigned_cert = audit_sql_query("SELECT id, amount, currency FROM txs", conn, config=SQLAuditConfig(base_table="txs"))
+    conn.close()
+    assert unsigned_cert.signature is None
+
+    base_led = _minimal_structuring_ledger("ns_m300")
+    led_with_unsigned = CanonicalLedger.build(
+        namespace="ns_m300",
+        entities=[e.model_dump() for e in base_led.entities.values()],
+        accounts=[a.model_dump() for a in base_led.accounts.values()],
+        relationships=[r.model_dump() for r in base_led.relationships],
+        transactions=[t.model_dump() for t in base_led.transactions.values()],
+        sql_certificate=unsigned_cert,
+    )
+    prop = _clean_proposal(case_id="CASE-M300")
+    bundle = compile_signed_bundle(prop, led_with_unsigned, comp)
+
+    tr = InstitutionalTrustRoot.build(
+        "BANK-M300",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=comp.public_key_pem(),
+                principal_id="svc-comp",
+                allowed_roles=("COMPILER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=sql_key.public_key_pem(),
+                principal_id="svc-sql",
+                allowed_roles=("SQL_PROVER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+    rep = verify_bundle_files(
+        narrative_bytes=bundle.narrative_bytes,
+        manifest_bytes=bundle.manifest_bytes,
+        signatures_bytes=bundle.signatures_bytes,
+        fincen_xml_bytes=bundle.fincen_xml_bytes,
+        audit_receipt_bytes=bundle.audit_receipt_bytes,
+        trust_root=tr,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-15T00:00:00Z",
+    )
+    assert not rep.verified
+    assert rep.sql_proof_status == "FAILED"
+    assert any("unsigned" in e and "SQL_PROVER" in e for e in rep.errors)
+
+
+def test_m301_two_tier_cryptographic_typed_hole_law(tmp_path: Path) -> None:
+    """Kill M301: forged rev=1 resolved TypedHole fails without cryptographic approval.json bound to resolved_by."""
+    comp = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
+    led = _minimal_structuring_ledger("ns_m301")
+
+    # Self-asserted resolved TypedHole on rev=1 MUST NOT bypass pi_TRACE FAILED red flag
+    forged_hole = TypedHole(
+        hole_id="HOLE-FORGED-1",
+        hole_kind="OFF_LEDGER_EVIDENCE",
+        section="WHY",
+        summary="Forged self-resolution attempt",
+        required_approver_role="MLRO",
+        resolved_by="mlro-carol",
+        resolution_rationale="Forged self-clearance by untrusted LLM agent",
+    )
+    trace = sign_agent_trace(
+        AgentInvestigationTrace.start("S-M301", "CASE-M301", "ENT-S").append_step(
+            "SQL_AUDIT",
+            status="FAILED",
+            summary="Detected red flag",
+            ledger_digest=led.ledger_digest(),
+            violation_codes=["SQL_LIMIT_OMISSION"],
+        ),
+        comp,
+    )
+    prop_no_sar = _clean_proposal(case_id="CASE-M301", disposition="AUTO_DISPOSITION_NO_SAR", typed_holes=[forged_hole])
+    res_forged = verify_investigation(
+        prop_no_sar,
+        led,
+        policy=VerificationPolicy(agent_trace=trace, agent_trace_public_key_pem=comp.public_key_pem()),
+    )
+    assert not res_forged.passed
+    assert any(v.code == "AGENT_RATIONALIZATION_SUPPRESSED_RED_FLAG" for v in res_forged.violations)
+
+    # Even on SAR_ESCALATION_DRAFT, a bundle carrying a resolved TypedHole WITHOUT approval.json MUST fail closed!
+    prop_sar_forged = _clean_proposal(case_id="CASE-M301-SAR", typed_holes=[forged_hole])
+    bun_forged = compile_signed_bundle(prop_sar_forged, led, comp)
+    rep_no_app = verify_bundle_files(
+        narrative_bytes=bun_forged.narrative_bytes,
+        manifest_bytes=bun_forged.manifest_bytes,
+        signatures_bytes=bun_forged.signatures_bytes,
+        fincen_xml_bytes=bun_forged.fincen_xml_bytes,
+        audit_receipt_bytes=bun_forged.audit_receipt_bytes,
+        compiler_public_key_pem=comp.public_key_pem(),
+        require_approval=False,
+    )
+    assert not rep_no_app.verified
+    assert any("TypedHole(s) requiring cryptographic reviewer binding" in e for e in rep_no_app.errors)
+
+    # Proper rev=1 open hole -> rev=2 MLRO cryptographic reseal verifies cleanly!
+    open_hole = TypedHole(
+        hole_id="HOLE-REAL-1",
+        hole_kind="OFF_LEDGER_EVIDENCE",
+        section="WHY",
+        summary="Verify off-ledger KYC invoice",
+        required_approver_role="MLRO",
+    )
+    bun1 = compile_signed_bundle(_clean_proposal(case_id="CASE-M301-OK", typed_holes=[open_hole]), led, comp)
+    z1 = tmp_path / "m301_r1.zip"
+    z2 = tmp_path / "m301_r2.zip"
+    write_bundle_zip(bun1, z1)
+    resolve_typed_holes_and_reseal(
+        z1,
+        z2,
+        hole_resolutions={"HOLE-REAL-1": "MLRO independently confirmed invoice mismatch and approved filing."},
+        reviewer_id="mlro-carol",
+        reviewer_signer=mlro,
+        compiler_signer=comp,
+        compiler_public_key_pem=comp.public_key_pem(),
+    )
+    rep2 = verify_bundle_zip(z2, compiler_public_key_pem=comp.public_key_pem(), reviewer_public_key_pem=mlro.public_key_pem())
+    assert rep2.verified, rep2.errors
+
+
+def test_m302_empty_and_inverted_declared_window_omission_and_floor() -> None:
+    """Kill M302: inverted window yields INVALID_DECLARED_WINDOW; out-of-relationship empty window fires WINDOW_TRUNCATION_OMISSION."""
+    led = _minimal_structuring_ledger("ns_m302")
+    # 1. Inverted window returns structured violation (never unhandled exception)
+    prop_inv = _clean_proposal(case_id="CASE-M302-INV").model_copy(
+        update={
+            "declared_window_start_utc": "2026-06-15T00:00:00Z",
+            "declared_window_end_utc": "2026-06-01T00:00:00Z",
+        }
+    )
+    res_inv = verify_investigation(prop_inv, led)
+    assert not res_inv.passed
+    assert any(v.code == "INVALID_DECLARED_WINDOW" for v in res_inv.violations)
+
+    # 2. Out-of-relationship empty window (2024 before 2025 valid_from) MUST fire WINDOW_TRUNCATION_OMISSION
+    prop_empty_win = ProposedInvestigation(
+        case_id="CASE-M302-EMPTY",
+        subject_id="ENT-S",
+        disposition="AUTO_DISPOSITION_NO_SAR",
+        classification="PRE_SAR_INVESTIGATION",
+        typologies=[],
+        proposer_model="v29-test",
+        declared_window_start_utc="2024-01-01T00:00:00Z",
+        declared_window_end_utc="2024-01-02T00:00:00Z",
+        cited_event_ids=[],
+        cited_entity_ids=["ENT-S"],
+        cited_account_ids=[],
+        factual_claims=[],
+        sections=NarrativeSections(
+            who="ENT-S reviewed.",
+            what="No activity observed in declared window.",
+            where="US.",
+            when="2024-01-01 to 2024-01-02.",
+            why="No suspicious activity in declared window.",
+            how="Window review.",
+        ),
+    )
+    res_empty = verify_investigation(prop_empty_win, led)
+    assert not res_empty.passed
+    assert any(v.code == "WINDOW_TRUNCATION_OMISSION" for v in res_empty.violations)
+
+
+def test_m303_paired_double_entry_sql_parity_and_hypothesis_conservation() -> None:
+    """Kill M303: PAIRED collapsed ledger rejects mismatched SQL totals while accepting exact raw/collapsed parity."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE txs (id TEXT, amount TEXT, currency TEXT)")
+    # Two double-entry legs of 5000 each -> raw SQL sum = 10000 across 2 rows; collapsed PAIRED = 5000 across 1 row
+    conn.execute("INSERT INTO txs VALUES ('TX-1-DR', '5000.00', 'USD'), ('TX-1-CR', '5000.00', 'USD')")
+    conn.commit()
+    cert_raw = audit_sql_query("SELECT id, amount, currency FROM txs", conn, config=SQLAuditConfig(base_table="txs"))
+    conn.close()
+
+    base_ents = [
+        {"id": "E1", "entity_type": "BUSINESS", "name": "A", "country": "US"},
+        {"id": "E2", "entity_type": "BUSINESS", "name": "B", "country": "US"},
+    ]
+    base_accts = [
+        {"id": "A1", "account_type": "CHECKING", "currency": "USD"},
+        {"id": "A2", "account_type": "CHECKING", "currency": "USD"},
+    ]
+    base_rels = [
+        {"id": "R1", "entity_id": "E1", "account_id": "A1", "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
+        {"id": "R2", "entity_id": "E2", "account_id": "A2", "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
+    ]
+
+    # Exact raw double-entry conservation succeeds
+    led_ok = CanonicalLedger.build(
+        namespace="ns_m303_ok",
+        entities=base_ents,
+        accounts=base_accts,
+        relationships=base_rels,
+        transactions=[
+            {
+                "id": "TX-1",
+                "event_type": "TRANSFER",
+                "source_account_id": "A1",
+                "target_account_id": "A2",
+                "amount": "5000.00",
+                "currency": "USD",
+                "posting_group_id": "PG-M303-1",
+                "posting_leg": "PAIRED",
+                "event_at": "2026-06-10T10:00:00Z",
+                "posted_at": "2026-06-10T10:01:00Z",
+                "payment_format": "Wire",
+            }
+        ],
+        sql_certificate=cert_raw,
+    )
+    assert led_ok.reconciliation["sql_proof"]["status"] == "VERIFIED"
+
+    # Bait-and-switch: ledger reports 999.00 instead of 5000.00 MUST raise LedgerIntegrityError!
+    with pytest.raises(LedgerIntegrityError, match="SQL-to-Ledger parity violation"):
+        CanonicalLedger.build(
+            namespace="ns_m303_bad",
+            entities=base_ents,
+            accounts=base_accts,
+            relationships=base_rels,
+            transactions=[
+                {
+                    "id": "TX-1",
+                    "event_type": "TRANSFER",
+                    "source_account_id": "A1",
+                    "target_account_id": "A2",
+                    "amount": "999.00",
+                    "currency": "USD",
+                    "posting_group_id": "PG-M303-BAD",
+                    "posting_leg": "PAIRED",
+                    "event_at": "2026-06-10T10:00:00Z",
+                    "posted_at": "2026-06-10T10:01:00Z",
+                    "payment_format": "Wire",
+                }
+            ],
+            sql_certificate=cert_raw,
+        )
+
+    @settings(max_examples=12, deadline=None)
+    @given(cents=st.integers(min_value=100, max_value=500_000))
+    def _pbt_paired(cents: int) -> None:
+        amt = decimal_string(Decimal(cents) / Decimal(100))
+        c2 = sqlite3.connect(":memory:")
+        c2.execute("CREATE TABLE txs (id TEXT, amount TEXT, currency TEXT)")
+        c2.execute("INSERT INTO txs VALUES ('DR', ?, 'USD'), ('CR', ?, 'USD')", (amt, amt))
+        c2.commit()
+        cert = audit_sql_query("SELECT id, amount, currency FROM txs", c2, config=SQLAuditConfig(base_table="txs"))
+        c2.close()
+        CanonicalLedger.build(
+            namespace="ns_m303_pbt",
+            entities=base_ents,
+            accounts=base_accts,
+            relationships=base_rels,
+            transactions=[
+                {
+                    "id": "TX-P",
+                    "event_type": "TRANSFER",
+                    "source_account_id": "A1",
+                    "target_account_id": "A2",
+                    "amount": amt,
+                    "currency": "USD",
+                    "posting_group_id": f"PG-PBT-{cents}",
+                    "posting_leg": "PAIRED",
+                    "event_at": "2026-06-10T10:00:00Z",
+                    "posted_at": "2026-06-10T10:01:00Z",
+                    "payment_format": "Wire",
+                }
+            ],
+            sql_certificate=cert,
+        )
+
+    _pbt_paired()
+
+
+def test_m304_pi_queue_mandatory_compiled_at_and_sth_sla_ceiling() -> None:
+    """Kill M304: pi_QUEUE rejects receipts omitting compiled_at_utc and enforces SLA against max(compiled_at, sth_ts)."""
+    from argus_verify.canonical import canonical_digest
+    from argus_verify.crypto import RECEIPT_SIG_DOMAIN, serialize_signature_envelope
+
+    comp = Ed25519Signer.generate()
+    log_s = Ed25519Signer.generate()
+    tlog = TransparencyLog("log-m304", log_s)
+    led = _minimal_structuring_ledger("ns_m304")
+    prop = _clean_proposal(case_id="CASE-M304")
+    bun = compile_signed_bundle(prop, led, comp, compiled_at_utc="2026-06-15T12:00:00Z", transparency_log=tlog)
+    assert bun.scitt_inclusion_proof is not None
+    tree = SaltedClaimTree.from_salts_dict(loads_strict_json(bun.salts_bytes))
+
+    # 1. Craft a signed receipt omitting compiled_at_utc -> MUST fail closed with QUEUE_MISSING_COMPILED_TIMESTAMP
+    body_no_ts = {k: v for k, v in bun.audit_receipt.items() if k not in ("compiled_at_utc", "receipt_digest", "receipt_signature")}
+    dig_no_ts = canonical_digest(body_no_ts, domain=RECEIPT_DIGEST_DOMAIN)
+    rcpt_no_ts = {
+        **body_no_ts,
+        "receipt_digest": dig_no_ts,
+        "receipt_signature": serialize_signature_envelope(comp, RECEIPT_SIG_DOMAIN, dig_no_ts),
+    }
+    _, inc_no_ts = tlog.append_digest_leaf(rcpt_no_ts, timestamp_utc="2026-06-15T12:05:00Z")
+    sd_no_ts = create_selective_disclosure(
+        bun.bundle_id,
+        tree,
+        list(REQUIRED_QUEUE_DISCLOSURE_FIELDS),
+        scitt_leaf_payload=rcpt_no_ts,
+        scitt_inclusion_proof=inc_no_ts,
+        audience="INTERNAL_MRM_VALIDATOR",
+    )
+    manifest = AlertQueueManifest(
+        queue_id="Q-M304",
+        window_start_utc="2026-06-10T00:00:00Z",
+        window_end_utc="2026-06-20T00:00:00Z",
+        alerts=(
+            AlertQueueEntry(
+                case_id="CASE-M304",
+                alerted_at_utc="2026-06-10T00:00:00Z",
+                expected_ledger_digest=led.ledger_digest(),
+            ),
+        ),
+    )
+    cert_no_ts = prove_alert_queue_completeness(
+        manifest,
+        [QueueCaseProofEntry(disclosure_proof=sd_no_ts)],
+        log_public_key_pem=log_s.public_key_pem(),
+        compiler_public_key_pem=comp.public_key_pem(),
+    )
+    assert cert_no_ts.status == "FAILED"
+    assert any(v.code == "QUEUE_MISSING_COMPILED_TIMESTAMP" for v in cert_no_ts.violations)
+
+    # 2. Backdated compiled_at_utc (5 days after alert) + overdue SCITT STH (45 days after alert) MUST breach 30-day SLA
+    _, inc_late = tlog.append_digest_leaf(bun.audit_receipt, timestamp_utc="2026-07-25T12:00:00Z")
+    sd_late = create_selective_disclosure(
+        bun.bundle_id,
+        tree,
+        list(REQUIRED_QUEUE_DISCLOSURE_FIELDS),
+        scitt_leaf_payload=bun.audit_receipt,
+        scitt_inclusion_proof=inc_late,
+        audience="INTERNAL_MRM_VALIDATOR",
+    )
+    cert_late = prove_alert_queue_completeness(
+        manifest,
+        [QueueCaseProofEntry(disclosure_proof=sd_late)],
+        log_public_key_pem=log_s.public_key_pem(),
+        compiler_public_key_pem=comp.public_key_pem(),
+    )
+    assert cert_late.status == "FAILED"
+    assert any(v.code == "STATUTORY_30_DAY_SLA_BREACH" for v in cert_late.violations)
+
+
+def test_m305_sql_intersect_blocked_and_uri_percent_encoding(tmp_path: Path) -> None:
+    """Kill M305: INTERSECT queries fail closed with SQL_SET_INTERSECT_OMISSION; SQLite paths with #/% work read-only."""
+    db_path = tmp_path / "bank#1%20v=2.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE txs (id TEXT, amount TEXT, currency TEXT)")
+    conn.execute("INSERT INTO txs VALUES ('TX-1', '1000', 'USD'), ('TX-2', '9000', 'USD')")
+    conn.commit()
+    conn.close()
+
+    cert_ok = audit_sql_query("SELECT id, amount, currency FROM txs", db_path, config=SQLAuditConfig(base_table="txs"))
+    assert cert_ok.status == "VERIFIED"
+
+    cert_int = audit_sql_query(
+        "SELECT id, amount, currency FROM txs INTERSECT SELECT id, amount, currency FROM txs WHERE id = 'TX-1'",
+        db_path,
+        config=SQLAuditConfig(base_table="txs"),
+    )
+    assert cert_int.status == "INCOMPLETE_FAIL_CLOSED"
+    assert any(v.code == "SQL_SET_INTERSECT_OMISSION" for v in cert_int.violations)
+
+
+def test_m306_evm_receipt_replay_and_pacs002_amount_free_anchor() -> None:
+    """Kill M306: replaying one EVM Transfer log across two ledger rows triggers EVM_DUPLICATE_RECEIPT_REPLAY."""
+    contract = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+    sender = "0x1111111111111111111111111111111111111111"
+    recipient = "0x2222222222222222222222222222222222222222"
+    raw_rcpt = encode_eip2718_erc20_transfer_receipt(
+        token_contract=contract,
+        from_address=sender,
+        to_address=recipient,
+        raw_token_units=5_000_000_000,
+    )
+    receipts_root, proof_nodes = build_evm_receipt_mpt_and_proof({0: raw_rcpt}, target_tx_index=0)
+    anchor = EvmBlockAnchor(
+        chain_id=1,
+        block_number=21_000_000,
+        block_hash="0x" + "ab" * 32,
+        receipts_root=receipts_root,
+        block_timestamp_utc="2026-06-10T10:00:00Z",
+    )
+    proof1 = EvmReceiptInclusionProof(
+        ledger_tx_id="TX-EVM-1",
+        tx_index=0,
+        raw_receipt_hex="0x" + raw_rcpt.hex(),
+        mpt_proof_nodes_hex=proof_nodes,
+        expected_token_contract=contract,
+        currency_symbol="USDC",
+        token_decimals=6,
+        log_index=0,
+        expected_from_address=sender,
+        expected_to_address=recipient,
+    )
+    proof2 = EvmReceiptInclusionProof(
+        ledger_tx_id="TX-EVM-2",
+        tx_index=proof1.tx_index,
+        raw_receipt_hex=proof1.raw_receipt_hex,
+        mpt_proof_nodes_hex=proof1.mpt_proof_nodes_hex,
+        expected_token_contract=proof1.expected_token_contract,
+        token_decimals=proof1.token_decimals,
+        currency_symbol=proof1.currency_symbol,
+        log_index=proof1.log_index,
+        expected_from_address=proof1.expected_from_address,
+        expected_to_address=proof1.expected_to_address,
+    )
+    led = CanonicalLedger.build(
+        namespace="ns_m306",
+        entities=[
+            {"id": "E1", "entity_type": "BUSINESS", "name": "Wallet One", "country": "US"},
+            {"id": "E2", "entity_type": "BUSINESS", "name": "Wallet Two", "country": "US"},
+        ],
+        accounts=[
+            {"id": sender, "account_type": "CRYPTO", "currency": "USDC"},
+            {"id": recipient, "account_type": "CRYPTO", "currency": "USDC"},
+        ],
+        relationships=[
+            {"id": "R1", "entity_id": "E1", "account_id": sender, "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
+            {"id": "R2", "entity_id": "E2", "account_id": recipient, "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {
+                "id": "TX-EVM-1",
+                "event_type": "TRANSFER",
+                "source_account_id": sender,
+                "target_account_id": recipient,
+                "amount": "5000",
+                "currency": "USDC",
+                "event_at": "2026-06-10T10:00:00Z",
+                "posted_at": "2026-06-10T10:01:00Z",
+                "payment_format": "OnChain",
+            },
+            {
+                "id": "TX-EVM-2",
+                "event_type": "TRANSFER",
+                "source_account_id": sender,
+                "target_account_id": recipient,
+                "amount": "5000",
+                "currency": "USDC",
+                "event_at": "2026-06-10T10:00:00Z",
+                "posted_at": "2026-06-10T10:01:00Z",
+                "payment_format": "OnChain",
+            },
+        ],
+    )
+    cert = prove_upstream_settlement_completeness(led, evm_anchors=[(anchor, proof1), (anchor, proof2)])
+    assert cert.status == "FAILED"
+    assert any(v.code == "EVM_DUPLICATE_RECEIPT_REPLAY" for v in cert.violations)
+
+
+def test_m307_ps01_duplicate_collateral_and_redemption_currency() -> None:
+    """Kill M307: OCC Part 15 Form PS-01 rejects duplicate holding_id/CUSIP and redemption currency mismatch."""
+    att = audit_occ_part15_ps01_reserves(
+        "PPSI-M307",
+        "1000000",
+        [
+            {
+                "holding_id": "H-1",
+                "asset_class": "CASH_DEPOSIT_FED_OR_INSURED_BANK",
+                "market_value": "600000",
+                "currency": "USD",
+                "custodian": "BNY",
+                "cusip_or_account_id": "ACCT-01",
+                "days_to_maturity": 0,
+            },
+            {
+                "holding_id": "H-1",
+                "asset_class": "CASH_DEPOSIT_FED_OR_INSURED_BANK",
+                "market_value": "600000",
+                "currency": "USD",
+                "custodian": "JPM",
+                "cusip_or_account_id": "ACCT-02",
+                "days_to_maturity": 0,
+            },
+        ],
+        redemption_records=[
+            {
+                "redemption_id": "RED-1",
+                "holder_id": "HOLDER-M307",
+                "requested_at_utc": "2026-06-15T10:00:00Z",
+                "settled_at_utc": "2026-06-15T14:00:00Z",
+                "redeemed_token_amount": "50000",
+                "fiat_paid_amount": "50000",
+                "currency": "EUR",
+            }
+        ],
+    )
+    assert att.status == "BREACH_DETECTED"
+    codes = {b.code for b in att.breaks}
+    assert "DUPLICATE_RESERVE_HOLDING_ID" in codes
+    assert "REDEMPTION_CURRENCY_MISMATCH" in codes
+
+
+def test_m308_utf16_xxe_smuggling_blocked_across_all_xml_parsers() -> None:
+    """Kill M308: UTF-16LE/BE BOM and NUL-interleaved <!DOCTYPE/<!ENTITY blocked by decode_safe_xml_text & all XML parsers."""
+    xxe_text = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><report/>'
+    utf16_le = xxe_text.encode("utf-16")
+    utf16_be = xxe_text.encode("utf-16-be")
+
+    for payload in (utf16_le, utf16_be):
+        with pytest.raises(CanonicalError, match="XXE/DTD"):
+            decode_safe_xml_text(payload)
+        assert not validate_fincen_sar_xml(payload).valid
+        assert not validate_goaml_str_xml(payload).valid
+        with pytest.raises((CanonicalError, ValueError)):
+            parse_iso20022_camt053(payload)
+
+
+def test_m309_travel_rule_foreign_currency_and_314b_responder_tipping_off() -> None:
+    """Kill M309: Travel Rule fails closed on unmapped foreign currency; 314(b) catches typology tipping-off & wrong responder."""
+    led_gbp = CanonicalLedger.build(
+        namespace="ns_m309",
+        entities=[
+            {"id": "E1", "entity_type": "BUSINESS", "name": "London Co", "country": "GB"},
+            {"id": "E2", "entity_type": "BUSINESS", "name": "NY Co", "country": "US"},
+        ],
+        accounts=[
+            {"id": "A1", "account_type": "CHECKING", "currency": "GBP"},
+            {"id": "A2", "account_type": "CHECKING", "currency": "GBP"},
+        ],
+        relationships=[
+            {"id": "R1", "entity_id": "E1", "account_id": "A1", "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
+            {"id": "R2", "entity_id": "E2", "account_id": "A2", "role": "OWNER", "valid_from": "2025-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {
+                "id": "TX-GBP-1",
+                "event_type": "TRANSFER",
+                "source_account_id": "A1",
+                "target_account_id": "A2",
+                "amount": "5000.00",
+                "currency": "GBP",
+                "event_at": "2026-06-10T10:00:00Z",
+                "posted_at": "2026-06-10T10:01:00Z",
+                "payment_format": "Wire",
+            }
+        ],
+    )
+    tr_cert = audit_travel_rule_ivms101([], ledger=led_gbp)
+    assert tr_cert.status == "FAILED"
+    assert any(v.code == "TRAVEL_RULE_UNMAPPED_CURRENCY" for v in tr_cert.violations)
+
+    # 314(b) tipping-off marker inside corroborated_typologies MUST be rejected
+    s_a = Ed25519Signer.generate()
+    s_b = Ed25519Signer.generate()
+    cert_a = Section314bParticipantCert.create(
+        institution_id="BANK-A",
+        institution_name="Bank A",
+        fincen_314b_notice_id="N-A",
+        valid_from_utc="2026-01-01T00:00:00Z",
+        expires_at_utc="2026-12-31T23:59:59Z",
+        public_key_pem=s_a.public_key_pem(),
+    )
+    cert_b = Section314bParticipantCert.create(
+        institution_id="BANK-B",
+        institution_name="Bank B",
+        fincen_314b_notice_id="N-B",
+        valid_from_utc="2026-01-01T00:00:00Z",
+        expires_at_utc="2026-12-31T23:59:59Z",
+        public_key_pem=s_b.public_key_pem(),
+    )
+    tok = compute_blinded_314b_subject_token(b"\x11" * 32, identifier_kind="TIN_EIN", identifier_value="12-3456789")
+    inq = create_314b_inquiry(
+        requester_cert=cert_a,
+        requester_signer=s_a,
+        responder_institution_id="BANK-B",
+        blinded_subject_tokens=[tok],
+        typology_indicators=["STRUCTURING"],
+        risk_summary="Risk inquiry.",
+        issued_at_utc="2026-06-15T10:00:00Z",
+    )
+    resp_ok = create_314b_response(
+        inquiry=inq,
+        responder_cert=cert_b,
+        responder_signer=s_b,
+        matched_subject_tokens=[tok],
+        corroborated_typologies=["STRUCTURING"],
+        corroborated_volume_by_currency={"USD": "10000"},
+        response_summary="Confirmed velocity.",
+        issued_at_utc="2026-06-15T10:05:00Z",
+    )
+    tampered_resp = resp_ok.to_dict()
+    tampered_resp["corroborated_typologies"] = ["SAR_ESCALATION_DRAFT"]
+    ok_314, errs_314 = verify_314b_exchange(inq, tampered_resp, requester_cert=cert_a, responder_cert=cert_b)
+    assert not ok_314 and errs_314
+
+
+def test_m310_sidecar_pqc_log_continuity_host_guard_and_zero_pii_telemetry(tmp_path: Path) -> None:
+    """Kill M310: verify Host DNS-rebinding across non-MCP routes, PQC SCITT continuity, MCP trace isolation & IPv6 SSRF."""
+    signer = HybridEd25519MLDSA65Signer.generate() if is_mldsa65_available() else Ed25519Signer.generate()
+    app = create_sidecar_app(compiler_signer=signer)
+    assert app.state.witness.signer.key_id != signer.key_id
+    if is_mldsa65_available():
+        assert app.state.transparency_log.signer.algorithm == HYBRID_PQC_ALGORITHM
+        leaf_bytes, proof = app.state.transparency_log.append_digest_leaf({"k": "m310"})
+        assert verify_signed_tree_head(proof.sth, signer.public_key_pem())[0]
+        assert proof.cose_receipt_bytes is not None
+        cose_meta = extract_cose_scitt_receipt_metadata(proof.cose_receipt_bytes)
+        assert cose_meta is not None and cose_meta["alg"] == -49
+        assert verify_cose_inclusion_receipt(leaf_bytes, proof.cose_receipt_bytes, signer.public_key_pem())[0]
+
+    client = TestClient(app)
+    r_host = client.get("/v1/public-key", headers={"Host": "dns-rebind.evil.example", "X-Request-ID": "trace-m310"})
+    assert r_host.status_code == 403
+    assert r_host.json()["error_code"] == "UNTRUSTED_HOST_HEADER"
+    assert r_host.headers["x-request-id"] == "trace-m310"
+
+    r_404 = client.get("/inspector/CASE-PRIVATE-NAME-777")
+    assert r_404.status_code == 404
+    rt = client.get("/v1/telemetry/runtime").json()
+    assert rt["bsa_tipping_off_redacted"] is True
+    assert "CASE-PRIVATE-NAME-777" not in str(rt)
+    assert rt["errors_by_code"].get("UNTRUSTED_HOST_HEADER", 0) >= 1
+
+    # MCP (session_id, case_id) isolation + PQC log continuity
+    mcp = ArgusMCPServer(signer=signer)
+    if is_mldsa65_available():
+        assert mcp.transparency_log.signer.algorithm == HYBRID_PQC_ALGORITHM
+    mcp.record_session_step("S-ISO", case_id="C1", subject_id="E1", kind="SQL_AUDIT", status="PASSED", summary="ok")
+    mcp.record_session_step("S-ISO", case_id="C2", subject_id="E2", kind="SQL_AUDIT", status="FAILED", summary="bad")
+    t1 = mcp.get_session_trace("S-ISO", case_id="C1")
+    t2 = mcp.get_session_trace("S-ISO", case_id="C2")
+    assert t1 is not None and t2 is not None and t1.steps[0].status == "PASSED" and t2.steps[0].status == "FAILED"
+
+    # IPv6 SSRF + JsonlFileLogStore crash-safe cross-handle integrity
+    for addr in ("fd00:ec2::254", "64:ff9b::169.254.169.254", "2002:a9fe:a9fe::1"):
+        assert _is_forbidden_kms_ip(ipaddress.ip_address(addr), allow_private_or_loopback=True)[0]
+        with pytest.raises(LLMAdapterConfigError):
+            _validate_ip_address(addr, allow_loopback=True, allow_private_network=True)
+
+    log_p = tmp_path / "m310_log.jsonl"
+    st1 = JsonlFileLogStore(log_p, fsync=True)
+    st2 = JsonlFileLogStore(log_p, fsync=True)
+    assert st1.append_entry(b'{"n":1}') == 0
+    assert st2.append_entry(b'{"n":2}') == 1
+    assert st1.verify_disk_integrity() == (True, None)
+
+    # Witness quorum verification stays intact
+    w1 = SCITTWitness("w-m310", Ed25519Signer.generate())
+    assert WitnessQuorumPolicy("pol-m310", 1, (w1.descriptor(),)).threshold == 1

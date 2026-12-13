@@ -5,6 +5,23 @@ The package and wire protocol maintain backward-compatible SemVer **`1.1.0`** (`
 
 ---
 
+## [v2.9 — Frontier Engineering Closure: Decadal `InstitutionalTrustRoot`, Two-Tier `TypedHole` Law, PQC SCITT Continuity, `MAX_FUNCTION_LOC = 600` & Single-Build Wheel-to-OCI Rollback] — 2026-12-13
+
+### Added & Hardened
+- **Stage 1 — Unified Strict JSON & Decadal `InstitutionalTrustRoot` Archival Semantics (`ADR-015`, `M296`–`M300`, `J31`):**
+  - Centralized Stratum-`S0` `loads_strict_json` / `StrictJsonError` (rejecting duplicate JSON keys, floats, `NaN`/`Inf`, and NUL bytes) and `extract_cose_scitt_receipt_metadata` across `canonical.py`, `cose_scitt.py`, `trust_root.py`, `bundle.py`, `dossier.py`, `ledger.py`, and `queue_completeness.py`.
+  - Enforced causal `max(evaluation_time_utc, trust_root.issued_at_utc)` unanchored expiry floor, rotated `SCITT_LOG` STH-anchored archival survival, witness-quorum pre-revocation survival, SPKI-component SoD over `matchable_key_ids()`, fail-closed rejection of unsigned embedded subproofs under governed `trust_root` roles, explicit `verification_scope` in `dossier.py`, and trust-root key propagation to `ui/view_model.py` & `inspector.js`.
+- **Stage 2 — Soundness, Rail & XML Closure (`ADR-016`, `M301`–`M309`, `J32`):**
+  - Enforced Two-Tier Cryptographic `TypedHole` law (blocking forged `rev=1` `resolved_by` bypasses without cryptographic `approval.json` bound to `reviewer_id`), `INVALID_DECLARED_WINDOW` + `WINDOW_TRUNCATION_OMISSION` (with safe inverted-window account resolution), exact `PAIRED` double-entry SQL currency parity, mandatory `compiled_at_utc` + `max(compiled_at, sth_timestamp)` 30-day SLA in `pi_QUEUE`, SQL `INTERSECT` blocking + RFC 3986 SQLite URI percent-encoding, 1:1 EVM `(chain_id, block_number, tx_index, log_index)` replay defense + amount-free `pacs.002`, `Form PS-01` duplicate holding/CUSIP & redemption currency checks, unified UTF-16/UTF-32/NUL XXE `decode_safe_xml_text` across FinCEN/goAML/ISO 20022, Travel Rule unmapped foreign currency fail-closed gate, and `314(b)` responder/typology tipping-off guards.
+- **Stage 3 — Sidecar/MCP PQC Continuity, Concurrency, SSRF & 3 a.m. Zero-PII Flight Recorder (`ADR-017`, `M310`, `J33`):**
+  - Preserved full Hybrid `Ed25519 + ML-DSA-65` (`RFC 9964` COSE `alg=-49`) `AnySigner` on `TransparencyLog` across Sidecar, MCP, and CLI; decoupled default `SCITTWitness` key from compiler/log keys; offloaded `POST /mcp` to `run_in_threadpool`; cached `/inspector/canary`; extended Host DNS-rebinding defense across all non-health routes; persisted enclave salts atomically (`O_EXCL`, `0o600`, `fsync`) before SCITT append; isolated MCP traces by `(session_id, case_id)`; added companion `.lock` advisory locking + `seek`/`truncate` rollback in `JsonlFileLogStore`; blocked IPv6 transitional/NAT64/AWS-IMDS SSRF (`6to4`, `Teredo`, `64:ff9b::/96`, `64:ff9b:1::/48`, `fd00:ec2::/32`); and added `X-Request-ID`, structured `error_code`, and zero-PII `GET /v1/telemetry/runtime` (`bsa_tipping_off_redacted=True`).
+- **Stage 4, 5 & 6 — `MAX_FUNCTION_LOC = 600` Ratchet, 18.9x Faster Static Invariants, Single-Build Wheel-to-OCI Promotion, Exercised Rollback & `310/310` / `33/33` Verification (`ADR-018`, `FC-17`):**
+  - Decomposed `prove_upstream_settlement_completeness` (`803 -> ~125 LOC`), `build_inspector_view_model` (`748 -> ~165 LOC`), and `build_parser` (`617 -> ~35 LOC`), ratcheted `MAX_FUNCTION_LOC = 600` (`0` exemptions), and accelerated `test_all_compliance_mutants_statically_competent` **`18.9x`** (`22.26s -> 1.18s`).
+  - Promoted the SLSA-attested reproducible wheel into `Dockerfile` via BuildKit `wheel-builder` + `EXPECTED_WHEEL_SHA256`, eliminated duplicate OCI rebuilds, added `verify-ci-gate`, `expose_production`, `rollback_to_image`, automatic `PRIOR_IMAGE` rollback + re-probe, live loopback Uvicorn rollback drill (`execute_verified_rollout_with_rollback`), and Hybrid `ML-DSA-65` release SCITT provenance (`sbom.cdx.json` `v2.9`).
+  - Added zero-mock + Hypothesis PBT `tests/test_v29_frontier_closure.py`, `15` compliance mutants (`M296`–`M310` -> **`310/310`**), `3` red-to-green E2E journeys (`J31`–`J33` -> **`33/33`**), `ADR-015`–`ADR-018`, and `FC-17`.
+
+---
+
 ## [v2.8.2 — Sovereign Cloud CD Hardening: Environment-Scoped Immutable Azure OIDC (`production`) & Two-Layer Revision-Identity Convergence] — 2026-12-07
 
 ### Added & Hardened

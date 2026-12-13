@@ -262,11 +262,11 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.completeness",
         description="BUG_3 regression: bypass temporal ownership window in resolve_subject_accounts",
         target=(
-            "    if w_start is not None and w_end is not None:\n"
+            "    if w_start is not None and w_end is not None and w_start <= w_end:\n"
             "        active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id, inclusive_end=True)"
         ),
         replacement=(
-            "    if False and w_start is not None and w_end is not None:\n"
+            "    if False and w_start is not None and w_end is not None and w_start <= w_end:\n"
             "        active_rels = ledger.active_relationships_in_window(w_start, w_end, entity_id=subject_id, inclusive_end=True)"
         ),
         fast_tests=("tests/test_claim_ir_and_policy_compiler.py::test_bug3_temporal_ownership_and_bitemporal_knowledge_cutoff",),
@@ -3083,6 +3083,127 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         target='            if "unresolved_typed_hole_count" in _rcpt_check:\n                rcpt_holes = _rcpt_check.get("unresolved_typed_hole_count")',
         replacement='            if False and "unresolved_typed_hole_count" in _rcpt_check:\n                rcpt_holes = _rcpt_check.get("unresolved_typed_hole_count")',
         fast_tests=("tests/test_phase2_trust_root_and_transport.py::test_pi_queue_blocks_mlro_hole_parking_and_receipt_forgery",),
+    ),
+    # ── v2.9 Frontier Engineering Closure Mutants (M296–M310) ────────────────
+    ComplianceMutant(
+        mutant_id="M296",
+        module="argus_verify.canonical",
+        description="v2.9 strict JSON parser regression: allow duplicate JSON object keys in loads_strict_json",
+        target="        if k in out:\n            raise StrictJsonError(f\"Duplicate JSON object key rejected: {k!r}\")",
+        replacement="        if False and k in out:\n            raise StrictJsonError(f\"Duplicate JSON object key rejected: {k!r}\")",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m296_strict_json_duplicate_keys_floats_and_hypothesis_roundtrip",),
+    ),
+    ComplianceMutant(
+        mutant_id="M297",
+        module="argus_verify.trust_root",
+        description="v2.9 TrustRoot anti-backdating regression: drop causal issued_at_utc lower bound on unanchored key expiry",
+        target="    if issued_dt is not None:\n        eff_expiry_dt = issued_dt if eff_expiry_dt is None else max(eff_expiry_dt, issued_dt)",
+        replacement="    if False and issued_dt is not None:\n        eff_expiry_dt = issued_dt",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m297_m298_m299_trust_root_causal_floor_rotated_scitt_and_spki_sod",),
+    ),
+    ComplianceMutant(
+        mutant_id="M298",
+        module="argus_verify.trust_root",
+        description="v2.9 TrustRoot decadal archival regression: break rotated SCITT_LOG archival verification at STH timestamp",
+        target="    # Non-revoked key anchored in SCITT (or non-revoked rotated SCITT_LOG evaluated at STH/COSE timestamp):\n    if scitt_dt is not None:",
+        replacement="    # Non-revoked key anchored in SCITT (or non-revoked rotated SCITT_LOG evaluated at STH/COSE timestamp):\n    if scitt_dt is not None and required_role != \"SCITT_LOG\":",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m297_m298_m299_trust_root_causal_floor_rotated_scitt_and_spki_sod",),
+    ),
+    ComplianceMutant(
+        mutant_id="M299",
+        module="argus_verify.trust_root",
+        description="v2.9 TrustRoot SPKI-component SoD regression: check only primary key_id instead of matchable_key_ids()",
+        target="        for rec in records:\n            for mkid in rec.matchable_key_ids():\n                if mkid in seen_kids:",
+        replacement="        for rec in records:\n            for mkid in (rec.key_id,):\n                if mkid in seen_kids:",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m297_m298_m299_trust_root_causal_floor_rotated_scitt_and_spki_sod",),
+    ),
+    ComplianceMutant(
+        mutant_id="M300",
+        module="argus_verify.bundle",
+        description="v2.9 TrustRoot fail-closed subproof regression: allow unsigned embedded SQL cert when trust_root governs SQL_PROVER",
+        target='            elif sql_certificate is None and trust_root is not None and emb_cert_obj.signature is None:\n                if trust_root.records_for_role("SQL_PROVER"):',
+        replacement='            elif sql_certificate is None and trust_root is not None and emb_cert_obj.signature is None:\n                if False and trust_root.records_for_role("SQL_PROVER"):',
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m300_bundle_unsigned_subproofs_fail_closed_under_trust_root",),
+    ),
+    ComplianceMutant(
+        mutant_id="M301",
+        module="argus_verify.bundle",
+        description="v2.9 Two-Tier Cryptographic TypedHole regression: allow resolved TypedHole bundle to verify without approval.json",
+        target="    effective_require_approval = (\n        require_approval or (unresolved_hole_count > 0) or (total_typed_hole_count > 0)\n    )",
+        replacement="    effective_require_approval = (\n        require_approval or (unresolved_hole_count > 0)\n    )",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m301_two_tier_cryptographic_typed_hole_law",),
+    ),
+    ComplianceMutant(
+        mutant_id="M302",
+        module="argus_verify.completeness",
+        description="v2.9 Anti-window-truncation regression: disable WINDOW_TRUNCATION_OMISSION check for out-of-window subject activity",
+        target="    if window_declared and outside_window_eligible:",
+        replacement="    if False and window_declared and outside_window_eligible:",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m302_empty_and_inverted_declared_window_omission_and_floor",),
+    ),
+    ComplianceMutant(
+        mutant_id="M303",
+        module="argus_verify.ledger",
+        description="v2.9 PAIRED double-entry parity regression: restore early return skipping SQL-to-Ledger amount check for PAIRED rows",
+        target="    if has_collapsed_paired:\n        uncollapsed_row_count = sum(2 if tx.posting_leg == \"PAIRED\" else 1 for tx in transactions)",
+        replacement="    if has_collapsed_paired:\n        return\n        uncollapsed_row_count = sum(2 if tx.posting_leg == \"PAIRED\" else 1 for tx in transactions)",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m303_paired_double_entry_sql_parity_and_hypothesis_conservation",),
+    ),
+    ComplianceMutant(
+        mutant_id="M304",
+        module="argus_verify.queue_completeness",
+        description="v2.9 pi_QUEUE SLA anti-backdating regression: evaluate 30-day SLA on self-asserted compiled_at_utc only, ignoring overdue SCITT STH timestamp",
+        target="        eff_delta = max(delta_comp, delta_sth)",
+        replacement="        eff_delta = delta_comp",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m304_pi_queue_mandatory_compiled_at_and_sth_sla_ceiling",),
+    ),
+    ComplianceMutant(
+        mutant_id="M305",
+        module="argus_verify.sql_proof",
+        description="v2.9 pi_SQL set-operation regression: allow INTERSECT queries to bypass SQL_SET_INTERSECT_OMISSION fail-closed gate",
+        target='    if "EXCEPT" in set_ops or "INTERSECT" in set_ops:',
+        replacement='    if "EXCEPT" in set_ops:',
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m305_sql_intersect_blocked_and_uri_percent_encoding",),
+    ),
+    ComplianceMutant(
+        mutant_id="M306",
+        module="argus_verify.settlement_anchor",
+        description="v2.9 pi_SETTLE EVM replay regression: allow one EVM Transfer log to anchor multiple ledger transactions",
+        target="        prior_tx_id = seen_evm_receipt_logs.get(evm_receipt_key)\n        if prior_tx_id is not None:",
+        replacement="        prior_tx_id = seen_evm_receipt_logs.get(evm_receipt_key)\n        if False and prior_tx_id is not None:",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m306_evm_receipt_replay_and_pacs002_amount_free_anchor",),
+    ),
+    ComplianceMutant(
+        mutant_id="M307",
+        module="argus_verify.reconciliation",
+        description="v2.9 OCC Part 15 Form PS-01 regression: bypass DUPLICATE_RESERVE_HOLDING_ID double-counting defense",
+        target="        if h_id_norm in seen_holding_ids:",
+        replacement="        if False and h_id_norm in seen_holding_ids:",
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m307_ps01_duplicate_collateral_and_redemption_currency",),
+    ),
+    ComplianceMutant(
+        mutant_id="M308",
+        module="argus_verify.canonical",
+        description="v2.9 Unified XML security regression: bypass UTF-16/UTF-32 BOM XXE/DTD detection in decode_safe_xml_text",
+        target='                cand = raw.decode(enc)\n                if _XML_FORBIDDEN_DTD_RE.search(cand):',
+        replacement='                cand = raw.decode(enc)\n                if False and _XML_FORBIDDEN_DTD_RE.search(cand):',
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m308_utf16_xxe_smuggling_blocked_across_all_xml_parsers",),
+    ),
+    ComplianceMutant(
+        mutant_id="M309",
+        module="argus_verify.interbank",
+        description="v2.9 Travel Rule FX regression: silently skip unmapped foreign-currency transfers instead of emitting TRAVEL_RULE_UNMAPPED_CURRENCY",
+        target='            l_usd = _to_usd_amount(Decimal(tx.amount), tx.currency, fx_rates_to_usd)\n            if l_usd is None:',
+        replacement='            l_usd = _to_usd_amount(Decimal(tx.amount), tx.currency, fx_rates_to_usd)\n            if False and l_usd is None:',
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m309_travel_rule_foreign_currency_and_314b_responder_tipping_off",),
+    ),
+    ComplianceMutant(
+        mutant_id="M310",
+        module="argus_verify.server",
+        description="v2.9 Sidecar loopback DNS-rebinding regression: skip Host allowlist enforcement on non-MCP routes",
+        target='            if (self.allowed_mcp_hosts or origin_headers or is_loopback_bound or path == "/mcp") and (\n                req_host not in allowed_hosts\n            ):',
+        replacement='            if False and req_host not in allowed_hosts:',
+        fast_tests=("tests/test_v29_frontier_closure.py::test_m310_sidecar_pqc_log_continuity_host_guard_and_zero_pii_telemetry",),
     ),
 )
 
