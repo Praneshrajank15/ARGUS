@@ -17,7 +17,7 @@ import io
 import json
 import struct
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -381,6 +381,7 @@ def compile_signed_bundle(
     transparency_log: TransparencyLog | None = None,
     witness_cosignatures: Sequence[WitnessCosignature | Mapping[str, Any]] | None = None,
     compiled_at_utc: str | None = None,
+    on_salts_sealed: Callable[[str, bytes], None] | None = None,
 ) -> CompiledBundle:
     """Verify an untrusted AI/analyst proposal and compile an Ed25519-signed Evidence Bundle.
 
@@ -769,6 +770,9 @@ def compile_signed_bundle(
         "receipt_signature": serialize_signature_envelope(compiler_signer, RECEIPT_SIG_DOMAIN, receipt_digest),
     }
     audit_receipt_bytes = canonical_json(audit_receipt)
+
+    if on_salts_sealed is not None:
+        on_salts_sealed(bundle_id, salts_bytes)
 
     scitt_proof: InclusionProof | None = None
     scitt_cose_bytes: bytes | None = None

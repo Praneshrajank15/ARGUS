@@ -2947,10 +2947,11 @@ def _cmd_log_append(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .bundle import BundleError, BundleSecurityError, read_hardened_bundle_zip
-    from .crypto import Ed25519Signer
+    from .canonical import loads_strict_json
+    from .crypto import load_any_signer_from_private_pem
     from .transparency import JsonlFileLogStore, TransparencyLog
 
-    log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())
+    log_signer = load_any_signer_from_private_pem(Path(args.log_key).read_bytes())
     tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
     try:
         members = read_hardened_bundle_zip(Path(args.bundle))
@@ -2960,7 +2961,10 @@ def _cmd_log_append(args: argparse.Namespace) -> int:
     if "audit_receipt.json" not in members:
         print("Bundle archive missing required audit_receipt.json", file=sys.stderr)
         return 1
-    receipt = json.loads(members["audit_receipt.json"].decode("utf-8"))
+    receipt = loads_strict_json(members["audit_receipt.json"])
+    if not isinstance(receipt, dict):
+        print("audit_receipt.json must be a JSON object", file=sys.stderr)
+        return 1
     _, proof = tlog.append_digest_leaf(receipt)
     proof_dict = proof.to_dict()
     if args.out_receipt:

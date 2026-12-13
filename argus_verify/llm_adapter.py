@@ -124,6 +124,11 @@ def _validate_no_ctl_chars(label: str, value: str) -> str:
     return value
 
 
+_NAT64_WELL_KNOWN_V6 = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_V6 = ipaddress.ip_network("64:ff9b:1::/48")
+_AWS_IMDS_V6 = ipaddress.ip_network("fd00:ec2::/32")
+
+
 def _validate_single_ip(
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
@@ -131,8 +136,10 @@ def _validate_single_ip(
     allow_private_network: bool,
 ) -> None:
     """Enforce fail-closed SSRF IP policy on a normalized IPv4/IPv6 address."""
-    # Unwrap IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254 -> 169.254.169.254)
+    # Unwrap IPv4-mapped IPv6, 6to4, Teredo, RFC 6052 NAT64, and unconditionally block AWS IPv6 IMDS
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _AWS_IMDS_V6:
+            raise LLMAdapterConfigError(f"Forbidden IPv6 cloud metadata endpoint IP: {ip}")
         if ip.ipv4_mapped is not None:
             _validate_single_ip(
                 ip.ipv4_mapped,
@@ -140,12 +147,26 @@ def _validate_single_ip(
                 allow_private_network=allow_private_network,
             )
             return
+        if ip in _NAT64_WELL_KNOWN_V6:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            _validate_single_ip(
+                embedded_v4,
+                allow_loopback=allow_loopback,
+                allow_private_network=allow_private_network,
+            )
+            if not allow_private_network:
+                raise LLMAdapterConfigError(f"RFC 6052 NAT64 endpoint IP {ip} is forbidden")
+            return
+        if ip in _NAT64_LOCAL_V6:
+            raise LLMAdapterConfigError(f"RFC 8215 local-use NAT64 endpoint IP {ip} is unconditionally forbidden")
         if ip.sixtofour is not None:
             _validate_single_ip(
                 ip.sixtofour,
                 allow_loopback=allow_loopback,
                 allow_private_network=allow_private_network,
             )
+            if not allow_private_network:
+                raise LLMAdapterConfigError(f"IPv6 6to4 transition endpoint IP {ip} is forbidden")
         if ip.teredo is not None:
             server_ip, client_ip = ip.teredo
             _validate_single_ip(
@@ -158,6 +179,8 @@ def _validate_single_ip(
                 allow_loopback=allow_loopback,
                 allow_private_network=allow_private_network,
             )
+            if not allow_private_network:
+                raise LLMAdapterConfigError(f"IPv6 Teredo tunnel endpoint IP {ip} is forbidden")
 
     # Link-local / Cloud IMDS (169.254.0.0/16, fe80::/10), unspecified (0.0.0.0, ::),
     # and multicast are ALWAYS blocked even when allow_private_network=True.
@@ -274,8 +297,12 @@ def _open_pinned_validated_socket(
     *,
     allow_loopback: bool,
     allow_private_network: bool,
+    deadline: float | None = None,
 ) -> socket.socket:
     """Resolve DNS once, validate every candidate peer IP against SSRF rules, and connect directly."""
+    eff_deadline = deadline if deadline is not None else (
+        time.monotonic() + float(timeout) if timeout is not None else None
+    )
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     if not infos:
         raise LLMAdapterTransportError(f"DNS resolution returned no addresses for {host!r}")
@@ -290,10 +317,17 @@ def _open_pinned_validated_socket(
 
     last_err: OSError | None = None
     for af, socktype, proto, _canonname, sockaddr in infos:
+        if eff_deadline is not None:
+            remaining = eff_deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("Proposer socket connect exceeded shared wall-clock deadline")
+            step_timeout: float | None = max(0.05, remaining)
+        else:
+            step_timeout = timeout
         sock = socket.socket(af, socktype, proto)
         try:
-            if timeout is not None:
-                sock.settimeout(timeout)
+            if step_timeout is not None:
+                sock.settimeout(step_timeout)
             sock.connect(sockaddr)
             return sock
         except OSError as exc:
@@ -357,7 +391,8 @@ class _PinnedSafeHTTPSConnection(http.client.HTTPSConnection):
             allow_private_network=self._allow_private_network,
         )
         try:
-            self.sock = self._tls_context.wrap_socket(raw_sock, server_hostname=self.host)
+            sni_host = self.host.strip("[]")
+            self.sock = self._tls_context.wrap_socket(raw_sock, server_hostname=sni_host)
         except Exception:
             raw_sock.close()
             raise

@@ -29,10 +29,13 @@ import secrets
 import sqlite3
 import tempfile
 import threading
+import time
+import uuid
 import zipfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -40,6 +43,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._version import __version__
@@ -73,8 +77,6 @@ from .crypto import (
     APPROVAL_SIG_DOMAIN,
     AnySigner,
     Ed25519Signer,
-    HybridEd25519MLDSA65Signer,
-    Signer,
     load_any_signer_from_private_pem,
     parse_public_key_pem_bundle,
     verify_any_signature_envelope,
@@ -103,7 +105,7 @@ from .interbank import (
     verify_travel_rule_certificate,
 )
 from .kernel import coerce_policy_pack, coerce_surface_proposal, load_optional_trust_root
-from .kms import SplitCustodyHybridSigner, resolve_signer_from_uri
+from .kms import resolve_signer_from_uri
 from .ledger import CanonicalLedger
 from .mcp_server import (
     SUPPORTED_MCP_PROTOCOL_VERSIONS,
@@ -167,8 +169,136 @@ from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
 DEFAULT_MAX_REQUEST_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MiB = 10,485,760 bytes
 _CONTENT_LENGTH_RE = re.compile(r"^[0-9]{1,20}$")
 _RUNTIME_TAG_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _OPEN_HEALTH_PATHS: frozenset[str] = frozenset({"/health", "/api/health"})
 _AGENT_CONTENT_SIGNAL = "ai-train=no, search=no, ai-input=yes"
+_KNOWN_STATIC_TELEMETRY_PATHS: frozenset[str] = frozenset({
+    "/",
+    "/health",
+    "/api/health",
+    "/docs",
+    "/openapi.json",
+    "/llms.txt",
+    "/mcp",
+    "/inspector",
+    "/inspector/canary",
+    "/inspector/canary/md",
+    "/v1/public-key",
+    "/v1/telemetry/runtime",
+    "/v1/telemetry/canary",
+    "/v1/telemetry/drift",
+})
+
+
+def _sanitize_route_bucket(path: str) -> str:
+    """Collapse dynamic path segments into fixed zero-PII route buckets (31 U.S.C. § 5318(g)(2))."""
+    if path in _KNOWN_STATIC_TELEMETRY_PATHS:
+        return path
+    if path.startswith("/v1/") and path.count("/") <= 3 and len(path) <= 48:
+        return path
+    if path.startswith("/inspector/assets/"):
+        return "/inspector/assets/{asset}"
+    if path.startswith("/inspector/replay/"):
+        return "/inspector/replay/{report_id}/md" if path.endswith("/md") else "/inspector/replay/{report_id}"
+    if path.startswith("/inspector/"):
+        return "/inspector/{target_id}/md" if path.endswith("/md") else "/inspector/{target_id}"
+    return "/other"
+
+
+class _RuntimeTelemetry:
+    """Thread-safe bounded zero-PII 3 a.m. flight recorder for sidecar operational diagnostics."""
+
+    def __init__(self, *, max_latency_samples: int = 1024, max_recent_errors: int = 64) -> None:
+        self._lock = threading.Lock()
+        self._started_monotonic: float = time.monotonic()
+        self._started_at_utc: str = datetime.now(UTC).isoformat()
+        self._requests_total: int = 0
+        self._errors_total: int = 0
+        self._status_counts: dict[str, int] = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
+        self._errors_by_code: dict[str, int] = {}
+        self._latency_samples_ms: deque[float] = deque(maxlen=max_latency_samples)
+        self._recent_errors: deque[dict[str, Any]] = deque(maxlen=max_recent_errors)
+        self._last_error_code: str | None = None
+        self._last_error_at_utc: str | None = None
+        self._last_request_id: str | None = None
+
+    def record_request(
+        self,
+        *,
+        method: str,
+        path: str,
+        status_code: int,
+        latency_ms: float,
+        request_id: str,
+        error_code: str | None = None,
+    ) -> None:
+        bucket = f"{status_code // 100}xx"
+        rounded_ms = round(max(0.0, float(latency_ms)), 3)
+        route_bucket = _sanitize_route_bucket(path)
+        with self._lock:
+            self._requests_total += 1
+            self._last_request_id = request_id
+            self._status_counts[bucket] = self._status_counts.get(bucket, 0) + 1
+            self._latency_samples_ms.append(rounded_ms)
+            if status_code >= 400:
+                self._errors_total += 1
+                code = (error_code or f"HTTP_{status_code}").strip()[:64]
+                if code in self._errors_by_code or len(self._errors_by_code) < 64:
+                    self._errors_by_code[code] = self._errors_by_code.get(code, 0) + 1
+                now_iso = datetime.now(UTC).isoformat()
+                self._last_error_code = code
+                self._last_error_at_utc = now_iso
+                self._recent_errors.append(
+                    {
+                        "timestamp_utc": now_iso,
+                        "request_id": request_id,
+                        "method": method,
+                        "route_bucket": route_bucket,
+                        "status_code": int(status_code),
+                        "error_code": code,
+                        "latency_ms": rounded_ms,
+                    }
+                )
+
+    @staticmethod
+    def _percentile(samples: list[float], pct: float) -> float:
+        if not samples:
+            return 0.0
+        ordered = sorted(samples)
+        idx = min(len(ordered) - 1, max(0, int((len(ordered) - 1) * pct)))
+        return round(ordered[idx], 3)
+
+    def health_summary(self) -> dict[str, Any]:
+        with self._lock:
+            samples = list(self._latency_samples_ms)
+            return {
+                "uptime_seconds": round(max(0.0, time.monotonic() - self._started_monotonic), 2),
+                "requests_total": self._requests_total,
+                "errors_total": self._errors_total,
+                "p95_latency_ms": self._percentile(samples, 0.95),
+                "last_error_code": self._last_error_code,
+                "last_error_at_utc": self._last_error_at_utc,
+            }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            samples = list(self._latency_samples_ms)
+            return {
+                "schema_version": "argus-runtime-telemetry-v1",
+                "bsa_tipping_off_redacted": True,
+                "started_at_utc": self._started_at_utc,
+                "uptime_seconds": round(max(0.0, time.monotonic() - self._started_monotonic), 2),
+                "requests_total": self._requests_total,
+                "errors_total": self._errors_total,
+                "status_counts": dict(self._status_counts),
+                "errors_by_code": dict(sorted(self._errors_by_code.items())),
+                "p50_latency_ms": self._percentile(samples, 0.50),
+                "p95_latency_ms": self._percentile(samples, 0.95),
+                "last_error_code": self._last_error_code,
+                "last_error_at_utc": self._last_error_at_utc,
+                "last_request_id": self._last_request_id,
+                "recent_errors": list(self._recent_errors),
+            }
 
 
 def _sanitize_runtime_tag(raw: str | None) -> str | None:
@@ -235,6 +365,7 @@ class _HardenedSidecarASGIMiddleware:
         api_token: str | None = None,
         allowed_origins: Sequence[str] = (),
         allowed_mcp_hosts: Sequence[str] = (),
+        telemetry: _RuntimeTelemetry | None = None,
     ) -> None:
         if max_body_bytes < 1:
             raise ValueError("max_body_bytes must be >= 1")
@@ -243,6 +374,7 @@ class _HardenedSidecarASGIMiddleware:
         self.api_token = api_token if api_token else None
         self.allowed_origins = frozenset(o.strip().rstrip("/") for o in allowed_origins if o and o.strip())
         self.allowed_mcp_hosts = frozenset(h.strip().lower() for h in allowed_mcp_hosts if h and h.strip())
+        self.telemetry = telemetry
 
     async def _send_json_error(
         self,
@@ -250,12 +382,21 @@ class _HardenedSidecarASGIMiddleware:
         *,
         status_code: int,
         detail: str,
+        error_code: str,
+        request_id: str,
+        method: str,
+        path: str,
+        started_monotonic: float,
         extra_headers: Sequence[tuple[str, str]] = (),
     ) -> None:
-        body = json.dumps({"detail": detail}, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(
+            {"detail": detail, "error_code": error_code, "request_id": request_id},
+            separators=(",", ":"),
+        ).encode("utf-8")
         headers: list[tuple[bytes, bytes]] = [
             (b"content-type", b"application/json"),
             (b"content-length", str(len(body)).encode("ascii")),
+            (b"x-request-id", request_id.encode("ascii")),
         ]
         for k, v in SECURITY_RESPONSE_HEADERS:
             headers.append((k.encode("latin-1"), v.encode("latin-1")))
@@ -263,12 +404,22 @@ class _HardenedSidecarASGIMiddleware:
             headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
         await send({"type": "http.response.start", "status": status_code, "headers": headers})
         await send({"type": "http.response.body", "body": body, "more_body": False})
+        if self.telemetry is not None:
+            self.telemetry.record_request(
+                method=method,
+                path=path,
+                status_code=status_code,
+                latency_ms=(time.monotonic() - started_monotonic) * 1000.0,
+                request_id=request_id,
+                error_code=error_code,
+            )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
+        started_monotonic = time.monotonic()
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", "/"))
         raw_headers: Sequence[tuple[bytes, bytes]] = scope.get("headers") or ()
@@ -279,6 +430,7 @@ class _HardenedSidecarASGIMiddleware:
         sec_fetch_sites: list[str] = []
         origin_headers: list[str] = []
         host_headers: list[str] = []
+        request_id_headers: list[str] = []
         for raw_k, raw_v in raw_headers:
             k_lower = raw_k.decode("latin-1").lower()
             if k_lower == "authorization":
@@ -293,6 +445,16 @@ class _HardenedSidecarASGIMiddleware:
                 origin_headers.append(raw_v.decode("latin-1").strip())
             elif k_lower == "host":
                 host_headers.append(raw_v.decode("latin-1").strip())
+            elif k_lower == "x-request-id":
+                request_id_headers.append(raw_v.decode("latin-1").strip())
+
+        if len(request_id_headers) == 1 and _REQUEST_ID_RE.fullmatch(request_id_headers[0]):
+            request_id = request_id_headers[0]
+        else:
+            request_id = uuid.uuid4().hex
+        scope_state = scope.setdefault("state", {})
+        if isinstance(scope_state, dict):
+            scope_state["request_id"] = request_id
 
         # 1. Optional ARGUS_API_TOKEN bearer auth (keep GET/HEAD /health & /api/health open for probes;
         # reject duplicate Authorization headers to prevent multi-proxy auth confusion).
@@ -304,6 +466,11 @@ class _HardenedSidecarASGIMiddleware:
                         send,
                         status_code=401,
                         detail="Unauthorized: single valid Bearer Authorization header required",
+                        error_code="AUTH_MISSING_OR_DUPLICATE_HEADER",
+                        request_id=request_id,
+                        method=method,
+                        path=path,
+                        started_monotonic=started_monotonic,
                         extra_headers=(("www-authenticate", "Bearer"),),
                     )
                     return
@@ -313,11 +480,16 @@ class _HardenedSidecarASGIMiddleware:
                         send,
                         status_code=401,
                         detail="Unauthorized: valid Bearer token required",
+                        error_code="AUTH_INVALID_BEARER_TOKEN",
+                        request_id=request_id,
+                        method=method,
+                        path=path,
+                        started_monotonic=started_monotonic,
                         extra_headers=(("www-authenticate", "Bearer"),),
                     )
                     return
 
-        # 1b. W3C Fetch Metadata + MCP 2025-06-18 Origin/Host DNS-Rebinding Defense
+        # 1b. W3C Fetch Metadata + Loopback & MCP 2025-06-18 Origin/Host DNS-Rebinding Defense
         if method not in ("GET", "HEAD", "OPTIONS") and (
             "cross-origin" in sec_fetch_sites or len(set(sec_fetch_sites)) > 1
         ):
@@ -325,6 +497,11 @@ class _HardenedSidecarASGIMiddleware:
                 send,
                 status_code=403,
                 detail="Cross-origin browser write request blocked by Sec-Fetch-Site policy",
+                error_code="CROSS_ORIGIN_WRITE_BLOCKED",
+                request_id=request_id,
+                method=method,
+                path=path,
+                started_monotonic=started_monotonic,
             )
             return
         if origin_headers and (path == "/mcp" or method not in ("GET", "HEAD", "OPTIONS")):
@@ -333,18 +510,47 @@ class _HardenedSidecarASGIMiddleware:
                     send,
                     status_code=403,
                     detail="Untrusted Origin header blocked by MCP 2025-06-18 DNS-rebinding defense",
+                    error_code="UNTRUSTED_ORIGIN_HEADER",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
                 )
                 return
-        if path == "/mcp" and host_headers:
+        if len(host_headers) > 1:
+            await self._send_json_error(
+                send,
+                status_code=403,
+                detail="Duplicate Host headers blocked by DNS-rebinding defense",
+                error_code="DUPLICATE_HOST_HEADER",
+                request_id=request_id,
+                method=method,
+                path=path,
+                started_monotonic=started_monotonic,
+            )
+            return
+        if host_headers and path not in _OPEN_HEALTH_PATHS:
             req_host = _extract_host_hostname(host_headers[0])
             allowed_hosts = _LOOPBACK_HOSTS | self.allowed_mcp_hosts
-            if len(host_headers) > 1 or (
-                (self.allowed_mcp_hosts or origin_headers) and req_host not in allowed_hosts
+            server_info = scope.get("server")
+            bound_host = (
+                str(server_info[0]).lower()
+                if isinstance(server_info, (tuple, list)) and server_info
+                else ""
+            )
+            is_loopback_bound = bound_host in _LOOPBACK_HOSTS
+            if (self.allowed_mcp_hosts or origin_headers or is_loopback_bound or path == "/mcp") and (
+                req_host not in allowed_hosts
             ):
                 await self._send_json_error(
                     send,
                     status_code=403,
                     detail="Untrusted Host header blocked by MCP 2025-06-18 DNS-rebinding defense",
+                    error_code="UNTRUSTED_HOST_HEADER",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
                 )
                 return
 
@@ -354,6 +560,11 @@ class _HardenedSidecarASGIMiddleware:
                 send,
                 status_code=400,
                 detail="Conflicting Transfer-Encoding and Content-Length headers rejected (RFC 9112)",
+                error_code="CONFLICTING_TE_CL_HEADERS",
+                request_id=request_id,
+                method=method,
+                path=path,
+                started_monotonic=started_monotonic,
             )
             return
         if content_lengths:
@@ -363,6 +574,11 @@ class _HardenedSidecarASGIMiddleware:
                     send,
                     status_code=400,
                     detail="Conflicting Content-Length headers rejected",
+                    error_code="CONFLICTING_CONTENT_LENGTH",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
                 )
                 return
             cl_str = content_lengths[0]
@@ -371,6 +587,11 @@ class _HardenedSidecarASGIMiddleware:
                     send,
                     status_code=400,
                     detail="Malformed or negative Content-Length header rejected",
+                    error_code="MALFORMED_CONTENT_LENGTH",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
                 )
                 return
             if int(cl_str) > self.max_body_bytes:
@@ -378,15 +599,23 @@ class _HardenedSidecarASGIMiddleware:
                     send,
                     status_code=413,
                     detail=f"Request body exceeds maximum allowed size of {self.max_body_bytes} bytes",
+                    error_code="PAYLOAD_TOO_LARGE",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
                 )
                 return
 
-        # 3. Pure-ASGI streaming receive() cap + response security-header injection
+        # 3. Pure-ASGI streaming receive() cap + response security-header & X-Request-ID injection
         bytes_received = 0
         response_started = False
         too_large_triggered = False
         sent_too_large = False
-        sec_header_names = frozenset(k.lower().encode("latin-1") for k, _ in SECURITY_RESPONSE_HEADERS)
+        observed_status_code = 500
+        sec_header_names = frozenset(k.lower().encode("latin-1") for k, _ in SECURITY_RESPONSE_HEADERS) | {
+            b"x-request-id"
+        }
 
         async def bounded_receive() -> Message:
             nonlocal bytes_received, too_large_triggered
@@ -403,26 +632,34 @@ class _HardenedSidecarASGIMiddleware:
             return message
 
         async def hardened_send(message: Message) -> None:
-            nonlocal response_started, sent_too_large
+            nonlocal response_started, sent_too_large, observed_status_code
             # Even if FastAPI's request parser wraps _RequestBodyTooLargeError into HTTP 400,
             # deterministically replace that response with HTTP 413 + full security headers.
             if too_large_triggered:
                 if not sent_too_large and not response_started:
                     sent_too_large = True
                     response_started = True
+                    observed_status_code = 413
                     await self._send_json_error(
                         send,
                         status_code=413,
                         detail=f"Request body exceeds maximum allowed size of {self.max_body_bytes} bytes",
+                        error_code="PAYLOAD_TOO_LARGE",
+                        request_id=request_id,
+                        method=method,
+                        path=path,
+                        started_monotonic=started_monotonic,
                     )
                 return
             if message.get("type") == "http.response.start":
                 response_started = True
+                observed_status_code = int(message.get("status", 200))
                 existing: list[tuple[bytes, bytes]] = [
                     (k, v)
                     for k, v in (message.get("headers") or ())
                     if k.lower() not in sec_header_names
                 ]
+                existing.append((b"x-request-id", request_id.encode("ascii")))
                 for sk, sv in SECURITY_RESPONSE_HEADERS:
                     existing.append((sk.encode("latin-1"), sv.encode("latin-1")))
                 message = {**message, "headers": existing}
@@ -434,10 +671,31 @@ class _HardenedSidecarASGIMiddleware:
             if not response_started and not sent_too_large:
                 sent_too_large = True
                 response_started = True
+                observed_status_code = 413
                 await self._send_json_error(
                     send,
                     status_code=413,
                     detail=f"Request body exceeds maximum allowed size of {self.max_body_bytes} bytes",
+                    error_code="PAYLOAD_TOO_LARGE",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
+                )
+        finally:
+            if not sent_too_large and self.telemetry is not None:
+                err_code_val: str | None = None
+                if observed_status_code >= 400 and isinstance(scope_state, dict):
+                    raw_ec = scope_state.get("error_code")
+                    if isinstance(raw_ec, str) and raw_ec.strip():
+                        err_code_val = raw_ec.strip()
+                self.telemetry.record_request(
+                    method=method,
+                    path=path,
+                    status_code=observed_status_code,
+                    latency_ms=(time.monotonic() - started_monotonic) * 1000.0,
+                    request_id=request_id,
+                    error_code=err_code_val,
                 )
 
 
@@ -920,17 +1178,28 @@ def _validate_vault_bundle_id(bundle_id: str) -> str:
 
 
 def _write_custodian_salts_atomic(salts_sink_dir: Path, bundle_id: str, salts_bytes: bytes) -> Path:
-    """Atomically seal raw 256-bit salts inside the custodian enclave with owner-only (0o600) permissions."""
+    """Atomically seal raw 256-bit salts inside the custodian enclave with owner-only (0o600) permissions + fsync."""
     safe_id = _validate_vault_bundle_id(bundle_id)
     salts_sink_dir.mkdir(parents=True, exist_ok=True)
     final_path = salts_sink_dir / f"{safe_id}.salts.json"
     tmp_path = salts_sink_dir / f".{safe_id}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd: int | None = None
     try:
-        tmp_path.write_bytes(salts_bytes)
+        fd = os.open(str(tmp_path), flags, 0o600)
         try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = None
+                fh.write(salts_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if os.name != "nt":
             os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
         os.replace(tmp_path, final_path)
     finally:
         if tmp_path.exists():
@@ -979,19 +1248,6 @@ def _load_public_key_pem_from_env(env_var: str) -> bytes | None:
     return pem_bytes
 
 
-def _extract_ed25519_log_signer(candidate: AnySigner | None) -> Signer:
-    """Resolve an Ed25519-capable Signer for RFC 9052 COSE SCITT log signing."""
-    if isinstance(candidate, HybridEd25519MLDSA65Signer):
-        return candidate.ed25519_signer
-    if isinstance(candidate, SplitCustodyHybridSigner):
-        return candidate.ed25519_signer
-    if isinstance(candidate, Signer):
-        return candidate
-    if candidate is None:
-        return Ed25519Signer.generate()
-    raise ValueError(f"Unsupported SCITT log signer type: {type(candidate).__name__}")
-
-
 def _load_kms_signer_from_env(env_var: str) -> AnySigner | None:
     """Resolve a sovereign KMS/Enclave/Split-Custody signer from a URI environment variable."""
     raw = os.environ.get(env_var)
@@ -1033,9 +1289,22 @@ class _SidecarRuntime:
     active_witness: SCITTWitness
     witness_log_keys: dict[str, bytes]
     mcp_firewall: ArgusMCPServer
+    telemetry: _RuntimeTelemetry = field(default_factory=_RuntimeTelemetry)
     replay_workpapers: OrderedDict[str, tuple[Any, bytes | None]] = field(default_factory=OrderedDict)
     replay_lock: threading.RLock = field(default_factory=threading.RLock)
     max_replay_workpapers: int = 64
+    canary_lock: threading.Lock = field(default_factory=threading.Lock)
+    canary_cache: tuple[tuple[str, bool], Any] | None = None
+
+    def get_canary_evaluation(self) -> Any:
+        cache_key = (VERIFIER_VERSION, is_smt_available())
+        with self.canary_lock:
+            if self.canary_cache is not None and self.canary_cache[0] == cache_key:
+                return self.canary_cache[1]
+        rep = run_canary_evaluation()
+        with self.canary_lock:
+            self.canary_cache = (cache_key, rep)
+        return rep
 
     def put_replay_workpaper(self, rep_id: str, rep_obj: Any, pub_pem: bytes | None) -> None:
         with self.replay_lock:
@@ -1066,6 +1335,7 @@ class _SidecarRuntime:
             "scitt_tree_size": self.tlog.tree_size,
             "revision": runtime_revision,
             "build_sha": build_sha,
+            "runtime_telemetry": self.telemetry.health_summary(),
         }
 
     def discover_live_endpoints(self) -> list[str]:
@@ -1244,8 +1514,14 @@ def create_sidecar_app(
     if transparency_log is not None:
         tlog = transparency_log
     else:
-        log_signer_raw = _load_signer_from_env("ARGUS_LOG_KEY_PEM") or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM")
-        log_signer = _extract_ed25519_log_signer(log_signer_raw)
+        log_signer: AnySigner = (
+            _load_kms_signer_from_env("ARGUS_LOG_KMS_URI")
+            or _load_signer_from_env("ARGUS_LOG_KEY_PEM")
+            or _load_kms_signer_from_env("ARGUS_SIGNING_KMS_URI")
+            or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM")
+            or (compiler_signer if compiler_signer is not None else None)
+            or Ed25519Signer.generate()
+        )
         log_store_path = os.environ.get("ARGUS_LOG_STORE_PATH", "").strip()
         store: LogStore = JsonlFileLogStore(Path(log_store_path)) if log_store_path else MemoryLogStore()
         log_id = os.environ.get("ARGUS_LOG_ID", "").strip() or "argus-sidecar-log"
@@ -1292,6 +1568,7 @@ def create_sidecar_app(
         redoc_url=None,
         openapi_url="/openapi.json",
     )
+    telemetry = _RuntimeTelemetry()
     env_origins = [x.strip() for x in os.environ.get("ARGUS_ALLOWED_ORIGINS", "").split(",") if x.strip()]
     env_hosts = [x.strip() for x in os.environ.get("ARGUS_ALLOWED_HOSTS", "").split(",") if x.strip()]
     app.add_middleware(
@@ -1300,13 +1577,40 @@ def create_sidecar_app(
         api_token=effective_token,
         allowed_origins=list(allowed_origins) if allowed_origins is not None else env_origins,
         allowed_mcp_hosts=list(allowed_mcp_hosts) if allowed_mcp_hosts is not None else env_hosts,
+        telemetry=telemetry,
     )
+
+    @app.exception_handler(HTTPException)
+    async def _structured_http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+        req_id = str(getattr(request.state, "request_id", "") or uuid.uuid4().hex)
+        if isinstance(exc.detail, Mapping) and exc.detail.get("error"):
+            err_code = str(exc.detail["error"])
+        else:
+            err_code = f"HTTP_{exc.status_code}"
+        request.state.error_code = err_code
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail, "error_code": err_code, "request_id": req_id},
+            headers=exc.headers,
+        )
+
     app.state.compiler_signer = signer
     app.state.reviewer_signer = default_reviewer_signer
     app.state.transparency_log = tlog
     app.state.inspector_store = inspector_store
+    app.state.telemetry = telemetry
 
-    active_witness = witness if witness is not None else SCITTWitness(f"sidecar-witness-{signer.key_id}", signer)
+    if witness is not None:
+        active_witness = witness
+    else:
+        witness_signer: AnySigner = (
+            _load_kms_signer_from_env("ARGUS_WITNESS_KMS_URI")
+            or _load_signer_from_env("ARGUS_WITNESS_KEY_PEM")
+            or Ed25519Signer.generate()
+        )
+        if witness_signer.key_id in (signer.key_id, tlog.signer.key_id):
+            witness_signer = Ed25519Signer.generate()
+        active_witness = SCITTWitness(f"sidecar-witness-{witness_signer.key_id}", witness_signer)
     witness_log_keys: dict[str, bytes] = {tlog.log_id: tlog.signer.public_key_pem()}
     if trusted_witness_log_keys is not None:
         for lid, lpub in trusted_witness_log_keys.items():
@@ -1329,6 +1633,7 @@ def create_sidecar_app(
         active_witness=active_witness,
         witness_log_keys=witness_log_keys,
         mcp_firewall=mcp_firewall,
+        telemetry=telemetry,
     )
     _register_discovery_and_inspector_routes(rt)
     _register_core_verify_and_compile_routes(rt)
@@ -1373,6 +1678,11 @@ def _register_discovery_and_inspector_routes(rt: _SidecarRuntime) -> None:
     def health() -> dict[str, Any]:
         return rt.health_payload()
 
+    @app.get("/v1/telemetry/runtime")
+    def runtime_telemetry_endpoint() -> dict[str, Any]:
+        """Return bounded zero-PII 3 a.m. operational runtime telemetry (31 U.S.C. § 5318(g)(2) safe)."""
+        return rt.telemetry.snapshot()
+
     @app.get("/inspector/assets/inspector.css", include_in_schema=False)
     def inspector_css_asset() -> Response:
         return Response(content=load_inspector_asset_text("inspector.css"), media_type="text/css; charset=utf-8")
@@ -1397,12 +1707,12 @@ def _register_discovery_and_inspector_routes(rt: _SidecarRuntime) -> None:
 
     @app.get("/inspector/canary/md", response_model=None)
     def inspector_canary_markdown_endpoint() -> Response:
-        rep = run_canary_evaluation()
+        rep = rt.get_canary_evaluation()
         return _markdown_response(render_canary_workpaper_markdown(rep))
 
     @app.get("/inspector/canary", response_model=None)
     def inspector_canary_endpoint(request: Request) -> Response:
-        rep = run_canary_evaluation()
+        rep = rt.get_canary_evaluation()
         chosen = negotiate_representation(
             request.headers.get("accept"),
             supported=("text/html", "text/markdown", "application/json"),
@@ -1626,7 +1936,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
     @app.get("/v1/telemetry/canary")
     def canary_telemetry_endpoint() -> dict[str, Any]:
         """Execute the deterministic 80-case Benign Messy KYC + Paired Adversarial Canary Gate."""
-        return run_canary_evaluation().to_dict()
+        return dict(rt.get_canary_evaluation().to_dict())
 
     @app.post("/v1/verify")
     def verify_endpoint(req: VerifyRequest) -> dict[str, Any]:
@@ -1796,6 +2106,10 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
             else None
         )
         try:
+            def _persist_enclave_salts(bid: str, sb: bytes) -> None:
+                assert salts_sink_dir is not None
+                _write_custodian_salts_atomic(salts_sink_dir, bid, sb)
+
             bundle = compile_signed_bundle(
                 proposal,
                 ledger,
@@ -1804,6 +2118,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
                 include_fincen_xml=req.include_fincen_xml,
                 institution=inst,
                 transparency_log=tlog if req.log_to_scitt else None,
+                on_salts_sealed=_persist_enclave_salts if salts_sink_dir is not None else None,
             )
         except SMTUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
@@ -1815,9 +2130,6 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
                     "verification": exc.result.to_dict(),
                 },
             ) from None
-
-        if salts_sink_dir is not None:
-            _write_custodian_salts_atomic(salts_sink_dir, bundle.bundle_id, bundle.salts_bytes)
 
         # Index strictly salt-free public artifact inside bounded inspector store (bundle_id + case_id),
         # automatically propagating the verified public keys for any embedded pi_SQL / pi_SETTLE certs.
@@ -2870,7 +3182,7 @@ def _register_federation_and_interbank_routes(rt: _SidecarRuntime) -> None:
                 status_code=200,
                 content={"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": exc.message}},
             )
-        resp = mcp_firewall.handle_jsonrpc_message(parsed)
+        resp = await run_in_threadpool(mcp_firewall.handle_jsonrpc_message, parsed)
         if resp is None:
             return Response(status_code=204)
         return JSONResponse(status_code=200, content=resp)

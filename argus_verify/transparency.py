@@ -9,11 +9,13 @@ Section 2.1.4.2 append-only consistency proofs.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
+import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -414,13 +416,57 @@ class MemoryLogStore:
             return idx
 
 
+_JSONL_PATH_LOCKS_GUARD = threading.Lock()
+_JSONL_PATH_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_jsonl_path_lock(path: Path) -> threading.RLock:
+    resolved = path.resolve()
+    with _JSONL_PATH_LOCKS_GUARD:
+        lock = _JSONL_PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _JSONL_PATH_LOCKS[resolved] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _advisory_file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-process advisory file lock on a companion .lock file (never locks the data file against readers)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lfh:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lfh.seek(0)
+            if lock_path.stat().st_size == 0:
+                lfh.write(b"\x00")
+                lfh.flush()
+            lfh.seek(0)
+            msvcrt.locking(lfh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lfh.seek(0)
+                msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
 class JsonlFileLogStore:
     """Thread-safe O(1) append-only crash-safe NDJSON store for local, CLI & sidecar SCITT Logs."""
 
     def __init__(self, path: Path, *, fsync: bool = False) -> None:
         self.path = path
         self._fsync = fsync
-        self._lock = threading.RLock()
+        self._lock = _get_jsonl_path_lock(path)
+        self._lock_path = path.with_name(f"{path.name}.lock")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._entries: list[bytes] | None = None
         self._hashes: list[bytes] | None = None
@@ -527,21 +573,37 @@ class JsonlFileLogStore:
             return len(self._entries)
 
     def append_entry(self, entry_bytes: bytes) -> int:
-        with self._lock:
+        with self._lock, _advisory_file_lock(self._lock_path):
             self._validate_jsonl_entry(entry_bytes)
             self._sync_from_disk()
             assert self._entries is not None and self._hashes is not None
             idx = len(self._entries)
+            pre_offset = self._offset
             record = entry_bytes + b"\n"
-            with self.path.open("ab") as fh:
-                fh.write(record)
-                fh.flush()
-                if self._fsync:
-                    os.fsync(fh.fileno())
+            mode = "r+b" if self.path.exists() else "wb"
+            with self.path.open(mode) as fh:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() != pre_offset:
+                    raise TransparencyError(
+                        f"Concurrent external modification detected on JSONL log ({fh.tell()} != {pre_offset}): {self.path}"
+                    )
+                try:
+                    fh.write(record)
+                    fh.flush()
+                    if self._fsync:
+                        os.fsync(fh.fileno())
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        fh.seek(pre_offset)
+                        fh.truncate(pre_offset)
+                        fh.flush()
+                        if self._fsync:
+                            os.fsync(fh.fileno())
+                    raise
             self._entries.append(entry_bytes)
             self._hashes.append(merkle_leaf_hash(entry_bytes))
             self._advance_rolling_hash(record)
-            self._offset += len(record)
+            self._offset = pre_offset + len(record)
             return idx
 
 

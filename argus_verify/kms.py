@@ -69,6 +69,9 @@ DEFAULT_KMS_TIMEOUT_S: float = 10.0
 
 _IMDS_NET_V4 = ipaddress.ip_network("169.254.0.0/16")
 _LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
+_NAT64_WELL_KNOWN_V6 = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_V6 = ipaddress.ip_network("64:ff9b:1::/48")
+_AWS_IMDS_V6 = ipaddress.ip_network("fd00:ec2::/32")
 
 
 class KMSError(CryptoError):
@@ -80,9 +83,40 @@ def _is_forbidden_kms_ip(
     *,
     allow_private_or_loopback: bool,
 ) -> tuple[bool, str]:
-    """Socket-level SSRF check blocking IMDS, link-local, unspecified, and (by default) private IPs."""
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return _is_forbidden_kms_ip(ip_obj.ipv4_mapped, allow_private_or_loopback=allow_private_or_loopback)
+    """Socket-level SSRF check blocking IMDS, link-local, transition IPv6, NAT64, and private IPs."""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_forbidden_kms_ip(ip_obj.ipv4_mapped, allow_private_or_loopback=allow_private_or_loopback)
+        if ip_obj in _AWS_IMDS_V6:
+            return True, f"IPv6 cloud metadata address {ip_obj} is unconditionally blocked (IMDS SSRF guard)"
+        if ip_obj.sixtofour is not None:
+            blocked_6to4, reason_6to4 = _is_forbidden_kms_ip(
+                ip_obj.sixtofour, allow_private_or_loopback=allow_private_or_loopback
+            )
+            if blocked_6to4:
+                return True, f"IPv6 6to4 transition address {ip_obj} wraps forbidden IPv4: {reason_6to4}"
+            if not allow_private_or_loopback:
+                return True, f"IPv6 6to4 transition address {ip_obj} is forbidden for external KMS endpoints"
+        if ip_obj.teredo is not None:
+            for teredo_ip in ip_obj.teredo:
+                blocked_ter, reason_ter = _is_forbidden_kms_ip(
+                    teredo_ip, allow_private_or_loopback=allow_private_or_loopback
+                )
+                if blocked_ter:
+                    return True, f"IPv6 Teredo tunnel address {ip_obj} wraps forbidden IPv4: {reason_ter}"
+            if not allow_private_or_loopback:
+                return True, f"IPv6 Teredo tunnel address {ip_obj} is forbidden for external KMS endpoints"
+        if ip_obj in _NAT64_WELL_KNOWN_V6:
+            embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            blocked_n64, reason_n64 = _is_forbidden_kms_ip(
+                embedded_v4, allow_private_or_loopback=allow_private_or_loopback
+            )
+            if blocked_n64:
+                return True, f"RFC 6052 NAT64 address {ip_obj} wraps forbidden IPv4 {embedded_v4}: {reason_n64}"
+            if not allow_private_or_loopback:
+                return True, f"RFC 6052 NAT64 address {ip_obj} is forbidden for external KMS endpoints"
+        if ip_obj in _NAT64_LOCAL_V6:
+            return True, f"RFC 8215 local-use NAT64 address {ip_obj} is unconditionally blocked"
     if ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
         return True, f"Forbidden unspecified/multicast/reserved peer IP {ip_obj}"
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IMDS_NET_V4:
@@ -151,7 +185,11 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
-        self.sock = self._ssl_ctx.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
+        try:
+            self.sock = self._ssl_ctx.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
+        except Exception:
+            raw_sock.close()
+            raise
 
 
 def _kms_post_json(
@@ -189,27 +227,36 @@ def _kms_post_json(
         clean_headers[k] = v
     if "Host" not in clean_headers and "host" not in clean_headers:
         default_port = 443 if scheme == "https" else 80
-        clean_headers["Host"] = hostname if port == default_port else f"{hostname}:{port}"
+        host_hdr_name = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+        clean_headers["Host"] = host_hdr_name if port == default_port else f"{host_hdr_name}:{port}"
     clean_headers["Content-Length"] = str(len(body_bytes))
 
     deadline = time.monotonic() + max(0.5, float(timeout_s))
     conn: http.client.HTTPConnection
+    remaining_pre = max(0.05, deadline - time.monotonic())
     if scheme == "https":
         ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
-        conn = _PinnedHTTPSConnection(pinned_ip, hostname, port, timeout=timeout_s, context=ctx)
+        conn = _PinnedHTTPSConnection(pinned_ip, hostname, port, timeout=remaining_pre, context=ctx)
     else:
-        conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=timeout_s)
+        conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=remaining_pre)
 
     try:
         conn.request("POST", path_and_query, body=body_bytes, headers=clean_headers)
+        if time.monotonic() > deadline:
+            raise KMSError(f"KMS request exceeded wall-clock deadline ({timeout_s}s)")
+        if conn.sock is not None:
+            conn.sock.settimeout(max(0.05, deadline - time.monotonic()))
         resp = conn.getresponse()
         if 300 <= resp.status < 400:
             raise KMSError(f"KMS endpoint attempted HTTP redirect ({resp.status}); redirects are forbidden")
         chunks: list[bytes] = []
         total = 0
         while True:
-            if time.monotonic() > deadline:
+            rem_read = deadline - time.monotonic()
+            if rem_read <= 0.0:
                 raise KMSError(f"KMS request exceeded wall-clock deadline ({timeout_s}s)")
+            if conn.sock is not None:
+                conn.sock.settimeout(max(0.05, rem_read))
             chunk = resp.read(16384)
             if not chunk:
                 break

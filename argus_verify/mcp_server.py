@@ -50,7 +50,6 @@ from .crypto import (
     HYBRID_PQC_ALGORITHM,
     AnySigner,
     Ed25519Signer,
-    Signer,
     serialize_signature_envelope,
     verify_any_signature_envelope,
 )
@@ -804,26 +803,35 @@ class ArgusMCPServer:
         if transparency_log is not None:
             self._tlog = transparency_log
         else:
-            raw_log_signer: Any = getattr(self._signer, "ed25519_signer", self._signer)
-            log_signer: Signer = (
-                raw_log_signer if isinstance(raw_log_signer, Signer) else Ed25519Signer.generate()
-            )
-            self._tlog = TransparencyLog("argus-mcp-scitt-log", log_signer)
+            self._tlog = TransparencyLog("argus-mcp-scitt-log", self._signer)
         self._allow_filesystem_paths = bool(allow_filesystem_paths)
         self._spotlight_output = bool(spotlight_output)
         self._max_session_traces = int(max_session_traces)
         self._max_steps_per_session = int(max_steps_per_session)
         self._trace_lock = threading.Lock()
-        self._session_traces: OrderedDict[str, AgentInvestigationTrace] = OrderedDict()
+        self._session_traces: OrderedDict[tuple[str, str], AgentInvestigationTrace] = OrderedDict()
 
-    def get_session_trace(self, session_id: str) -> AgentInvestigationTrace | None:
-        """Return the current hash-chained AgentInvestigationTrace for `session_id`, if any."""
+    def get_session_trace(
+        self,
+        session_id: str,
+        *,
+        case_id: str | None = None,
+    ) -> AgentInvestigationTrace | None:
+        """Return the current hash-chained AgentInvestigationTrace for `(session_id, case_id)` (or latest for `session_id`)."""
         sid = session_id.strip()
+        cid = (case_id or "").strip()
         with self._trace_lock:
-            trace = self._session_traces.get(sid)
-            if trace is not None:
-                self._session_traces.move_to_end(sid)
-            return trace
+            if cid:
+                key = (sid, cid)
+                trace = self._session_traces.get(key)
+                if trace is not None:
+                    self._session_traces.move_to_end(key)
+                return trace
+            for key, trace in reversed(self._session_traces.items()):
+                if key[0] == sid:
+                    self._session_traces.move_to_end(key)
+                    return trace
+            return None
 
     def record_session_step(
         self,
@@ -839,21 +847,33 @@ class ArgusMCPServer:
         violation_codes: Sequence[str] = (),
         provisional_hole_ids: Sequence[str] = (),
     ) -> AgentInvestigationTrace | None:
-        """Thread-safely append a monotonic observation step to `session_id`'s bounded LRU trace."""
+        """Thread-safely append a monotonic observation step to `(session_id, case_id)`'s bounded LRU trace."""
         sid = session_id.strip()
         if not sid:
             return None
+        cid = (case_id or "").strip()
         with self._trace_lock:
-            trace = self._session_traces.get(sid)
+            trace: AgentInvestigationTrace | None = None
+            target_key: tuple[str, str] | None = None
+            if cid:
+                target_key = (sid, cid)
+                trace = self._session_traces.get(target_key)
+            else:
+                for key, existing in reversed(self._session_traces.items()):
+                    if key[0] == sid:
+                        target_key = key
+                        trace = existing
+                        break
             if trace is None:
-                cid = (case_id or "").strip()
                 sub = (subject_id or "").strip()
                 if not cid or not sub:
                     return None
+                target_key = (sid, cid)
                 trace = AgentInvestigationTrace.start(sid, cid, sub)
+            assert target_key is not None
             if len(trace.steps) >= self._max_steps_per_session:
                 raise ValueError(
-                    f"MCP session '{sid}' exceeded max_steps_per_session step limit ({self._max_steps_per_session})"
+                    f"MCP session '{sid}' (case '{target_key[1]}') exceeded max_steps_per_session step limit ({self._max_steps_per_session})"
                 )
             trace = trace.append_step(
                 kind,
@@ -864,8 +884,8 @@ class ArgusMCPServer:
                 violation_codes=violation_codes,
                 provisional_hole_ids=provisional_hole_ids,
             )
-            self._session_traces[sid] = trace
-            self._session_traces.move_to_end(sid)
+            self._session_traces[target_key] = trace
+            self._session_traces.move_to_end(target_key)
             while len(self._session_traces) > self._max_session_traces:
                 self._session_traces.popitem(last=False)
             return trace
@@ -1205,8 +1225,18 @@ class ArgusMCPServer:
         cutoff = str(args["knowledge_cutoff_utc"]) if args.get("knowledge_cutoff_utc") else None
         sid = str(args.get("session_id") or "").strip()
         raw_trace = args.get("agent_trace")
+        req_case_id = str(args.get("case_id") or "").strip()
+        if not req_case_id:
+            raw_prop = args.get("proposal")
+            raw_cir = args.get("claim_ir")
+            if isinstance(raw_prop, Mapping) and raw_prop.get("case_id"):
+                req_case_id = str(raw_prop["case_id"]).strip()
+            elif isinstance(raw_cir, Mapping) and raw_cir.get("case_id"):
+                req_case_id = str(raw_cir["case_id"]).strip()
         eff_trace: AgentInvestigationTrace | Mapping[str, Any] | None = (
-            raw_trace if isinstance(raw_trace, Mapping) else (self.get_session_trace(sid) if sid else None)
+            raw_trace
+            if isinstance(raw_trace, Mapping)
+            else (self.get_session_trace(sid, case_id=req_case_id or None) if sid else None)
         )
 
         if bool(args.get("auto_clear_no_sar", False)):
@@ -1314,8 +1344,18 @@ class ArgusMCPServer:
         cutoff = str(args["knowledge_cutoff_utc"]) if args.get("knowledge_cutoff_utc") else None
         sid = str(args.get("session_id") or "").strip()
         raw_trace = args.get("agent_trace")
+        req_case_id = str(args.get("case_id") or "").strip()
+        if not req_case_id:
+            raw_prop = args.get("proposal")
+            raw_cir = args.get("claim_ir")
+            if isinstance(raw_prop, Mapping) and raw_prop.get("case_id"):
+                req_case_id = str(raw_prop["case_id"]).strip()
+            elif isinstance(raw_cir, Mapping) and raw_cir.get("case_id"):
+                req_case_id = str(raw_cir["case_id"]).strip()
         eff_trace: AgentInvestigationTrace | Mapping[str, Any] | None = (
-            raw_trace if isinstance(raw_trace, Mapping) else (self.get_session_trace(sid) if sid else None)
+            raw_trace
+            if isinstance(raw_trace, Mapping)
+            else (self.get_session_trace(sid, case_id=req_case_id or None) if sid else None)
         )
         if isinstance(eff_trace, AgentInvestigationTrace) and eff_trace.signature is None:
             eff_trace = sign_agent_trace(eff_trace, self._signer)
