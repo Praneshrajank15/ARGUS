@@ -183,10 +183,11 @@ def _validate_single_ip(
                 raise LLMAdapterConfigError(f"IPv6 Teredo tunnel endpoint IP {ip} is forbidden")
 
     # Link-local / Cloud IMDS (169.254.0.0/16, fe80::/10), unspecified (0.0.0.0, ::),
+    # reserved (incl. deprecated ::169.254.169.254 & SIIT ::ffff:0:169.254.169.254),
     # and multicast are ALWAYS blocked even when allow_private_network=True.
-    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
         raise LLMAdapterConfigError(
-            f"Forbidden link-local/IMDS, unspecified, or multicast endpoint IP: {ip}"
+            f"Forbidden link-local/IMDS, reserved, unspecified, or multicast endpoint IP: {ip}"
         )
 
     if ip.is_loopback:
@@ -196,7 +197,7 @@ def _validate_single_ip(
             f"Loopback endpoint IP {ip} is forbidden unless allow_loopback_http=True or allow_private_network=True"
         )
 
-    if ip.is_private or ip.is_reserved or not ip.is_global:
+    if ip.is_private or not ip.is_global:
         if allow_private_network:
             return
         raise LLMAdapterConfigError(

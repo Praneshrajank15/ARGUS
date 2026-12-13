@@ -962,8 +962,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M93",
         module="argus_verify.llm_adapter",
         description="EXPLOIT_L4_1A/B regression: bypass link-local/IMDS/unspecified/multicast SSRF check in _validate_single_ip",
-        target="    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:",
-        replacement="    if False and (ip.is_link_local or ip.is_unspecified or ip.is_multicast):",
+        target="    if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:",
+        replacement="    if False and (ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved):",
         fast_tests=("tests/test_layer4_cli_sdk_demo_adapter.py::test_exploit_l4_1_ssrf_imds_vpc_redirect_exfil_and_slowloris_blocked",),
     ),
     ComplianceMutant(
@@ -3034,12 +3034,20 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         description="ADR-011 trust_root anti-backdating regression: allow revoked key to pass without independent SCITT log timestamp",
         target=(
             "    if revoked_at is not None:\n"
-            '        anchor_dt = witness_dt if required_role == "SCITT_LOG" else scitt_dt\n'
+            "        anchor_dt = (\n"
+            "            None\n"
+            '            if required_role == "WITNESS"\n'
+            '            else (witness_dt if required_role == "SCITT_LOG" else scitt_dt)\n'
+            "        )\n"
             "        if anchor_dt is None:"
         ),
         replacement=(
             "    if revoked_at is not None:\n"
-            '        anchor_dt = witness_dt if required_role == "SCITT_LOG" else scitt_dt\n'
+            "        anchor_dt = (\n"
+            "            None\n"
+            '            if required_role == "WITNESS"\n'
+            '            else (witness_dt if required_role == "SCITT_LOG" else scitt_dt)\n'
+            "        )\n"
             "        if False and anchor_dt is None:"
         ),
         fast_tests=("tests/test_phase2_trust_root_and_transport.py::test_trust_root_scitt_anti_backdating_rotation_and_revocation",),
@@ -3184,9 +3192,9 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
     ComplianceMutant(
         mutant_id="M308",
         module="argus_verify.canonical",
-        description="v2.9 Unified XML security regression: bypass UTF-16/UTF-32 BOM XXE/DTD detection in decode_safe_xml_text",
-        target='                cand = raw.decode(enc)\n                if _XML_FORBIDDEN_DTD_RE.search(cand):',
-        replacement='                cand = raw.decode(enc)\n                if False and _XML_FORBIDDEN_DTD_RE.search(cand):',
+        description="v2.9 Unified XML security regression: bypass decoded XXE/DTD detection in decode_safe_xml_text (allowing UTF-16/UTF-32/UTF-8 DOCTYPE/ENTITY)",
+        target='    if _XML_FORBIDDEN_DTD_RE.search(decoded):',
+        replacement='    if False and _XML_FORBIDDEN_DTD_RE.search(decoded):',
         fast_tests=("tests/test_v29_frontier_closure.py::test_m308_utf16_xxe_smuggling_blocked_across_all_xml_parsers",),
     ),
     ComplianceMutant(

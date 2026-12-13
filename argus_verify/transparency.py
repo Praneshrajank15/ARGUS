@@ -529,7 +529,7 @@ class JsonlFileLogStore:
 
     def verify_disk_integrity(self) -> tuple[bool, str | None]:
         """Re-stream the full JSONL file on disk to detect same-size in-place byte tampering."""
-        with self._lock:
+        with self._lock, _advisory_file_lock(self._lock_path):
             try:
                 self._sync_from_disk()
             except TransparencyError as exc:
@@ -555,19 +555,19 @@ class JsonlFileLogStore:
             return True, None
 
     def load_entries(self) -> list[bytes]:
-        with self._lock:
+        with self._lock, _advisory_file_lock(self._lock_path):
             self._sync_from_disk()
             assert self._entries is not None
             return list(self._entries)
 
     def leaf_hashes(self) -> list[bytes]:
-        with self._lock:
+        with self._lock, _advisory_file_lock(self._lock_path):
             self._sync_from_disk()
             assert self._hashes is not None
             return list(self._hashes)
 
     def entry_count(self) -> int:
-        with self._lock:
+        with self._lock, _advisory_file_lock(self._lock_path):
             self._sync_from_disk()
             assert self._entries is not None
             return len(self._entries)

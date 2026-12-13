@@ -60,16 +60,30 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           sha = os.environ["GITHUB_SHA"]
           raw = subprocess.check_output(
-              ["gh", "api", f"repos/{repo}/commits/{sha}/check-runs", "--paginate"],
+              ["gh", "api", f"repos/{repo}/commits/{sha}/check-runs", "--paginate", "--slurp"],
               text=True,
           )
-          runs = json.loads(raw).get("check_runs", [])
-          ci_runs = [r for r in runs if str(r.get("name", "")).startswith(("verify-core-4deps", "verify-smt-z3", "security-sbom"))]
+          pages = json.loads(raw)
+          runs = [r for page in pages for r in (page.get("check_runs", []) if isinstance(page, dict) else [])]
+          required_prefixes = ("verify-core-4deps", "verify-smt-z3", "security-sbom")
+          latest_by_name = {}
+          for r in runs:
+              name = str(r.get("name", ""))
+              if not name.startswith(required_prefixes):
+                  continue
+              prev = latest_by_name.get(name)
+              if prev is None or int(r.get("id", 0)) > int(prev.get("id", 0)):
+                  latest_by_name[name] = r
+          ci_runs = list(latest_by_name.values())
+          missing_prefixes = [p for p in required_prefixes if not any(n.startswith(p) for n in latest_by_name)]
           failed = [f"{r['name']}:{r.get('status')}/{r.get('conclusion')}" for r in ci_runs if r.get("conclusion") != "success"]
-          if not ci_runs or failed:
-              print(f"CI_GATE_BLOCKED for {sha}: observed={len(ci_runs)} non_green={failed}", file=sys.stderr)
+          if missing_prefixes or not ci_runs or failed:
+              print(
+                  f"CI_GATE_BLOCKED for {sha}: observed={len(ci_runs)} missing={missing_prefixes} non_green={failed}",
+                  file=sys.stderr,
+              )
               sys.exit(1)
-          print(f"CI_GATE_PASSED for {sha}: {len(ci_runs)} check-runs succeeded")
+          print(f"CI_GATE_PASSED for {sha}: {len(ci_runs)} latest check-runs across all 3 CI suites succeeded")
           PY
       - uses: actions/setup-python@v6
         with:
@@ -386,11 +400,12 @@ jobs:
         run: |
           az config set extension.use_dynamic_install=yes_without_prompt > /dev/null
           az bicep build --file infra/azure/main.bicep --stdout > /dev/null
+          OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
           if [ -n "${ROLLBACK_TO_IMAGE}" ]; then
-            [[ "${ROLLBACK_TO_IMAGE}" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || { echo "ERROR: rollback_to_image must be an @sha256-pinned ghcr.io image ref" >&2; exit 1; }
-            DEPLOY_IMAGE_REF="${ROLLBACK_TO_IMAGE}"
+            [[ "${ROLLBACK_TO_IMAGE}" =~ ^ghcr\.io/${OWNER_LC}/argus-verify@sha256:[0-9a-f]{64}$ ]] || { echo "ERROR: rollback_to_image must be an @sha256-pinned ghcr.io/${OWNER_LC}/argus-verify image ref" >&2; exit 1; }
+            export DEPLOY_IMAGE_REF="${ROLLBACK_TO_IMAGE}"
           else
-            DEPLOY_IMAGE_REF="${IMAGE_REF}"
+            export DEPLOY_IMAGE_REF="${IMAGE_REF}"
           fi
           EXISTING_APP="$(az containerapp list \
             --resource-group "${RG_NAME}" \

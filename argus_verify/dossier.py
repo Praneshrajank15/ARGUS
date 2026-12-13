@@ -505,9 +505,19 @@ def compile_mrm_examination_dossier(
                 "LongitudinalContinuityCertificate contains SAR disposition metadata and cannot be embedded "
                 f"in restricted audience {eff_audience!r} dossier"
             )
+        lc_pub, lc_tr_err = _resolve_dossier_sub_pub_checked(
+            longitudinal_cert.signature,
+            sub_pub_pem,
+            trust_root,
+            allowed_roles=("MRM_DOSSIER_SIGNER", "COMPILER", "QUEUE_AUDITOR"),
+            self_asserted_timestamp_utc=longitudinal_cert.evaluated_at_utc,
+            evaluation_time_utc=trust_evaluation_time_utc,
+        )
+        if lc_tr_err:
+            raise DossierError(f"Invalid or failed LongitudinalContinuityCertificate: {lc_tr_err}")
         ok_lc, lc_errs = verify_longitudinal_continuity_certificate(
             longitudinal_cert,
-            public_key_pem=sub_pub_pem if longitudinal_cert.signature is not None else None,
+            public_key_pem=lc_pub,
         )
         if not ok_lc or longitudinal_cert.status != "VERIFIED":
             raise DossierError(f"Invalid or failed LongitudinalContinuityCertificate: {'; '.join(lc_errs)}")
@@ -523,9 +533,19 @@ def compile_mrm_examination_dossier(
     # 8. Optional Statutory CTR Cash Aggregation Certificate
     ctr_status: str | None = None
     if ctr_cert is not None:
+        ctr_pub, ctr_tr_err = _resolve_dossier_sub_pub_checked(
+            ctr_cert.signature,
+            sub_pub_pem,
+            trust_root,
+            allowed_roles=("MRM_DOSSIER_SIGNER", "COMPILER", "QUEUE_AUDITOR"),
+            self_asserted_timestamp_utc=ctr_cert.evaluated_at_utc,
+            evaluation_time_utc=trust_evaluation_time_utc,
+        )
+        if ctr_tr_err:
+            raise DossierError(f"Invalid CTRAggregationCertificate: {ctr_tr_err}")
         ok_ctr, ctr_errs = verify_ctr_aggregation_certificate(
             ctr_cert,
-            public_key_pem=sub_pub_pem if ctr_cert.signature is not None else None,
+            public_key_pem=ctr_pub,
         )
         if not ok_ctr:
             raise DossierError(f"Invalid CTRAggregationCertificate: {'; '.join(ctr_errs)}")
@@ -578,9 +598,19 @@ def compile_mrm_examination_dossier(
     # 8c. Optional OCC Final Rule 12 CFR Part 15 Weekly Form PS-01 Attestation (0 SAR bits -> safe for all audiences)
     ps01_status: str | None = None
     if ps01_attestation is not None:
+        ps_pub, ps_tr_err = _resolve_dossier_sub_pub_checked(
+            ps01_attestation.signature,
+            sub_pub_pem,
+            trust_root,
+            allowed_roles=("MRM_DOSSIER_SIGNER", "COMPILER", "QUEUE_AUDITOR"),
+            self_asserted_timestamp_utc=ps01_attestation.reporting_period_end_utc,
+            evaluation_time_utc=trust_evaluation_time_utc,
+        )
+        if ps_tr_err:
+            raise DossierError(f"Invalid or non-compliant OCC Form PS-01 attestation: {ps_tr_err}")
         ok_ps, ps_errs = verify_occ_ps01_attestation(
             ps01_attestation,
-            public_key_pem=sub_pub_pem if ps01_attestation.signature is not None else None,
+            public_key_pem=ps_pub,
             log_public_key_pem=log_public_key_pem,
         )
         if not ok_ps or ps01_attestation.status != "COMPLIANT":
@@ -826,6 +856,11 @@ def _resolve_dossier_sub_pub_checked(
 ) -> tuple[bytes | None, str | None]:
     """Resolve and strictly authorize a dossier sub-artifact signing key via InstitutionalTrustRoot."""
     if not isinstance(sig_obj, Mapping):
+        if trust_root is not None and any(trust_root.records_for_role(r) for r in allowed_roles):
+            return (
+                None,
+                f"Sub-artifact is unsigned, but InstitutionalTrustRoot governs role(s) {list(allowed_roles)}",
+            )
         return None, None
     if trust_root is not None:
         raw_kid = sig_obj.get("key_id")
@@ -960,8 +995,12 @@ def verify_mrm_examination_dossier(
                 )
                 if not ok_s or raw_sig.get("signed_digest") != recomputed_digest:
                     errors.append(f"MRMExaminationDossier signature invalid: {err_s or 'signed_digest mismatch'}")
-    elif public_key_pem is not None:
-        errors.append("public_key_pem supplied, but MRMExaminationDossier is unsigned")
+    elif public_key_pem is not None or (
+        trust_root is not None and bool(trust_root.records_for_role("MRM_DOSSIER_SIGNER"))
+    ):
+        errors.append(
+            "MRMExaminationDossier is unsigned, but verification requires MRM_DOSSIER_SIGNER signature"
+        )
 
     pinned_policy_digest = str(manifest.get("policy_digest") or "")
     raw_artifacts = manifest.get("artifacts")

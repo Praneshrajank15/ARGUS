@@ -173,14 +173,23 @@ def encode_cose_inclusion_receipt(signer: Any, *, log_id: str, tree_size: int, l
     return _encode_vdp(signer, log_id, VDP_INCLUSION_PROOF, tree_size, leaf_index, root_hash_bytes, audit_path_bytes, timestamp_utc)
 def encode_cose_consistency_receipt(signer: Any, *, log_id: str, first_size: int, second_size: int, second_root_bytes: bytes, consistency_path_bytes: list[bytes], timestamp_utc: str | None = None) -> bytes:
     return _encode_vdp(signer, log_id, VDP_CONSISTENCY_PROOF, first_size, second_size, second_root_bytes, consistency_path_bytes, timestamp_utc)
-def verify_cose_inclusion_receipt(entry_bytes: bytes, receipt_bytes: bytes, log_public_key_pem: bytes, *, expected_log_id: str | None = None) -> tuple[bool, str | None]:
+def _walk_cose_inclusion(entry_bytes: bytes, receipt_bytes: bytes, expected_log_id: str | None = None) -> tuple[bytes, None] | tuple[None, str]:
     vdp = unpacked if isinstance((unpacked := _unpack_sign1(receipt_bytes)), str) else _extract_vdp(unpacked[1], unpacked[2], VDP_INCLUSION_PROOF, expected_log_id)
     if isinstance(vdp, str) or not (0 <= vdp[1] < vdp[0]):
-        return False, vdp if isinstance(vdp, str) else "Invalid tree_size or leaf_index"
+        return None, (vdp if isinstance(vdp, str) else "Invalid tree_size or leaf_index")
     tree_size, leaf_index, path_nodes = vdp
     fn, sn, r = leaf_index, tree_size - 1, hashlib.sha256(b"\x00" + entry_bytes).digest()
     walked = _rfc9162_walk(fn, sn, r, None, path_nodes)
-    ok, _, _, _, err = verify_cose_sign1(receipt_bytes, log_public_key_pem, detached_payload=walked[0]) if walked is not None else (False, {}, {}, None, "invalid inclusion path")
+    return (walked[0], None) if walked is not None else (None, "invalid inclusion path")
+def compute_cose_inclusion_root_hex(entry_bytes: bytes, receipt_bytes: bytes) -> str | None:
+    """Reconstruct the 32-byte RFC 9162 Merkle root hex from `entry_bytes` and a COSE inclusion receipt."""
+    root_bytes, _ = _walk_cose_inclusion(entry_bytes, receipt_bytes, expected_log_id=None)
+    return root_bytes.hex() if root_bytes is not None else None
+def verify_cose_inclusion_receipt(entry_bytes: bytes, receipt_bytes: bytes, log_public_key_pem: bytes, *, expected_log_id: str | None = None) -> tuple[bool, str | None]:
+    root_bytes, walk_err = _walk_cose_inclusion(entry_bytes, receipt_bytes, expected_log_id=expected_log_id)
+    if root_bytes is None:
+        return False, f"COSE_Sign1 receipt verification failed: {walk_err}"
+    ok, _, _, _, err = verify_cose_sign1(receipt_bytes, log_public_key_pem, detached_payload=root_bytes)
     return (True, None) if ok else (False, f"COSE_Sign1 receipt verification failed: {err}")
 def verify_cose_consistency_receipt(first_size: int, first_root_bytes: bytes, second_root_bytes: bytes, receipt_bytes: bytes, log_public_key_pem: bytes, *, expected_log_id: str | None = None) -> tuple[bool, str | None]:
     ok, prot, unprot, _, err = verify_cose_sign1(receipt_bytes, log_public_key_pem, detached_payload=second_root_bytes)

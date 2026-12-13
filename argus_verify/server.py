@@ -190,12 +190,12 @@ _KNOWN_STATIC_TELEMETRY_PATHS: frozenset[str] = frozenset({
 })
 
 
-def _sanitize_route_bucket(path: str) -> str:
-    """Collapse dynamic path segments into fixed zero-PII route buckets (31 U.S.C. § 5318(g)(2))."""
-    if path in _KNOWN_STATIC_TELEMETRY_PATHS:
+def _sanitize_route_bucket(path: str, allowed_static_paths: frozenset[str] = _KNOWN_STATIC_TELEMETRY_PATHS) -> str:
+    """Collapse dynamic or unknown path segments into fixed zero-PII route buckets (31 U.S.C. § 5318(g)(2))."""
+    if path in allowed_static_paths:
         return path
-    if path.startswith("/v1/") and path.count("/") <= 3 and len(path) <= 48:
-        return path
+    if path.startswith("/v1/"):
+        return "/v1/{unknown}"
     if path.startswith("/inspector/assets/"):
         return "/inspector/assets/{asset}"
     if path.startswith("/inspector/replay/"):
@@ -210,6 +210,7 @@ class _RuntimeTelemetry:
 
     def __init__(self, *, max_latency_samples: int = 1024, max_recent_errors: int = 64) -> None:
         self._lock = threading.Lock()
+        self._allowed_static_paths: frozenset[str] = _KNOWN_STATIC_TELEMETRY_PATHS
         self._started_monotonic: float = time.monotonic()
         self._started_at_utc: str = datetime.now(UTC).isoformat()
         self._requests_total: int = 0
@@ -221,6 +222,12 @@ class _RuntimeTelemetry:
         self._last_error_code: str | None = None
         self._last_error_at_utc: str | None = None
         self._last_request_id: str | None = None
+
+    def register_static_paths(self, paths: Sequence[str]) -> None:
+        with self._lock:
+            self._allowed_static_paths = _KNOWN_STATIC_TELEMETRY_PATHS | frozenset(
+                p for p in paths if isinstance(p, str) and p.startswith("/") and "{" not in p
+            )
 
     def record_request(
         self,
@@ -234,8 +241,8 @@ class _RuntimeTelemetry:
     ) -> None:
         bucket = f"{status_code // 100}xx"
         rounded_ms = round(max(0.0, float(latency_ms)), 3)
-        route_bucket = _sanitize_route_bucket(path)
         with self._lock:
+            route_bucket = _sanitize_route_bucket(path, self._allowed_static_paths)
             self._requests_total += 1
             self._last_request_id = request_id
             self._status_counts[bucket] = self._status_counts.get(bucket, 0) + 1
@@ -340,18 +347,25 @@ def _is_origin_allowed(origin_value: str, allowed_origins: frozenset[str]) -> bo
         return False
     if raw in allowed_origins or raw.rstrip("/") in allowed_origins:
         return True
-    parsed = urlparse(raw)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urlparse(raw)
+        host = parsed.hostname
+    except ValueError:
         return False
-    return parsed.hostname.lower() in _LOOPBACK_HOSTS
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    return host.lower() in _LOOPBACK_HOSTS
 
 
 def _extract_host_hostname(host_value: str) -> str:
     raw = host_value.strip()
     if not raw:
         return ""
-    parsed = urlparse(f"http://{raw}")
-    return (parsed.hostname or "").lower()
+    try:
+        parsed = urlparse(f"http://{raw}")
+        return (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 class _HardenedSidecarASGIMiddleware:
@@ -1517,9 +1531,9 @@ def create_sidecar_app(
         log_signer: AnySigner = (
             _load_kms_signer_from_env("ARGUS_LOG_KMS_URI")
             or _load_signer_from_env("ARGUS_LOG_KEY_PEM")
+            or (compiler_signer if compiler_signer is not None else None)
             or _load_kms_signer_from_env("ARGUS_SIGNING_KMS_URI")
             or _load_signer_from_env("ARGUS_SIGNING_KEY_PEM")
-            or (compiler_signer if compiler_signer is not None else None)
             or Ed25519Signer.generate()
         )
         log_store_path = os.environ.get("ARGUS_LOG_STORE_PATH", "").strip()
@@ -1608,7 +1622,10 @@ def create_sidecar_app(
             or _load_signer_from_env("ARGUS_WITNESS_KEY_PEM")
             or Ed25519Signer.generate()
         )
-        if witness_signer.key_id in (signer.key_id, tlog.signer.key_id):
+        forbidden_witness_spki = _pem_spki_components(signer.public_key_pem()) | _pem_spki_components(
+            tlog.signer.public_key_pem()
+        )
+        if _pem_spki_components(witness_signer.public_key_pem()) & forbidden_witness_spki:
             witness_signer = Ed25519Signer.generate()
         active_witness = SCITTWitness(f"sidecar-witness-{witness_signer.key_id}", witness_signer)
     witness_log_keys: dict[str, bytes] = {tlog.log_id: tlog.signer.public_key_pem()}
@@ -1640,6 +1657,13 @@ def create_sidecar_app(
     _register_approval_and_bundle_routes(rt)
     _register_federation_and_interbank_routes(rt)
     _register_cohort_and_governance_routes(rt)
+    telemetry.register_static_paths(
+        [
+            str(getattr(route, "path", ""))
+            for route in app.routes
+            if isinstance(getattr(route, "path", None), str)
+        ]
+    )
     return app
 
 

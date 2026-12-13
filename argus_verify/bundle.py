@@ -41,6 +41,7 @@ from .claim_ir import (
     compute_claim_ir_compilation_proof,
 )
 from .cose_scitt import (
+    compute_cose_inclusion_root_hex,
     encode_scitt_transparent_statement,
     extract_cose_scitt_receipt_metadata,
     inspect_cose_inclusion_metadata,
@@ -1740,6 +1741,7 @@ class _BundleAuditState:
     scitt_status: str = "NOT_SUPPLIED"
     verified_scitt_sth: SignedTreeHead | None = None
     verified_cose_meta: tuple[str | None, int, int] | None = None
+    verified_cose_root_hash: str | None = None
     trusted_scitt_timestamp_utc: str | None = None
     scitt_timestamp_skew_seconds: int = 0
     resolved_log_public_key_pem: bytes | None = None
@@ -2039,34 +2041,55 @@ def _verify_bundle_scitt_and_quorum(
             and preview_q_sth is not None
             and preview_q_cosigs
             and witness_quorum_policy is not None
+            and state.receipt_doc_parsed is not None
         ):
-            ok_wq_pre, wq_ver_ids, _ = verify_witness_quorum(
-                preview_q_sth,
-                preview_q_cosigs,
-                witness_quorum_policy,
-                log_public_key_pem=cand_log_rec.public_key_bytes(),
-            )
-            if ok_wq_pre and wq_ver_ids:
-                ver_id_set = set(wq_ver_ids)
-                verified_cosig_objs = [c for c in preview_q_cosigs if c.witness_id in ver_id_set]
-                witness_roles_ok = True
-                for vc in verified_cosig_objs:
-                    vc_kid = vc.signature.get("key_id") if isinstance(vc.signature, Mapping) else None
-                    w_ts = datetime.fromtimestamp(vc.cosigned_at_unix, tz=UTC).isoformat()
-                    if trust_root.records_for_role("WITNESS") or (vc_kid and trust_root.record_for_key_id(str(vc_kid)) is not None):
-                        _, w_ver = trust_root.resolve_key_for_role(
-                            "WITNESS",
-                            key_id=str(vc_kid) if vc_kid else None,
-                            trusted_scitt_timestamp_utc=w_ts,
-                            evaluation_time_utc=trust_evaluation_time_utc,
-                        )
-                        if not w_ver.verified:
-                            witness_roles_ok = False
-                            break
-                if witness_roles_ok and verified_cosig_objs:
-                    trusted_witness_ts = datetime.fromtimestamp(
-                        max(c.cosigned_at_unix for c in verified_cosig_objs), tz=UTC
-                    ).isoformat()
+            # Require cryptographic Merkle-root inclusion binding audit_receipt.json into preview_q_sth.root_hash
+            # BEFORE allowing witness cosignatures on preview_q_sth to rescue a revoked SCITT_LOG key.
+            pre_leaf = canonical_json(state.receipt_doc_parsed)
+            pre_root_bound = False
+            if parsed_json_inc is not None and parsed_json_inc.sth.root_hash == preview_q_sth.root_hash:
+                ok_pre_inc, _ = verify_inclusion_proof(
+                    pre_leaf, parsed_json_inc, cand_log_rec.public_key_bytes()
+                )
+                pre_root_bound = ok_pre_inc
+            elif eff_cose_bytes is not None:
+                cose_pre_root = compute_cose_inclusion_root_hex(pre_leaf, eff_cose_bytes)
+                if cose_pre_root is not None and cose_pre_root == preview_q_sth.root_hash:
+                    ok_pre_cose, _ = verify_cose_inclusion_receipt(
+                        pre_leaf,
+                        eff_cose_bytes,
+                        cand_log_rec.public_key_bytes(),
+                        expected_log_id=expected_log_id,
+                    )
+                    pre_root_bound = ok_pre_cose
+            if pre_root_bound:
+                ok_wq_pre, wq_ver_ids, _ = verify_witness_quorum(
+                    preview_q_sth,
+                    preview_q_cosigs,
+                    witness_quorum_policy,
+                    log_public_key_pem=cand_log_rec.public_key_bytes(),
+                )
+                if ok_wq_pre and wq_ver_ids:
+                    ver_id_set = set(wq_ver_ids)
+                    verified_cosig_objs = [c for c in preview_q_cosigs if c.witness_id in ver_id_set]
+                    witness_roles_ok = True
+                    for vc in verified_cosig_objs:
+                        vc_kid = vc.signature.get("key_id") if isinstance(vc.signature, Mapping) else None
+                        w_ts = datetime.fromtimestamp(vc.cosigned_at_unix, tz=UTC).isoformat()
+                        if trust_root.records_for_role("WITNESS") or (vc_kid and trust_root.record_for_key_id(str(vc_kid)) is not None):
+                            _, w_ver = trust_root.resolve_key_for_role(
+                                "WITNESS",
+                                key_id=str(vc_kid) if vc_kid else None,
+                                trusted_scitt_timestamp_utc=w_ts,
+                                evaluation_time_utc=trust_evaluation_time_utc,
+                            )
+                            if not w_ver.verified:
+                                witness_roles_ok = False
+                                break
+                    if witness_roles_ok and verified_cosig_objs:
+                        trusted_witness_ts = datetime.fromtimestamp(
+                            max(c.cosigned_at_unix for c in verified_cosig_objs), tz=UTC
+                        ).isoformat()
 
         log_rec, log_ver = trust_root.resolve_key_for_role(
             "SCITT_LOG",
@@ -2119,6 +2142,7 @@ def _verify_bundle_scitt_and_quorum(
                 else:
                     cose_meta = inspect_cose_inclusion_metadata(eff_cose_bytes)
                     state.verified_cose_meta = cose_meta
+                    state.verified_cose_root_hash = compute_cose_inclusion_root_hex(leaf_canonical, eff_cose_bytes)
                     if (
                         eff_json_scitt_bytes is None
                         and cose_meta_full is not None
@@ -2204,6 +2228,10 @@ def _verify_bundle_scitt_and_quorum(
             if state.verified_cose_meta is not None and (
                 (state.verified_cose_meta[0] is not None and q_sth.log_id != state.verified_cose_meta[0])
                 or q_sth.tree_size != state.verified_cose_meta[1]
+                or (
+                    state.verified_cose_root_hash is not None
+                    and q_sth.root_hash != state.verified_cose_root_hash
+                )
             ):
                 q_local_errs.append(
                     "SCITT quorum split-brain rejected: scitt_quorum.json STH diverges from scitt_receipt.cose"
@@ -2244,7 +2272,9 @@ def _verify_bundle_scitt_and_quorum(
                     errors.extend(q_local_errs)
                 else:
                     state.witness_quorum_status = "VERIFIED"
-                    if state.trusted_scitt_timestamp_utc is None:
+                    # Only promote q_sth.timestamp_utc as T_SCITT when audit_receipt.json was actually proven included
+                    # in q_sth.root_hash (never allow an unincluded historical scitt_quorum.json to anchor a revoked key).
+                    if state.scitt_status == "VERIFIED" and state.trusted_scitt_timestamp_utc is None:
                         state.trusted_scitt_timestamp_utc = q_sth.timestamp_utc
             elif require_witness_quorum:
                 state.witness_quorum_status = "FAILED"

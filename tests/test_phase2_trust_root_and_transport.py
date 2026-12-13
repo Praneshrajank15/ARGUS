@@ -1440,8 +1440,27 @@ def test_bundle_trust_root_full_7morphism_positive_and_fail_closed(tmp_path: Pat
     )
     assert rep_pinned_q.verified and rep_pinned_q.witness_quorum_status == "PINNED_NOT_RECHECKED"
 
-    # Quorum-only T_SCITT fallback (no scitt_receipt.json, only scitt_quorum.json + qpol)
-    rep_q_fallback = verify_bundle_files(
+    # COSE-only + quorum archival verification (no scitt_receipt.json, only scitt_receipt.cose + scitt_quorum.json + qpol)
+    rep_cose_q = verify_bundle_files(
+        narrative_bytes=compiled.narrative_bytes,
+        manifest_bytes=compiled.manifest_bytes,
+        signatures_bytes=compiled.signatures_bytes,
+        audit_receipt_bytes=compiled.audit_receipt_bytes,
+        salts_bytes=compiled.salts_bytes,
+        policy_pack_bytes=compiled.policy_pack_bytes,
+        approval_bytes=approval_doc_bytes,
+        scitt_cose_bytes=compiled.scitt_inclusion_proof.cose_receipt_bytes,
+        scitt_quorum_bytes=quorum_bytes,
+        witness_quorum_policy=qpol,
+        trust_root=trust_root,
+        allow_exact_policy_fallback=True,
+        trust_evaluation_time_utc="2031-06-16T00:00:00Z",
+    )
+    assert rep_cose_q.verified and rep_cose_q.witness_quorum_status == "VERIFIED"
+
+    # Quorum-only WITHOUT any SCITT inclusion proof MUST fail closed on expired 2026 keys in 2031
+    # (prevents unincluded historical scitt_quorum.json replay from resurrecting expired/revoked keys)
+    rep_q_only = verify_bundle_files(
         narrative_bytes=compiled.narrative_bytes,
         manifest_bytes=compiled.manifest_bytes,
         signatures_bytes=compiled.signatures_bytes,
@@ -1455,7 +1474,7 @@ def test_bundle_trust_root_full_7morphism_positive_and_fail_closed(tmp_path: Pat
         allow_exact_policy_fallback=True,
         trust_evaluation_time_utc="2031-06-16T00:00:00Z",
     )
-    assert rep_q_fallback.verified and rep_q_fallback.witness_quorum_status == "VERIFIED"
+    assert not rep_q_only.verified
 
     # Unkeyed tampered quorum digest fails closed even without witness_quorum_policy
     bad_q_doc = json.loads(quorum_bytes.decode("utf-8"))

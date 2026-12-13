@@ -331,10 +331,15 @@ def _evaluate_record_temporal_validity(
     )
 
     # Anti-Backdating Law (M287 target): revoked keys NEVER pass on self-asserted timestamps alone.
-    # For a revoked SCITT_LOG key itself, only an independent WITNESS quorum timestamp strictly
+    # For a revoked SCITT_LOG key itself, only an independent (unrevoked) WITNESS quorum timestamp strictly
     # prior to revocation can establish pre-compromise validity (never the log's own STH clock).
+    # A revoked WITNESS key itself has no higher external timestamping authority and MUST always fail closed.
     if revoked_at is not None:
-        anchor_dt = witness_dt if required_role == "SCITT_LOG" else scitt_dt
+        anchor_dt = (
+            None
+            if required_role == "WITNESS"
+            else (witness_dt if required_role == "SCITT_LOG" else scitt_dt)
+        )
         if anchor_dt is None:
             return TrustVerificationVerdict(
                 verified=False,
@@ -345,11 +350,15 @@ def _evaluate_record_temporal_validity(
                 anchor_timestamp_utc=None,
                 anchored_by_scitt=False,
                 detail=(
-                    f"Key '{rec.key_id}' was revoked at {rec.revoked_at_utc}; historical validity "
+                    f"Key '{rec.key_id}' was revoked at {rec.revoked_at_utc}; "
                     + (
-                        "for a revoked SCITT_LOG key requires an independent WITNESS quorum timestamp strictly prior to revocation"
-                        if required_role == "SCITT_LOG"
-                        else "requires an independent SCITT log timestamp strictly prior to revocation"
+                        "revoked WITNESS keys cannot self-anchor pre-revocation cosignatures"
+                        if required_role == "WITNESS"
+                        else (
+                            "historical validity for a revoked SCITT_LOG key requires an independent WITNESS quorum timestamp strictly prior to revocation"
+                            if required_role == "SCITT_LOG"
+                            else "historical validity requires an independent SCITT log timestamp strictly prior to revocation"
+                        )
                     )
                 ),
             )
@@ -602,11 +611,16 @@ class InstitutionalTrustRoot:
         recs = tuple(KeyGovernanceRecord.from_dict(r) for r in raw_recs)
         raw_sig = data.get("signature")
         sig = {str(k): str(v) for k, v in raw_sig.items()} if isinstance(raw_sig, Mapping) else None
+        raw_issued = str(data["issued_at_utc"])
+        try:
+            parse_utc_timestamp(raw_issued)
+        except Exception as exc:
+            raise TrustRootError(f"Invalid InstitutionalTrustRoot issued_at_utc {raw_issued!r}: {exc}") from exc
         return cls(
             trust_root_version=str(data["trust_root_version"]),
             trust_root_id=str(data.get("trust_root_id") or ""),
             institution_id=str(data["institution_id"]),
-            issued_at_utc=str(data["issued_at_utc"]),
+            issued_at_utc=raw_issued,
             enforce_separation_of_duties=bool(data.get("enforce_separation_of_duties", True)),
             records=recs,
             trust_root_digest=str(data.get("trust_root_digest") or ""),
@@ -802,6 +816,10 @@ def verify_institutional_trust_root(
         errors.append(
             f"Unsupported trust_root_version {tr.trust_root_version!r} (expected {TRUST_ROOT_VERSION!r})"
         )
+    try:
+        parse_utc_timestamp(tr.issued_at_utc)
+    except Exception as exc:
+        errors.append(f"Invalid InstitutionalTrustRoot issued_at_utc {tr.issued_at_utc!r}: {exc}")
     recomputed = canonical_digest(tr.body_dict(), domain=TRUST_ROOT_DIGEST_DOMAIN)
     if tr.trust_root_digest != recomputed:
         errors.append(

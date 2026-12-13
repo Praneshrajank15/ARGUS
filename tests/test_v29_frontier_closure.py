@@ -298,9 +298,31 @@ def test_m297_m298_m299_trust_root_causal_floor_rotated_scitt_and_spki_sod() -> 
     )
     assert v_rot_log.verified and v_rot_log.code == "OK"
 
-    # M299: SPKI-component SoD MUST reject sharing the Ed25519 subkey of a Hybrid COMPILER as MLRO_REVIEWER
+    # M299: SPKI-component deduplication MUST reject sharing the Ed25519 subkey of a Hybrid key
+    # across BOTH compatible roles (direct seen_kids check, independent of SoD) and incompatible roles (SoD).
     if is_mldsa65_available():
         hyb = HybridEd25519MLDSA65Signer.generate()
+        with pytest.raises(TrustRootError, match="Duplicate key_id"):
+            InstitutionalTrustRoot.build(
+                "BANK-M299-COMPAT",
+                records=[
+                    KeyGovernanceRecord.create(
+                        public_key_pem=hyb.public_key_pem(),
+                        principal_id="svc-compiler-hyb",
+                        allowed_roles=("COMPILER",),
+                        valid_from_utc="2026-01-01T00:00:00Z",
+                    ),
+                    KeyGovernanceRecord.create(
+                        public_key_pem=hyb.ed25519_public_key_pem(),
+                        principal_id="svc-sql-ed",
+                        allowed_roles=("SQL_PROVER",),
+                        valid_from_utc="2026-01-01T00:00:00Z",
+                    ),
+                ],
+                issued_at_utc="2026-06-01T00:00:00Z",
+                enforce_separation_of_duties=False,
+                root_signer=gov,
+            )
         with pytest.raises(TrustRootError, match="Duplicate key_id|SOD_"):
             InstitutionalTrustRoot.build(
                 "BANK-M299-SOD",
@@ -823,6 +845,27 @@ def test_m306_evm_receipt_replay_and_pacs002_amount_free_anchor() -> None:
     assert cert.status == "FAILED"
     assert any(v.code == "EVM_DUPLICATE_RECEIPT_REPLAY" for v in cert.violations)
 
+    # Amount-free pacs.002 status report alone MUST NOT satisfy require_no_unanchored_ledger_rows=True
+    from argus_verify.adapters.iso20022 import parse_iso20022_pacs002
+
+    pacs002_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.002.001.12"><FIToFIPmtStsRpt>'
+        b"<GrpHdr><MsgId>MSG-P2-M306</MsgId><CreDtTm>2026-06-10T10:02:00Z</CreDtTm></GrpHdr>"
+        b"<TxInfAndSts><StsId>STS-1</StsId><OrgnlEndToEndId>TX-1</OrgnlEndToEndId>"
+        b"<OrgnlTxId>TX-1</OrgnlTxId><TxSts>ACSC</TxSts></TxInfAndSts>"
+        b"</FIToFIPmtStsRpt></Document>"
+    )
+    pacs002 = parse_iso20022_pacs002(pacs002_xml)
+    led_wire = _minimal_structuring_ledger("ns_m306_p2")
+    cert_p2 = prove_upstream_settlement_completeness(
+        led_wire,
+        pacs002_batches=[pacs002],
+        require_no_unanchored_ledger_rows=True,
+    )
+    assert cert_p2.status == "FAILED"
+    assert any(v.code == "UPSTREAM_PHANTOM_UNANCHORED_ROW" for v in cert_p2.violations)
+
 
 def test_m307_ps01_duplicate_collateral_and_redemption_currency() -> None:
     """Kill M307: OCC Part 15 Form PS-01 rejects duplicate holding_id/CUSIP and redemption currency mismatch."""
@@ -1014,3 +1057,228 @@ def test_m310_sidecar_pqc_log_continuity_host_guard_and_zero_pii_telemetry(tmp_p
     # Witness quorum verification stays intact
     w1 = SCITTWitness("w-m310", Ed25519Signer.generate())
     assert WitnessQuorumPolicy("pol-m310", 1, (w1.descriptor(),)).threshold == 1
+
+
+def test_audit_blocker1_cose_quorum_root_binding_unincluded_quorum_and_revoked_witness() -> None:
+    """Close Independent Audit BLOCKER-1: COSE-only split-view, unincluded quorum, and revoked witness self-backdating."""
+    from argus_verify.bundle import BUNDLE_QUORUM_DOMAIN
+    from argus_verify.canonical import canonical_digest
+
+    gov = Ed25519Signer.generate()
+    comp = Ed25519Signer.generate()
+    log_s = Ed25519Signer.generate()
+    wit_s = Ed25519Signer.generate()
+    w1 = SCITTWitness("w-blk1", wit_s)
+    qpol = WitnessQuorumPolicy("qpol-blk1", 1, (w1.descriptor(),))
+
+    # Legitimate pre-revocation log & witnessed STH (tree_size=1)
+    tlog_honest = TransparencyLog("log-blk1", log_s)
+    led = _minimal_structuring_ledger("ns_blk1")
+    prop_honest = _clean_proposal(case_id="CASE-HONEST")
+    compile_signed_bundle(prop_honest, led, comp, compiled_at_utc="2026-06-01T10:00:00Z", transparency_log=tlog_honest)
+    honest_sth = tlog_honest.current_sth(timestamp_utc="2026-06-01T10:00:00Z")
+    honest_cosig = w1.cosign_sth(honest_sth, log_public_key_pem=log_s.public_key_pem(), cosigned_at_unix=1_780_308_000)
+
+    # Attacker forks a split-view log with the SAME (log_id, tree_size=1) but DIFFERENT root_hash for a forged bundle
+    tlog_fork = TransparencyLog("log-blk1", log_s)
+    prop_forged = _clean_proposal(case_id="CASE-FORGED-SPLIT")
+    bun_forged = compile_signed_bundle(
+        prop_forged, led, comp, compiled_at_utc="2026-06-01T10:00:00Z", transparency_log=tlog_fork
+    )
+    assert bun_forged.scitt_inclusion_proof is not None
+    assert bun_forged.scitt_inclusion_proof.cose_receipt_bytes is not None
+    assert bun_forged.scitt_inclusion_proof.sth.root_hash != honest_sth.root_hash
+
+    q_body = {
+        "bundle_id": bun_forged.bundle_id,
+        "payload_digest": bun_forged.payload_digest,
+        "sth": honest_sth.to_dict(),
+        "witness_cosignatures": [honest_cosig.to_dict()],
+    }
+    q_bytes = canonical_json({**q_body, "quorum_digest": canonical_digest(q_body, domain=BUNDLE_QUORUM_DOMAIN)})
+
+    # 1a. COSE-only split-view with revoked COMPILER & revoked SCITT_LOG MUST fail closed!
+    tr_rev_all = InstitutionalTrustRoot.build(
+        "BANK-BLK1",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=comp.public_key_pem(),
+                principal_id="svc-comp",
+                allowed_roles=("COMPILER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                revoked_at_utc="2026-06-10T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=log_s.public_key_pem(),
+                principal_id="svc-log",
+                allowed_roles=("SCITT_LOG",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                revoked_at_utc="2026-06-10T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=wit_s.public_key_pem(),
+                principal_id="svc-wit",
+                allowed_roles=("WITNESS",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+    rep_split = verify_bundle_files(
+        narrative_bytes=bun_forged.narrative_bytes,
+        manifest_bytes=bun_forged.manifest_bytes,
+        signatures_bytes=bun_forged.signatures_bytes,
+        fincen_xml_bytes=bun_forged.fincen_xml_bytes,
+        audit_receipt_bytes=bun_forged.audit_receipt_bytes,
+        scitt_cose_bytes=bun_forged.scitt_inclusion_proof.cose_receipt_bytes,
+        scitt_quorum_bytes=q_bytes,
+        witness_quorum_policy=qpol,
+        require_scitt=True,
+        require_witness_quorum=True,
+        trust_root=tr_rev_all,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-15T00:00:00Z",
+    )
+    assert not rep_split.verified
+    assert rep_split.scitt_log_status == "NOT_VERIFIED_LOG_KEY_NOT_SUPPLIED" or rep_split.witness_quorum_status == "FAILED"
+
+    # 1b. Quorum-only bundle (NO scitt_receipt.json and NO scitt_receipt.cose) MUST NOT anchor a revoked COMPILER!
+    tr_rev_comp = InstitutionalTrustRoot.build(
+        "BANK-BLK1B",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=comp.public_key_pem(),
+                principal_id="svc-comp",
+                allowed_roles=("COMPILER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                revoked_at_utc="2026-06-10T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=log_s.public_key_pem(),
+                principal_id="svc-log",
+                allowed_roles=("SCITT_LOG",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=wit_s.public_key_pem(),
+                principal_id="svc-wit",
+                allowed_roles=("WITNESS",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+    rep_qonly = verify_bundle_files(
+        narrative_bytes=bun_forged.narrative_bytes,
+        manifest_bytes=bun_forged.manifest_bytes,
+        signatures_bytes=bun_forged.signatures_bytes,
+        fincen_xml_bytes=bun_forged.fincen_xml_bytes,
+        audit_receipt_bytes=bun_forged.audit_receipt_bytes,
+        scitt_quorum_bytes=q_bytes,
+        witness_quorum_policy=qpol,
+        require_scitt=False,
+        trust_root=tr_rev_comp,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-15T00:00:00Z",
+    )
+    assert not rep_qonly.verified
+    assert any("TRUST_KEY_REVOKED_OR_UNANCHORED" in e for e in rep_qonly.errors)
+
+    # 1c. Revoked WITNESS key MUST NEVER pass by backdating its own cosigned_at_unix!
+    tr_rev_wit = InstitutionalTrustRoot.build(
+        "BANK-BLK1C",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=wit_s.public_key_pem(),
+                principal_id="svc-wit",
+                allowed_roles=("WITNESS",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                revoked_at_utc="2026-06-10T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+    _, w_ver = tr_rev_wit.resolve_key_for_role(
+        "WITNESS",
+        key_id=wit_s.key_id,
+        trusted_scitt_timestamp_utc="2026-06-01T10:00:00Z",
+        evaluation_time_utc="2026-06-15T00:00:00Z",
+    )
+    assert not w_ver.verified and w_ver.code == "TRUST_KEY_REVOKED_OR_UNANCHORED"
+
+
+def test_audit_blocker4_unsigned_dossier_and_subartifacts_fail_closed_under_trust_root() -> None:
+    """Close Independent Audit BLOCKER-4: unsigned dossiers & sub-artifacts fail closed when trust_root governs those roles."""
+    from argus_verify.dossier import compile_mrm_examination_dossier, verify_mrm_examination_dossier
+    from argus_verify.policy import us_bsa_institutional_policy_pack
+
+    gov = Ed25519Signer.generate()
+    dos_s = Ed25519Signer.generate()
+    q_s = Ed25519Signer.generate()
+    pack = us_bsa_institutional_policy_pack()
+
+    tr = InstitutionalTrustRoot.build(
+        "BANK-BLK4",
+        records=[
+            KeyGovernanceRecord.create(
+                public_key_pem=dos_s.public_key_pem(),
+                principal_id="svc-mrm-dos",
+                allowed_roles=("MRM_DOSSIER_SIGNER",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                public_key_pem=q_s.public_key_pem(),
+                principal_id="svc-queue-aud",
+                allowed_roles=("QUEUE_AUDITOR",),
+                valid_from_utc="2026-01-01T00:00:00Z",
+            ),
+        ],
+        issued_at_utc="2026-06-15T00:00:00Z",
+        root_signer=gov,
+    )
+    unsigned_dos = compile_mrm_examination_dossier(
+        institution_id="BANK-BLK4",
+        policy_pack=pack,
+        audience="INTERNAL_MRM_VALIDATOR",
+    )
+    ok_d, errs_d, _ = verify_mrm_examination_dossier(
+        unsigned_dos,
+        trust_root=tr,
+        governance_root_public_key_pem=gov.public_key_pem(),
+        trust_evaluation_time_utc="2026-06-15T00:00:00Z",
+    )
+    assert not ok_d and any("unsigned" in e.lower() for e in errs_d)
+
+
+def test_audit_blocker5_malformed_host_origin_403_strict_v1_telemetry_and_reserved_ipv6() -> None:
+    """Close Independent Audit BLOCKER-5: malformed Host/Origin returns 403 (no 500), unknown /v1/* collapses to /v1/{unknown}."""
+    app = create_sidecar_app()
+    client = TestClient(app)
+
+    r_bad_host = client.get("/v1/public-key", headers={"Host": "[invalid", "X-Request-ID": "req-malformed-host"})
+    assert r_bad_host.status_code == 403
+    assert r_bad_host.json()["error_code"] == "UNTRUSTED_HOST_HEADER"
+    assert r_bad_host.headers["x-request-id"] == "req-malformed-host"
+
+    r_bad_origin = client.post(
+        "/mcp",
+        headers={"Origin": "http://[invalid", "X-Request-ID": "req-malformed-origin"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    assert r_bad_origin.status_code == 403
+    assert r_bad_origin.json()["error_code"] == "UNTRUSTED_ORIGIN_HEADER"
+
+    r_pii_404 = client.get("/v1/SAR/JohnDoe_SSN_999")
+    assert r_pii_404.status_code == 404
+    rt = client.get("/v1/telemetry/runtime").json()
+    assert rt["bsa_tipping_off_redacted"] is True
+    assert "JohnDoe_SSN_999" not in str(rt)
+    assert any(err["route_bucket"] == "/v1/{unknown}" for err in rt["recent_errors"])
+
+    # Reserved IPv6 addresses (deprecated IPv4-compatible & SIIT) MUST fail closed even with allow_private_network=True
+    for reserved_addr in ("::169.254.169.254", "::ffff:0:169.254.169.254"):
+        with pytest.raises(LLMAdapterConfigError):
+            _validate_ip_address(reserved_addr, allow_loopback=True, allow_private_network=True)
