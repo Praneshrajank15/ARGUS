@@ -27,11 +27,20 @@ from scripts.pre_commit_guard import MODULE_STRATA, check_architecture_invariant
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_ROOT = REPO_ROOT / "argus_verify"
+_PKG_AST_CACHE: dict[Path, tuple[str, ast.Module]] = {}
+
+
+def _get_pkg_ast_cache() -> dict[Path, tuple[str, ast.Module]]:
+    if not _PKG_AST_CACHE:
+        for py_file in sorted(PKG_ROOT.rglob("*.py")):
+            src = py_file.read_text(encoding="utf-8")
+            _PKG_AST_CACHE[py_file] = (src, ast.parse(src, filename=str(py_file)))
+    return _PKG_AST_CACHE
 
 
 def test_zero_runtime_import_cycles_and_strict_strata_dag() -> None:
     """Prove 0 Tarjan SCCs > 1 (top-level + lazy) and 0 upward stratum imports across argus_verify."""
-    violations = check_architecture_invariants(REPO_ROOT)
+    violations = check_architecture_invariants(REPO_ROOT, preparsed=_get_pkg_ast_cache())
     assert violations == [], f"Architectural DAG/bijection violations: {violations}"
     assert len(MODULE_STRATA) >= 59
 
@@ -68,24 +77,18 @@ def test_sdk_lazy_export_and_type_checking_bijection() -> None:
             sys.executable,
             "-B",
             "-c",
-            "import argus_verify; print(len(argus_verify._EAGER_IMPORTED_SUBMODULES))",
+            (
+                "import argus_verify; "
+                "assert len(argus_verify._EAGER_IMPORTED_SUBMODULES) == 0, argus_verify._EAGER_IMPORTED_SUBMODULES; "
+                "import argus_verify.replay; "
+                "assert callable(argus_verify.replay); "
+                "print('0:OK')"
+            ),
         ],
         cwd=str(REPO_ROOT),
         text=True,
     ).strip()
-    assert out == "0", f"Cold import eagerly imported submodules: {out}"
-
-    replay_check = subprocess.check_output(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            "import argus_verify, argus_verify.replay; assert callable(argus_verify.replay); print('OK')",
-        ],
-        cwd=str(REPO_ROOT),
-        text=True,
-    ).strip()
-    assert replay_check == "OK"
+    assert out == "0:OK", f"Cold import / replay callable check failed: {out}"
 
 
 def test_single_confidentiality_authority_no_split_guards() -> None:
@@ -409,12 +412,56 @@ def test_surface_parity_kernel_budget_dynamic_routes_and_mcp_bounded_sessions() 
 
 
 def test_all_compliance_mutants_statically_competent() -> None:
-    """Fast (< 0.3s) static check proving 100% of MUTANTS hit uniquely and compile cleanly."""
+    """Fast (< 0.5s) static check proving 100% of MUTANTS hit uniquely and compile cleanly."""
+    import bisect
+
     from scripts.mutation_gate import MUTANTS
+
+    def _compile_mutant_slice(
+        src: str,
+        lines: list[str],
+        line_offsets: list[int],
+        top_spans: list[tuple[int, int]],
+        target: str,
+        replacement: str,
+        filename: str,
+    ) -> None:
+        pos = src.index(target)
+        end_pos = pos + len(target)
+        start_line = bisect.bisect_right(line_offsets, pos)
+        end_line = bisect.bisect_right(line_offsets, max(pos, end_pos - 1))
+        lo_line: int | None = None
+        hi_line: int | None = None
+        for span_start, span_end in top_spans:
+            if span_end < start_line:
+                continue
+            if span_start > end_line:
+                break
+            lo_line = span_start if lo_line is None else min(lo_line, span_start)
+            hi_line = span_end if hi_line is None else max(hi_line, span_end)
+        if lo_line is not None and hi_line is not None:
+            snippet = "".join(lines[lo_line - 1 : hi_line])
+            if target in snippet:
+                ast.parse(snippet.replace(target, replacement, 1), filename=filename)
+                return
+        ast.parse(src.replace(target, replacement, 1), filename=filename)
+
+    # Negative check proving malformed mutated slices reliably raise SyntaxError
+    with pytest.raises(SyntaxError):
+        _compile_mutant_slice(
+            "def ok():\n    return 1\n",
+            ["def ok():\n", "    return 1\n"],
+            [0, 10],
+            [(1, 2)],
+            "return 1",
+            "return (((",
+            "<negative-syntax-probe>",
+        )
 
     seen_ids: set[str] = set()
     failures: list[str] = []
-    source_cache: dict[str, str] = {}
+    pkg_cache = _get_pkg_ast_cache()
+    parsed_cache: dict[str, tuple[str, list[str], list[int], list[tuple[int, int]]]] = {}
 
     for m in MUTANTS:
         if m.mutant_id in seen_ids:
@@ -427,16 +474,33 @@ def test_all_compliance_mutants_statically_competent() -> None:
             failures.append(f"{m.mutant_id}: module file missing for {m.module}")
             continue
         key = str(mod_path)
-        if key not in source_cache:
-            source_cache[key] = mod_path.read_text(encoding="utf-8")
-        src = source_cache[key]
+        if key not in parsed_cache:
+            cached = pkg_cache.get(mod_path)
+            if cached is not None:
+                src_txt, mod_ast = cached
+            else:
+                src_txt = mod_path.read_text(encoding="utf-8")
+                mod_ast = ast.parse(src_txt, filename=key)
+            lines_list = src_txt.splitlines(keepends=True)
+            offsets: list[int] = []
+            cur_off = 0
+            for ln in lines_list:
+                offsets.append(cur_off)
+                cur_off += len(ln)
+            spans: list[tuple[int, int]] = []
+            for stmt in mod_ast.body:
+                decs = getattr(stmt, "decorator_list", ())
+                s_ln = min([stmt.lineno, *(d.lineno for d in decs)])
+                e_ln = stmt.end_lineno or stmt.lineno
+                spans.append((s_ln, e_ln))
+            parsed_cache[key] = (src_txt, lines_list, offsets, spans)
+        src, lines_list, offsets, spans = parsed_cache[key]
         hits = src.count(m.target)
         if hits != 1:
             failures.append(f"{m.mutant_id} ({m.module}): target matched {hits} times (expected 1)")
             continue
-        mutated = src.replace(m.target, m.replacement, 1)
         try:
-            ast.parse(mutated, filename=key)
+            _compile_mutant_slice(src, lines_list, offsets, spans, m.target, m.replacement, key)
         except SyntaxError as exc:
             failures.append(f"{m.mutant_id} ({m.module}): mutated source SyntaxError: {exc}")
 
@@ -445,13 +509,14 @@ def test_all_compliance_mutants_statically_competent() -> None:
 
 
 def test_phase2_complexity_ceiling_kernel_adoption_and_single_owner_trace_codes() -> None:
-    """Enforce ADR-013 & ADR-014: 0 functions >= 800 LOC, 4-surface kernel.py, single-owner trace codes."""
+    """Enforce ADR-013 & ADR-014: 0 functions >= 600 LOC, 4-surface kernel.py, single-owner trace codes."""
     from scripts.pre_commit_guard import FORBIDDEN_SURFACE_COERCION_HELPERS, MAX_FUNCTION_LOC
 
+    assert MAX_FUNCTION_LOC <= 600
+
+    pkg_cache = _get_pkg_ast_cache()
     over_limit: list[str] = []
-    for py_file in sorted(PKG_ROOT.rglob("*.py")):
-        src = py_file.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(py_file))
+    for py_file, (_src, tree) in pkg_cache.items():
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno is not None:
                 loc = node.end_lineno - node.lineno + 1
@@ -460,7 +525,7 @@ def test_phase2_complexity_ceiling_kernel_adoption_and_single_owner_trace_codes(
     assert over_limit == [], f"Functions exceeding {MAX_FUNCTION_LOC}-LOC ceiling: {over_limit}"
 
     for surf_file in ("server.py", "mcp_server.py"):
-        surf_tree = ast.parse((PKG_ROOT / surf_file).read_text(encoding="utf-8"))
+        _, surf_tree = pkg_cache[PKG_ROOT / surf_file]
         defined = {
             n.name for n in ast.walk(surf_tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
@@ -468,10 +533,10 @@ def test_phase2_complexity_ceiling_kernel_adoption_and_single_owner_trace_codes(
         assert clones == [], f"Forbidden private coercion clones in {surf_file}: {clones}"
 
     for surf_file in ("__init__.py", "cli.py", "server.py", "mcp_server.py"):
-        surf_src = (PKG_ROOT / surf_file).read_text(encoding="utf-8")
+        surf_src, _ = pkg_cache[PKG_ROOT / surf_file]
         assert ".kernel" in surf_src, f"Surface {surf_file} does not import argus_verify.kernel"
 
-    bundle_src = (PKG_ROOT / "bundle.py").read_text(encoding="utf-8")
+    bundle_src, _ = pkg_cache[PKG_ROOT / "bundle.py"]
     assert "TRAJECTORY_VIOLATION_CODES" in bundle_src
     assert "_trace_viol_codes" not in bundle_src
 

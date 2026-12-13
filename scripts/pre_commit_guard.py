@@ -23,7 +23,7 @@ import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -111,7 +111,7 @@ REQUIRED_CORE_DEPS: tuple[str, ...] = (
 )
 
 CLAUDE_MD_MAX_LINES: int = 79
-MAX_FUNCTION_LOC: int = 800
+MAX_FUNCTION_LOC: int = 600
 KERNEL_SURFACES: tuple[str, ...] = (
     "argus_verify",
     "argus_verify.cli",
@@ -442,70 +442,59 @@ def _module_name_for_path(path: Path, repo_root: Path) -> str:
     return ".".join(parts)
 
 
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    if isinstance(test, ast.BoolOp):
+        return any(_is_type_checking_guard(v) for v in test.values)
+    return False
+
+
 def _walk_runtime_imports(
     nodes: list[ast.stmt],
     *,
     me: str,
-    py_file: Path,
-    repo_root: Path,
+    pkg_parts: tuple[str, ...],
+    known_modules: frozenset[str],
     adj: dict[str, set[str]],
-    bypasses: list[str],
 ) -> None:
-    for node in nodes:
-        if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
-            continue
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith("argus_verify") and alias.name != me:
-                    adj[me].add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            base = node.module or ""
-            if node.level > 0:
-                pkg_parts = list(py_file.resolve().relative_to(repo_root.resolve()).parent.parts)
-                if node.level > 1:
-                    pkg_parts = pkg_parts[: -(node.level - 1)]
-                full = ".".join(pkg_parts + ([base] if base else []))
-            else:
-                full = base
-            if full.startswith("argus_verify"):
+    stack: list[list[ast.stmt]] = [nodes]
+    while stack:
+        cur = stack.pop()
+        for node in cur:
+            if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+                continue
+            if isinstance(node, ast.Import):
                 for alias in node.names:
-                    cand = f"{full}.{alias.name}"
-                    cand_py = repo_root.joinpath(*cand.split(".")).with_suffix(".py")
-                    cand_pkg = repo_root.joinpath(*cand.split(".")) / "__init__.py"
-                    target = cand if (cand_py.exists() or cand_pkg.exists()) else full
-                    if target != me:
-                        adj[me].add(target)
-        if me != "argus_verify":
-            for sub in ast.walk(node):
-                if (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Attribute)
-                    and sub.func.attr == "import_module"
-                    and sub.args
-                    and isinstance(sub.args[0], ast.Constant)
-                    and isinstance(sub.args[0].value, str)
-                    and (
-                        sub.args[0].value.startswith("argus_verify")
-                        or sub.args[0].value.startswith(".")
-                    )
-                ):
-                    bypasses.append(f"{me}:{sub.lineno} dynamic import_module({sub.args[0].value!r})")
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            _walk_runtime_imports(
-                node.body, me=me, py_file=py_file, repo_root=repo_root, adj=adj, bypasses=bypasses
-            )
-        else:
-            for attr in ("body", "orelse", "finalbody", "handlers"):
-                child_list = getattr(node, attr, None)
-                if isinstance(child_list, list):
-                    _walk_runtime_imports(
-                        [c for c in child_list if isinstance(c, ast.stmt)],
-                        me=me,
-                        py_file=py_file,
-                        repo_root=repo_root,
-                        adj=adj,
-                        bypasses=bypasses,
-                    )
+                    if alias.name.startswith("argus_verify") and alias.name != me:
+                        adj[me].add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level > 0:
+                    rel_parts = pkg_parts[: -(node.level - 1)] if node.level > 1 else pkg_parts
+                    full = ".".join((*rel_parts, base) if base else rel_parts)
+                else:
+                    full = base
+                if full.startswith("argus_verify"):
+                    for alias in node.names:
+                        cand = f"{full}.{alias.name}"
+                        target = cand if cand in known_modules else full
+                        if target != me:
+                            adj[me].add(target)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                stack.append(node.body)
+            else:
+                for attr in ("body", "orelse", "finalbody", "handlers"):
+                    child_list = getattr(node, attr, None)
+                    if isinstance(child_list, list) and child_list:
+                        if attr == "handlers":
+                            for h in child_list:
+                                if isinstance(h, ast.ExceptHandler) and h.body:
+                                    stack.append(h.body)
+                        else:
+                            stack.append(child_list)
 
 
 def _tarjan_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
@@ -548,7 +537,11 @@ def _tarjan_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
     return result
 
 
-def check_architecture_invariants(repo_root: Path = REPO_ROOT) -> list[str]:
+def check_architecture_invariants(
+    repo_root: Path = REPO_ROOT,
+    *,
+    preparsed: Mapping[Path, tuple[str, ast.Module]] | None = None,
+) -> list[str]:
     """Enforce zero-cycle S0..S6 DAG, single confidentiality authority, and SDK export bijection."""
     pkg_root = repo_root / "argus_verify"
     if not pkg_root.is_dir():
@@ -557,19 +550,39 @@ def check_architecture_invariants(repo_root: Path = REPO_ROOT) -> list[str]:
     adj: dict[str, set[str]] = collections.defaultdict(set)
     bypasses: list[str] = []
 
-    for py_file in sorted(pkg_root.rglob("*.py")):
-        me = _module_name_for_path(py_file, repo_root)
+    resolved_root = repo_root.resolve()
+    py_files = sorted(pkg_root.rglob("*.py"))
+    file_entries: list[tuple[Path, str, tuple[str, ...]]] = []
+    for py_file in py_files:
+        rel = py_file.resolve().relative_to(resolved_root)
+        parts = list(rel.with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        me = ".".join(parts)
+        file_entries.append((py_file, me, tuple(rel.parent.parts)))
+    known_modules = frozenset(me for _, me, _ in file_entries)
+
+    for py_file, me, pkg_parts in file_entries:
         adj.setdefault(me, set())
-        src = py_file.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(py_file))
+        cached = preparsed.get(py_file) if preparsed is not None else None
+        if cached is not None:
+            src, tree = cached
+        else:
+            src = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(py_file))
         _walk_runtime_imports(
-            tree.body, me=me, py_file=py_file, repo_root=repo_root, adj=adj, bypasses=bypasses
+            tree.body,
+            me=me,
+            pkg_parts=pkg_parts,
+            known_modules=known_modules,
+            adj=adj,
         )
         if py_file.name != "confidentiality.py" and _SPLIT_CONFIDENTIALITY_TABLE_RE.search(src):
             violations.append(
                 f"SINGLE_CONFIDENTIALITY_AUTHORITY_VIOLATION: ad-hoc salt/key guard table in {py_file}"
             )
-        # ADR-014: AST Complexity Ceiling (MAX_FUNCTION_LOC = 800, zero exemptions across argus_verify)
+        # Single-pass AST walk for complexity ceiling, forbidden surface clones, and dynamic import bypasses
+        check_dyn_import = me != "argus_verify" and "import_module" in src
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno is not None:
                 fn_loc = node.end_lineno - node.lineno + 1
@@ -581,6 +594,20 @@ def check_architecture_invariants(repo_root: Path = REPO_ROOT) -> list[str]:
                     violations.append(
                         f"HEXAGONAL_KERNEL_COERCION_CLONE_FORBIDDEN: {me}::{node.name} must delegate to argus_verify.kernel"
                     )
+            elif (
+                check_dyn_import
+                and isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "import_module"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and (
+                    node.args[0].value.startswith("argus_verify")
+                    or node.args[0].value.startswith(".")
+                )
+            ):
+                bypasses.append(f"{me}:{node.lineno} dynamic import_module({node.args[0].value!r})")
         # ADR-014: Single-owner TRAJECTORY_VIOLATION_CODES in trajectory.py (no duplicate literal in bundle.py)
         if me == "argus_verify.bundle" and "_trace_viol_codes" in src:
             violations.append(

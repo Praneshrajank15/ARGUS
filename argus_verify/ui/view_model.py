@@ -1041,132 +1041,18 @@ def _summarize_claim(claim: Mapping[str, Any]) -> str:
     return op
 
 
-def build_inspector_view_model(
-    artifact: SealedInspectorArtifact,
-    *,
-    salts_bytes_for_audit_only: bytes | None = None,
-) -> InspectorViewModel:
-    """Run live cryptographic verification on `artifact` and build an immutable zero-salt `InspectorViewModel`."""
-    if artifact.archive_security_error is not None:
-        audit = OfflineAuditReport(
-            verified=False,
-            payload_digest="",
-            ledger_digest="",
-            field_merkle_root="",
-            compiler_signature_status="FAILED",
-            reviewer_signature_status="NOT_CHECKED",
-            scitt_log_status="NOT_CHECKED",
-            claim_verification_status="FAILED",
-            fincen_xml_status="NOT_CHECKED",
-            provenance_status="NOT_CHECKED",
-            provenance_files_checked=0,
-            claims_checked=0,
-            classification="UNKNOWN",
-            disposition="UNKNOWN",
-            errors=[f"ZIP archive security violation: {artifact.archive_security_error}"],
-            verification_limits="Archive rejected by hardened ZIP intake perimeter before parsing.",
-        )
-        manifest: dict[str, Any] = {}
-        signatures: dict[str, Any] = {}
-        audit_receipt: dict[str, Any] = {}
-        approval_doc: dict[str, Any] = {}
-        scitt_json_doc: dict[str, Any] = {}
-        scitt_quorum_doc: dict[str, Any] = {}
-        policy_pack_obj: BankPolicyPack | None = None
-    else:
-        audit = verify_bundle_files(
-            narrative_bytes=artifact.narrative_bytes,
-            manifest_bytes=artifact.manifest_bytes,
-            signatures_bytes=artifact.signatures_bytes,
-            fincen_xml_bytes=artifact.fincen_xml_bytes,
-            approval_bytes=artifact.approval_bytes,
-            audit_receipt_bytes=artifact.audit_receipt_bytes,
-            scitt_receipt_bytes=artifact.scitt_receipt_bytes,
-            scitt_cose_bytes=artifact.scitt_cose_bytes,
-            scitt_statement_bytes=artifact.scitt_statement_bytes,
-            scitt_quorum_bytes=artifact.scitt_quorum_bytes,
-            policy_pack_bytes=artifact.policy_pack_bytes,
-            salts_bytes=salts_bytes_for_audit_only,
-            compiler_public_key_pem=artifact.compiler_public_key_pem,
-            reviewer_public_key_pem=artifact.reviewer_public_key_pem,
-            log_public_key_pem=artifact.log_public_key_pem,
-            sql_public_key_pem=artifact.sql_public_key_pem,
-            settlement_public_key_pem=artifact.settlement_public_key_pem,
-            intake_public_key_pem=artifact.intake_public_key_pem,
-            agent_trace_public_key_pem=artifact.agent_trace_public_key_pem,
-            witness_quorum_policy=artifact.witness_quorum_policy,
-            trust_root=artifact.trust_root,
-            trust_evaluation_time_utc=artifact.trust_evaluation_time_utc,
-            require_approval=artifact.require_approval,
-            require_scitt=artifact.require_scitt,
-            require_witness_quorum=artifact.require_witness_quorum,
-            require_embedded_policy_file=artifact.policy_pack_bytes is not None,
-        )
-        # Immediately discard salts_bytes_for_audit_only after cryptographic check; never inspect or retain it.
-        manifest = _safe_json_loads_dict(artifact.manifest_bytes)
-        signatures = _safe_json_loads_dict(artifact.signatures_bytes)
-        audit_receipt = _safe_json_loads_dict(artifact.audit_receipt_bytes)
-        approval_doc = _safe_json_loads_dict(artifact.approval_bytes)
-        scitt_json_doc = _safe_json_loads_dict(artifact.scitt_receipt_bytes)
-        scitt_quorum_doc = _safe_json_loads_dict(artifact.scitt_quorum_bytes)
-        policy_pack_obj = None
-        if artifact.policy_pack_bytes:
-            try:
-                policy_pack_obj = BankPolicyPack.model_validate(_safe_json_loads_dict(artifact.policy_pack_bytes))
-            except Exception:
-                policy_pack_obj = None
-
-    case_meta: dict[str, Any] = _as_dict(manifest.get("case"))
-    ver_meta: dict[str, Any] = _as_dict(manifest.get("verification"))
-    ledger_meta: dict[str, Any] = _as_dict(manifest.get("ledger"))
+def _build_sql_ledger_panel(
+    audit: OfflineAuditReport,
+    ledger: CanonicalLedger | None,
+    ledger_meta: dict[str, Any],
+    cited_event_set: set[str],
+) -> tuple[SqlLedgerPanelVM, tuple[str, ...], str | None]:
     recon_meta: dict[str, Any] = _as_dict(ledger_meta.get("reconciliation"))
     sql_meta: dict[str, Any] = _as_dict(recon_meta.get("sql_proof"))
     sql_cert_meta: dict[str, Any] = _as_dict(sql_meta.get("certificate"))
     settlement_meta: dict[str, Any] = _as_dict(recon_meta.get("settlement_anchor"))
     intake_meta: dict[str, Any] = _as_dict(recon_meta.get("intake_mapping"))
     intake_vendor_str = str(intake_meta["vendor"]) if intake_meta.get("vendor") else None
-
-    raw_holes: list[Any] = _as_list(case_meta.get("typed_holes"))
-    typed_hole_rows: list[TypedHoleRowVM] = []
-    unresolved_count = 0
-    for h in raw_holes:
-        if not isinstance(h, Mapping):
-            continue
-        hid = str(h.get("hole_id") or "HOLE-UNKNOWN")
-        resolved_by_val = str(h["resolved_by"]) if h.get("resolved_by") else None
-        is_res = resolved_by_val is not None
-        if not is_res:
-            unresolved_count += 1
-        typed_hole_rows.append(
-            TypedHoleRowVM(
-                hole_id=hid,
-                dom_id=make_safe_dom_id("hole", hid),
-                hole_kind=str(h.get("hole_kind") or "OFF_LEDGER_EVIDENCE"),
-                section=str(h.get("section") or "WHY"),
-                summary=str(h.get("summary") or ""),
-                required_approver_role=str(h.get("required_approver_role") or "MLRO"),
-                statutory_basis=str(h["statutory_basis"]) if h.get("statutory_basis") else None,
-                is_resolved=is_res,
-                resolved_by=resolved_by_val,
-                resolution_rationale=str(h["resolution_rationale"]) if h.get("resolution_rationale") else None,
-            )
-        )
-    # Honor manifest counter if higher so missing entries cannot under-report open holes;
-    # fail closed if tampered negative.
-    raw_unres_cnt = case_meta.get("unresolved_typed_hole_count")
-    if isinstance(raw_unres_cnt, int) and not isinstance(raw_unres_cnt, bool):
-        if raw_unres_cnt < 0:
-            unresolved_count = -1
-        elif raw_unres_cnt > unresolved_count:
-            unresolved_count = raw_unres_cnt
-
-    verdict = derive_verdict_lattice(audit, unresolved_typed_hole_count=unresolved_count)
-    vmeta = VERDICT_METADATA[verdict]
-
-    # Reconstruct embedded ledger for Panel 1 & Defractor span resolution
-    ledger = _reconstruct_ledger_for_view(manifest)
-    cited_event_ids = [str(x) for x in (manifest.get("cited_event_ids") or ()) if isinstance(x, str)]
-    cited_event_set = set(cited_event_ids)
 
     entity_rows: list[EntityRowVM] = []
     tx_rows: list[LedgerTxRowVM] = []
@@ -1275,7 +1161,7 @@ def build_inspector_view_model(
         else ()
     )
 
-    panel_sql_ledger = SqlLedgerPanelVM(
+    panel = SqlLedgerPanelVM(
         sql_proof_status=audit.sql_proof_status,
         sql_proof_digest=audit.sql_proof_digest,
         result_set_digest=str(sql_meta["result_set_digest"]) if sql_meta.get("result_set_digest") else None,
@@ -1315,8 +1201,20 @@ def build_inspector_view_model(
         intake_mapping_digest=audit.intake_mapping_digest,
         intake_vendor=intake_vendor_str,
     )
+    return panel, settlement_rails, intake_vendor_str
 
-    # Panel 2: Statutory & Policy Matrix (compute triggered rules live in 4-dep mode too if policy pack embedded)
+
+def _build_policy_matrix_panel(
+    audit: OfflineAuditReport,
+    manifest: dict[str, Any],
+    case_meta: dict[str, Any],
+    ver_meta: dict[str, Any],
+    policy_pack_obj: BankPolicyPack | None,
+    ledger: CanonicalLedger | None,
+    cited_event_ids: list[str],
+    raw_holes: list[Any],
+    verdict: InspectorVerdict,
+) -> tuple[PolicyMatrixPanelVM, set[str]]:
     triggered_set: set[str] = {
         str(r) for r in (ver_meta.get("smt_triggered_rule_ids") or ()) if isinstance(r, str)
     }
@@ -1377,7 +1275,7 @@ def build_inspector_view_model(
                 )
             )
     pol_hdr: dict[str, Any] = _as_dict(manifest.get("policy"))
-    panel_policy_matrix = PolicyMatrixPanelVM(
+    panel = PolicyMatrixPanelVM(
         policy_id=(
             policy_pack_obj.policy_id
             if policy_pack_obj is not None
@@ -1397,9 +1295,21 @@ def build_inspector_view_model(
             for c, m, ctrl in STATUTORY_ANCHOR_CATALOG
         ),
     )
+    return panel, triggered_set
 
-    # Panel 3: Governance, Claims, Z3 MUS, TypedHoles, Exclusions & Interpretations
-    raw_claims: list[Any] = _as_list(manifest.get("factual_claims"))
+
+def _build_governance_panel(
+    audit: OfflineAuditReport,
+    artifact: SealedInspectorArtifact,
+    manifest: dict[str, Any],
+    case_meta: dict[str, Any],
+    ver_meta: dict[str, Any],
+    raw_claims: list[Any],
+    typed_hole_rows: list[TypedHoleRowVM],
+    unresolved_count: int,
+    triggered_set: set[str],
+    case_id_str: str,
+) -> GovernancePanelVM:
     claim_rows: list[ClaimRowVM] = []
     for c in raw_claims:
         if not isinstance(c, Mapping):
@@ -1451,8 +1361,6 @@ def build_inspector_view_model(
     contributors = tuple(
         sorted({str(c) for c in (case_meta.get("material_contributors") or ()) if isinstance(c, str)})
     )
-    bundle_id_str = str(signatures.get("bundle_id") or artifact.bundle_id or "unknown-bundle")
-    case_id_str = str(case_meta.get("case_id") or artifact.case_id or "unknown-case")
     safe_cli_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in case_id_str)[:48] or "case"
     unresolved_hole_ids = [h.hole_id for h in typed_hole_rows if not h.is_resolved]
     if unresolved_count > 0 or unresolved_hole_ids:
@@ -1496,7 +1404,7 @@ def build_inspector_view_model(
             if isinstance(raw_b, list) and raw_b:
                 ir_binding_counts.append((b_label, len(raw_b)))
 
-    panel_governance = GovernancePanelVM(
+    return GovernancePanelVM(
         smt_status=str(ver_meta["smt_status"]) if ver_meta.get("smt_status") else None,
         smt_unsat_core=tuple(str(x) for x in (ver_meta.get("smt_unsat_core") or ())),
         smt_witness_event_ids=tuple(str(x) for x in (ver_meta.get("smt_witness_event_ids") or ())),
@@ -1514,51 +1422,28 @@ def build_inspector_view_model(
         claim_ir_binding_counts=tuple(ir_binding_counts),
     )
 
-    # Panel 4: Defractor 6-Section Narrative Proof Tour
-    raw_sections: dict[str, Any] = _as_dict(manifest.get("sections"))
-    manifest_span_proofs: list[Any] = _as_list(
-        manifest.get("span_proofs") or manifest.get("grounded_span_proofs")
-    )
-    claims_mappings: list[Mapping[str, Any]] = [c for c in raw_claims if isinstance(c, Mapping)]
-    holes_mappings: list[Mapping[str, Any]] = [h for h in raw_holes if isinstance(h, Mapping)]
-    span_proof_mappings: list[Mapping[str, Any]] = [sp for sp in manifest_span_proofs if isinstance(sp, Mapping)]
-    is_verified_binding = verdict != "TAMPERED_OR_FAILED"
-    section_vms: list[NarrativeSectionVM] = []
-    all_spans: list[ResolvedProofSpan] = []
-    for sec_key in ("who", "what", "where", "when", "why", "how"):
-        sec_text = str(raw_sections.get(sec_key) or "")
-        spans, segments = resolve_section_proof_spans(
-            sec_key.upper(),
-            sec_text,
-            ledger=ledger,
-            factual_claims=claims_mappings,
-            typed_holes=holes_mappings,
-            cited_event_ids=cited_event_ids,
-            triggered_rule_ids=sorted(triggered_set),
-            manifest_span_proofs=span_proof_mappings,
-            verified_binding=is_verified_binding,
-        )
-        section_vms.append(
-            NarrativeSectionVM(
-                section=sec_key.upper(),
-                raw_text=sec_text,
-                spans=spans,
-                segments=segments,
-            )
-        )
-        all_spans.extend(spans)
 
-    raw_totals = ver_meta.get("computed_totals_by_currency")
-    computed_totals = (
-        {str(k): str(v) for k, v in sorted(raw_totals.items())} if isinstance(raw_totals, Mapping) else {}
-    )
-    panel_narrative_tour = NarrativeTourPanelVM(
-        sections=tuple(section_vms),
-        all_spans=tuple(all_spans),
-        computed_totals_by_currency=computed_totals,
-    )
+def _build_crypto_and_webcrypto_panels(
+    audit: OfflineAuditReport,
+    artifact: SealedInspectorArtifact,
+    manifest: dict[str, Any],
+    signatures: dict[str, Any],
+    audit_receipt: dict[str, Any],
+    approval_doc: dict[str, Any],
+    scitt_json_doc: dict[str, Any],
+    scitt_quorum_doc: dict[str, Any],
+    case_meta: dict[str, Any],
+    ledger_meta: dict[str, Any],
+    bundle_id_str: str,
+    case_id_str: str,
+    unresolved_count: int,
+) -> tuple[CryptoCosePanelVM, WebCryptoEnvelopeVM]:
+    recon_meta: dict[str, Any] = _as_dict(ledger_meta.get("reconciliation"))
+    sql_meta: dict[str, Any] = _as_dict(recon_meta.get("sql_proof"))
+    sql_cert_meta: dict[str, Any] = _as_dict(sql_meta.get("certificate"))
+    settlement_meta: dict[str, Any] = _as_dict(recon_meta.get("settlement_anchor"))
+    intake_meta: dict[str, Any] = _as_dict(recon_meta.get("intake_mapping"))
 
-    # Panel 5: Sovereign Non-Repudiation (COSE SCITT, FinCEN XML, Delegation, 5318(g)(2))
     compiler_sig: dict[str, Any] = _as_dict(signatures.get("compiler_signature"))
     app_env: dict[str, Any] = _as_dict(approval_doc.get("envelope"))
     app_sig: dict[str, Any] = _as_dict(approval_doc.get("signature"))
@@ -1754,6 +1639,219 @@ def build_inspector_view_model(
         agent_trace_digest=agent_trace_digest_raw,
         agent_trace_signature=agent_trace_sig_raw,
         witness_cosignatures=tuple(witness_wc_entries),
+    )
+    return panel_crypto_cose, webcrypto_envelope
+
+
+def build_inspector_view_model(
+    artifact: SealedInspectorArtifact,
+    *,
+    salts_bytes_for_audit_only: bytes | None = None,
+) -> InspectorViewModel:
+    """Run live cryptographic verification on `artifact` and build an immutable zero-salt `InspectorViewModel`."""
+    if artifact.archive_security_error is not None:
+        audit = OfflineAuditReport(
+            verified=False,
+            payload_digest="",
+            ledger_digest="",
+            field_merkle_root="",
+            compiler_signature_status="FAILED",
+            reviewer_signature_status="NOT_CHECKED",
+            scitt_log_status="NOT_CHECKED",
+            claim_verification_status="FAILED",
+            fincen_xml_status="NOT_CHECKED",
+            provenance_status="NOT_CHECKED",
+            provenance_files_checked=0,
+            claims_checked=0,
+            classification="UNKNOWN",
+            disposition="UNKNOWN",
+            errors=[f"ZIP archive security violation: {artifact.archive_security_error}"],
+            verification_limits="Archive rejected by hardened ZIP intake perimeter before parsing.",
+        )
+        manifest: dict[str, Any] = {}
+        signatures: dict[str, Any] = {}
+        audit_receipt: dict[str, Any] = {}
+        approval_doc: dict[str, Any] = {}
+        scitt_json_doc: dict[str, Any] = {}
+        scitt_quorum_doc: dict[str, Any] = {}
+        policy_pack_obj: BankPolicyPack | None = None
+    else:
+        audit = verify_bundle_files(
+            narrative_bytes=artifact.narrative_bytes,
+            manifest_bytes=artifact.manifest_bytes,
+            signatures_bytes=artifact.signatures_bytes,
+            fincen_xml_bytes=artifact.fincen_xml_bytes,
+            approval_bytes=artifact.approval_bytes,
+            audit_receipt_bytes=artifact.audit_receipt_bytes,
+            scitt_receipt_bytes=artifact.scitt_receipt_bytes,
+            scitt_cose_bytes=artifact.scitt_cose_bytes,
+            scitt_statement_bytes=artifact.scitt_statement_bytes,
+            scitt_quorum_bytes=artifact.scitt_quorum_bytes,
+            policy_pack_bytes=artifact.policy_pack_bytes,
+            salts_bytes=salts_bytes_for_audit_only,
+            compiler_public_key_pem=artifact.compiler_public_key_pem,
+            reviewer_public_key_pem=artifact.reviewer_public_key_pem,
+            log_public_key_pem=artifact.log_public_key_pem,
+            sql_public_key_pem=artifact.sql_public_key_pem,
+            settlement_public_key_pem=artifact.settlement_public_key_pem,
+            intake_public_key_pem=artifact.intake_public_key_pem,
+            agent_trace_public_key_pem=artifact.agent_trace_public_key_pem,
+            witness_quorum_policy=artifact.witness_quorum_policy,
+            trust_root=artifact.trust_root,
+            trust_evaluation_time_utc=artifact.trust_evaluation_time_utc,
+            require_approval=artifact.require_approval,
+            require_scitt=artifact.require_scitt,
+            require_witness_quorum=artifact.require_witness_quorum,
+            require_embedded_policy_file=artifact.policy_pack_bytes is not None,
+        )
+        # Immediately discard salts_bytes_for_audit_only after cryptographic check; never inspect or retain it.
+        manifest = _safe_json_loads_dict(artifact.manifest_bytes)
+        signatures = _safe_json_loads_dict(artifact.signatures_bytes)
+        audit_receipt = _safe_json_loads_dict(artifact.audit_receipt_bytes)
+        approval_doc = _safe_json_loads_dict(artifact.approval_bytes)
+        scitt_json_doc = _safe_json_loads_dict(artifact.scitt_receipt_bytes)
+        scitt_quorum_doc = _safe_json_loads_dict(artifact.scitt_quorum_bytes)
+        policy_pack_obj = None
+        if artifact.policy_pack_bytes:
+            try:
+                policy_pack_obj = BankPolicyPack.model_validate(_safe_json_loads_dict(artifact.policy_pack_bytes))
+            except Exception:
+                policy_pack_obj = None
+
+    case_meta: dict[str, Any] = _as_dict(manifest.get("case"))
+    ver_meta: dict[str, Any] = _as_dict(manifest.get("verification"))
+    ledger_meta: dict[str, Any] = _as_dict(manifest.get("ledger"))
+
+    raw_holes: list[Any] = _as_list(case_meta.get("typed_holes"))
+    typed_hole_rows: list[TypedHoleRowVM] = []
+    unresolved_count = 0
+    for h in raw_holes:
+        if not isinstance(h, Mapping):
+            continue
+        hid = str(h.get("hole_id") or "HOLE-UNKNOWN")
+        resolved_by_val = str(h["resolved_by"]) if h.get("resolved_by") else None
+        is_res = resolved_by_val is not None
+        if not is_res:
+            unresolved_count += 1
+        typed_hole_rows.append(
+            TypedHoleRowVM(
+                hole_id=hid,
+                dom_id=make_safe_dom_id("hole", hid),
+                hole_kind=str(h.get("hole_kind") or "OFF_LEDGER_EVIDENCE"),
+                section=str(h.get("section") or "WHY"),
+                summary=str(h.get("summary") or ""),
+                required_approver_role=str(h.get("required_approver_role") or "MLRO"),
+                statutory_basis=str(h["statutory_basis"]) if h.get("statutory_basis") else None,
+                is_resolved=is_res,
+                resolved_by=resolved_by_val,
+                resolution_rationale=str(h["resolution_rationale"]) if h.get("resolution_rationale") else None,
+            )
+        )
+    # Honor manifest counter if higher so missing entries cannot under-report open holes;
+    # fail closed if tampered negative.
+    raw_unres_cnt = case_meta.get("unresolved_typed_hole_count")
+    if isinstance(raw_unres_cnt, int) and not isinstance(raw_unres_cnt, bool):
+        if raw_unres_cnt < 0:
+            unresolved_count = -1
+        elif raw_unres_cnt > unresolved_count:
+            unresolved_count = raw_unres_cnt
+
+    verdict = derive_verdict_lattice(audit, unresolved_typed_hole_count=unresolved_count)
+    vmeta = VERDICT_METADATA[verdict]
+
+    # Reconstruct embedded ledger for Panel 1 & Defractor span resolution
+    ledger = _reconstruct_ledger_for_view(manifest)
+    cited_event_ids = [str(x) for x in (manifest.get("cited_event_ids") or ()) if isinstance(x, str)]
+    cited_event_set = set(cited_event_ids)
+    bundle_id_str = str(signatures.get("bundle_id") or artifact.bundle_id or "unknown-bundle")
+    case_id_str = str(case_meta.get("case_id") or artifact.case_id or "unknown-case")
+    raw_claims: list[Any] = _as_list(manifest.get("factual_claims"))
+
+    panel_sql_ledger, settlement_rails, intake_vendor_str = _build_sql_ledger_panel(
+        audit, ledger, ledger_meta, cited_event_set
+    )
+    panel_policy_matrix, triggered_set = _build_policy_matrix_panel(
+        audit,
+        manifest,
+        case_meta,
+        ver_meta,
+        policy_pack_obj,
+        ledger,
+        cited_event_ids,
+        raw_holes,
+        verdict,
+    )
+    panel_governance = _build_governance_panel(
+        audit,
+        artifact,
+        manifest,
+        case_meta,
+        ver_meta,
+        raw_claims,
+        typed_hole_rows,
+        unresolved_count,
+        triggered_set,
+        case_id_str,
+    )
+
+    # Panel 4: Defractor 6-Section Narrative Proof Tour
+    raw_sections: dict[str, Any] = _as_dict(manifest.get("sections"))
+    manifest_span_proofs: list[Any] = _as_list(
+        manifest.get("span_proofs") or manifest.get("grounded_span_proofs")
+    )
+    claims_mappings: list[Mapping[str, Any]] = [c for c in raw_claims if isinstance(c, Mapping)]
+    holes_mappings: list[Mapping[str, Any]] = [h for h in raw_holes if isinstance(h, Mapping)]
+    span_proof_mappings: list[Mapping[str, Any]] = [sp for sp in manifest_span_proofs if isinstance(sp, Mapping)]
+    is_verified_binding = verdict != "TAMPERED_OR_FAILED"
+    section_vms: list[NarrativeSectionVM] = []
+    all_spans: list[ResolvedProofSpan] = []
+    for sec_key in ("who", "what", "where", "when", "why", "how"):
+        sec_text = str(raw_sections.get(sec_key) or "")
+        spans, segments = resolve_section_proof_spans(
+            sec_key.upper(),
+            sec_text,
+            ledger=ledger,
+            factual_claims=claims_mappings,
+            typed_holes=holes_mappings,
+            cited_event_ids=cited_event_ids,
+            triggered_rule_ids=sorted(triggered_set),
+            manifest_span_proofs=span_proof_mappings,
+            verified_binding=is_verified_binding,
+        )
+        section_vms.append(
+            NarrativeSectionVM(
+                section=sec_key.upper(),
+                raw_text=sec_text,
+                spans=spans,
+                segments=segments,
+            )
+        )
+        all_spans.extend(spans)
+
+    raw_totals = ver_meta.get("computed_totals_by_currency")
+    computed_totals = (
+        {str(k): str(v) for k, v in sorted(raw_totals.items())} if isinstance(raw_totals, Mapping) else {}
+    )
+    panel_narrative_tour = NarrativeTourPanelVM(
+        sections=tuple(section_vms),
+        all_spans=tuple(all_spans),
+        computed_totals_by_currency=computed_totals,
+    )
+
+    panel_crypto_cose, webcrypto_envelope = _build_crypto_and_webcrypto_panels(
+        audit,
+        artifact,
+        manifest,
+        signatures,
+        audit_receipt,
+        approval_doc,
+        scitt_json_doc,
+        scitt_quorum_doc,
+        case_meta,
+        ledger_meta,
+        bundle_id_str,
+        case_id_str,
+        unresolved_count,
     )
     morphism_chain = _derive_morphism_chain(
         audit,

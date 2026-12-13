@@ -1864,14 +1864,14 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.cli",
         description="D11 ZIP-bomb hardening regression: bypass read_hardened_bundle_zip in _cmd_log_append",
         target=(
-            "    log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())\n"
+            "    log_signer = load_any_signer_from_private_pem(Path(args.log_key).read_bytes())\n"
             "    tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))\n"
             "    try:\n"
             "        members = read_hardened_bundle_zip(Path(args.bundle))"
         ),
         replacement=(
             "    import zipfile as _zf\n"
-            "    log_signer = Ed25519Signer.from_private_pem(Path(args.log_key).read_bytes())\n"
+            "    log_signer = load_any_signer_from_private_pem(Path(args.log_key).read_bytes())\n"
             "    tlog = TransparencyLog(args.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))\n"
             "    try:\n"
             "        with _zf.ZipFile(Path(args.bundle), 'r') as _z:\n"
@@ -2088,16 +2088,16 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M196",
         module="argus_verify.settlement_anchor",
         description="Pillar-2 pacs.004 regression: bypass UPSTREAM_EVENT_TYPE_MISLABELED when return lands as TRANSFER",
-        target='                if l_tx.event_type != "REVERSAL" or l_tx.related_event_id != ret.original_reference_id or l_tx.status != "POSTED":',
-        replacement="                if False:",
+        target='            if l_tx.event_type != "REVERSAL" or l_tx.related_event_id != ret.original_reference_id or l_tx.status != "POSTED":',
+        replacement="            if False:",
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_fedwire_pacs004_camt053_four_way_anchor_and_offline_bundle",),
     ),
     ComplianceMutant(
         mutant_id="M197",
         module="argus_verify.settlement_anchor",
         description="Pillar-2 4-way ETL regression: bypass UPSTREAM_ETL_ROW_DROPPED when external wire is missing from warehouse",
-        target="        wh_row = warehouse_index.get(ref_id)\n        if wh_row is None:",
-        replacement="        wh_row = warehouse_index.get(ref_id)\n        if False and wh_row is None:",
+        target="        wh_row = self.warehouse_index.get(ref_id)\n        if wh_row is None:",
+        replacement="        wh_row = self.warehouse_index.get(ref_id)\n        if False and wh_row is None:",
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pillar2_fedwire_pacs004_camt053_four_way_anchor_and_offline_bundle",),
     ),
     ComplianceMutant(
@@ -2182,12 +2182,12 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         module="argus_verify.settlement_anchor",
         description="F1 pi_SETTLE soundness regression: bypass pacs.008 counterparty & flow-direction binding",
         target=(
-            "                if (l_tx.source_account_id, l_tx.target_account_id) != (\n"
-            "                    p_tx.source_account_id,\n"
-            "                    p_tx.target_account_id,\n"
-            "                ):"
+            "            if (l_tx.source_account_id, l_tx.target_account_id) != (\n"
+            "                p_tx.source_account_id,\n"
+            "                p_tx.target_account_id,\n"
+            "            ):"
         ),
-        replacement="                if False:",
+        replacement="            if False:",
         fast_tests=("tests/test_v21_claim_ir_settlement_canary_ui.py::test_pi_settle_counterparty_polarity_multilog_evm_and_dos_bounds",),
     ),
     ComplianceMutant(
@@ -2782,8 +2782,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M259",
         module="argus_verify.settlement_anchor",
         description="v2.6 Instant-rail finality regression: allow pacs.002 RJCT payment to remain booked as POSTED in ledger",
-        target='if l_tx is not None and l_tx.status == "POSTED":',
-        replacement='if False and l_tx is not None and l_tx.status == "POSTED":',
+        target='if p2_tx is not None and p2_tx.status == "POSTED":',
+        replacement='if False and p2_tx is not None and p2_tx.status == "POSTED":',
         fast_tests=("tests/test_v26_longitudinal_instant_rails_fed_drift_dossier.py::test_v26_instant_rail_camt056_camt029_pacs002_and_new_tms_presets",),
     ),
     ComplianceMutant(
@@ -2904,8 +2904,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M274",
         module="argus_verify.queue_completeness",
         description="v2.8 pi_QUEUE 31 CFR 1020.320(b)(3) regression: bypass STATUTORY_30_DAY_SLA_BREACH clock check",
-        target="            if delta > max_delta:",
-        replacement="            if False and delta > max_delta:",
+        target="        if eff_delta > max_delta:",
+        replacement="        if False and eff_delta > max_delta:",
         fast_tests=("tests/test_v28_queue_trace_ps01_goaml.py::test_v28_stage1_pi_queue_completeness_tipping_off_sla_and_dossier",),
     ),
     ComplianceMutant(
@@ -2960,8 +2960,8 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M281",
         module="argus_verify.goaml_xml",
         description="v2.8 UNODC goAML 5.0 XML security regression: bypass XXE/DTD <!DOCTYPE/<!ENTITY rejection",
-        target='    if b"<!DOCTYPE" in upper_raw or b"<!ENTITY" in upper_raw:',
-        replacement='    if False and (b"<!DOCTYPE" in upper_raw or b"<!ENTITY" in upper_raw):',
+        target="        xml_text = decode_safe_xml_text(raw)",
+        replacement='        xml_text = raw.decode("utf-8", errors="replace")',
         fast_tests=("tests/test_v28_queue_trace_ps01_goaml.py::test_v28_stage4_goaml_eu_amla_xml_extractor_canary80_and_demo_7morphism",),
     ),
     ComplianceMutant(
@@ -3032,8 +3032,16 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         mutant_id="M290",
         module="argus_verify.trust_root",
         description="ADR-011 trust_root anti-backdating regression: allow revoked key to pass without independent SCITT log timestamp",
-        target="    if revoked_at is not None:\n        if scitt_dt is None:",
-        replacement="    if revoked_at is not None:\n        if False and scitt_dt is None:",
+        target=(
+            "    if revoked_at is not None:\n"
+            '        anchor_dt = witness_dt if required_role == "SCITT_LOG" else scitt_dt\n'
+            "        if anchor_dt is None:"
+        ),
+        replacement=(
+            "    if revoked_at is not None:\n"
+            '        anchor_dt = witness_dt if required_role == "SCITT_LOG" else scitt_dt\n'
+            "        if False and anchor_dt is None:"
+        ),
         fast_tests=("tests/test_phase2_trust_root_and_transport.py::test_trust_root_scitt_anti_backdating_rotation_and_revocation",),
     ),
     ComplianceMutant(

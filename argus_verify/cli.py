@@ -3431,42 +3431,11 @@ def _build_cli_schema(verb: str | None = None, *, topic: str | None = None) -> d
     return schema_doc
 
 
-def build_parser() -> argparse.ArgumentParser:
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        prog="argus",
-        description=(
-            "argus-verify v2.7 - 6-Morphism Proof-Carrying AML Verification, Signed TMS Intake, "
-            "Settlement Anchors, Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI"
-        ),
-    )
-    sub = parser.add_subparsers(
-        dest="command",
-        required=True,
-        metavar="{" + ",".join(VISIBLE_VERBS) + "}",
-    )
-
-    # ── 5 Visible MECE Verbs ─────────────────────────────────────────────────
-    p_demo = sub.add_parser("demo", help=_VERB_HELP["demo"])
-    p_demo.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
-    p_demo.add_argument("--out-bundle", default=None, help="Optional destination path to save demo .zip bundle")
-    p_demo.add_argument(
-        "--export-ui",
-        default=None,
-        help="Optional directory to export zero-build static Dual-Surface Glass Proof Inspector showcase",
-    )
-    p_demo.add_argument(
-        "--workspace",
-        default=None,
-        help="Optional directory to materialize 9 editable starter files (CSV, SOP YAML, ClaimIR, FilingConfig, bundle, QUICKSTART.txt; 0 private keys)",
-    )
-    p_demo.set_defaults(func=_cmd_demo)
-
+def _register_verify_subparser(sub: Any, argparse_mod: Any) -> None:
     p_ver = sub.add_parser(
         "verify",
         help=_VERB_HELP["verify"],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=argparse_mod.RawDescriptionHelpFormatter,
         epilog=(
             "common workflows:\n"
             "  1. Audit raw TMS CSV intake:    argus verify --ledger raw.csv --intake-map auto\n"
@@ -3747,7 +3716,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_keys.add_argument("--compiler-pub", default=None, help="Compiler Ed25519 or Hybrid public key PEM")
     g_keys.add_argument("--reviewer-pub", default=None, help="Independent reviewer Ed25519 or Hybrid public key PEM")
-    g_keys.add_argument("--log-pub", default=None, help="SCITT transparency log Ed25519 public key PEM")
+    g_keys.add_argument("--log-pub", default=None, help="SCITT transparency log Ed25519 or Hybrid public key PEM")
     g_keys.add_argument("--sql-pub", default=None, help="SQL completeness certificate public key PEM")
     g_keys.add_argument("--settlement-pub", default=None, help="Settlement anchor certificate public key PEM")
     g_keys.add_argument("--intake-pub", default=None, help="Signed IntakeMappingCertificate public key PEM")
@@ -3780,11 +3749,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow plaintext HTTP strictly on 127.0.0.1/::1/localhost KMS/enclave emulators (non-production testing only)",
     )
     g_keys.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
-    g_keys.add_argument("--log-key", default=None, help="Ed25519 private key PEM for SCITT log")
+    g_keys.add_argument("--log-key", default=None, help="Ed25519 or Hybrid private key PEM for SCITT log")
     g_keys.add_argument("--log-id", default="argus-local-log")
     g_keys.add_argument("--out", default=None, help="Optional output path for ledger, canary, or reconciliation JSON")
     p_ver.set_defaults(func=_cmd_verify)
 
+
+def _register_audit_replay_serve_subparsers(sub: Any) -> None:
     p_sql = sub.add_parser(
         "audit-sql",
         help="Prove SQL-to-ledger completeness (anti-LIMIT, join chasm/fan-out, float drift, Clean Too Good)",
@@ -3861,7 +3832,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument(
         "--canary",
         action="store_true",
-        help="Run the 72-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
+        help="Run the 80-case Benign Messy KYC & Paired Adversarial zero-FP/zero-FN CI canary gate",
     )
     p_rep.set_defaults(func=_cmd_replay)
 
@@ -3882,9 +3853,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--kms-uri", default=None, help="Optional persistent sovereign KMS/HSM/Split-Custody URI")
     p_srv.add_argument("--allow-insecure-loopback-http", action="store_true", help="Allow loopback HTTP KMS emulator")
     p_srv.add_argument("--log-file", default=None, help="Optional persistent SCITT JSONL log path")
-    p_srv.add_argument("--log-key", default=None, help="Optional persistent SCITT Ed25519 private key PEM")
+    p_srv.add_argument("--log-key", default=None, help="Optional persistent SCITT Ed25519 or Hybrid private key PEM")
     p_srv.set_defaults(func=_cmd_serve)
 
+
+def _register_legacy_alias_subparsers(sub: Any) -> None:
     # ── 14 Hidden 400-Day Backward-Compatible Legacy Aliases (omitted from --help) ─
     p_key = sub.add_parser("keygen")
     p_key.add_argument("--out-dir", required=True)
@@ -4047,6 +4020,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--live-limit", type=int, default=10)
     p_bm.set_defaults(func=_cmd_benchmark)
 
+
+def build_parser() -> argparse.ArgumentParser:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="argus",
+        description=(
+            "argus-verify v2.9 - 7-Morphism Proof-Carrying AML Verification, Signed TMS Intake, "
+            "Settlement Anchors, Anti-LIMIT SQL Proofs, Bidirectional Z3 Policy & RFC 9942 COSE SCITT CLI"
+        ),
+    )
+    sub = parser.add_subparsers(
+        dest="command",
+        required=True,
+        metavar="{" + ",".join(VISIBLE_VERBS) + "}",
+    )
+
+    # ── 5 Visible MECE Verbs ─────────────────────────────────────────────────
+    p_demo = sub.add_parser("demo", help=_VERB_HELP["demo"])
+    p_demo.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
+    p_demo.add_argument("--out-bundle", default=None, help="Optional destination path to save demo .zip bundle")
+    p_demo.add_argument(
+        "--export-ui",
+        default=None,
+        help="Optional directory to export zero-build static Dual-Surface Glass Proof Inspector showcase",
+    )
+    p_demo.add_argument(
+        "--workspace",
+        default=None,
+        help="Optional directory to materialize 9 editable starter files (CSV, SOP YAML, ClaimIR, FilingConfig, bundle, QUICKSTART.txt; 0 private keys)",
+    )
+    p_demo.set_defaults(func=_cmd_demo)
+
+    _register_verify_subparser(sub, argparse)
+    _register_audit_replay_serve_subparsers(sub)
+    _register_legacy_alias_subparsers(sub)
     return parser
 
 
