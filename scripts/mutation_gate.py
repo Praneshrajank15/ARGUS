@@ -3348,15 +3348,25 @@ def run_single_mutant(mutant: ComplianceMutant) -> MutantOutcome:
         "replacement": mutant.replacement,
         "fast_tests": list(mutant.fast_tests),
     })
-    proc = subprocess.run(
-        [sys.executable, "-B", "-c", _WORKER_SCRIPT, payload],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", _WORKER_SCRIPT, payload],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return MutantOutcome(
+            mutant_id=mutant.mutant_id,
+            module=mutant.module,
+            description=mutant.description,
+            status="INCOMPETENT",
+            detail="Worker timed out after 120s (fast_tests failed to kill mutant and full-suite fallback exceeded timeout)",
+            elapsed_s=time.perf_counter() - t0,
+        )
     elapsed = time.perf_counter() - t0
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
     parsed: dict[str, Any] | None = None

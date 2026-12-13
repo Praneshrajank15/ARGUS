@@ -473,7 +473,27 @@ def test_v25_bundle_witness_quorum_6domain_webcrypto_and_c2sp_tiles(
     )
     assert rep_split.verified is False
     assert rep_split.witness_quorum_status == "FAILED"
-    assert any("split-brain" in e.lower() for e in rep_split.errors)
+    assert any("split-brain" in e.lower() and "scitt_receipt.json" in e for e in rep_split.errors)
+
+    # JSON-receipt-only split-brain (no scitt_receipt.cose) MUST also fail closed via verified_scitt_sth parity (M244)
+    rep_split_json_only = verify_bundle_files(
+        narrative_bytes=members["narrative.txt"],
+        manifest_bytes=members["manifest.json"],
+        signatures_bytes=members["signatures.json"],
+        fincen_xml_bytes=members.get("fincen_sar.xml"),
+        audit_receipt_bytes=members.get("audit_receipt.json"),
+        salts_bytes=members.get("salts.json"),
+        scitt_receipt_bytes=members.get("scitt_receipt.json"),
+        scitt_quorum_bytes=split_quorum_bytes,
+        compiler_public_key_pem=compiler.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+        witness_quorum_policy=evil_qpol,
+        require_scitt=True,
+        require_witness_quorum=True,
+    )
+    assert rep_split_json_only.verified is False
+    assert rep_split_json_only.witness_quorum_status == "FAILED"
+    assert any("split-brain" in e.lower() and "scitt_receipt.json" in e for e in rep_split_json_only.errors)
 
     # Direct verdict lattice test (kills M245 even if audit.verified is spoofed True with FAILED quorum)
     rep_spoofed = verify_bundle_files(
