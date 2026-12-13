@@ -413,7 +413,7 @@ def generate_cyclonedx_sbom(
                 "purl": app_bom_ref,
                 "licenses": [{"license": {"id": "Apache-2.0"}}],
                 "properties": [
-                    {"name": "argus:architecture-release", "value": "v2.0"},
+                    {"name": "argus:architecture-release", "value": "v2.9"},
                     {"name": "argus:wire-protocol", "value": "argus-pc-sar-v1.1"},
                     {"name": "argus:core-dependency-count", "value": str(len(raw_deps))},
                     {"name": "argus:cbom-asset-count", "value": str(len(cbom_components))},
@@ -803,6 +803,7 @@ def seal_release_provenance(
         RELEASE_PROVENANCE_SIG_DOMAIN,
         Ed25519Signer,
         HybridEd25519MLDSA65Signer,
+        is_mldsa65_available,
     )
     from argus_verify.transparency import TransparencyLog
 
@@ -843,7 +844,11 @@ def seal_release_provenance(
     }
 
     eff_hybrid = hybrid_signer if hybrid_signer is not None else HybridEd25519MLDSA65Signer.generate()
-    eff_log = log_signer if log_signer is not None else Ed25519Signer.generate()
+    eff_log = (
+        log_signer
+        if log_signer is not None
+        else (HybridEd25519MLDSA65Signer.generate() if is_mldsa65_available() else Ed25519Signer.generate())
+    )
 
     tlog = TransparencyLog(RELEASE_SCITT_LOG_ID, eff_log)
     leaf_bytes, inc_proof = tlog.append_digest_leaf(statement, timestamp_utc=timestamp)
@@ -855,7 +860,7 @@ def seal_release_provenance(
     stmt_digest = sha256_hex(stmt_bytes)
 
     scitt_cose_bytes = encode_scitt_transparent_statement(
-        eff_hybrid.ed25519_signer,
+        eff_hybrid,
         stmt_bytes,
         issuer=f"https://github.com/{repository}",
         subject=whl_path.name,
@@ -932,9 +937,10 @@ def _verify_release_cryptographic_bindings(
     if pqc_bundle.get("scitt_cose_sha256") != sha256_hex(scitt_bytes):
         errors.append("SCITT_COSE_DIGEST_MISMATCH")
 
+    issuer_pub_bundle = ed_pub_pem.rstrip() + b"\n" + ml_pub_pem.strip() + b"\n"
     scitt_ok, scitt_payload, scitt_err = verify_scitt_transparent_statement(
         scitt_bytes,
-        ed_pub_pem,
+        issuer_pub_bundle,
         log_pub_pem,
         expected_subject=wheel_name,
         expected_log_id=RELEASE_SCITT_LOG_ID,

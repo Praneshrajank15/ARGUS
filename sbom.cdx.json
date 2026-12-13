@@ -31,7 +31,7 @@
       "properties": [
         {
           "name": "argus:architecture-release",
-          "value": "v2.0"
+          "value": "v2.9"
         },
         {
           "name": "argus:wire-protocol",

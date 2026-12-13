@@ -29,6 +29,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
       - name: Install core package with dev & sidecar extras (NO Z3)
         run: |
           python -m pip install --upgrade pip
@@ -47,6 +49,7 @@ jobs:
       - name: Run zero-key 7-Morphism argus demo & static UI export (pure-Python core)
         run: argus demo --export-ui /tmp/argus_swa_dist --format json
       - name: Run 30-journey End-to-End Verification Gate with red-to-green proof (pure-Python core)
+        if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
         run: python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2
@@ -55,10 +58,12 @@ jobs:
           PYTHONHASHSEED: "0"
         run: argus verify --canary --format json
       - name: Run FinBench-AML-Verify anti-Goodhart RLVR suite (pure-Python core)
+        if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
         run: python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404 --force-core-4dep
       - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark (pure-Python core)
+        if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
         run: argus-verify benchmark --output /tmp/adversarial_benchmark_core.json --cases-per-typology 4
@@ -78,6 +83,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
       - name: Install package with dev, sidecar & smt (Z3) extras
         run: |
           python -m pip install --upgrade pip
@@ -96,6 +103,7 @@ jobs:
           pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-report=json:/tmp/argus-coverage.json --cov-fail-under=90.0 -v
           python -B scripts/check_diff_coverage.py --coverage-json /tmp/argus-coverage.json --min-total-coverage 90.0 --min-diff-coverage 90.0 --min-module-coverage 90.0
       - name: Run 295-mutant source-level compliance mutation gate (100% kill required)
+        if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
           PYTHONDONTWRITEBYTECODE: "1"
@@ -107,14 +115,17 @@ jobs:
       - name: Run zero-key 7-Morphism argus demo (Z3 SMT)
         run: argus demo --format json
       - name: Run 30-journey End-to-End Verification Gate with red-to-green proof (Z3 SMT)
+        if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
         run: python -B scripts/verify_e2e_journeys.py --prove-checks-can-fail --runs 2
       - name: Run FinBench-AML-Verify anti-Goodhart RLVR suite (Z3 SMT)
+        if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
         run: python benchmarks/finbench_rlvr.py --seeds 42,101,202,303,404
       - name: Run reproducible 20-class Frontier AMLworld + SCITT + FBO benchmark
+        if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
         run: argus-verify benchmark --output /tmp/adversarial_benchmark_smt.json --cases-per-typology 4
@@ -127,6 +138,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
       - name: Audit 4 core runtime dependencies, CycloneDX 1.6 SBOM+CBOM, IaC, reproducible wheel & SCITT+PQC provenance
         env:
           PYTHONHASHSEED: "0"

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # =============================================================================
-# argus-verify v2.0 (Wire SemVer 1.1.0) — Hardened Multi-Stage FastAPI Sidecar
+# argus-verify v2.9 (Wire SemVer 1.1.0) — Hardened Multi-Stage FastAPI Sidecar
 # Digest-pinned python:3.12-slim, non-root uid 1000:1000, --read-only rootfs
 # compatible (HOME=/tmp, TMPDIR=/tmp), loopback-default proxy header trust.
 # =============================================================================
@@ -61,9 +61,15 @@ WORKDIR /app
 COPY --from=wheel-builder /wheels /wheels
 COPY LICENSE COMMERCIAL-LICENSE.md DESIGN.md ./
 
-# Install deterministic wheel with FastAPI sidecar + optional Z3 SMT solver
+# Install deterministic wheel (promoted from attested CI wheel-builder context when EXPECTED_WHEEL_SHA256 is set)
+ARG EXPECTED_WHEEL_SHA256=""
 RUN WHEEL_FILE="$(find /wheels -maxdepth 1 -name 'argus_verify-*.whl' | head -n 1)" \
     && test -n "${WHEEL_FILE}" \
+    && if [ -n "${EXPECTED_WHEEL_SHA256}" ]; then \
+         ACTUAL_SHA="$(sha256sum "${WHEEL_FILE}" | awk '{print $1}')"; \
+         echo "Verifying promoted wheel SHA-256: expected=${EXPECTED_WHEEL_SHA256} actual=${ACTUAL_SHA}"; \
+         test "${ACTUAL_SHA}" = "${EXPECTED_WHEEL_SHA256}"; \
+       fi \
     && pip install --no-cache-dir --prefer-binary "${WHEEL_FILE}[sidecar,smt]" \
     && rm -rf /wheels
 

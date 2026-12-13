@@ -62,6 +62,8 @@ from scripts.pre_commit_guard import check_files_hygiene
 from scripts.verify_deployment import (
     audit_bicep_zero_burn_policy,
     audit_dockerfile_hardening_policy,
+    audit_release_workflow_policy,
+    execute_verified_rollout_with_rollback,
     verify_live_or_local_target,
 )
 from scripts.verify_deployment import main as verify_deploy_cli_main
@@ -841,5 +843,79 @@ def test_self_referential_rfc9943_scitt_and_pqc_release_provenance_and_ps51_dryr
                 )
                 assert dry.returncode == 0, f"deploy.ps1 -DryRun failed on PS 5.1: {dry.stdout}\n{dry.stderr}"
                 assert "VariableIsUndefined" not in dry.stderr
+
+
+def test_exercised_rollback_drill_and_wheel_to_oci_release_workflow_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise a real loopback rollback drill (faulty candidate -> auto-restore prior_image) & audit release workflow."""
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "release-and-deploy.yml").read_text(encoding="utf-8")
+    assert audit_release_workflow_policy(wf_text) == []
+
+    # Falsifiers proving release workflow audit catches missing wheel promotion, single-build push, exposure & rollback
+    assert any(
+        "RELEASE_WORKFLOW_MISSING_WHEEL_PROMOTION" in e
+        for e in audit_release_workflow_policy(wf_text.replace("wheel-builder=", "no-ctx="))
+    )
+    assert any(
+        "RELEASE_WORKFLOW_MISSING_SINGLE_BUILD_PUSH" in e
+        for e in audit_release_workflow_policy(wf_text.replace("docker push", "echo skip"))
+    )
+    assert any(
+        "RELEASE_WORKFLOW_MISSING_EXPOSURE_ROLLBACK_CONTROLS" in e
+        for e in audit_release_workflow_policy(wf_text.replace("expose_production", "removed_flag"))
+    )
+    assert any(
+        "RELEASE_WORKFLOW_MISSING_AUTO_ROLLBACK" in e
+        for e in audit_release_workflow_policy(wf_text.replace("PRIOR_IMAGE", "REMOVED_VAR"))
+    )
+
+    # Live loopback fault-injected rollback drill using two real Uvicorn sidecar instances
+    prior_img = "ghcr.io/praneshrajank15/argus-verify@sha256:" + ("a" * 64)
+    bad_cand_img = "ghcr.io/praneshrajank15/argus-verify@sha256:" + ("b" * 64)
+    token = "argus-rollback-drill-token"
+
+    monkeypatch.setenv("ARGUS_BUILD_SHA", "good-prior-sha-111111")
+    good_app = create_sidecar_app(api_token=token)
+    bad_app = create_sidecar_app(api_token="wrong-candidate-token-triggers-401-failure")
+
+    switched_history: list[str] = []
+    with _run_uvicorn_loopback(good_app) as good_url, _run_uvicorn_loopback(bad_app) as bad_url:
+        img_to_url = {prior_img: good_url, bad_cand_img: bad_url}
+
+        def _switch(img: str) -> str:
+            switched_history.append(img)
+            return img_to_url[img]
+
+        def _probe(url: str) -> Any:
+            return verify_live_or_local_target(url, mode="sidecar", api_token=token, timeout_s=5.0, cold_start_wait_s=5.0)
+
+        drill = execute_verified_rollout_with_rollback(
+            prior_image=prior_img,
+            candidate_image=bad_cand_img,
+            switch_active_image=_switch,
+            probe_target=_probe,
+        )
+        assert drill.candidate_promoted is False
+        assert drill.rollback_triggered is True
+        assert drill.rollback_verified is True
+        assert drill.active_image == prior_img
+        assert drill.error is None
+        assert switched_history == [bad_cand_img, prior_img]
+        assert drill.candidate_report.passed is False
+        assert drill.rollback_report is not None and drill.rollback_report.passed is True
+
+        # Clean promotion path also succeeds without triggering rollback
+        switched_history.clear()
+        good_drill = execute_verified_rollout_with_rollback(
+            prior_image=bad_cand_img,
+            candidate_image=prior_img,
+            switch_active_image=_switch,
+            probe_target=_probe,
+        )
+        assert good_drill.candidate_promoted is True
+        assert good_drill.rollback_triggered is False
+        assert good_drill.active_image == prior_img
+        assert switched_history == [prior_img]
 
 

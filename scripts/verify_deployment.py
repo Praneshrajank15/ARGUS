@@ -41,7 +41,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -244,6 +244,11 @@ def audit_dockerfile_hardening_policy(
             "DOCKERFILE_MISSING_BUILD_SHA_STAMP: declare ARG ARGUS_BUILD_SHA and ENV ARGUS_BUILD_SHA for data-plane revision verification"
         )
 
+    if "EXPECTED_WHEEL_SHA256" not in dockerfile_text or "sha256sum" not in dockerfile_text:
+        errors.append(
+            "DOCKERFILE_MISSING_WHEEL_PROMOTION_VERIFY: Dockerfile must support EXPECTED_WHEEL_SHA256 verification for promoted CI wheels"
+        )
+
     ignore_lines = {ln.strip() for ln in dockerignore_text.splitlines() if ln.strip() and not ln.strip().startswith("#")}
     for required_line in (
         "!README.md",
@@ -265,7 +270,7 @@ def audit_dockerfile_hardening_policy(
 
 
 def audit_release_workflow_policy(workflow_text: str) -> list[str]:
-    """Audit `.github/workflows/release-and-deploy.yml` for tag-safe OIDC environment & revision convergence gates."""
+    """Audit `.github/workflows/release-and-deploy.yml` for tag-safe OIDC, wheel promotion, exposure separation & rollback."""
     errors: list[str] = []
     if not re.search(r"(?m)^\s*deploy-azure-aca:\s*$(?:[\s\S]*?)^\s+environment:\s*production\b", workflow_text):
         errors.append(
@@ -282,6 +287,22 @@ def audit_release_workflow_policy(workflow_text: str) -> list[str]:
     if "ARGUS_BUILD_SHA=" not in workflow_text:
         errors.append(
             "RELEASE_WORKFLOW_MISSING_LOOPBACK_BUILD_SHA: Docker builds must stamp ARGUS_BUILD_SHA build-arg"
+        )
+    if "wheel-builder=" not in workflow_text or "EXPECTED_WHEEL_SHA256=" not in workflow_text:
+        errors.append(
+            "RELEASE_WORKFLOW_MISSING_WHEEL_PROMOTION: publish-hardened-image must promote the attested wheel via wheel-builder build-context and EXPECTED_WHEEL_SHA256"
+        )
+    if "docker push" not in workflow_text:
+        errors.append(
+            "RELEASE_WORKFLOW_MISSING_SINGLE_BUILD_PUSH: publish-hardened-image must push the exact loopback-verified image without rebuilding"
+        )
+    if "expose_production" not in workflow_text or "rollback_to_image" not in workflow_text:
+        errors.append(
+            "RELEASE_WORKFLOW_MISSING_EXPOSURE_ROLLBACK_CONTROLS: expose_production and rollback_to_image dispatch controls are required"
+        )
+    if "PRIOR_IMAGE" not in workflow_text:
+        errors.append(
+            "RELEASE_WORKFLOW_MISSING_AUTO_ROLLBACK: deploy-azure-aca must snapshot PRIOR_IMAGE and automatically roll back on probe failure"
         )
     return errors
 
@@ -1000,6 +1021,69 @@ def verify_live_or_local_target(
         observed_version=observed_version,
         observed_revision=observed_revision,
         observed_build_sha=observed_build_sha,
+    )
+
+
+@dataclass(frozen=True)
+class RollbackDrillResult:
+    """Structured outcome of `execute_verified_rollout_with_rollback` (release-vs-exposure + rollback state machine)."""
+
+    candidate_image: str
+    prior_image: str | None
+    active_image: str | None
+    candidate_promoted: bool
+    rollback_triggered: bool
+    rollback_verified: bool
+    candidate_report: DeploymentVerificationReport
+    rollback_report: DeploymentVerificationReport | None = None
+    error: str | None = None
+
+
+def execute_verified_rollout_with_rollback(
+    *,
+    prior_image: str | None,
+    candidate_image: str,
+    switch_active_image: Callable[[str], str],
+    probe_target: Callable[[str], DeploymentVerificationReport],
+) -> RollbackDrillResult:
+    """Execute fail-closed rollout: deploy candidate -> probe -> auto-rollback to prior_image & re-probe on failure."""
+    candidate_url = switch_active_image(candidate_image)
+    cand_report = probe_target(candidate_url)
+    if cand_report.passed:
+        return RollbackDrillResult(
+            candidate_image=candidate_image,
+            prior_image=prior_image,
+            active_image=candidate_image,
+            candidate_promoted=True,
+            rollback_triggered=False,
+            rollback_verified=False,
+            candidate_report=cand_report,
+        )
+
+    if not prior_image or prior_image == candidate_image:
+        return RollbackDrillResult(
+            candidate_image=candidate_image,
+            prior_image=prior_image,
+            active_image=candidate_image,
+            candidate_promoted=False,
+            rollback_triggered=False,
+            rollback_verified=False,
+            candidate_report=cand_report,
+            error="Candidate verification failed and no distinct prior_image is available for rollback",
+        )
+
+    rollback_url = switch_active_image(prior_image)
+    rb_report = probe_target(rollback_url)
+    return RollbackDrillResult(
+        candidate_image=candidate_image,
+        prior_image=prior_image,
+        active_image=prior_image if rb_report.passed else None,
+        candidate_promoted=False,
+        rollback_triggered=True,
+        rollback_verified=rb_report.passed,
+        candidate_report=cand_report,
+        rollback_report=rb_report,
+        error=None if rb_report.passed else f"Rollback verification failed: {rb_report.failures}",
     )
 
 
