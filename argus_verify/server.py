@@ -488,19 +488,18 @@ class _HardenedSidecarASGIMiddleware:
         self,
         receive: Receive,
     ) -> tuple[bytes, bool, str | None]:
-        """Read streaming body under `max_body_bytes` and validate via Stratum-S0 `loads_strict_json`."""
+        """Read streaming body through `bounded_receive` and validate via Stratum-S0 `loads_strict_json`."""
         chunks: list[bytes] = []
-        total = 0
         while True:
-            message = await receive()
+            try:
+                message = await receive()
+            except _RequestBodyTooLargeError:
+                return b"", True, None
             if message.get("type") == "http.disconnect":
                 break
             if message.get("type") == "http.request":
                 chunk = message.get("body", b"")
                 if isinstance(chunk, (bytes, bytearray)) and chunk:
-                    total += len(chunk)
-                    if total > self.max_body_bytes:
-                        return b"", True, None
                     chunks.append(bytes(chunk))
                 if not message.get("more_body", False):
                     break
@@ -767,13 +766,45 @@ class _HardenedSidecarASGIMiddleware:
                 )
                 return
 
+        # 3. Pure-ASGI streaming receive() cap (single source of truth for all routes; M124 target)
+        raw_receive = receive
+        bytes_received = 0
+        response_started = False
+        too_large_triggered = False
+        sent_too_large = False
+        observed_status_code = 500
+        buffered_strict_body: bytes | None = None
+        replayed_buffered_body = False
+        sec_header_names = frozenset(k.lower().encode("latin-1") for k, _ in SECURITY_RESPONSE_HEADERS) | {
+            b"x-request-id"
+        }
+
+        async def bounded_receive() -> Message:
+            nonlocal bytes_received, too_large_triggered, replayed_buffered_body
+            if buffered_strict_body is not None:
+                if not replayed_buffered_body:
+                    replayed_buffered_body = True
+                    return {"type": "http.request", "body": buffered_strict_body, "more_body": False}
+                return {"type": "http.request", "body": b"", "more_body": False}
+            if too_large_triggered:
+                raise _RequestBodyTooLargeError()
+            message = await raw_receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                if isinstance(chunk, (bytes, bytearray)):
+                    bytes_received += len(chunk)
+                    if bytes_received > self.max_body_bytes:
+                        too_large_triggered = True
+                        raise _RequestBodyTooLargeError()
+            return message
+
         # 2c. Stratum-S0 strict JSON boundary enforcement across HTTP JSON routes (duplicate keys, binary floats, NaN/Inf, NULs)
         is_strict_json_route = (
             method in ("POST", "PUT", "PATCH")
             and path != "/mcp"
             and (not content_types or any("json" in ct for ct in content_types))
         )
-        buffered_strict_body: bytes | None = None
+        receive = bounded_receive
         if is_strict_json_route:
             raw_body, exceeded_cap, strict_err = await self._buffer_and_validate_strict_json_body(receive)
             if exceeded_cap:
@@ -807,36 +838,6 @@ class _HardenedSidecarASGIMiddleware:
                 )
                 return
             buffered_strict_body = raw_body
-
-        # 3. Pure-ASGI streaming receive() cap + response security-header & X-Request-ID injection
-        bytes_received = 0
-        response_started = False
-        too_large_triggered = False
-        sent_too_large = False
-        observed_status_code = 500
-        replayed_buffered_body = False
-        sec_header_names = frozenset(k.lower().encode("latin-1") for k, _ in SECURITY_RESPONSE_HEADERS) | {
-            b"x-request-id"
-        }
-
-        async def bounded_receive() -> Message:
-            nonlocal bytes_received, too_large_triggered, replayed_buffered_body
-            if buffered_strict_body is not None:
-                if not replayed_buffered_body:
-                    replayed_buffered_body = True
-                    return {"type": "http.request", "body": buffered_strict_body, "more_body": False}
-                return {"type": "http.request", "body": b"", "more_body": False}
-            if too_large_triggered:
-                raise _RequestBodyTooLargeError()
-            message = await receive()
-            if message.get("type") == "http.request":
-                chunk = message.get("body", b"")
-                if isinstance(chunk, (bytes, bytearray)):
-                    bytes_received += len(chunk)
-                    if bytes_received > self.max_body_bytes:
-                        too_large_triggered = True
-                        raise _RequestBodyTooLargeError()
-            return message
 
         async def hardened_send(message: Message) -> None:
             nonlocal response_started, sent_too_large, observed_status_code
@@ -935,6 +936,7 @@ class VerifyRequest(BaseModel):
     subject_id: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
+    allow_exact_policy_fallback: bool = False
     trust_root: dict[str, Any] | None = None
     trust_evaluation_time_utc: str | None = None
 
@@ -977,6 +979,7 @@ class CompileRequest(BaseModel):
     subject_id: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
+    allow_exact_policy_fallback: bool = False
     compiled_at_utc: str | None = None
     idempotency_key: str | None = Field(default=None, max_length=128)
     trust_root: dict[str, Any] | None = None
@@ -2708,6 +2711,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
             require_structural_claim_ir=req.require_structural_claim_ir,
             bank_policy_pack=pack,
             smt_config=smt_cfg,
+            allow_exact_policy_fallback=req.allow_exact_policy_fallback,
             knowledge_cutoff_utc=req.knowledge_cutoff_utc,
             agent_trace=req.agent_trace,
             agent_trace_public_key_pem=trace_pub,
@@ -2744,6 +2748,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
             require_structural_claim_ir=req.require_structural_claim_ir,
             bank_policy_pack=pack,
             smt_config=smt_cfg,
+            allow_exact_policy_fallback=req.allow_exact_policy_fallback,
             knowledge_cutoff_utc=req.knowledge_cutoff_utc,
             agent_trace=req.agent_trace,
             agent_trace_public_key_pem=trace_pub_disp,
@@ -2880,7 +2885,7 @@ def _compile_sidecar_bundle(
             require_structural_claim_ir=req.require_structural_claim_ir,
             bank_policy_pack=pack,
             smt_config=smt_cfg,
-            allow_exact_policy_fallback=req.auto_clear_no_sar,
+            allow_exact_policy_fallback=(req.allow_exact_policy_fallback or req.auto_clear_no_sar),
             knowledge_cutoff_utc=req.knowledge_cutoff_utc,
             agent_trace=req.agent_trace,
             agent_trace_public_key_pem=trace_pub_comp,

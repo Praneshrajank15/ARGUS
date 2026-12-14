@@ -529,6 +529,40 @@ def _write_all_fd(fd: int, data: bytes) -> None:
         written += chunk
 
 
+def _atomic_write_excl_fallback(
+    dest: Path,
+    data: bytes,
+    *,
+    mode: int | None,
+    eff_mode: int,
+    fsync: bool,
+) -> Path:
+    """Write-once `O_CREAT | O_EXCL` fallback for filesystems without hard-link (`os.link`) support."""
+    o_binary = getattr(os, "O_BINARY", 0)
+    try:
+        excl_fd = os.open(
+            str(dest),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_binary,
+            eff_mode,
+        )
+    except FileExistsError as exc:
+        raise AtomicWriteConflictError(
+            f"Refusing to overwrite existing immutable file: {dest}"
+        ) from exc
+    try:
+        _write_all_fd(excl_fd, data)
+        if fsync:
+            os.fsync(excl_fd)
+    finally:
+        os.close(excl_fd)
+    if os.name != "nt" and mode is not None:
+        with contextlib.suppress(OSError):
+            os.chmod(dest, mode)
+    if fsync:
+        _fsync_parent_directory(dest.parent)
+    return dest
+
+
 def atomic_write_bytes(
     path: Path | str,
     data: bytes,
@@ -570,31 +604,15 @@ def atomic_write_bytes(
                     f"Refusing to overwrite existing immutable file: {dest}"
                 ) from exc
             except OSError:
-                # Fallback for filesystems without hard-link support: O_CREAT | O_EXCL directly
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
-                try:
-                    excl_fd = os.open(
-                        str(dest),
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_binary,
-                        eff_mode,
-                    )
-                except FileExistsError as exc:
-                    raise AtomicWriteConflictError(
-                        f"Refusing to overwrite existing immutable file: {dest}"
-                    ) from exc
-                try:
-                    _write_all_fd(excl_fd, data)
-                    if fsync:
-                        os.fsync(excl_fd)
-                finally:
-                    os.close(excl_fd)
-                if os.name != "nt" and mode is not None:
-                    with contextlib.suppress(OSError):
-                        os.chmod(dest, mode)
-                if fsync:
-                    _fsync_parent_directory(dest.parent)
-                return dest
+                return _atomic_write_excl_fallback(
+                    dest,
+                    data,
+                    mode=mode,
+                    eff_mode=eff_mode,
+                    fsync=fsync,
+                )
             else:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)

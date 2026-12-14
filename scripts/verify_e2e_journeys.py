@@ -3872,6 +3872,7 @@ def _journey_j28_pi_queue_completeness_and_dossier(
         qman,
         (build_queue_case_proof_from_bundle_zip(z1), build_queue_case_proof_from_bundle_zip(z2)),
         log_public_key_pem=log_s.public_key_pem(),
+        compiler_public_key_pem=comp.public_key_pem(),
         authorized_policy_digests=(pack.policy_digest(),),
         signer=comp,
     )
@@ -4542,6 +4543,7 @@ def _journey_j34_crash_convergent_wal_supersession_and_crypto_shredding(
             "ledger": led.to_dict(),
             "proposal": prop.model_dump(mode="json"),
             "policy_pack": pack.model_dump(mode="json"),
+            "allow_exact_policy_fallback": True,
             "compiled_at_utc": fixed_ts,
             "log_to_scitt": True,
         },

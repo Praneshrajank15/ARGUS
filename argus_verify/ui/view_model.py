@@ -2177,9 +2177,15 @@ class InspectorBundleStore:
         zip_file = _resolve_safe_store_zip_path(self._bundle_store_dir, safe_id)
         if zip_file is None:
             return None
-        members = read_hardened_bundle_zip(zip_file)
-        manifest_obj = _safe_json_loads_dict(members.get("manifest.json"))
-        sigs_obj = _safe_json_loads_dict(members.get("signatures.json"))
+        try:
+            members = read_hardened_bundle_zip(zip_file)
+            narrative_bytes = members["narrative.txt"]
+            manifest_bytes = members["manifest.json"]
+            signatures_bytes = members["signatures.json"]
+        except (BundleError, ValueError, KeyError, OSError, zipfile.BadZipFile):
+            return None
+        manifest_obj = _safe_json_loads_dict(manifest_bytes)
+        sigs_obj = _safe_json_loads_dict(signatures_bytes)
         case_obj: dict[str, Any] = _as_dict(manifest_obj.get("case"))
         recon_obj: dict[str, Any] = _as_dict(_as_dict(manifest_obj.get("ledger")).get("reconciliation"))
         rev_raw = case_obj.get("revision_number", 1)
@@ -2196,9 +2202,9 @@ class InspectorBundleStore:
             bundle_id=str(sigs_obj.get("bundle_id") or zip_file.stem),
             case_id=str(case_obj.get("case_id") or zip_file.stem),
             revision_number=rev,
-            narrative_bytes=members["narrative.txt"],
-            manifest_bytes=members["manifest.json"],
-            signatures_bytes=members["signatures.json"],
+            narrative_bytes=narrative_bytes,
+            manifest_bytes=manifest_bytes,
+            signatures_bytes=signatures_bytes,
             audit_receipt_bytes=members.get("audit_receipt.json"),
             fincen_xml_bytes=members.get("fincen_sar.xml"),
             approval_bytes=members.get("approval.json"),

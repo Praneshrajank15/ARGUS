@@ -805,34 +805,7 @@ class JsonlFileLogStore:
             for existing_idx, existing_hash in enumerate(self._hashes):
                 if existing_hash == cand_hash and self._entries[existing_idx] == entry_bytes:
                     return existing_idx, False
-            idx = len(self._entries)
-            pre_offset = self._offset
-            record = entry_bytes + b"\n"
-            mode = "r+b" if self.path.exists() else "wb"
-            with self.path.open(mode) as fh:
-                fh.seek(0, os.SEEK_END)
-                if fh.tell() != pre_offset:
-                    raise TransparencyError(
-                        f"Concurrent external modification detected on JSONL log ({fh.tell()} != {pre_offset}): {self.path}"
-                    )
-                try:
-                    fh.write(record)
-                    fh.flush()
-                    if self._fsync:
-                        os.fsync(fh.fileno())
-                except BaseException:
-                    with contextlib.suppress(OSError):
-                        fh.seek(pre_offset)
-                        fh.truncate(pre_offset)
-                        fh.flush()
-                        if self._fsync:
-                            os.fsync(fh.fileno())
-                    raise
-            self._entries.append(entry_bytes)
-            self._hashes.append(cand_hash)
-            self._advance_rolling_hash(record)
-            self._offset = pre_offset + len(record)
-            return idx, True
+            return self.append_entry(entry_bytes), True
 
     def append_entry(self, entry_bytes: bytes) -> int:
         with self._lock, _advisory_file_lock(self._lock_path):

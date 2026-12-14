@@ -1038,6 +1038,7 @@ def test_m321_multi_worker_idempotency_and_supersession_linearizability(tmp_path
         "ledger": ledger.to_dict(),
         "proposal": prop.model_dump(mode="json"),
         "policy_pack": pack.model_dump(mode="json"),
+        "allow_exact_policy_fallback": True,
         "log_to_scitt": True,
     }
     ra = client_a.post("/v1/compile", headers={"Idempotency-Key": "idem-m321-compile"}, json=comp_payload)
@@ -1564,3 +1565,647 @@ def test_m324_m325_m326_legal_hold_and_verifiable_crypto_shredding(tmp_path: Pat
         "PrematureCryptoShredError",
     ):
         assert hasattr(argus_verify, sym), f"Missing PEP-562 export: {sym}"
+
+
+# ── Comprehensive Edge-Branch & TrustRoot Closure Tests (Zero-Mock, >=92% Floor) ──
+
+
+def test_selective_disclosure_trust_root_vault_edges_and_shred_tamper_guards(tmp_path: Path) -> None:
+    """Exercise TrustRoot verification, timed LegalHold expiry, idempotent shred, and negative tamper branches."""
+    from dataclasses import replace as dc_replace
+
+    from argus_verify.selective_disclosure import (
+        CRYPTO_SHRED_CERT_DOMAIN,
+        VAULT_LEGAL_HOLD_DOMAIN,
+        CryptoShreddingCertificate,
+        CustodianSaltConflictError,
+        CustodianVaultManager,
+        PrematureCryptoShredError,
+        SaltedClaimTree,
+        derive_enclave_idempotency_salt_seed,
+        sign_legal_hold_record,
+        verify_crypto_shredding_certificate,
+        verify_legal_hold_record,
+    )
+
+    gov = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
+    comp = Ed25519Signer.generate()
+    log_s = Ed25519Signer.generate()
+    rogue = Ed25519Signer.generate()
+
+    # 1. derive_enclave_idempotency_salt_seed & SaltedClaimTree.verify_matches_claims negative paths
+    with pytest.raises(ValueError, match="at least 32 bytes"):
+        derive_enclave_idempotency_salt_seed(b"short", endpoint="POST /v1/compile", idempotency_key="k", request_digest="a" * 64)
+    with pytest.raises(ValueError, match="non-empty"):
+        derive_enclave_idempotency_salt_seed(b"x" * 32, endpoint=" ", idempotency_key="k", request_digest="a" * 64)
+
+    tree = SaltedClaimTree.build({"case_id": "C-EDGE-1", "status": "PASSED"})
+    assert tree.verify_matches_claims({"case_id": "C-EDGE-1", "status": "PASSED"}) is True
+    assert tree.verify_matches_claims({"case_id": "C-EDGE-1"}) is False
+    assert tree.verify_matches_claims({"case_id": "C-EDGE-1", "status": "FAILED"}) is False
+    assert tree.verify_matches_claims({"case_id": "C-EDGE-1", "status": "PASSED", "extra": "1"}) is False
+
+    # 2. InstitutionalTrustRoot for MLRO_REVIEWER, COMPILER, SCITT_LOG
+    tr = InstitutionalTrustRoot.build(
+        institution_id="BANK-VAULT-EDGE",
+        issued_at_utc="2026-01-01T00:00:00Z",
+        records=(
+            KeyGovernanceRecord.create(
+                principal_id="mlro-officer",
+                allowed_roles=("MLRO_REVIEWER",),
+                public_key_pem=mlro.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="compiler-svc",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="scitt-log-svc",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=log_s.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ),
+        root_signer=gov,
+    )
+    bad_tr = dc_replace(tr, trust_root_digest="0" * 64)
+
+    # 3. sign_legal_hold_record & verify_legal_hold_record edge branches
+    with pytest.raises(ValueError, match="non-empty"):
+        sign_legal_hold_record(
+            hold_id="",
+            bundle_id="B-EDGE-1",
+            field_merkle_root=tree.field_merkle_root,
+            action="PLACE",
+            authority="BSA",
+            reason="r",
+            signer=mlro,
+        )
+    with pytest.raises(ValueError, match="Unsupported LegalHoldRecord action"):
+        sign_legal_hold_record(
+            hold_id="H-1",
+            bundle_id="B-EDGE-1",
+            field_merkle_root=tree.field_merkle_root,
+            action="DELETE",  # type: ignore[arg-type]
+            authority="BSA",
+            reason="r",
+            signer=mlro,
+        )
+    with pytest.raises(ValueError, match="strictly after"):
+        sign_legal_hold_record(
+            hold_id="H-1",
+            bundle_id="B-EDGE-1",
+            field_merkle_root=tree.field_merkle_root,
+            action="PLACE",
+            authority="BSA",
+            reason="r",
+            signer=mlro,
+            effective_at_utc="2026-07-01T00:00:00Z",
+            expires_at_utc="2026-06-01T00:00:00Z",
+        )
+
+    timed_hold = sign_legal_hold_record(
+        hold_id="H-TIMED-1",
+        bundle_id="B-EDGE-1",
+        field_merkle_root=tree.field_merkle_root,
+        action="PLACE",
+        authority="EU_AMLA_FIU",
+        reason="Timed 2-year hold",
+        signer=mlro,
+        effective_at_utc="2026-07-01T00:00:00Z",
+        expires_at_utc="2028-07-01T00:00:00Z",
+    )
+    ok_tr_h, errs_tr_h = verify_legal_hold_record(timed_hold, trust_root=tr, evaluation_time_utc="2026-08-01T00:00:00Z")
+    assert ok_tr_h and errs_tr_h == []
+
+    assert verify_legal_hold_record({"bad": "shape"}, public_key_pem=mlro.public_key_pem())[0] is False
+    assert verify_legal_hold_record(timed_hold)[0] is False
+    assert verify_legal_hold_record(timed_hold, public_key_pem=rogue.public_key_pem())[0] is False
+    assert verify_legal_hold_record(timed_hold, trust_root=bad_tr)[0] is False
+
+    # COMPILER-only signer is NOT authorized for LegalHoldRecord under InstitutionalTrustRoot
+    comp_hold = sign_legal_hold_record(
+        hold_id="H-COMP",
+        bundle_id="B-EDGE-1",
+        field_merkle_root=tree.field_merkle_root,
+        action="PLACE",
+        authority="OPS",
+        reason="Unauthorized role",
+        signer=comp,
+        effective_at_utc="2026-07-01T00:00:00Z",
+    )
+    ok_unauth, errs_unauth = verify_legal_hold_record(comp_hold, trust_root=tr)
+    assert ok_unauth is False and any("rejected LegalHoldRecord signer" in e for e in errs_unauth)
+
+    bad_dig_hold = dict(timed_hold.to_dict())
+    bad_dig_hold["hold_digest"] = "f" * 64
+    assert verify_legal_hold_record(bad_dig_hold, public_key_pem=mlro.public_key_pem())[0] is False
+    assert VAULT_LEGAL_HOLD_DOMAIN == b"argus.vault.legal_hold.v1"
+
+    # 4. CustodianVaultManager full lifecycle & error branches
+    with pytest.raises(ValueError, match="default_retention_days"):
+        CustodianVaultManager(tmp_path / "bad_mgr", default_retention_days=0)
+
+    mgr = CustodianVaultManager(tmp_path / "edge_vault")
+    with pytest.raises(ValueError, match="JSON object"):
+        mgr.seal_salts("B-EDGE-1", b"[1,2,3]")
+
+    salts_bytes = canonical_json(tree.to_salts_dict())
+    mgr.seal_salts("B-EDGE-1", salts_bytes, sealed_at_utc="2026-06-15T00:00:00Z")
+    # Idempotent identical seal_salts returns path cleanly
+    assert mgr.seal_salts("B-EDGE-1", salts_bytes, sealed_at_utc="2026-06-15T00:00:00Z").is_file()
+
+    # Divergent salt seal raises CustodianSaltConflictError
+    div_tree = SaltedClaimTree.build({"case_id": "C-EDGE-1", "status": "FAILED"})
+    with pytest.raises(CustodianSaltConflictError):
+        mgr.seal_salts("B-EDGE-1", canonical_json(div_tree.to_salts_dict()))
+
+    # Invalid LegalHoldRecord & mismatched field_merkle_root rejected
+    with pytest.raises(ValueError, match="Invalid LegalHoldRecord"):
+        mgr.apply_legal_hold(timed_hold, public_key_pem=rogue.public_key_pem())
+    wrong_root_hold = sign_legal_hold_record(
+        hold_id="H-WRONG-ROOT",
+        bundle_id="B-EDGE-1",
+        field_merkle_root=div_tree.field_merkle_root,
+        action="PLACE",
+        authority="BSA",
+        reason="wrong root",
+        signer=mlro,
+        effective_at_utc="2026-07-01T00:00:00Z",
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        mgr.apply_legal_hold(wrong_root_hold, public_key_pem=mlro.public_key_pem())
+
+    # Apply timed hold; inspect_retention_status shows active in 2027 and auto-expired in 2031
+    mgr.apply_legal_hold(timed_hold, trust_root=tr, evaluation_time_utc="2026-08-01T00:00:00Z")
+    st_2027 = mgr.inspect_retention_status("B-EDGE-1", evaluation_time_utc="2027-01-01T00:00:00Z")
+    assert st_2027.eligible_for_shredding is False and "H-TIMED-1" in st_2027.active_hold_ids
+    st_2031 = mgr.inspect_retention_status("B-EDGE-1", evaluation_time_utc="2031-07-01T00:00:00Z")
+    assert st_2031.eligible_for_shredding is True and "H-TIMED-1" in st_2031.released_hold_ids
+
+    # Shred after expiry + SCITT anchor; idempotent second shred returns same cert
+    tlog = TransparencyLog("edge-shred-log", log_s)
+    cert = mgr.shred_expired_salts(
+        "B-EDGE-1",
+        signer=comp,
+        evaluation_time_utc="2031-07-01T00:00:00Z",
+        transparency_log=tlog,
+        allow_simulated_clock=True,
+    )
+    cert_again = mgr.shred_expired_salts(
+        "B-EDGE-1",
+        signer=comp,
+        evaluation_time_utc="2031-07-02T00:00:00Z",
+        allow_simulated_clock=True,
+    )
+    assert cert_again.certificate_digest == cert.certificate_digest
+
+    # Post-shred inspect, seal_salts, and apply_legal_hold fail closed
+    st_shred = mgr.inspect_retention_status("B-EDGE-1", evaluation_time_utc="2031-08-01T00:00:00Z")
+    assert st_shred.shredded is True and "ALREADY_CRYPTO_SHREDDED" in st_shred.blocking_reasons
+    with pytest.raises(CustodianSaltConflictError, match="already permanently crypto-shredded"):
+        mgr.seal_salts("B-EDGE-1", salts_bytes)
+    with pytest.raises(PrematureCryptoShredError, match="already crypto-shredded"):
+        mgr.apply_legal_hold(timed_hold, public_key_pem=mlro.public_key_pem())
+    with pytest.raises(FileNotFoundError):
+        mgr.shred_expired_salts("B-MISSING-99", signer=comp, evaluation_time_utc="2031-07-01T00:00:00Z", allow_simulated_clock=True)
+
+    # 5. verify_crypto_shredding_certificate TrustRoot + negative tamper matrix
+    assert CRYPTO_SHRED_CERT_DOMAIN == b"argus.vault.shred_cert.v1"
+    ok_tr_c, errs_tr_c = verify_crypto_shredding_certificate(cert, trust_root=tr)
+    assert ok_tr_c and errs_tr_c == []
+
+    with pytest.raises(ValueError, match="missing signature"):
+        CryptoShreddingCertificate.from_dict({"certificate_version": "argus-crypto-shred-v1"})
+
+    assert verify_crypto_shredding_certificate({"bad": "cert"}, public_key_pem=comp.public_key_pem())[0] is False
+    assert verify_crypto_shredding_certificate(cert)[0] is False
+    assert verify_crypto_shredding_certificate(cert, public_key_pem=comp.public_key_pem())[0] is False  # missing log_pub
+    assert verify_crypto_shredding_certificate(
+        cert,
+        public_key_pem=comp.public_key_pem(),
+        log_public_key_pem=log_s.public_key_pem(),
+        expected_log_id="wrong-log-id",
+    )[0] is False
+    assert verify_crypto_shredding_certificate(
+        cert,
+        public_key_pem=rogue.public_key_pem(),
+        log_public_key_pem=rogue.public_key_pem(),
+    )[0] is False
+    assert verify_crypto_shredding_certificate(cert, trust_root=bad_tr)[0] is False
+
+    rogue_tr = InstitutionalTrustRoot.build(
+        institution_id="ROGUE-BANK",
+        issued_at_utc="2026-01-01T00:00:00Z",
+        records=(
+            KeyGovernanceRecord.create(
+                principal_id="rogue-comp",
+                allowed_roles=("COMPILER",),
+                public_key_pem=rogue.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ),
+        root_signer=gov,
+    )
+    assert verify_crypto_shredding_certificate(cert, trust_root=rogue_tr)[0] is False
+
+    for mut in (
+        {"bsa_tipping_off_redacted": False},
+        {"zero_overwrite_bytes": 0},
+        {"retention_until_utc": "2020-01-01T00:00:00Z"},
+        {"shredded_at_utc": "2027-01-01T00:00:00Z"},
+        {"shredded_at_utc": "not-a-timestamp"},
+        {"certificate_digest": "0" * 64},
+    ):
+        tampered = dict(cert.to_dict())
+        tampered.update(mut)
+        ok_t, _ = verify_crypto_shredding_certificate(
+            tampered,
+            public_key_pem=comp.public_key_pem(),
+            log_public_key_pem=log_s.public_key_pem(),
+        )
+        assert ok_t is False, f"Expected tamper rejection for {mut}"
+
+    # Legacy pre-existing salts.json without .vault_meta.json auto-hydrates metadata on inspect
+    legacy_salts_p = mgr.vault_dir / "B-LEGACY-1.salts.json"
+    legacy_salts_p.write_bytes(salts_bytes)
+    st_leg = mgr.inspect_retention_status("B-LEGACY-1")
+    assert st_leg.bundle_id == "B-LEGACY-1" and st_leg.field_merkle_root == tree.field_merkle_root
+    with pytest.raises(ValueError, match="retention_days must be >= 1"):
+        mgr.seal_salts("B-BAD-RET", salts_bytes, retention_days=0)
+
+
+def test_canonical_excl_fallback_reentrant_lock_timeout_and_transparency_edge_branches(tmp_path: Path) -> None:
+    """Cover canonical.py _atomic_write_excl_fallback, lock reentrancy/timeout & transparency.py recovery/custom store."""
+    from argus_verify.canonical import (
+        AtomicWriteConflictError,
+        CanonicalError,
+        FileLockTimeoutError,
+        _atomic_write_excl_fallback,
+        cross_process_file_lock,
+    )
+    from argus_verify.transparency import LogStore, TransparencyError
+
+    # 1. _atomic_write_excl_fallback write-once + collision
+    excl_target = tmp_path / "excl_once.bin"
+    _atomic_write_excl_fallback(excl_target, b"immutable-v1", mode=0o600, eff_mode=0o600, fsync=True)
+    assert excl_target.read_bytes() == b"immutable-v1"
+    with pytest.raises(AtomicWriteConflictError):
+        _atomic_write_excl_fallback(excl_target, b"immutable-v2", mode=0o600, eff_mode=0o600, fsync=True)
+    assert excl_target.read_bytes() == b"immutable-v1"
+
+    # 2. cross_process_file_lock invalid timeout, nested reentrancy, and real 2-subprocess timeout contention
+    lp = tmp_path / "contention.lock"
+    with pytest.raises(CanonicalError, match="timeout_s must be > 0"):
+        with cross_process_file_lock(lp, timeout_s=0):
+            pass
+
+    with cross_process_file_lock(lp, timeout_s=2.0):
+        with cross_process_file_lock(lp, timeout_s=2.0):
+            assert lp.exists()
+
+    holder_code = "\n".join(
+        [
+            "import sys, time",
+            "from pathlib import Path",
+            "from argus_verify.canonical import cross_process_file_lock",
+            "with cross_process_file_lock(Path(sys.argv[1]), timeout_s=5.0):",
+            "    print('LOCKED', flush=True)",
+            "    time.sleep(0.8)",
+        ]
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-c", holder_code, str(lp)],
+        cwd=str(REPO_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready = proc.stdout.readline().strip()
+        assert ready == "LOCKED"
+        with pytest.raises(FileLockTimeoutError):
+            with cross_process_file_lock(lp, timeout_s=0.12):
+                pass
+    finally:
+        proc.wait(timeout=10)
+
+    # 3. transparency.py recover_torn_tail clean/error paths + append_entry_idempotent + custom LogStore
+    log_s = Ed25519Signer.generate()
+    other_s = Ed25519Signer.generate()
+    jpath = tmp_path / "edge_tlog.jsonl"
+    jstore = JsonlFileLogStore(jpath)
+    tlog = TransparencyLog("edge-tlog", log_s, store=jstore)
+
+    # Missing file recovery fails closed
+    empty_sth = tlog.current_sth()
+    with pytest.raises(TransparencyError, match="does not exist"):
+        jstore.recover_torn_tail(expected_sth=empty_sth, log_public_key_pem=log_s.public_key_pem())
+
+    idx0, is_new0 = jstore.append_entry_idempotent(canonical_json({"seq": 0}))
+    idx0_dup, is_new0_dup = jstore.append_entry_idempotent(canonical_json({"seq": 0}))
+    assert (idx0, is_new0) == (0, True) and (idx0_dup, is_new0_dup) == (0, False)
+
+    sth1 = tlog.current_sth()
+    # Invalid STH signature rejected
+    with pytest.raises(TransparencyError, match="invalid expected_sth signature"):
+        jstore.recover_torn_tail(expected_sth=sth1, log_public_key_pem=other_s.public_key_pem())
+
+    # Clean file with matching STH returns CLEAN_NO_TORN_TAIL
+    clean_rep = jstore.recover_torn_tail(expected_sth=sth1, log_public_key_pem=log_s.public_key_pem())
+    assert clean_rep["recovered"] is False and clean_rep["status"] == "CLEAN_NO_TORN_TAIL"
+
+    # Clean file with mismatched STH fails closed
+    with pytest.raises(TransparencyError, match="does not match expected_sth"):
+        jstore.recover_torn_tail(expected_sth=empty_sth, log_public_key_pem=log_s.public_key_pem())
+
+    # Torn tail with mismatched prefix root fails closed
+    jpath.write_bytes(jpath.read_bytes() + b'{"torn":true')
+    other_log = TransparencyLog("edge-tlog", log_s)
+    other_log.append_digest_leaf({"different": "leaf"})
+    wrong_root_sth = other_log.current_sth()
+    with pytest.raises(TransparencyError, match="intact prefix Merkle root"):
+        jstore.recover_torn_tail(expected_sth=wrong_root_sth, log_public_key_pem=log_s.public_key_pem())
+
+    # Custom LogStore subclass exercises generic _sync_merkle_tree / tree_size / _leaf_hashes paths
+    class _CustomListStore(LogStore):
+        def __init__(self) -> None:
+            self.items: list[bytes] = []
+
+        def load_entries(self) -> list[bytes]:
+            return list(self.items)
+
+        def append_entry(self, entry_bytes: bytes) -> int:
+            self.items.append(entry_bytes)
+            return len(self.items) - 1
+
+    cstore = _CustomListStore()
+    clog = TransparencyLog("custom-log", log_s, store=cstore)
+    clog.append_digest_leaf({"k": 1})
+    clog.append_digest_leaf({"k": 2})
+    assert clog.tree_size == 2 and len(clog._leaf_hashes()) == 2
+    # Mutating prior entry triggers _merkle.reset() rebuild branch
+    cstore.items[1] = canonical_json({"k": 22})
+    cstore.items.append(canonical_json({"k": 3}))
+    assert clog.current_sth().tree_size == 3
+    # Truncation raises TransparencyError
+    cstore.items.pop()
+    with pytest.raises(TransparencyError, match="truncated"):
+        clog.current_sth()
+
+
+def test_federation_supersession_server_vault_errors_and_mcp_idempotency(tmp_path: Path) -> None:
+    """Close differential coverage on federation VerifiableSupersessionIndex, server vault/journal errors & MCP idempotency."""
+    from dataclasses import replace as dc_replace
+
+    from argus_verify.federation import (
+        FederationError,
+        SupersessionEdge,
+        VerifiableSupersessionIndex,
+        build_verifiable_supersession_index,
+        verify_verifiable_supersession_index,
+    )
+    from argus_verify.mcp_server import ArgusMCPServer
+    from argus_verify.server import _HardenedSidecarASGIMiddleware, _IdempotencyJournal
+
+    gov = Ed25519Signer.generate()
+    comp = Ed25519Signer.generate()
+    rogue = Ed25519Signer.generate()
+    log_s = Ed25519Signer.generate()
+
+    tr = InstitutionalTrustRoot.build(
+        institution_id="BANK-FED-EDGE",
+        issued_at_utc="2026-01-01T00:00:00Z",
+        records=(
+            KeyGovernanceRecord.create(
+                principal_id="compiler-svc",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="scitt-log-svc",
+                allowed_roles=("SCITT_LOG",),
+                public_key_pem=log_s.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ),
+        root_signer=gov,
+    )
+    bad_tr = dc_replace(tr, trust_root_digest="0" * 64)
+
+    # 1. VerifiableSupersessionIndex from_dict & anomaly / verification error branches
+    bad_payloads: tuple[dict[str, Any], ...] = (
+        {},
+        {"sth": {}},
+        {"sth": {}, "log_signature": {}},
+    )
+    for bad_payload in bad_payloads:
+        with pytest.raises(FederationError):
+            VerifiableSupersessionIndex.from_dict(bad_payload)
+
+    def _signed_receipt(
+        signer_obj: Ed25519Signer,
+        *,
+        bundle_id: str,
+        payload_digest: str,
+        rev: int,
+        parent_digest: str | None = None,
+        supersedes_bid: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "receipt_version": "argus-audit-receipt-v1.1",
+            "bundle_id": bundle_id,
+            "compiled_at_utc": "2026-06-15T12:00:00Z",
+            "revision_number": rev,
+            "parent_bundle_digest": parent_digest,
+            "payload_digest": payload_digest,
+            "ledger_digest": "1" * 64,
+            "field_merkle_root": "2" * 64,
+            "compiler_key_id": signer_obj.key_id,
+            "bsa_tipping_off_redacted": True,
+        }
+        if supersedes_bid is not None:
+            body["supersedes_bundle_id"] = supersedes_bid
+        from argus_verify.crypto import RECEIPT_SIG_DOMAIN, serialize_signature_envelope
+
+        rdig = canonical_digest(body, domain=RECEIPT_SIG_DOMAIN)
+        return {
+            **body,
+            "receipt_digest": rdig,
+            "receipt_signature": serialize_signature_envelope(signer_obj, RECEIPT_SIG_DOMAIN, rdig),
+        }
+
+    tlog = TransparencyLog("fed-edge-log", log_s)
+    # Leaf 0: valid rev 1
+    tlog.append_digest_leaf(_signed_receipt(comp, bundle_id="B-PARENT", payload_digest="a" * 64, rev=1))
+    # Leaf 1: non-JSON leaf (ignored cleanly)
+    tlog.store.append_entry(b"not-json-leaf")
+    # Leaf 2: tampered unsigned receipt claiming parent (anomaly)
+    tlog.append_digest_leaf(
+        {
+            "receipt_version": "argus-audit-receipt-v1.1",
+            "bundle_id": "B-UNSIGNED",
+            "parent_bundle_digest": "a" * 64,
+            "receipt_digest": "0" * 64,
+        }
+    )
+    # Leaf 3: orphan parent_bundle_digest not in log (anomaly)
+    tlog.append_digest_leaf(_signed_receipt(comp, bundle_id="B-ORPHAN", payload_digest="b" * 64, rev=2, parent_digest="9" * 64))
+    # Leaf 4: non-increasing revision_number <= parent (anomaly)
+    tlog.append_digest_leaf(_signed_receipt(comp, bundle_id="B-LOWREV", payload_digest="c" * 64, rev=1, parent_digest="a" * 64))
+    # Leaf 5: mismatched supersedes_bundle_id (anomaly)
+    tlog.append_digest_leaf(
+        _signed_receipt(
+            comp, bundle_id="B-BADBID", payload_digest="d" * 64, rev=2, parent_digest="a" * 64, supersedes_bid="B-OTHER"
+        )
+    )
+    # Leaf 6: valid rev 2 superseding B-PARENT
+    tlog.append_digest_leaf(
+        _signed_receipt(
+            comp, bundle_id="B-CHILD1", payload_digest="e" * 64, rev=2, parent_digest="a" * 64, supersedes_bid="B-PARENT"
+        )
+    )
+    # Leaf 7: conflicting second supersession of B-PARENT (anomaly)
+    tlog.append_digest_leaf(
+        _signed_receipt(
+            comp, bundle_id="B-CHILD2", payload_digest="f" * 64, rev=3, parent_digest="a" * 64, supersedes_bid="B-PARENT"
+        )
+    )
+    # Leaf 8: unauthorized rogue COMPILER signature claiming parent (anomaly under TrustRoot)
+    tlog.append_digest_leaf(_signed_receipt(rogue, bundle_id="B-ROGUE", payload_digest="7" * 64, rev=2, parent_digest="e" * 64))
+
+    with pytest.raises(FederationError, match="Invalid InstitutionalTrustRoot"):
+        build_verifiable_supersession_index(tlog, trust_root=bad_tr)
+    with pytest.raises(FederationError, match="tree_size"):
+        build_verifiable_supersession_index(tlog, trust_root=tr, entries_override=[])
+
+    idx = build_verifiable_supersession_index(tlog, trust_root=tr)
+    assert len(idx.edges) == 1
+    assert idx.find_successor(bundle_id="B-PARENT") is not None
+    assert idx.is_superseded(bundle_id="B-PARENT") is True
+    assert len(idx.rejected_lineage_anomalies) >= 6
+
+    # verify_verifiable_supersession_index with TrustRoot + all error branches
+    ok_idx, errs_idx = verify_verifiable_supersession_index(idx, trust_root=tr)
+    assert ok_idx and errs_idx == []
+    assert verify_verifiable_supersession_index({"bad": "idx"}, log_public_key_pem=log_s.public_key_pem())[0] is False
+    assert verify_verifiable_supersession_index(idx, log_public_key_pem=log_s.public_key_pem(), expected_log_id="other")[0] is False
+    assert verify_verifiable_supersession_index(idx)[0] is False
+    assert verify_verifiable_supersession_index(idx, log_public_key_pem=rogue.public_key_pem())[0] is False
+
+    tr_no_log = InstitutionalTrustRoot.build(
+        institution_id="NO-LOG-KEY",
+        issued_at_utc="2026-01-01T00:00:00Z",
+        records=(
+            KeyGovernanceRecord.create(
+                principal_id="compiler-only",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp.public_key_pem(),
+                valid_from_utc="2025-01-01T00:00:00Z",
+            ),
+        ),
+        root_signer=gov,
+    )
+    assert verify_verifiable_supersession_index(idx, trust_root=tr_no_log)[0] is False
+
+    bad_hdr = dict(idx.to_dict())
+    bad_hdr["tree_size"] = 999
+    assert verify_verifiable_supersession_index(bad_hdr, log_public_key_pem=log_s.public_key_pem())[0] is False
+
+    bad_edge_idx = VerifiableSupersessionIndex(
+        index_version=idx.index_version,
+        log_id=idx.log_id,
+        tree_size=idx.tree_size,
+        root_hash=idx.root_hash,
+        sth=idx.sth,
+        edges=(
+            SupersessionEdge(
+                parent_bundle_id="P",
+                parent_payload_digest="a" * 64,
+                parent_leaf_index=5,
+                parent_revision_number=2,
+                successor_bundle_id="C",
+                successor_payload_digest="b" * 64,
+                successor_leaf_index=2,
+                successor_revision_number=2,
+                compiler_key_id=comp.key_id,
+            ),
+        ),
+        rejected_lineage_anomalies=(),
+        bsa_tipping_off_redacted=True,
+        index_digest=idx.index_digest,
+        log_signature=idx.log_signature,
+    )
+    ok_be, errs_be = verify_verifiable_supersession_index(bad_edge_idx, log_public_key_pem=log_s.public_key_pem())
+    assert ok_be is False and any("monotonic bounds" in e for e in errs_be) and any("strictly increasing" in e for e in errs_be)
+
+    # 2. Server vault/trust-root/journal edge error branches
+    async def _noop_asgi(scope: Any, receive: Any, send: Any) -> None:
+        return None
+
+    with pytest.raises(ValueError, match="max_concurrent_compute"):
+        _HardenedSidecarASGIMiddleware(_noop_asgi, max_concurrent_compute=0)
+    with pytest.raises(ValueError, match="governance signature check"):
+        create_sidecar_app(trust_root=tr, governance_root_public_key_pem=rogue.public_key_pem())
+
+    app_no_vault = create_sidecar_app(compiler_signer=comp)
+    c_nv = TestClient(app_no_vault)
+    assert c_nv.post("/v1/vault/legal-hold", json={"legal_hold": {}}).status_code == 400
+    assert c_nv.post("/v1/vault/shred", json={"bundle_id": "B-1"}).status_code == 400
+    assert c_nv.post("/v1/vault/verify-shred", json={"certificate": {}}).status_code == 400
+
+    # Sidecar with vault: 404 missing bundle on /v1/vault/shred and 400 invalid Idempotency-Key / header-body conflict
+    app_v = create_sidecar_app(compiler_signer=comp, custodian_salts_dir=tmp_path / "srv_vault")
+    c_v = TestClient(app_v)
+    assert c_v.post("/v1/vault/shred", json={"bundle_id": "B-NO-SUCH"}).status_code == 404
+    assert c_v.post("/v1/vault/shred", headers={"Idempotency-Key": "bad key with spaces!"}, json={"bundle_id": "B-NO-SUCH"}).status_code == 400
+    assert c_v.post(
+        "/v1/vault/shred",
+        headers={"Idempotency-Key": "k-hdr"},
+        json={"bundle_id": "B-NO-SUCH", "idempotency_key": "k-body"},
+    ).status_code == 400
+
+    # _IdempotencyJournal truncation, malformed line, and LRU eviction paths
+    jdir = tmp_path / "j_edges"
+    j = _IdempotencyJournal(journal_dir=jdir, max_entries=1)
+    j.commit_entry(endpoint="POST /v1/compile", key="k1", req_digest="1" * 64, result={"a": 1})
+    j.commit_entry(endpoint="POST /v1/compile", key="k2", req_digest="2" * 64, result={"a": 2})
+    assert len(j._entries) == 1
+    assert j._journal_path is not None and j._superseded_path is not None
+    # Append malformed + blank lines and truncate to exercise offset reset
+    j._journal_path.write_bytes(b"\nnot-json\n[]\n{\"endpoint\":1}\n")
+    j._superseded_path.write_bytes(b"\nnot-json\n")
+    j._rehydrate_from_disk()
+    assert j.get_superseded_by("missing") is None
+
+    # 3. MCP argus_seal_bundle idempotency replay, conflict, and LRU eviction (mcp_server.py lines 1510-1527)
+    mcp = ArgusMCPServer()
+    mcp._max_seal_idempotency_entries = 1
+    ledger, prop = _hole_open_sar_ledger_and_proposal()
+    args1 = {
+        "ledger": ledger.to_dict(),
+        "proposal": prop.model_dump(mode="json"),
+        "compiled_at_utc": "2026-06-15T12:05:00Z",
+        "idempotency_key": "mcp-idem-1",
+    }
+    res1, err1 = mcp.call_tool("argus_seal_bundle", args1)
+    assert err1 is False
+    res1_rep, err1_rep = mcp.call_tool("argus_seal_bundle", args1)
+    assert err1_rep is False and res1_rep.get("idempotent_replay") is True and res1_rep["bundle_id"] == res1["bundle_id"]
+
+    # Same idempotency_key with different payload raises conflict error
+    args_conflict = {**args1, "compiled_at_utc": "2026-06-15T12:06:00Z"}
+    res_conf, err_conf = mcp.call_tool("argus_seal_bundle", args_conflict)
+    assert err_conf is True and "IDEMPOTENCY_KEY_PAYLOAD_CONFLICT" in str(res_conf)
+
+    # Second distinct key triggers LRU eviction
+    args2 = {**args1, "idempotency_key": "mcp-idem-2", "compiled_at_utc": "2026-06-15T12:07:00Z"}
+    res2, err2 = mcp.call_tool("argus_seal_bundle", args2)
+    assert err2 is False and len(mcp._seal_idempotency) == 1
+
