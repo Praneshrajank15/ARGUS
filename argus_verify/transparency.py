@@ -11,9 +11,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import json
 import os
-import sys
 import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -21,7 +19,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from .canonical import canonical_json, domain_sha256
+from .canonical import (
+    atomic_write_bytes,
+    canonical_json,
+    cross_process_file_lock,
+    domain_sha256,
+    loads_strict_json,
+)
 from .cose_scitt import (
     encode_cose_consistency_receipt,
     encode_cose_inclusion_receipt,
@@ -43,6 +47,130 @@ RECEIPT_LEAF_DOMAIN = b"argus.scitt.leaf.v1"
 
 class TransparencyError(ValueError):
     """Raised on invalid Merkle tree proofs or log tampering."""
+
+
+class TornLogRecordError(TransparencyError):
+    """Raised when a JSONL transparency log ends with an unterminated or torn crash record."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        valid_entries: int,
+        torn_offset: int,
+        torn_byte_length: int,
+    ) -> None:
+        super().__init__(message)
+        self.valid_entries = valid_entries
+        self.torn_offset = torn_offset
+        self.torn_byte_length = torn_byte_length
+
+
+_EMPTY_MERKLE_ROOT: bytes = hashlib.sha256(b"").digest()
+
+
+class _IncrementalMerkleTree:
+    """O(log N) cached dyadic interior-node RFC 9162 Merkle tree (100% bit-identical to MTH)."""
+
+    def __init__(self) -> None:
+        # levels[0] stores 32-byte leaf hashes; levels[k] stores complete 2^k subtree hashes.
+        self._levels: list[list[bytes]] = []
+
+    @property
+    def size(self) -> int:
+        return len(self._levels[0]) if self._levels else 0
+
+    def reset(self) -> None:
+        self._levels.clear()
+
+    def leaf_at(self, index: int) -> bytes:
+        return self._levels[0][index]
+
+    def append_leaf_hash(self, leaf_hash: bytes) -> int:
+        if not self._levels:
+            self._levels.append([])
+        idx = len(self._levels[0])
+        self._levels[0].append(leaf_hash)
+        lvl = 0
+        while True:
+            cur = self._levels[lvl]
+            count = len(cur)
+            if count & 1:
+                break
+            parent_hash = merkle_node_hash(cur[count - 2], cur[count - 1])
+            lvl += 1
+            if lvl == len(self._levels):
+                self._levels.append([])
+            self._levels[lvl].append(parent_hash)
+        return idx
+
+    def extend_leaf_hashes(self, hashes: list[bytes]) -> None:
+        for h in hashes:
+            self.append_leaf_hash(h)
+
+    def subtree_root(self, start: int, length: int) -> bytes:
+        """Compute MTH(D[start : start + length]) in O(log N) for any dyadic-aligned start."""
+        if length == 0:
+            return _EMPTY_MERKLE_ROOT
+        if (length & (length - 1)) == 0:
+            lvl = length.bit_length() - 1
+            return self._levels[lvl][start >> lvl]
+        k = _largest_power_of_two_less_than(length)
+        lvl = k.bit_length() - 1
+        return merkle_node_hash(
+            self._levels[lvl][start >> lvl],
+            self.subtree_root(start + k, length - k),
+        )
+
+    def root(self, tree_size: int | None = None) -> bytes:
+        n = self.size if tree_size is None else tree_size
+        if not (0 <= n <= self.size):
+            raise TransparencyError(f"Requested Merkle root size {n} out of bounds for size {self.size}")
+        return self.subtree_root(0, n)
+
+    def inclusion_path(self, leaf_index: int, tree_size: int | None = None) -> list[bytes]:
+        n = self.size if tree_size is None else tree_size
+        if not (0 <= leaf_index < n <= self.size):
+            raise TransparencyError(f"leaf_index {leaf_index} out of bounds for tree_size {n}")
+        path: list[bytes] = []
+
+        def _walk(start: int, length: int, rel_idx: int) -> None:
+            if length == 1:
+                return
+            k = _largest_power_of_two_less_than(length)
+            lvl = k.bit_length() - 1
+            if rel_idx < k:
+                _walk(start, k, rel_idx)
+                path.append(self.subtree_root(start + k, length - k))
+            else:
+                _walk(start + k, length - k, rel_idx - k)
+                path.append(self._levels[lvl][start >> lvl])
+
+        _walk(0, n, leaf_index)
+        return path
+
+    def consistency_path(self, first_size: int, second_size: int | None = None) -> list[bytes]:
+        n2 = self.size if second_size is None else second_size
+        if not (0 < first_size <= n2 <= self.size):
+            raise TransparencyError(f"Invalid consistency sizes: first={first_size}, second={n2}")
+        path: list[bytes] = []
+
+        def _subproof(m: int, start: int, length: int, complete: bool) -> None:
+            if m == length:
+                if not complete:
+                    path.append(self.subtree_root(start, length))
+                return
+            k = _largest_power_of_two_less_than(length)
+            lvl = k.bit_length() - 1
+            if m <= k:
+                _subproof(m, start, k, complete)
+                path.append(self.subtree_root(start + k, length - k))
+            else:
+                _subproof(m - k, start + k, length - k, False)
+                path.append(self._levels[lvl][start >> lvl])
+
+        _subproof(first_size, 0, n2, True)
+        return path
 
 
 def merkle_leaf_hash(leaf_bytes: bytes) -> bytes:
@@ -400,6 +528,14 @@ class MemoryLogStore:
         with self._lock:
             return list(self._leaf_hashes)
 
+    def leaf_hashes_from(self, start_index: int) -> list[bytes]:
+        with self._lock:
+            return list(self._leaf_hashes[start_index:])
+
+    def leaf_hash_at(self, index: int) -> bytes:
+        with self._lock:
+            return self._leaf_hashes[index]
+
     def entry_count(self) -> int:
         with self._lock:
             return len(self._entries)
@@ -433,36 +569,14 @@ def _get_jsonl_path_lock(path: Path) -> threading.RLock:
 @contextlib.contextmanager
 def _advisory_file_lock(lock_path: Path) -> Iterator[None]:
     """Cross-process advisory file lock on a companion .lock file (never locks the data file against readers)."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as lfh:
-        if sys.platform == "win32":  # pragma: no cover - Windows-only advisory lock branch
-            import msvcrt
-
-            lfh.seek(0)
-            if lock_path.stat().st_size == 0:
-                lfh.write(b"\x00")
-                lfh.flush()
-            lfh.seek(0)
-            msvcrt.locking(lfh.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                lfh.seek(0)
-                msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    with cross_process_file_lock(lock_path):
+        yield
 
 
 class JsonlFileLogStore:
     """Thread-safe O(1) append-only crash-safe NDJSON store for local, CLI & sidecar SCITT Logs."""
 
-    def __init__(self, path: Path, *, fsync: bool = False) -> None:
+    def __init__(self, path: Path, *, fsync: bool = True) -> None:
         self.path = path
         self._fsync = fsync
         self._lock = _get_jsonl_path_lock(path)
@@ -478,7 +592,7 @@ class JsonlFileLogStore:
         if not entry_bytes or b"\n" in entry_bytes or b"\r" in entry_bytes:
             raise TransparencyError("JSONL transparency leaf bytes must be non-empty single-line records without raw newlines")
         try:
-            parsed = json.loads(entry_bytes.decode("utf-8"))
+            parsed = loads_strict_json(entry_bytes)
         except Exception as exc:
             raise TransparencyError(f"Corrupted or non-JSON transparency log entry: {exc}") from None
         if not isinstance(parsed, dict):
@@ -513,7 +627,18 @@ class JsonlFileLogStore:
             fh.seek(self._offset)
             tail = fh.read(cur_size - self._offset)
         if not tail.endswith(b"\n"):
-            raise TransparencyError(f"Torn or unterminated JSONL log record on disk: {self.path}")
+            last_nl = tail.rfind(b"\n")
+            valid_prefix_bytes = tail[: last_nl + 1] if last_nl != -1 else b""
+            valid_new_count = valid_prefix_bytes.count(b"\n")
+            torn_offset = self._offset + len(valid_prefix_bytes)
+            torn_len = cur_size - torn_offset
+            raise TornLogRecordError(
+                f"Torn or unterminated JSONL log record on disk: {self.path} "
+                f"(valid_entries={len(self._entries) + valid_new_count}, torn_offset={torn_offset}, torn_bytes={torn_len})",
+                valid_entries=len(self._entries) + valid_new_count,
+                torn_offset=torn_offset,
+                torn_byte_length=torn_len,
+            )
         new_entries: list[bytes] = []
         new_hashes: list[bytes] = []
         new_rolling = self._rolling_sha256
@@ -526,6 +651,85 @@ class JsonlFileLogStore:
         self._hashes.extend(new_hashes)
         self._rolling_sha256 = new_rolling
         self._offset = cur_size
+
+    def recover_torn_tail(
+        self,
+        *,
+        expected_sth: SignedTreeHead,
+        log_public_key_pem: bytes,
+    ) -> dict[str, Any]:
+        """Recover from an uncommitted mid-write torn JSONL tail ONLY after verifying the intact prefix against a signed STH.
+
+        Never silently truncates committed SCITT history: fails closed if `expected_sth` signature is invalid,
+        if `expected_sth.tree_size != valid_prefix_entries`, or if the intact prefix Merkle root differs from
+        `expected_sth.root_hash`. Quarantines the torn suffix bytes to `<path>.torn.<ts>.bak` before `fsync`-truncating.
+        """
+        ok_sth, err_sth = verify_signed_tree_head(expected_sth, log_public_key_pem)
+        if not ok_sth:
+            raise TransparencyError(f"Cannot recover torn log tail: invalid expected_sth signature ({err_sth})")
+        with self._lock, _advisory_file_lock(self._lock_path):
+            if not self.path.exists():
+                raise TransparencyError(f"Cannot recover torn log tail: file does not exist: {self.path}")
+            raw = self.path.read_bytes()
+            if not raw or raw.endswith(b"\n"):
+                self._sync_from_disk()
+                assert self._hashes is not None
+                actual_root = compute_merkle_root(self._hashes).hex()
+                if len(self._hashes) != expected_sth.tree_size or actual_root != expected_sth.root_hash:
+                    raise TransparencyError(
+                        f"Log has no torn tail, but state ({len(self._hashes)}, {actual_root[:16]}) "
+                        f"does not match expected_sth ({expected_sth.tree_size}, {expected_sth.root_hash[:16]})"
+                    )
+                return {
+                    "recovered": False,
+                    "status": "CLEAN_NO_TORN_TAIL",
+                    "log_path": str(self.path),
+                    "verified_tree_size": len(self._hashes),
+                    "verified_root_hash": actual_root,
+                    "quarantined_bytes": 0,
+                    "quarantine_path": None,
+                }
+            last_nl = raw.rfind(b"\n")
+            prefix_bytes = raw[: last_nl + 1] if last_nl != -1 else b""
+            torn_bytes = raw[len(prefix_bytes) :]
+            prefix_lines = prefix_bytes[:-1].split(b"\n") if prefix_bytes else []
+            prefix_hashes: list[bytes] = []
+            for line in prefix_lines:
+                self._validate_jsonl_entry(line)
+                prefix_hashes.append(merkle_leaf_hash(line))
+            if len(prefix_hashes) != expected_sth.tree_size:
+                raise TransparencyError(
+                    f"Refusing torn-tail recovery (anti-equivocation rollback protection): "
+                    f"intact prefix has {len(prefix_hashes)} entries, expected_sth requires tree_size={expected_sth.tree_size}"
+                )
+            prefix_root = compute_merkle_root(prefix_hashes).hex()
+            if prefix_root != expected_sth.root_hash:
+                raise TransparencyError(
+                    f"Refusing torn-tail recovery: intact prefix Merkle root {prefix_root[:16]} "
+                    f"does not match expected_sth root {expected_sth.root_hash[:16]}"
+                )
+            ts_slug = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            quarantine_path = self.path.with_name(f"{self.path.name}.torn.{ts_slug}.bak")
+            atomic_write_bytes(quarantine_path, torn_bytes, fsync=True)
+            with self.path.open("r+b") as fh:
+                fh.truncate(len(prefix_bytes))
+                fh.flush()
+                if self._fsync:
+                    os.fsync(fh.fileno())
+            self._entries = None
+            self._hashes = None
+            self._offset = 0
+            self._rolling_sha256 = hashlib.sha256(b"").digest()
+            self._sync_from_disk()
+            return {
+                "recovered": True,
+                "status": "TORN_TAIL_QUARANTINED_AND_RECOVERED",
+                "log_path": str(self.path),
+                "verified_tree_size": len(prefix_hashes),
+                "verified_root_hash": prefix_root,
+                "quarantined_bytes": len(torn_bytes),
+                "quarantine_path": str(quarantine_path),
+            }
 
     def verify_disk_integrity(self) -> tuple[bool, str | None]:
         """Re-stream the full JSONL file on disk to detect same-size in-place byte tampering."""
@@ -565,6 +769,18 @@ class JsonlFileLogStore:
             self._sync_from_disk()
             assert self._hashes is not None
             return list(self._hashes)
+
+    def leaf_hashes_from(self, start_index: int) -> list[bytes]:
+        with self._lock, _advisory_file_lock(self._lock_path):
+            self._sync_from_disk()
+            assert self._hashes is not None
+            return list(self._hashes[start_index:])
+
+    def leaf_hash_at(self, index: int) -> bytes:
+        with self._lock, _advisory_file_lock(self._lock_path):
+            self._sync_from_disk()
+            assert self._hashes is not None
+            return self._hashes[index]
 
     def entry_count(self) -> int:
         with self._lock, _advisory_file_lock(self._lock_path):
@@ -615,6 +831,7 @@ class TransparencyLog:
         self.signer: AnySigner = signer
         self.store: LogStore = store or MemoryLogStore()
         self._lock = threading.RLock()
+        self._merkle = _IncrementalMerkleTree()
 
     def _can_sign_cose(self) -> bool:
         try:
@@ -628,6 +845,34 @@ class TransparencyLog:
             return self.store.leaf_hashes()
         return [merkle_leaf_hash(entry) for entry in self.store.load_entries()]
 
+    def _sync_merkle_tree(self) -> int:
+        """Synchronize the O(log N) incremental Merkle cache with the backing store in O(delta * log N)."""
+        if isinstance(self.store, (MemoryLogStore, JsonlFileLogStore)):
+            cached = self._merkle.size
+            count = self.store.entry_count()
+            if count < cached:
+                raise TransparencyError(
+                    f"Backing LogStore truncated from {cached} to {count} entries"
+                )
+            if count > cached:
+                if cached > 0 and self.store.leaf_hash_at(cached - 1) != self._merkle.leaf_at(cached - 1):
+                    self._merkle.reset()
+                    self._merkle.extend_leaf_hashes(self.store.leaf_hashes())
+                else:
+                    self._merkle.extend_leaf_hashes(self.store.leaf_hashes_from(cached))
+            return count
+        hashes = [merkle_leaf_hash(entry) for entry in self.store.load_entries()]
+        cached = self._merkle.size
+        if len(hashes) < cached:
+            raise TransparencyError(f"Backing LogStore truncated from {cached} to {len(hashes)} entries")
+        if len(hashes) > cached:
+            if cached > 0 and hashes[cached - 1] != self._merkle.leaf_at(cached - 1):
+                self._merkle.reset()
+                self._merkle.extend_leaf_hashes(hashes)
+            else:
+                self._merkle.extend_leaf_hashes(hashes[cached:])
+        return len(hashes)
+
     @property
     def tree_size(self) -> int:
         with self._lock:
@@ -635,12 +880,17 @@ class TransparencyLog:
                 return self.store.entry_count()
             return len(self.store.load_entries())
 
-    def _sth_from_hashes(self, hashes: list[bytes], *, timestamp_utc: str | None = None) -> SignedTreeHead:
-        root_hex = compute_merkle_root(hashes).hex()
+    def _sth_from_root(
+        self,
+        tree_size: int,
+        root_hex: str,
+        *,
+        timestamp_utc: str | None = None,
+    ) -> SignedTreeHead:
         ts = timestamp_utc or datetime.now(UTC).isoformat()
         body = {
             "log_id": self.log_id,
-            "tree_size": len(hashes),
+            "tree_size": tree_size,
             "root_hash": root_hex,
             "timestamp_utc": ts,
             "key_id": self.signer.key_id,
@@ -650,7 +900,7 @@ class TransparencyLog:
         if sig_env.get("algorithm") == "Ed25519":
             return SignedTreeHead(
                 log_id=self.log_id,
-                tree_size=len(hashes),
+                tree_size=tree_size,
                 root_hash=root_hex,
                 timestamp_utc=ts,
                 key_id=self.signer.key_id,
@@ -659,7 +909,7 @@ class TransparencyLog:
             )
         return SignedTreeHead(
             log_id=self.log_id,
-            tree_size=len(hashes),
+            tree_size=tree_size,
             root_hash=root_hex,
             timestamp_utc=ts,
             key_id=self.signer.key_id,
@@ -667,9 +917,13 @@ class TransparencyLog:
             signature_envelope=sig_env,
         )
 
+    def _sth_from_hashes(self, hashes: list[bytes], *, timestamp_utc: str | None = None) -> SignedTreeHead:
+        return self._sth_from_root(len(hashes), compute_merkle_root(hashes).hex(), timestamp_utc=timestamp_utc)
+
     def current_sth(self, *, timestamp_utc: str | None = None) -> SignedTreeHead:
         with self._lock:
-            return self._sth_from_hashes(self._leaf_hashes(), timestamp_utc=timestamp_utc)
+            size = self._sync_merkle_tree()
+            return self._sth_from_root(size, self._merkle.root(size).hex(), timestamp_utc=timestamp_utc)
 
     def append_digest_leaf(
         self,
@@ -681,25 +935,26 @@ class TransparencyLog:
         leaf_bytes = canonical_json(leaf_payload)
         with self._lock:
             leaf_index = self.store.append_entry(leaf_bytes)
-            hashes = self._leaf_hashes()
-            sth = self._sth_from_hashes(hashes, timestamp_utc=timestamp_utc)
-            audit_nodes = build_inclusion_path(hashes, leaf_index)
+            size = self._sync_merkle_tree()
+            root_bytes = self._merkle.root(size)
+            sth = self._sth_from_root(size, root_bytes.hex(), timestamp_utc=timestamp_utc)
+            audit_nodes = self._merkle.inclusion_path(leaf_index, size)
             cose_bytes: bytes | None = None
             if self._can_sign_cose():
                 cose_bytes = encode_cose_inclusion_receipt(
                     self.signer,
                     log_id=self.log_id,
-                    tree_size=len(hashes),
+                    tree_size=size,
                     leaf_index=leaf_index,
-                    root_hash_bytes=bytes.fromhex(sth.root_hash),
+                    root_hash_bytes=root_bytes,
                     audit_path_bytes=audit_nodes,
                     timestamp_utc=sth.timestamp_utc,
                 )
             proof = InclusionProof(
                 log_id=self.log_id,
                 leaf_index=leaf_index,
-                tree_size=len(hashes),
-                leaf_hash=hashes[leaf_index].hex(),
+                tree_size=size,
+                leaf_hash=self._merkle.leaf_at(leaf_index).hex(),
                 audit_path=[h.hex() for h in audit_nodes],
                 sth=sth,
                 cose_receipt_bytes=cose_bytes,
@@ -709,30 +964,31 @@ class TransparencyLog:
     def consistency_proof(self, first_size: int, *, second_sth: SignedTreeHead | None = None) -> ConsistencyProof:
         """Generate an RFC 9162 consistency proof (+ RFC 9942/9964 COSE receipt) from an earlier tree_size."""
         with self._lock:
-            hashes = self._leaf_hashes()
-            sth2 = second_sth or self._sth_from_hashes(hashes)
-            if sth2.tree_size != len(hashes):
+            size = self._sync_merkle_tree()
+            actual_root_bytes = self._merkle.root(size)
+            actual_root = actual_root_bytes.hex()
+            sth2 = second_sth or self._sth_from_root(size, actual_root)
+            if sth2.tree_size != size:
                 raise TransparencyError("Supplied second_sth does not match current store size")
-            actual_root = compute_merkle_root(hashes).hex()
             if sth2.root_hash != actual_root:
                 raise TransparencyError("Supplied second_sth root_hash does not match current store Merkle root")
-            first_root = compute_merkle_root(hashes[:first_size]).hex()
-            path_nodes = build_consistency_path(hashes, first_size)
+            first_root = self._merkle.root(first_size).hex()
+            path_nodes = self._merkle.consistency_path(first_size, size)
             cose_bytes: bytes | None = None
             if self._can_sign_cose():
                 cose_bytes = encode_cose_consistency_receipt(
                     self.signer,
                     log_id=self.log_id,
                     first_size=first_size,
-                    second_size=len(hashes),
-                    second_root_bytes=bytes.fromhex(sth2.root_hash),
+                    second_size=size,
+                    second_root_bytes=actual_root_bytes,
                     consistency_path_bytes=path_nodes,
                     timestamp_utc=sth2.timestamp_utc,
                 )
             return ConsistencyProof(
                 log_id=self.log_id,
                 first_size=first_size,
-                second_size=len(hashes),
+                second_size=size,
                 first_root=first_root,
                 second_root=sth2.root_hash,
                 consistency_path=[h.hex() for h in path_nodes],

@@ -4,15 +4,18 @@ Never uses binary floating-point arithmetic for monetary quantities.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
 import re
+import secrets
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from pathlib import Path
@@ -30,6 +33,14 @@ class CanonicalError(ValueError):
 
 class StrictJsonError(CanonicalError):
     """Raised when untrusted JSON contains duplicate keys, IEEE-754 floats, NULs, or NaN/Infinity."""
+
+
+class AtomicWriteConflictError(CanonicalError):
+    """Raised when write-once atomic persistence refuses to overwrite an existing immutable file."""
+
+
+class FileLockTimeoutError(CanonicalError):
+    """Raised when a cross-process advisory file lock cannot be acquired within its bounded timeout."""
 
 
 def _strict_json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -472,3 +483,232 @@ def safe_existing_dir(source: Path | str) -> Path | None:
         return candidate if candidate.is_dir() else None
     except OSError:
         return None
+
+
+# ── Stratum-S0 Crash-Consistent Atomic File Persistence & Cross-Process Locking ──
+
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: dict[Path, threading.RLock] = {}
+_FILE_LOCK_DEPTH: dict[Path, int] = {}
+
+
+def _get_file_rlock(resolved: Path) -> threading.RLock:
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _FILE_LOCKS[resolved] = lock
+        return lock
+
+
+def _fsync_parent_directory(parent: Path) -> None:
+    """Best-effort POSIX parent-directory fsync so atomic rename/link survives power loss."""
+    if os.name == "nt" or not hasattr(os, "O_RDONLY"):
+        return
+    dir_fd: int | None = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(str(parent), flags)
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        chunk = os.write(fd, view[written:])
+        if chunk <= 0:
+            raise OSError("Short write: os.write returned 0 bytes")
+        written += chunk
+
+
+def atomic_write_bytes(
+    path: Path | str,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    fsync: bool = True,
+    refuse_overwrite: bool = False,
+) -> Path:
+    """Write `data` to `path` via sibling temp file + fsync + atomic replace/link (Pillai OSDI '14).
+
+    When `refuse_overwrite=True`, uses atomic hard-link (`os.link`) or `O_CREAT | O_EXCL` so an
+    existing immutable artifact can never be silently clobbered under concurrent writers.
+    """
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    eff_mode = mode if mode is not None else 0o600
+    o_binary = getattr(os, "O_BINARY", 0)
+    tmp_path = dest.parent / f".tmp.{dest.name}.{os.getpid()}.{secrets.token_hex(6)}"
+    fd: int | None = None
+    try:
+        fd = os.open(
+            str(tmp_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_binary,
+            eff_mode,
+        )
+        _write_all_fd(fd, data)
+        if fsync:
+            os.fsync(fd)
+        os.close(fd)
+        fd = None
+        if os.name != "nt" and mode is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, mode)
+        if refuse_overwrite:
+            try:
+                os.link(str(tmp_path), str(dest))
+            except FileExistsError as exc:
+                raise AtomicWriteConflictError(
+                    f"Refusing to overwrite existing immutable file: {dest}"
+                ) from exc
+            except OSError:
+                # Fallback for filesystems without hard-link support: O_CREAT | O_EXCL directly
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                try:
+                    excl_fd = os.open(
+                        str(dest),
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_binary,
+                        eff_mode,
+                    )
+                except FileExistsError as exc:
+                    raise AtomicWriteConflictError(
+                        f"Refusing to overwrite existing immutable file: {dest}"
+                    ) from exc
+                try:
+                    _write_all_fd(excl_fd, data)
+                    if fsync:
+                        os.fsync(excl_fd)
+                finally:
+                    os.close(excl_fd)
+                if os.name != "nt" and mode is not None:
+                    with contextlib.suppress(OSError):
+                        os.chmod(dest, mode)
+                if fsync:
+                    _fsync_parent_directory(dest.parent)
+                return dest
+            else:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+        else:
+            os.replace(str(tmp_path), str(dest))
+        if fsync:
+            _fsync_parent_directory(dest.parent)
+        return dest
+    except BaseException:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_secret_bytes(
+    path: Path | str,
+    data: bytes,
+    *,
+    fsync: bool = True,
+    refuse_overwrite: bool = False,
+) -> Path:
+    """Write sensitive key/salt material atomically with owner-only `0o600` permissions."""
+    return atomic_write_bytes(
+        path,
+        data,
+        mode=0o600,
+        fsync=fsync,
+        refuse_overwrite=refuse_overwrite,
+    )
+
+
+@contextlib.contextmanager
+def cross_process_file_lock(
+    lock_path: Path | str,
+    *,
+    timeout_s: float = 10.0,
+) -> Iterator[None]:
+    """Bounded, reentrant, cross-thread and cross-process advisory file lock (POSIX + Windows).
+
+    Uses non-blocking polling (`fcntl.flock(LOCK_EX|LOCK_NB)` on POSIX, `msvcrt.locking(LK_NBLCK, 1)`
+    on Windows) on a companion `.lock` file opened with `O_CREAT | O_RDWR` (never `a+b`), avoiding
+    both indefinite hangs and Windows `LK_LOCK` 10s `EDEADLK` contention failures.
+    """
+    if timeout_s <= 0:
+        raise CanonicalError(f"cross_process_file_lock timeout_s must be > 0, got {timeout_s!r}")
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    resolved = lp.resolve()
+    rlock = _get_file_rlock(resolved)
+    deadline = time.monotonic() + float(timeout_s)
+
+    acquired_rlock = rlock.acquire(timeout=max(0.001, deadline - time.monotonic()))
+    if not acquired_rlock:
+        raise FileLockTimeoutError(f"Timed out after {timeout_s:.2f}s waiting for thread lock on {lp}")
+
+    try:
+        depth = _FILE_LOCK_DEPTH.get(resolved, 0)
+        if depth > 0:
+            _FILE_LOCK_DEPTH[resolved] = depth + 1
+            try:
+                yield
+            finally:
+                _FILE_LOCK_DEPTH[resolved] -= 1
+            return
+
+        o_binary = getattr(os, "O_BINARY", 0)
+        fd = os.open(str(lp), os.O_CREAT | os.O_RDWR | o_binary, 0o600)
+        locked = False
+        try:
+            backoff_s = 0.002
+            while True:
+                try:
+                    if sys.platform == "win32":  # pragma: no cover - Windows-only advisory lock branch
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise FileLockTimeoutError(
+                            f"Timed out after {timeout_s:.2f}s acquiring cross-process lock: {lp}"
+                        ) from None
+                    jitter = (secrets.randbelow(1000) / 1000.0) * min(0.005, backoff_s)
+                    time.sleep(min(remaining, backoff_s + jitter))
+                    backoff_s = min(0.025, backoff_s * 1.5)
+
+            _FILE_LOCK_DEPTH[resolved] = 1
+            try:
+                yield
+            finally:
+                _FILE_LOCK_DEPTH[resolved] = 0
+        finally:
+            if locked:
+                with contextlib.suppress(OSError):
+                    if sys.platform == "win32":  # pragma: no cover - Windows-only advisory lock branch
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    finally:
+        rlock.release()
