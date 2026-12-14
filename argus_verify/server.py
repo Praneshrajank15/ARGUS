@@ -138,14 +138,19 @@ from .replay import (
     replay_historical_cohort,
 )
 from .selective_disclosure import (
-    CustodianSaltConflictError as CustodianSaltConflictError,
-)
-from .selective_disclosure import (
+    CryptoShreddingCertificate,
+    CustodianVaultManager,
     DisclosureAudience,
+    LegalHoldRecord,
+    PrematureCryptoShredError,
     SaltedClaimTree,
     TippingOffViolationError,
     create_selective_disclosure,
     derive_enclave_idempotency_salt_seed,
+    verify_crypto_shredding_certificate,
+)
+from .selective_disclosure import (
+    CustodianSaltConflictError as CustodianSaltConflictError,
 )
 from .settlement_anchor import (
     EvmBlockAnchor,
@@ -256,6 +261,9 @@ class _RuntimeTelemetry:
         self._idempotent_replays: int = 0
         self._idempotency_conflicts: int = 0
         self._idempotent_crash_recoveries: int = 0
+        self._vault_legal_holds_applied: int = 0
+        self._vault_shredded_bundles: int = 0
+        self._vault_premature_shred_blocked: int = 0
 
     def record_strict_json_rejection(self) -> None:
         with self._lock:
@@ -276,6 +284,18 @@ class _RuntimeTelemetry:
     def record_idempotent_crash_recovery(self) -> None:
         with self._lock:
             self._idempotent_crash_recoveries += 1
+
+    def record_vault_legal_hold(self) -> None:
+        with self._lock:
+            self._vault_legal_holds_applied += 1
+
+    def record_vault_shred(self) -> None:
+        with self._lock:
+            self._vault_shredded_bundles += 1
+
+    def record_vault_premature_shred_blocked(self) -> None:
+        with self._lock:
+            self._vault_premature_shred_blocked += 1
 
     def register_static_paths(self, paths: Sequence[str]) -> None:
         with self._lock:
@@ -343,6 +363,9 @@ class _RuntimeTelemetry:
                 "idempotent_replays": self._idempotent_replays,
                 "idempotency_conflicts": self._idempotency_conflicts,
                 "idempotent_crash_recoveries": self._idempotent_crash_recoveries,
+                "vault_legal_holds_applied": self._vault_legal_holds_applied,
+                "vault_shredded_bundles": self._vault_shredded_bundles,
+                "vault_premature_shred_blocked": self._vault_premature_shred_blocked,
             }
 
     def snapshot(self) -> dict[str, Any]:
@@ -367,6 +390,9 @@ class _RuntimeTelemetry:
                 "idempotent_replays": self._idempotent_replays,
                 "idempotency_conflicts": self._idempotency_conflicts,
                 "idempotent_crash_recoveries": self._idempotent_crash_recoveries,
+                "vault_legal_holds_applied": self._vault_legal_holds_applied,
+                "vault_shredded_bundles": self._vault_shredded_bundles,
+                "vault_premature_shred_blocked": self._vault_premature_shred_blocked,
                 "recent_errors": list(self._recent_errors),
             }
 
@@ -1127,6 +1153,37 @@ class SelectiveDiscloseRequest(BaseModel):
     joint_sar_agreement_digest: str | None = None
 
 
+class VaultLegalHoldRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    legal_hold: dict[str, Any]
+    public_key_pem: str | None = None
+    trust_root: dict[str, Any] | None = None
+    evaluation_time_utc: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class VaultShredRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bundle_id: str = Field(min_length=1, max_length=128)
+    evaluation_time_utc: str | None = None
+    log_to_scitt: bool = True
+    allow_simulated_clock: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class VaultVerifyShredRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    certificate: dict[str, Any]
+    public_key_pem: str | None = None
+    log_public_key_pem: str | None = None
+    trust_root: dict[str, Any] | None = None
+    expected_log_id: str | None = None
+    evaluation_time_utc: str | None = None
+
+
 class TravelRuleVerifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1873,6 +1930,7 @@ class _SidecarRuntime:
     mcp_firewall: ArgusMCPServer
     default_trust_root: InstitutionalTrustRoot | None = None
     governance_root_public_key_pem: bytes | None = None
+    vault_manager: CustodianVaultManager | None = None
     telemetry: _RuntimeTelemetry = field(default_factory=_RuntimeTelemetry)
     idempotency: _IdempotencyJournal = field(default_factory=_IdempotencyJournal)
     replay_workpapers: OrderedDict[str, tuple[Any, bytes | None]] = field(default_factory=OrderedDict)
@@ -2272,6 +2330,7 @@ def create_sidecar_app(
 
     mcp_firewall = ArgusMCPServer(signer=signer, transparency_log=tlog, allow_filesystem_paths=False)
     idempotency_journal = _IdempotencyJournal(journal_dir=effective_bundle_dir)
+    vault_manager_obj = CustodianVaultManager(salts_sink_dir) if salts_sink_dir is not None else None
     rt = _SidecarRuntime(
         app=app,
         signer=signer,
@@ -2288,6 +2347,7 @@ def create_sidecar_app(
         mcp_firewall=mcp_firewall,
         default_trust_root=default_trust_root_obj,
         governance_root_public_key_pem=default_gov_root_pub,
+        vault_manager=vault_manager_obj,
         telemetry=telemetry,
         idempotency=idempotency_journal,
     )
@@ -2838,6 +2898,8 @@ def _compile_sidecar_bundle(
         def _persist_enclave_salts(bid: str, sb: bytes) -> None:
             assert salts_sink_dir is not None
             _write_custodian_salts_atomic(salts_sink_dir, bid, sb)
+            if rt.vault_manager is not None:
+                rt.vault_manager.seal_salts(bid, sb, sealed_at_utc=req.compiled_at_utc)
 
         idem_salt_seed: bytes | None = None
         if idempotency_key is not None and request_digest is not None and salts_sink_dir is not None:
@@ -3376,6 +3438,8 @@ def _approve_bundle_enclave(
                     def _persist_rev2_salts(bid: str, sb: bytes) -> None:
                         assert salts_sink_dir is not None
                         _write_custodian_salts_atomic(salts_sink_dir, bid, sb)
+                        if rt.vault_manager is not None:
+                            rt.vault_manager.seal_salts(bid, sb)
 
                     rev2_salt_seed: bytes | None = None
                     is_idem_approve = idempotency_key is not None and request_digest is not None
@@ -3844,6 +3908,22 @@ def _register_approval_and_bundle_routes(rt: _SidecarRuntime) -> None:
                 safe_id = _validate_vault_bundle_id(req.bundle_id)
                 vault_file = salts_sink_dir / f"{safe_id}.salts.json"
                 if not vault_file.is_file():
+                    if rt.vault_manager is not None:
+                        shred_cert = rt.vault_manager.load_shred_certificate(safe_id)
+                        if shred_cert is not None:
+                            raise HTTPException(
+                                status_code=410,
+                                detail={
+                                    "error": "CUSTODIAN_SALTS_CRYPTO_SHREDDED",
+                                    "bundle_id": safe_id,
+                                    "certificate_id": shred_cert.certificate_id,
+                                    "shredded_at_utc": shred_cert.shredded_at_utc,
+                                    "message": (
+                                        f"Custodian salts for bundle_id '{safe_id}' were lawfully crypto-shredded "
+                                        f"on {shred_cert.shredded_at_utc} (certificate_id={shred_cert.certificate_id})"
+                                    ),
+                                },
+                            )
                     raise ValueError(f"Custodian salts vault entry not found for bundle_id '{safe_id}'")
                 salts_payload = loads_strict_json(vault_file.read_bytes())
             tree = SaltedClaimTree.from_salts_dict(salts_payload)
@@ -3859,11 +3939,148 @@ def _register_approval_and_bundle_routes(rt: _SidecarRuntime) -> None:
                 audience=req.audience,
                 joint_sar_agreement_digest=req.joint_sar_agreement_digest,
             )
+        except HTTPException:
+            raise
         except TippingOffViolationError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid selective disclosure request: {exc}") from None
         return proof.to_dict()
+
+    @app.post("/v1/vault/legal-hold")
+    def vault_legal_hold_endpoint(
+        req: VaultLegalHoldRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        """Apply or release a signed `LegalHoldRecord` on a custodian salt vault entry (zero salts over HTTP)."""
+        idem_key = _extract_idempotency_key(request, req.idempotency_key)
+        req_dict_for_idem = req.model_dump(mode="json", exclude={"idempotency_key"})
+
+        def _do_hold() -> dict[str, Any]:
+            if rt.vault_manager is None:
+                raise HTTPException(status_code=400, detail="No custodian salts vault configured on this sidecar")
+            try:
+                hold_obj = LegalHoldRecord.from_dict(req.legal_hold)
+                pub_pem = req.public_key_pem.encode("utf-8") if req.public_key_pem else None
+                tr_obj = load_optional_trust_root(req.trust_root, verify=True) or rt.default_trust_root
+                if pub_pem is None and tr_obj is None and rt.default_reviewer_signer is not None:
+                    pub_pem = rt.default_reviewer_signer.public_key_pem()
+                status = rt.vault_manager.apply_legal_hold(
+                    hold_obj,
+                    public_key_pem=pub_pem,
+                    trust_root=tr_obj,
+                    evaluation_time_utc=req.evaluation_time_utc,
+                )
+            except PrematureCryptoShredError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error": "VAULT_ALREADY_CRYPTO_SHREDDED", "message": str(exc)},
+                ) from None
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from None
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid legal hold request: {exc}") from None
+            rt.telemetry.record_vault_legal_hold()
+            return status.to_dict()
+
+        return rt.idempotency.execute_idempotent(
+            endpoint="POST /v1/vault/legal-hold",
+            raw_key=idem_key,
+            request_payload=req_dict_for_idem,
+            response_obj=response,
+            telemetry=rt.telemetry,
+            work=_do_hold,
+        )
+
+    @app.post("/v1/vault/shred")
+    def vault_shred_endpoint(
+        req: VaultShredRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        """Fail-closed statutory post-retention crypto-shredding emitting a SCITT-anchored zero-PII certificate."""
+        idem_key = _extract_idempotency_key(request, req.idempotency_key)
+        req_dict_for_idem = req.model_dump(mode="json", exclude={"idempotency_key"})
+
+        def _do_shred() -> dict[str, Any]:
+            if rt.vault_manager is None:
+                raise HTTPException(status_code=400, detail="No custodian salts vault configured on this sidecar")
+            try:
+                cert = rt.vault_manager.shred_expired_salts(
+                    req.bundle_id,
+                    signer=signer,
+                    evaluation_time_utc=req.evaluation_time_utc,
+                    transparency_log=tlog if req.log_to_scitt else None,
+                    enforce_wall_clock_floor=True,
+                    allow_simulated_clock=req.allow_simulated_clock,
+                )
+            except PrematureCryptoShredError as exc:
+                rt.telemetry.record_vault_premature_shred_blocked()
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error": "PREMATURE_CRYPTO_SHRED_DENIED", "message": str(exc)},
+                ) from None
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from None
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Vault crypto-shredding failed: {exc}") from None
+            rt.telemetry.record_vault_shred()
+            out = cert.to_dict()
+            out["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
+            return out
+
+        return rt.idempotency.execute_idempotent(
+            endpoint="POST /v1/vault/shred",
+            raw_key=idem_key,
+            request_payload=req_dict_for_idem,
+            response_obj=response,
+            telemetry=rt.telemetry,
+            work=_do_shred,
+        )
+
+    @app.post("/v1/vault/verify-shred")
+    def vault_verify_shred_endpoint(req: VaultVerifyShredRequest) -> dict[str, Any]:
+        """Verify a zero-PII `CryptoShreddingCertificate` offline (retention horizon, signature, SCITT)."""
+        try:
+            pub_pem = (
+                req.public_key_pem.encode("utf-8")
+                if req.public_key_pem
+                else (None if req.trust_root is not None else signer.public_key_pem())
+            )
+            log_pem = (
+                req.log_public_key_pem.encode("utf-8")
+                if req.log_public_key_pem
+                else (
+                    None
+                    if req.trust_root is not None
+                    else (
+                        tlog.signer.public_key_pem()
+                        if isinstance(req.certificate.get("scitt_inclusion_proof"), Mapping)
+                        else None
+                    )
+                )
+            )
+            tr_obj = load_optional_trust_root(req.trust_root, verify=True)
+            cert_obj = CryptoShreddingCertificate.from_dict(req.certificate)
+            ok_c, errs_c = verify_crypto_shredding_certificate(
+                cert_obj,
+                public_key_pem=pub_pem,
+                log_public_key_pem=log_pem,
+                trust_root=tr_obj,
+                expected_log_id=req.expected_log_id,
+                evaluation_time_utc=req.evaluation_time_utc,
+            )
+            return {
+                "verified": ok_c,
+                "certificate_id": cert_obj.certificate_id,
+                "bundle_id": cert_obj.bundle_id,
+                "field_merkle_root": cert_obj.field_merkle_root,
+                "shredded_at_utc": cert_obj.shredded_at_utc,
+                "errors": errs_c,
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Malformed CryptoShreddingCertificate: {exc}") from None
 
 def _register_federation_and_interbank_routes(rt: _SidecarRuntime) -> None:
     app = rt.app

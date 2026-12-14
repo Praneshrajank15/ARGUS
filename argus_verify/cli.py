@@ -1302,6 +1302,12 @@ class _VerifyModeHandlers:
             )
             return 0
 
+        sup_idx_path = getattr(args, "supersession_index", None)
+        sup_idx_obj = None
+        if sup_idx_path:
+            from .canonical import loads_strict_json
+
+            sup_idx_obj = loads_strict_json(Path(sup_idx_path).read_bytes())
         try:
             report = verify_bundle_zip(
                 Path(args.bundle),
@@ -1320,6 +1326,7 @@ class _VerifyModeHandlers:
                 require_approval=args.require_approval,
                 require_scitt=args.require_scitt,
                 require_witness_quorum=bool(getattr(args, "require_witness_quorum", False)),
+                supersession_index=sup_idx_obj,
             )
         except SMTUnavailableError as exc:
             _emit({"error": str(exc), "verified": False}, fmt=fmt, text_summary=str(exc), err=True)
@@ -1941,6 +1948,42 @@ class _VerifyModeHandlers:
         return 0
 
     @staticmethod
+    def verify_shred_cert(args: argparse.Namespace, fmt: str) -> int:
+        from pathlib import Path
+
+        from .canonical import loads_strict_json
+        from .kernel import load_optional_trust_root
+        from .selective_disclosure import CryptoShreddingCertificate, verify_crypto_shredding_certificate
+
+        cert_obj = CryptoShreddingCertificate.from_dict(
+            loads_strict_json(Path(args.verify_shred_cert).read_bytes())
+        )
+        pub_pem = Path(args.pub).read_bytes() if getattr(args, "pub", None) else None
+        log_pub = Path(args.log_pub).read_bytes() if getattr(args, "log_pub", None) else None
+        tr_obj = load_optional_trust_root(getattr(args, "trust_root", None), verify=True)
+        ok_c, errs_c = verify_crypto_shredding_certificate(
+            cert_obj,
+            public_key_pem=pub_pem,
+            log_public_key_pem=log_pub,
+            trust_root=tr_obj,
+            evaluation_time_utc=getattr(args, "trust_eval_time", None),
+        )
+        out = {
+            "verified": ok_c,
+            "certificate_id": cert_obj.certificate_id,
+            "bundle_id": cert_obj.bundle_id,
+            "field_merkle_root": cert_obj.field_merkle_root,
+            "shredded_at_utc": cert_obj.shredded_at_utc,
+            "errors": errs_c,
+        }
+        _emit(
+            out,
+            fmt=fmt,
+            text_summary=f"CRYPTO-SHRED CERT {'VERIFIED' if ok_c else 'FAILED'} ({cert_obj.bundle_id})",
+        )
+        return 0 if ok_c else 1
+
+    @staticmethod
     def fbo(args: argparse.Namespace, fmt: str) -> int:
         import json
         from pathlib import Path
@@ -2021,6 +2064,7 @@ _VERIFY_MODE_DISPATCH: tuple[tuple[str, Callable[[argparse.Namespace, str], int]
     ("drift_check", _VerifyModeHandlers.drift_check),
     ("verify_tiles", _VerifyModeHandlers.verify_tiles),
     ("recover_log_tail", _VerifyModeHandlers.recover_log_tail),
+    ("verify_shred_cert", _VerifyModeHandlers.verify_shred_cert),
     ("fbo", _VerifyModeHandlers.fbo),
 )
 
@@ -2035,6 +2079,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     drift_check_mode = bool(getattr(args, "drift_check", False))
     verify_tiles_mode = bool(getattr(args, "verify_tiles", None))
     recover_log_tail_mode = bool(getattr(args, "recover_log_tail", None))
+    verify_shred_cert_mode = bool(getattr(args, "verify_shred_cert", None))
     dossier_mode = bool(getattr(args, "dossier", None))
     prove_queue_mode = bool(getattr(args, "prove_queue", None) or getattr(args, "queue_manifest", None))
     queue_cert_mode = bool(getattr(args, "queue_cert", None))
@@ -2092,6 +2137,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             drift_check_mode,
             verify_tiles_mode,
             recover_log_tail_mode,
+            verify_shred_cert_mode,
             dossier_mode,
             prove_queue_mode,
             queue_cert_mode,
@@ -2130,6 +2176,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     mode_flags: dict[str, bool] = {
         "recover_log_tail": recover_log_tail_mode,
+        "verify_shred_cert": verify_shred_cert_mode,
         "dossier": dossier_mode,
         "prove_queue": prove_queue_mode,
         "queue_cert": queue_cert_mode,
@@ -3799,6 +3846,16 @@ def _register_verify_subparser(sub: Any, argparse_mod: Any) -> None:
         "--expected-sth",
         default=None,
         help="SignedTreeHead JSON file pinning the verified intact prefix for --recover-log-tail",
+    )
+    g_keys.add_argument(
+        "--supersession-index",
+        default=None,
+        help="Optional signed VerifiableSupersessionIndex JSON file to reject superseded bundle revisions offline",
+    )
+    g_keys.add_argument(
+        "--verify-shred-cert",
+        default=None,
+        help="Verify a zero-PII CryptoShreddingCertificate JSON file offline against --pub / --log-pub / --trust-root",
     )
     g_keys.add_argument("--log-key", default=None, help="Ed25519 or Hybrid private key PEM for SCITT log")
     g_keys.add_argument("--log-id", default="argus-local-log")
