@@ -66,6 +66,7 @@ from .canonical import (
 )
 from .crypto import (
     HYBRID_PQC_ALGORITHM,
+    RECEIPT_SIG_DOMAIN,
     AnySigner,
     CryptoError,
     Ed25519Signer,
@@ -103,6 +104,7 @@ from .transparency import (
     verify_inclusion_proof,
     verify_signed_tree_head,
 )
+from .trust_root import InstitutionalTrustRoot, verify_institutional_trust_root
 
 FEDERATION_PROTOCOL_VERSION = "argus-federated-scitt-v1"
 FEDERATION_WITNESS_COSIG_DOMAIN = b"argus.scitt.witness.cosig.v1"
@@ -112,6 +114,8 @@ FEDERATION_DIRECTORY_ENTRY_DOMAIN = b"argus.federation.directory.v1"
 FEDERATED_DRIFT_TELEMETRY_DOMAIN = b"argus.federation.drift_telemetry.v1"
 FEDERATED_DRIFT_TELEMETRY_SIG_DOMAIN = b"argus.federation.drift_telemetry.sig.v1"
 C2SP_TILES_MANIFEST_DOMAIN = b"argus.c2sp.tiles.v1"
+SUPERSESSION_INDEX_DOMAIN = b"argus.federation.supersession.v1"
+SUPERSESSION_INDEX_SIG_DOMAIN = b"argus.federation.supersession.sig.v1"
 
 DEFAULT_MIN_K_ANONYMITY: int = 25
 HARD_MIN_K_ANONYMITY_FLOOR: int = 10
@@ -2170,6 +2174,368 @@ class C2SPTileExportManifest:
         return obj
 
 
+@dataclass(frozen=True)
+class SupersessionEdge:
+    """Verified zero-PII SCITT lineage edge proving `parent` was superseded by `successor` (`rev + 1`)."""
+
+    parent_bundle_id: str | None
+    parent_payload_digest: str
+    parent_leaf_index: int
+    parent_revision_number: int
+    successor_bundle_id: str
+    successor_payload_digest: str
+    successor_leaf_index: int
+    successor_revision_number: int
+    compiler_key_id: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "parent_bundle_id": self.parent_bundle_id,
+            "parent_payload_digest": self.parent_payload_digest,
+            "parent_leaf_index": self.parent_leaf_index,
+            "parent_revision_number": self.parent_revision_number,
+            "successor_bundle_id": self.successor_bundle_id,
+            "successor_payload_digest": self.successor_payload_digest,
+            "successor_leaf_index": self.successor_leaf_index,
+            "successor_revision_number": self.successor_revision_number,
+            "compiler_key_id": self.compiler_key_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SupersessionEdge:
+        pbid = data.get("parent_bundle_id")
+        return cls(
+            parent_bundle_id=str(pbid) if isinstance(pbid, str) and pbid.strip() else None,
+            parent_payload_digest=str(data["parent_payload_digest"]),
+            parent_leaf_index=int(data["parent_leaf_index"]),
+            parent_revision_number=int(data["parent_revision_number"]),
+            successor_bundle_id=str(data["successor_bundle_id"]),
+            successor_payload_digest=str(data["successor_payload_digest"]),
+            successor_leaf_index=int(data["successor_leaf_index"]),
+            successor_revision_number=int(data["successor_revision_number"]),
+            compiler_key_id=str(data["compiler_key_id"]),
+        )
+
+
+@dataclass(frozen=True)
+class VerifiableSupersessionIndex:
+    """STH-bound, log-signed zero-PII supersession map defeating offline stale-revision presentation attacks."""
+
+    index_version: str
+    log_id: str
+    tree_size: int
+    root_hash: str
+    sth: SignedTreeHead
+    edges: tuple[SupersessionEdge, ...]
+    rejected_lineage_anomalies: tuple[str, ...]
+    bsa_tipping_off_redacted: bool
+    index_digest: str
+    log_signature: dict[str, str]
+
+    def body_dict(self) -> dict[str, Any]:
+        return {
+            "index_version": self.index_version,
+            "log_id": self.log_id,
+            "tree_size": self.tree_size,
+            "root_hash": self.root_hash,
+            "sth": self.sth.to_dict(),
+            "edges": [e.to_dict() for e in self.edges],
+            "rejected_lineage_anomalies": list(self.rejected_lineage_anomalies),
+            "bsa_tipping_off_redacted": self.bsa_tipping_off_redacted,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        out = self.body_dict()
+        out["index_digest"] = self.index_digest
+        out["log_signature"] = dict(self.log_signature)
+        return out
+
+    def find_successor(
+        self,
+        *,
+        bundle_id: str | None = None,
+        payload_digest: str | None = None,
+    ) -> SupersessionEdge | None:
+        """Return the superseding edge if `bundle_id` or `payload_digest` has been superseded."""
+        for edge in self.edges:
+            if payload_digest is not None and edge.parent_payload_digest == payload_digest:
+                return edge
+            if bundle_id is not None and edge.parent_bundle_id is not None and edge.parent_bundle_id == bundle_id:
+                return edge
+        return None
+
+    def is_superseded(
+        self,
+        *,
+        bundle_id: str | None = None,
+        payload_digest: str | None = None,
+    ) -> bool:
+        return self.find_successor(bundle_id=bundle_id, payload_digest=payload_digest) is not None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VerifiableSupersessionIndex:
+        raw_sth = data.get("sth")
+        if not isinstance(raw_sth, Mapping):
+            raise FederationError("VerifiableSupersessionIndex missing sth object")
+        raw_sig = data.get("log_signature")
+        if not isinstance(raw_sig, Mapping):
+            raise FederationError("VerifiableSupersessionIndex missing log_signature")
+        raw_edges = data.get("edges")
+        if not isinstance(raw_edges, list):
+            raise FederationError("VerifiableSupersessionIndex missing edges list")
+        raw_anom = data.get("rejected_lineage_anomalies") or []
+        return cls(
+            index_version=str(data["index_version"]),
+            log_id=str(data["log_id"]),
+            tree_size=int(data["tree_size"]),
+            root_hash=str(data["root_hash"]),
+            sth=SignedTreeHead.from_dict(raw_sth),
+            edges=tuple(SupersessionEdge.from_dict(e) for e in raw_edges),
+            rejected_lineage_anomalies=tuple(str(a) for a in raw_anom),
+            bsa_tipping_off_redacted=bool(data.get("bsa_tipping_off_redacted", True)),
+            index_digest=str(data["index_digest"]),
+            log_signature={str(k): str(v) for k, v in raw_sig.items()},
+        )
+
+
+def build_verifiable_supersession_index(
+    log: TransparencyLog,
+    *,
+    compiler_public_key_pem: bytes | None = None,
+    trust_root: InstitutionalTrustRoot | None = None,
+    evaluation_time_utc: str | None = None,
+    timestamp_utc: str | None = None,
+    entries_override: Sequence[bytes] | None = None,
+    sth_override: SignedTreeHead | None = None,
+) -> VerifiableSupersessionIndex:
+    """Fold zero-PII SCITT `audit_receipt` leaves into an STH-bound, log-signed VerifiableSupersessionIndex."""
+    entries = list(entries_override) if entries_override is not None else log.store.load_entries()
+    sth = sth_override or log.current_sth(timestamp_utc=timestamp_utc)
+    if sth.tree_size != len(entries):
+        raise FederationError(
+            f"TransparencyLog STH tree_size ({sth.tree_size}) != loaded entry count ({len(entries)})"
+        )
+    if trust_root is not None:
+        ok_tr, tr_errs = verify_institutional_trust_root(trust_root, require_root_key_if_signed=False)
+        if not ok_tr:
+            raise FederationError(f"Invalid InstitutionalTrustRoot for supersession index: {'; '.join(tr_errs)}")
+
+    valid_by_payload: dict[str, dict[str, Any]] = {}
+    parsed_receipts: list[tuple[int, dict[str, Any]]] = []
+    anomalies: list[str] = []
+
+    for leaf_idx, raw_leaf in enumerate(entries):
+        try:
+            obj = loads_strict_json(raw_leaf)
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or not str(obj.get("receipt_version") or "").startswith("argus-audit-receipt-"):
+            continue
+        rec_body = {k: v for k, v in obj.items() if k not in ("receipt_digest", "receipt_signature")}
+        rec_sig = obj.get("receipt_signature")
+        try:
+            rec_digest = canonical_digest(rec_body, domain=RECEIPT_SIG_DOMAIN)
+        except Exception:
+            rec_digest = ""
+        claims_parent = obj.get("parent_bundle_digest") is not None
+        if not rec_digest or obj.get("receipt_digest") != rec_digest or not isinstance(rec_sig, Mapping):
+            if claims_parent:
+                anomalies.append(f"leaf[{leaf_idx}]: rejected unsigned/tampered supersession receipt")
+            continue
+        sig_dict = {str(k): str(v) for k, v in rec_sig.items()}
+        sig_ok = True
+        if trust_root is not None:
+            tv = trust_root.verify_role_signature(
+                sig_dict,
+                required_role="COMPILER",
+                domain=RECEIPT_SIG_DOMAIN,
+                signed_digest=rec_digest,
+                trusted_scitt_timestamp_utc=sth.timestamp_utc,
+                evaluation_time_utc=evaluation_time_utc,
+            )
+            if not tv.verified:
+                sig_ok = False
+        elif compiler_public_key_pem is not None:
+            ok_rs, _ = verify_any_signature_envelope(
+                compiler_public_key_pem,
+                RECEIPT_SIG_DOMAIN,
+                rec_digest,
+                sig_dict,
+            )
+            if not ok_rs:
+                sig_ok = False
+        if not sig_ok:
+            if claims_parent:
+                anomalies.append(f"leaf[{leaf_idx}]: rejected unauthorized COMPILER signature on supersession claim")
+            continue
+        bid = str(obj.get("bundle_id") or "").strip()
+        pdig = str(obj.get("payload_digest") or "").strip()
+        rev_raw = obj.get("revision_number", 1)
+        rev = int(rev_raw) if isinstance(rev_raw, int) and not isinstance(rev_raw, bool) and rev_raw >= 1 else 1
+        if not bid or not pdig:
+            continue
+        entry_meta = {
+            "leaf_index": leaf_idx,
+            "bundle_id": bid,
+            "payload_digest": pdig,
+            "revision_number": rev,
+            "parent_bundle_digest": obj.get("parent_bundle_digest"),
+            "supersedes_bundle_id": obj.get("supersedes_bundle_id"),
+            "compiler_key_id": str(obj.get("compiler_key_id") or sig_dict.get("key_id") or ""),
+        }
+        valid_by_payload.setdefault(pdig, entry_meta)
+        parsed_receipts.append((leaf_idx, entry_meta))
+
+    edges: list[SupersessionEdge] = []
+    seen_parents: set[str] = set()
+    for leaf_idx, rec in parsed_receipts:
+        parent_dig = rec.get("parent_bundle_digest")
+        if not isinstance(parent_dig, str) or not parent_dig.strip():
+            continue
+        parent_meta = valid_by_payload.get(parent_dig)
+        if parent_meta is None:
+            anomalies.append(
+                f"leaf[{leaf_idx}] ({rec['bundle_id']}): parent_bundle_digest {parent_dig[:16]} not found in verified log"
+            )
+            continue
+        if parent_meta["leaf_index"] >= leaf_idx:
+            anomalies.append(
+                f"leaf[{leaf_idx}] ({rec['bundle_id']}): non-monotonic parent_leaf_index {parent_meta['leaf_index']}"
+            )
+            continue
+        if rec["revision_number"] <= parent_meta["revision_number"]:
+            anomalies.append(
+                f"leaf[{leaf_idx}] ({rec['bundle_id']}): revision_number {rec['revision_number']} <= parent {parent_meta['revision_number']}"
+            )
+            continue
+        declared_parent_bid = rec.get("supersedes_bundle_id")
+        if (
+            isinstance(declared_parent_bid, str)
+            and declared_parent_bid.strip()
+            and declared_parent_bid.strip() != parent_meta["bundle_id"]
+        ):
+            anomalies.append(
+                f"leaf[{leaf_idx}] ({rec['bundle_id']}): supersedes_bundle_id mismatch with parent_bundle_digest"
+            )
+            continue
+        if parent_dig in seen_parents:
+            anomalies.append(
+                f"leaf[{leaf_idx}] ({rec['bundle_id']}): conflicting second supersession of parent {parent_dig[:16]}"
+            )
+            continue
+        seen_parents.add(parent_dig)
+        edges.append(
+            SupersessionEdge(
+                parent_bundle_id=parent_meta["bundle_id"],
+                parent_payload_digest=parent_dig,
+                parent_leaf_index=int(parent_meta["leaf_index"]),
+                parent_revision_number=int(parent_meta["revision_number"]),
+                successor_bundle_id=str(rec["bundle_id"]),
+                successor_payload_digest=str(rec["payload_digest"]),
+                successor_leaf_index=leaf_idx,
+                successor_revision_number=int(rec["revision_number"]),
+                compiler_key_id=str(rec["compiler_key_id"]),
+            )
+        )
+
+    edges.sort(key=lambda e: (e.parent_leaf_index, e.successor_leaf_index, e.parent_payload_digest))
+    body: dict[str, Any] = {
+        "index_version": "argus-supersession-index-v1",
+        "log_id": sth.log_id,
+        "tree_size": sth.tree_size,
+        "root_hash": sth.root_hash,
+        "sth": sth.to_dict(),
+        "edges": [e.to_dict() for e in edges],
+        "rejected_lineage_anomalies": sorted(anomalies),
+        "bsa_tipping_off_redacted": True,
+    }
+    idx_digest = canonical_digest(body, domain=SUPERSESSION_INDEX_DOMAIN)
+    sig_env = serialize_signature_envelope(log.signer, SUPERSESSION_INDEX_SIG_DOMAIN, idx_digest)
+    return VerifiableSupersessionIndex(
+        index_version="argus-supersession-index-v1",
+        log_id=sth.log_id,
+        tree_size=sth.tree_size,
+        root_hash=sth.root_hash,
+        sth=sth,
+        edges=tuple(edges),
+        rejected_lineage_anomalies=tuple(sorted(anomalies)),
+        bsa_tipping_off_redacted=True,
+        index_digest=idx_digest,
+        log_signature=sig_env,
+    )
+
+
+def verify_verifiable_supersession_index(
+    index: VerifiableSupersessionIndex | Mapping[str, Any],
+    *,
+    log_public_key_pem: bytes | None = None,
+    trust_root: InstitutionalTrustRoot | None = None,
+    expected_log_id: str | None = None,
+    evaluation_time_utc: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify STH binding, digest integrity, monotonic lineage edges, and SCITT_LOG signature on a supersession index."""
+    errors: list[str] = []
+    try:
+        obj = (
+            index
+            if isinstance(index, VerifiableSupersessionIndex)
+            else VerifiableSupersessionIndex.from_dict(index)
+        )
+    except Exception as exc:
+        return False, [f"Malformed VerifiableSupersessionIndex: {exc}"]
+
+    if expected_log_id is not None and obj.log_id != expected_log_id:
+        errors.append(f"Supersession index log_id ({obj.log_id!r}) != expected ({expected_log_id!r})")
+    if (obj.log_id, obj.tree_size, obj.root_hash) != (obj.sth.log_id, obj.sth.tree_size, obj.sth.root_hash):
+        errors.append("Supersession index header diverges from embedded SignedTreeHead")
+
+    recomputed = canonical_digest(obj.body_dict(), domain=SUPERSESSION_INDEX_DOMAIN)
+    if recomputed != obj.index_digest:
+        errors.append("VerifiableSupersessionIndex index_digest mismatch")
+
+    eff_log_pub = log_public_key_pem
+    if eff_log_pub is None and trust_root is not None:
+        log_rec, log_ver = trust_root.resolve_key_for_role(
+            "SCITT_LOG",
+            key_id=obj.sth.key_id,
+            trusted_scitt_timestamp_utc=obj.sth.timestamp_utc,
+            evaluation_time_utc=evaluation_time_utc,
+        )
+        if log_ver.verified and log_rec is not None:
+            eff_log_pub = log_rec.public_key_bytes()
+        else:
+            errors.append(
+                f"InstitutionalTrustRoot rejected SCITT_LOG key for supersession index [{log_ver.code}]"
+            )
+    if eff_log_pub is None:
+        errors.append("log_public_key_pem or trust_root required to verify VerifiableSupersessionIndex")
+    else:
+        ok_sth, err_sth = verify_signed_tree_head(obj.sth, eff_log_pub)
+        if not ok_sth:
+            errors.append(f"Supersession index SignedTreeHead invalid: {err_sth}")
+        ok_sig, err_sig = verify_any_signature_envelope(
+            eff_log_pub,
+            SUPERSESSION_INDEX_SIG_DOMAIN,
+            recomputed,
+            obj.log_signature,
+        )
+        if not ok_sig or obj.log_signature.get("signed_digest") != recomputed:
+            errors.append(f"Supersession index log_signature invalid: {err_sig or 'signed_digest mismatch'}")
+
+    for edge in obj.edges:
+        if not (0 <= edge.parent_leaf_index < edge.successor_leaf_index < obj.tree_size):
+            errors.append(
+                f"Supersession edge leaf indices out of monotonic bounds: "
+                f"{edge.parent_leaf_index} -> {edge.successor_leaf_index} (tree_size={obj.tree_size})"
+            )
+        if edge.successor_revision_number <= edge.parent_revision_number:
+            errors.append(
+                f"Supersession edge revision_number not strictly increasing: "
+                f"{edge.parent_revision_number} -> {edge.successor_revision_number}"
+            )
+    return len(errors) == 0, errors
+
+
 def export_c2sp_tiles(
     log: TransparencyLog,
     out_dir: Path,
@@ -2177,6 +2543,10 @@ def export_c2sp_tiles(
     tile_height: int = 8,
     cosignatures: Sequence[WitnessCosignature] = (),
     timestamp_utc: str | None = None,
+    include_supersession_index: bool = True,
+    compiler_public_key_pem: bytes | None = None,
+    trust_root: InstitutionalTrustRoot | None = None,
+    evaluation_time_utc: str | None = None,
 ) -> C2SPTileExportManifest:
     """Export a `TransparencyLog` into static, CDN-cacheable `c2sp.org/tlog-tiles` files + cosigned checkpoint."""
     if isinstance(tile_height, bool) or not (1 <= tile_height <= 8):
@@ -2222,6 +2592,18 @@ def export_c2sp_tiles(
             next_level.append(compute_merkle_root(level_hashes[idx : idx + tile_width]))
         level_hashes = next_level
         level += 1
+
+    # 2b. Optional STH-bound VerifiableSupersessionIndex (zero-PII offline stale-revision defense)
+    if include_supersession_index:
+        sup_index = build_verifiable_supersession_index(
+            log,
+            compiler_public_key_pem=compiler_public_key_pem,
+            trust_root=trust_root,
+            evaluation_time_utc=evaluation_time_utc,
+            entries_override=entries,
+            sth_override=sth,
+        )
+        _write_tile("supersession_index.json", canonical_json(sup_index.to_dict()))
 
     # 3. Canonical C2SP checkpoint + optional witness signed-note cosignature lines
     cp_body = format_c2sp_checkpoint(sth)
@@ -2276,6 +2658,7 @@ def verify_c2sp_tile_inclusion(
     log_public_key_pem: bytes,
     quorum_policy: WitnessQuorumPolicy | None = None,
     expected_log_id: str | None = None,
+    check_not_superseded: bool = False,
 ) -> tuple[bool, list[str]]:
     """Verify leaf inclusion purely from O(log N) static `c2sp.org/tlog-tiles` files, STH & optional witness quorum."""
     errors: list[str] = []
@@ -2422,6 +2805,39 @@ def verify_c2sp_tile_inclusion(
     reconstructed_root = _subtree_root(0, tree_size)
     if reconstructed_root is None or reconstructed_root.hex() != manifest.sth.root_hash:
         errors.append("O(log N) static tile Merkle root reconstruction does not match SignedTreeHead root_hash")
+
+    if check_not_superseded:
+        sup_raw = _safe_read_tile("supersession_index.json")
+        if sup_raw is None:
+            errors.append("Static tile directory missing supersession_index.json for freshness verification")
+        else:
+            try:
+                sup_dict = loads_strict_json(sup_raw)
+                sup_obj = VerifiableSupersessionIndex.from_dict(sup_dict)
+                ok_sup, sup_errs = verify_verifiable_supersession_index(
+                    sup_obj,
+                    log_public_key_pem=log_public_key_pem,
+                    expected_log_id=manifest.log_id,
+                )
+                if not ok_sup:
+                    errors.extend(sup_errs)
+                elif (sup_obj.tree_size, sup_obj.root_hash) != (manifest.tree_size, manifest.root_hash):
+                    errors.append("supersession_index.json STH diverges from tile_manifest.json")
+                else:
+                    leaf_obj = loads_strict_json(leaf_bytes)
+                    if isinstance(leaf_obj, Mapping):
+                        succ = sup_obj.find_successor(
+                            bundle_id=str(leaf_obj.get("bundle_id") or "") or None,
+                            payload_digest=str(leaf_obj.get("payload_digest") or "") or None,
+                        )
+                        if succ is not None:
+                            errors.append(
+                                f"BUNDLE_SUPERSEDED_BY_NEWER_REVISION: leaf[{leaf_index}] superseded by "
+                                f"bundle '{succ.successor_bundle_id}' (rev {succ.successor_revision_number}, "
+                                f"leaf[{succ.successor_leaf_index}])"
+                            )
+            except Exception as exc:
+                errors.append(f"Malformed supersession_index.json: {exc}")
 
     return len(errors) == 0, errors
 

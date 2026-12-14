@@ -61,8 +61,10 @@ from .crypto import (
     verify_any_signature_envelope,
 )
 from .federation import (
+    VerifiableSupersessionIndex,
     WitnessCosignature,
     WitnessQuorumPolicy,
+    verify_verifiable_supersession_index,
     verify_witness_quorum,
 )
 from .fincen_xml import (
@@ -244,6 +246,8 @@ class OfflineAuditReport:
     agent_trace_status: str = "NOT_PINNED"
     witness_quorum_status: str = "NOT_PINNED"
     witness_cosignature_count: int = 0
+    supersession_status: str = "NOT_CHECKED"
+    superseded_by_bundle_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -265,6 +269,8 @@ class OfflineAuditReport:
             "agent_trace_status": self.agent_trace_status,
             "witness_quorum_status": self.witness_quorum_status,
             "witness_cosignature_count": self.witness_cosignature_count,
+            "supersession_status": self.supersession_status,
+            "superseded_by_bundle_id": self.superseded_by_bundle_id,
             "field_merkle_root": self.field_merkle_root,
             "compiler_signature_status": self.compiler_signature_status,
             "reviewer_signature_status": self.reviewer_signature_status,
@@ -386,6 +392,7 @@ def compile_signed_bundle(
     salt_seed: bytes | None = None,
     salt_recovery_provider: Callable[[str, Mapping[str, Any]], Mapping[str, str] | None] | None = None,
     deduplicate_scitt_leaf: bool = False,
+    supersedes_bundle_id: str | None = None,
 ) -> CompiledBundle:
     """Verify an untrusted AI/analyst proposal and compile an Ed25519-signed Evidence Bundle.
 
@@ -745,6 +752,8 @@ def compile_signed_bundle(
         "receipt_version": "argus-audit-receipt-v1.1",
         "bundle_id": bundle_id,
         "compiled_at_utc": compiled_at,
+        "revision_number": proposal.revision_number,
+        "parent_bundle_digest": proposal.parent_bundle_digest,
         "payload_digest": payload_digest,
         "ledger_digest": ver.ledger_digest,
         "policy_digest": ver.policy_digest,
@@ -761,6 +770,8 @@ def compile_signed_bundle(
             "of a Suspicious Activity Report (31 U.S.C. 5318(g)(2))."
         ),
     }
+    if supersedes_bundle_id is not None and supersedes_bundle_id.strip():
+        receipt_body["supersedes_bundle_id"] = supersedes_bundle_id.strip()
     if sql_proof_digest_val is not None:
         receipt_body["sql_proof_digest"] = sql_proof_digest_val
         receipt_body["sql_proof_status"] = sql_proof_status_val
@@ -1733,6 +1744,7 @@ def resolve_typed_holes_and_reseal(
         salt_seed=salt_seed,
         salt_recovery_provider=salt_recovery_provider,
         deduplicate_scitt_leaf=deduplicate_scitt_leaf,
+        supersedes_bundle_id=str(signatures.get("bundle_id") or "") or None,
     )
     eff_note = review_note.strip() or (
         f"Independently resolved {len(hole_resolutions)} MLRO TypedHole(s): "
@@ -1799,6 +1811,8 @@ class _BundleAuditState:
     fincen_status: str = "NOT_INCLUDED"
     provenance_status: str = "NOT_CHECKED_ORIGINAL_FILES_NOT_SUPPLIED"
     provenance_checked: int = 0
+    supersession_status: str = "NOT_CHECKED"
+    superseded_by_bundle_id: str | None = None
 
 
 def _resolve_manifest_unresolved_hole_count(
@@ -1898,6 +1912,23 @@ def _verify_bundle_receipt_salts_and_policy(
                     errors.append(
                         f"audit_receipt.json unresolved_typed_hole_count ({rcpt_holes!r}) does not match "
                         f"manifest unresolved_typed_hole_count ({manifest_hole_cnt})"
+                    )
+            # Zero-PII revision lineage binding check (M322 target)
+            _raw_case_lin = manifest.get("case")
+            _case_lin: Mapping[str, Any] = _raw_case_lin if isinstance(_raw_case_lin, Mapping) else {}
+            if "revision_number" in _rcpt_check:
+                rcpt_rev = _rcpt_check.get("revision_number")
+                man_rev = _case_lin.get("revision_number", 1)
+                if type(rcpt_rev) is not int or rcpt_rev < 1 or rcpt_rev != man_rev:
+                    errors.append(
+                        f"audit_receipt.json revision_number ({rcpt_rev!r}) does not match manifest ({man_rev!r})"
+                    )
+            if "parent_bundle_digest" in _rcpt_check:
+                rcpt_parent = _rcpt_check.get("parent_bundle_digest")
+                man_parent = _case_lin.get("parent_bundle_digest")
+                if rcpt_parent != man_parent:
+                    errors.append(
+                        f"audit_receipt.json parent_bundle_digest ({rcpt_parent!r}) does not match manifest ({man_parent!r})"
                     )
             rcpt_body = {
                 k: v for k, v in _rcpt_check.items() if k not in ("receipt_digest", "receipt_signature")
@@ -3330,6 +3361,59 @@ def _verify_bundle_fincen_xml_and_provenance(
             state.provenance_status = "FAILED"
 
 
+def _verify_bundle_supersession_freshness(
+    state: _BundleAuditState,
+    *,
+    supersession_index: VerifiableSupersessionIndex | Mapping[str, Any] | None,
+    log_public_key_pem: bytes | None,
+    expected_log_id: str | None,
+    trust_root: InstitutionalTrustRoot | None,
+    trust_evaluation_time_utc: str | None,
+) -> None:
+    """Stage 7: Offline SCITT supersession freshness check blocking stale superseded revision presentation."""
+    if supersession_index is None:
+        return
+    eff_log_pub = log_public_key_pem or state.resolved_log_public_key_pem
+    try:
+        idx_obj = (
+            supersession_index
+            if isinstance(supersession_index, VerifiableSupersessionIndex)
+            else VerifiableSupersessionIndex.from_dict(supersession_index)
+        )
+    except Exception as exc:
+        state.supersession_status = "INDEX_INVALID"
+        state.errors.append(f"Malformed VerifiableSupersessionIndex: {exc}")
+        return
+    ok_idx, idx_errs = verify_verifiable_supersession_index(
+        idx_obj,
+        log_public_key_pem=eff_log_pub,
+        trust_root=trust_root,
+        expected_log_id=expected_log_id,
+        evaluation_time_utc=trust_evaluation_time_utc,
+    )
+    if not ok_idx:
+        state.supersession_status = "INDEX_INVALID"
+        for ie in idx_errs:
+            state.errors.append(f"VerifiableSupersessionIndex verification failed: {ie}")
+        return
+    bundle_id_str = str(state.signatures.get("bundle_id") or "") or None
+    succ = idx_obj.find_successor(
+        bundle_id=bundle_id_str,
+        payload_digest=state.computed_payload_digest,
+    )
+    # Fail-closed stale revision rejection (M323 target)
+    if succ is not None:
+        state.supersession_status = "SUPERSEDED"
+        state.superseded_by_bundle_id = succ.successor_bundle_id
+        state.errors.append(
+            f"BUNDLE_SUPERSEDED_BY_NEWER_REVISION: bundle '{bundle_id_str or state.computed_payload_digest[:16]}' "
+            f"was superseded by '{succ.successor_bundle_id}' (rev {succ.successor_revision_number}, "
+            f"SCITT leaf[{succ.successor_leaf_index}])"
+        )
+        return
+    state.supersession_status = "CURRENT_HEAD"
+
+
 def verify_bundle_files(
     *,
     narrative_bytes: bytes,
@@ -3370,6 +3454,7 @@ def verify_bundle_files(
     trust_root: InstitutionalTrustRoot | None = None,
     governance_root_public_key_pem: bytes | None = None,
     trust_evaluation_time_utc: str | None = None,
+    supersession_index: VerifiableSupersessionIndex | Mapping[str, Any] | None = None,
 ) -> OfflineAuditReport:
     """Offline auditor verifier: checks signatures, trust root, SCITT, RFC-8785, claims, FinCEN XML & CSVs."""
     narrative_hash = sha256_hex(narrative_bytes)
@@ -3499,6 +3584,14 @@ def verify_bundle_files(
         policy_pack=policy_pack,
         source_files_by_id=source_files_by_id,
     )
+    _verify_bundle_supersession_freshness(
+        state,
+        supersession_index=supersession_index,
+        log_public_key_pem=log_public_key_pem,
+        expected_log_id=expected_log_id,
+        trust_root=trust_root,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
+    )
 
     return OfflineAuditReport(
         verified=len(state.errors) == 0,
@@ -3537,6 +3630,8 @@ def verify_bundle_files(
         agent_trace_status=state.agent_trace_status,
         witness_quorum_status=state.witness_quorum_status,
         witness_cosignature_count=state.witness_cosignature_count,
+        supersession_status=state.supersession_status,
+        superseded_by_bundle_id=state.superseded_by_bundle_id,
     )
 
 
@@ -3569,6 +3664,7 @@ def verify_bundle_zip(
     trust_root: InstitutionalTrustRoot | None = None,
     governance_root_public_key_pem: bytes | None = None,
     trust_evaluation_time_utc: str | None = None,
+    supersession_index: VerifiableSupersessionIndex | Mapping[str, Any] | None = None,
 ) -> OfflineAuditReport:
     """Verify an exported .zip Evidence Bundle offline with ZIP-bomb, allowlist, & embedded policy hardening."""
     try:
@@ -3658,6 +3754,7 @@ def verify_bundle_zip(
         trust_root=trust_root,
         governance_root_public_key_pem=governance_root_public_key_pem,
         trust_evaluation_time_utc=trust_evaluation_time_utc,
+        supersession_index=supersession_index,
     )
 
 

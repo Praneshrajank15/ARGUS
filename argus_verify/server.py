@@ -169,7 +169,7 @@ from .transparency import (
     TransparencyError,
     TransparencyLog,
 )
-from .trust_root import InstitutionalTrustRoot
+from .trust_root import InstitutionalTrustRoot, verify_institutional_trust_root
 from .ui import (
     SECURITY_RESPONSE_HEADERS,
     BundleStoreSecurityError,
@@ -1055,6 +1055,7 @@ class VerifyBundleRequest(BaseModel):
     require_witness_quorum: bool = False
     trust_root: dict[str, Any] | None = None
     trust_evaluation_time_utc: str | None = None
+    supersession_index: dict[str, Any] | None = None
 
 
 class ReconcileFboRequest(BaseModel):
@@ -1109,6 +1110,8 @@ class TransparencyAppendRequest(BaseModel):
 
     leaf_payload: dict[str, Any]
     idempotency_key: str | None = Field(default=None, max_length=128)
+    trust_root: dict[str, Any] | None = None
+    trust_evaluation_time_utc: str | None = None
 
 
 class SelectiveDiscloseRequest(BaseModel):
@@ -1868,6 +1871,8 @@ class _SidecarRuntime:
     active_witness: SCITTWitness
     witness_log_keys: dict[str, bytes]
     mcp_firewall: ArgusMCPServer
+    default_trust_root: InstitutionalTrustRoot | None = None
+    governance_root_public_key_pem: bytes | None = None
     telemetry: _RuntimeTelemetry = field(default_factory=_RuntimeTelemetry)
     idempotency: _IdempotencyJournal = field(default_factory=_IdempotencyJournal)
     replay_workpapers: OrderedDict[str, tuple[Any, bytes | None]] = field(default_factory=OrderedDict)
@@ -2074,6 +2079,8 @@ def create_sidecar_app(
     witness: SCITTWitness | None = None,
     trusted_witness_log_keys: Mapping[str, bytes] | None = None,
     max_concurrent_compute: int | None = None,
+    trust_root: InstitutionalTrustRoot | Mapping[str, Any] | Path | None = None,
+    governance_root_public_key_pem: bytes | None = None,
 ) -> FastAPI:
     """Create the hardened argus-verify HTTP sidecar with Dual-Surface Inspector & zero-salt boundary."""
     signer: AnySigner = (
@@ -2093,6 +2100,23 @@ def create_sidecar_app(
     default_trace_pub: bytes | None = agent_trace_public_key_pem or _load_public_key_pem_from_env(
         "ARGUS_AGENT_TRACE_PUBLIC_KEY_PEM"
     )
+    default_gov_root_pub: bytes | None = governance_root_public_key_pem or _load_public_key_pem_from_env(
+        "ARGUS_GOVERNANCE_ROOT_PUBLIC_KEY_PEM"
+    )
+    env_tr_path = os.environ.get("ARGUS_TRUST_ROOT_PATH", "").strip()
+    raw_default_tr: Any = trust_root if trust_root is not None else (Path(env_tr_path) if env_tr_path else None)
+    default_trust_root_obj: InstitutionalTrustRoot | None = load_optional_trust_root(
+        raw_default_tr,
+        verify=True,
+    )
+    if default_trust_root_obj is not None and default_gov_root_pub is not None:
+        ok_dtr, dtr_errs = verify_institutional_trust_root(
+            default_trust_root_obj,
+            governance_root_public_key_pem=default_gov_root_pub,
+            require_root_key_if_signed=True,
+        )
+        if not ok_dtr:
+            raise ValueError(f"Configured InstitutionalTrustRoot failed governance signature check: {'; '.join(dtr_errs)}")
     if default_sql_pub is not None:
         parse_public_key_pem_bundle(default_sql_pub)
     if default_settle_pub is not None:
@@ -2262,6 +2286,8 @@ def create_sidecar_app(
         active_witness=active_witness,
         witness_log_keys=witness_log_keys,
         mcp_firewall=mcp_firewall,
+        default_trust_root=default_trust_root_obj,
+        governance_root_public_key_pem=default_gov_root_pub,
         telemetry=telemetry,
         idempotency=idempotency_journal,
     )
@@ -3660,6 +3686,7 @@ def _register_approval_and_bundle_routes(rt: _SidecarRuntime) -> None:
                 require_witness_quorum=req.require_witness_quorum,
                 trust_root=trust_root_obj,
                 trust_evaluation_time_utc=req.trust_evaluation_time_utc,
+                supersession_index=req.supersession_index,
             )
         except SMTUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
@@ -3744,6 +3771,41 @@ def _register_approval_and_bundle_routes(rt: _SidecarRuntime) -> None:
                     rec_digest,
                     sig_dict,
                 )
+                if not ok_rs:
+                    auth_tr: InstitutionalTrustRoot | None = None
+                    if rt.default_trust_root is not None:
+                        auth_tr = rt.default_trust_root
+                    elif req.trust_root is not None and rt.governance_root_public_key_pem is not None:
+                        try:
+                            cand_tr = load_optional_trust_root(req.trust_root, verify=True)
+                            if cand_tr is not None:
+                                ok_ctr, _ = verify_institutional_trust_root(
+                                    cand_tr,
+                                    governance_root_public_key_pem=rt.governance_root_public_key_pem,
+                                    require_root_key_if_signed=True,
+                                )
+                                if ok_ctr and cand_tr.signature is not None:
+                                    auth_tr = cand_tr
+                        except Exception:
+                            auth_tr = None
+                    if auth_tr is not None:
+                        tv = auth_tr.verify_role_signature(
+                            sig_dict,
+                            required_role="COMPILER",
+                            domain=RECEIPT_SIG_DOMAIN,
+                            signed_digest=rec_digest,
+                            self_asserted_timestamp_utc=(
+                                str(payload.get("compiled_at_utc"))
+                                if isinstance(payload.get("compiled_at_utc"), str)
+                                else None
+                            ),
+                            evaluation_time_utc=req.trust_evaluation_time_utc,
+                        )
+                        if tv.verified:
+                            ok_rs = True
+                            err_rs = None
+                        else:
+                            err_rs = f"TrustRoot COMPILER check failed [{tv.code}]: {tv.detail}"
                 if not ok_rs:
                     raise HTTPException(
                         status_code=403,
