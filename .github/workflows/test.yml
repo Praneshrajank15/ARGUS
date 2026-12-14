@@ -48,7 +48,7 @@ jobs:
         run: pytest tests/ -v
       - name: Run zero-key 7-Morphism argus demo & static UI export (pure-Python core)
         run: argus demo --export-ui /tmp/argus_swa_dist --format json
-      - name: Run 33-journey End-to-End Verification Gate with red-to-green proof (pure-Python core)
+      - name: Run 34-journey End-to-End Verification Gate with red-to-green proof (pure-Python core)
         if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
@@ -102,7 +102,7 @@ jobs:
         run: |
           pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-report=json:/tmp/argus-coverage.json --cov-fail-under=90.0 -v
           python -B scripts/check_diff_coverage.py --coverage-json /tmp/argus-coverage.json --min-total-coverage 90.0 --min-diff-coverage 90.0 --min-module-coverage 90.0
-      - name: Run 318-mutant source-level compliance mutation gate (100% kill required)
+      - name: Run 326-mutant source-level compliance mutation gate (100% kill required)
         if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"
@@ -114,7 +114,7 @@ jobs:
         run: argus verify --canary --format json
       - name: Run zero-key 7-Morphism argus demo (Z3 SMT)
         run: argus demo --format json
-      - name: Run 33-journey End-to-End Verification Gate with red-to-green proof (Z3 SMT)
+      - name: Run 34-journey End-to-End Verification Gate with red-to-green proof (Z3 SMT)
         if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"

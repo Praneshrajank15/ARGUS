@@ -212,6 +212,16 @@
     "status": "ACTIVE"
   },
   {
+    "forecast_id": "FC-19",
+    "epistemic_label": "ALREADY_TRUE",
+    "statement": "Transatlantic AML archives subject simultaneously to 5-year BSA retention (31 CFR 1010.430), subpoena legal holds, and mandatory post-retention personal-data erasure (EU AMLR Reg (EU) 2024/1624 Art. 76-77) require deterministic crash-convergent WALs, offline verifiable SCITT supersession indices, and legal-hold-gated verifiable crypto-shredding so expired openings can be destroyed without breaking append-only Merkle trees.",
+    "evidence": "31 CFR 1010.430 5-year retention, EU AMLR Reg (EU) 2024/1624 Art. 76-77 mandatory post-5-year erasure (effective July 2027), IETF SCITT RFC 9942/9943 statement supersession, Tessera 1.0 idempotent crash deduplication, and live empirical probes on HEAD 0af9e0f reproducing post-SCITT retry 409 deadlocks, multi-worker journal split-brain, and offline stale rev-1 presentation.",
+    "failure_condition": "Zero transatlantic institutions face simultaneous 5-year AML retention/legal-hold locks and post-retention erasure mandates, or zero sidecar deployments experience mid-commit crashes or stale-revision presentation through 2028-12-31.",
+    "review_by_utc": "2028-12-31T00:00:00Z",
+    "justified_change": "Implemented crash-convergent enclave idempotency salt seed + PREPARED WAL + SCITT leaf dedup, O(delta) cross-process journal/store sync, zero-PII audit_receipt revision lineage + STH-bound C2SP VerifiableSupersessionIndex, TrustRoot rotated append, and CustodianVaultManager legal-hold-gated CryptoShreddingCertificate (ADR-020, M319-M326, J34).",
+    "status": "ACTIVE"
+  },
+  {
     "forecast_id": "FC-HYPE-01",
     "epistemic_label": "HYPE_REJECTED",
     "statement": "Rejected embedding zero-knowledge SNARK/STARK circuits inside argus-verify core because they break 4-dep purity, blow up prover RAM/latency, and reduce examiner auditability compared to Q=2 HMAC-SHA256 SaltedClaimTree.",

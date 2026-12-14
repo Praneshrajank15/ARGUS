@@ -27,7 +27,10 @@ from argus_verify.bundle import (
     RECEIPT_DIGEST_DOMAIN,
     build_bundle_quorum_bytes,
     compile_signed_bundle,
+    read_hardened_bundle_zip,
     resolve_typed_holes_and_reseal,
+    verify_bundle_files,
+    verify_bundle_zip,
     write_bundle_zip,
 )
 from argus_verify.canonical import (
@@ -54,8 +57,11 @@ from argus_verify.dossier import (
 from argus_verify.federation import (
     FederationEquivocationError,
     SCITTWitness,
+    VerifiableSupersessionIndex,
+    build_verifiable_supersession_index,
     export_c2sp_tiles,
     verify_c2sp_tile_inclusion,
+    verify_verifiable_supersession_index,
 )
 from argus_verify.kms import KMSError
 from argus_verify.ledger import CanonicalLedger
@@ -69,12 +75,20 @@ from argus_verify.queue_completeness import (
     prove_alert_queue_completeness,
 )
 from argus_verify.selective_disclosure import (
+    CryptoShreddingCertificate,
+    CustodianVaultManager,
+    PrematureCryptoShredError,
     SaltedClaimTree,
     create_selective_disclosure,
+    sign_legal_hold_record,
+    verify_crypto_shredding_certificate,
+    verify_legal_hold_record,
     verify_selective_disclosure,
 )
 from argus_verify.server import (
     CustodianSaltConflictError,
+    _IdempotencyJournal,
+    _RuntimeTelemetry,
     _write_custodian_salts_atomic,
     create_sidecar_app,
 )
@@ -902,3 +916,651 @@ def test_o_log_n_merkle_scaling_bound_and_atomic_exports_and_trust_root_skew(tmp
         {"ledger": led.to_dict(), "auto_clear_no_sar": True, "case_id": "C-TR-2", "subject_id": "ENT-1", "trust_root": bad_tr},
     )
     assert mcp_bad_err is True
+
+
+# ── M319–M320: Crash-Convergent Enclave WAL & SCITT Identical-Leaf Recovery ──
+
+
+def test_m319_m320_post_scitt_crash_retry_converges_without_duplicate_leaf(tmp_path: Path) -> None:
+    """Kill M319 & M320: crash after .salts.json + SCITT append converges on Idempotency-Key retry with 0 ghost leaves."""
+    comp = Ed25519Signer.generate()
+    log_signer = Ed25519Signer.generate()
+    salts_dir = tmp_path / "salts"
+    store_dir = tmp_path / "bundles"
+    log_path = tmp_path / "scitt.jsonl"
+    salts_dir.mkdir()
+    store_dir.mkdir()
+
+    ledger = _clean_benign_ledger("m319_crash")
+    prop, _ = compile_faq4_no_sar_clearance("CASE-M319-CRASH", "ENT-1", ledger)
+    fixed_ts = "2026-06-15T12:05:00Z"
+
+    # Attempt 1: crash immediately after .salts.json and SCITT leaf #0 are fsynced (before .zip and journal commit)
+    tlog_1 = TransparencyLog("m319-log", log_signer, store=JsonlFileLogStore(log_path))
+
+    def _crash_seal_cb(bid: str, sb: bytes) -> None:
+        _write_custodian_salts_atomic(salts_dir, bid, sb)
+
+    b1 = compile_signed_bundle(
+        prop,
+        ledger,
+        comp,
+        transparency_log=tlog_1,
+        compiled_at_utc=fixed_ts,
+        on_salts_sealed=_crash_seal_cb,
+    )
+    assert tlog_1.tree_size == 1
+    assert not (store_dir / f"{b1.bundle_id}.zip").is_file()
+
+    # Attempt 2: fresh sidecar worker boots on same disk; client retries exact request with Idempotency-Key
+    tlog_2 = TransparencyLog("m319-log", log_signer, store=JsonlFileLogStore(log_path))
+    app = create_sidecar_app(
+        compiler_signer=comp,
+        transparency_log=tlog_2,
+        custodian_salts_dir=salts_dir,
+        bundle_store_dir=store_dir,
+    )
+    client = TestClient(app)
+    req_body = {
+        "ledger": ledger.to_dict(),
+        "proposal": prop.model_dump(mode="json"),
+        "compiled_at_utc": fixed_ts,
+        "log_to_scitt": True,
+    }
+    r_retry = client.post("/v1/compile", headers={"Idempotency-Key": "idem-m319-001"}, json=req_body)
+    assert r_retry.status_code == 200, r_retry.text
+    out = r_retry.json()
+    assert out["bundle_id"] == b1.bundle_id
+    assert out["field_merkle_root"] == b1.field_merkle_root
+    # M320: Zero duplicate ghost leaf appended — exact original leaf #0 recovered!
+    assert tlog_2.tree_size == 1
+    assert out["scitt_inclusion_proof"]["leaf_index"] == 0
+    assert (store_dir / f"{b1.bundle_id}.zip").is_file()
+    tel = client.get("/v1/telemetry/runtime").json()
+    assert tel["idempotent_crash_recoveries"] >= 1
+
+    # Attempt 3: subsequent replay hits committed journal with X-Idempotent-Replay: true
+    r_rep = client.post("/v1/compile", headers={"Idempotency-Key": "idem-m319-001"}, json=req_body)
+    assert r_rep.status_code == 200
+    assert r_rep.headers.get("x-idempotent-replay") == "true"
+    assert tlog_2.tree_size == 1
+
+    # Also test MemoryLogStore deduplicate_identical_leaf=True & inclusion_proof()
+    mem_log = TransparencyLog("m320-mem", log_signer, store=MemoryLogStore())
+    lb0, p0 = mem_log.append_digest_leaf({"k": "v0"}, deduplicate_identical_leaf=True)
+    lb0_dup, p0_dup = mem_log.append_digest_leaf({"k": "v0"}, deduplicate_identical_leaf=True)
+    assert lb0 == lb0_dup and p0.leaf_index == 0 and p0_dup.leaf_index == 0 and mem_log.tree_size == 1
+    p0_direct = mem_log.inclusion_proof(0)
+    assert verify_inclusion_proof(lb0, p0_direct, log_signer.public_key_pem())[0]
+
+    # PREPARED intent with conflicting payload digest MUST fail closed with HTTP 409
+    j = _IdempotencyJournal(journal_dir=tmp_path / "prep_j")
+    t_obj = _RuntimeTelemetry()
+    assert j.record_prepare(endpoint="POST /v1/compile", key="k-prep", req_digest="a" * 64, telemetry=t_obj) is False
+    assert j.record_prepare(endpoint="POST /v1/compile", key="k-prep", req_digest="a" * 64, telemetry=t_obj) is True
+    with pytest.raises(Exception, match="409|IDEMPOTENCY_KEY_PAYLOAD_CONFLICT"):
+        j.record_prepare(endpoint="POST /v1/compile", key="k-prep", req_digest="b" * 64, telemetry=t_obj)
+
+
+# ── M321: Cross-Process Idempotency, Supersession CAS & Store Freshness ──────
+
+
+def test_m321_multi_worker_idempotency_and_supersession_linearizability(tmp_path: Path) -> None:
+    """Kill M321: Worker B booted before Worker A's writes observes A's Idempotency-Key, supersession & approval."""
+    comp = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
+    log_signer = Ed25519Signer.generate()
+    store_dir = tmp_path / "shared_store"
+    salts_dir = tmp_path / "shared_salts"
+    log_path = tmp_path / "shared_scitt.jsonl"
+
+    # Boot BOTH workers BEFORE any writes occur (reproducing multi-worker split-brain)
+    app_a = create_sidecar_app(
+        compiler_signer=comp,
+        reviewer_signer=mlro,
+        transparency_log=TransparencyLog("m321-log", log_signer, store=JsonlFileLogStore(log_path)),
+        custodian_salts_dir=salts_dir,
+        bundle_store_dir=store_dir,
+    )
+    app_b = create_sidecar_app(
+        compiler_signer=comp,
+        reviewer_signer=mlro,
+        transparency_log=TransparencyLog("m321-log", log_signer, store=JsonlFileLogStore(log_path)),
+        custodian_salts_dir=salts_dir,
+        bundle_store_dir=store_dir,
+    )
+    client_a = TestClient(app_a)
+    client_b = TestClient(app_b)
+
+    ledger, prop = _hole_open_sar_ledger_and_proposal()
+    pack = us_bsa_institutional_policy_pack()
+    comp_payload = {
+        "ledger": ledger.to_dict(),
+        "proposal": prop.model_dump(mode="json"),
+        "policy_pack": pack.model_dump(mode="json"),
+        "log_to_scitt": True,
+    }
+    ra = client_a.post("/v1/compile", headers={"Idempotency-Key": "idem-m321-compile"}, json=comp_payload)
+    assert ra.status_code == 200, ra.text
+    bid_rev1 = ra.json()["bundle_id"]
+
+    # Worker B MUST observe Worker A's committed Idempotency-Key via O(delta) disk tail sync (M321!)
+    rb = client_b.post("/v1/compile", headers={"Idempotency-Key": "idem-m321-compile"}, json=comp_payload)
+    assert rb.status_code == 200
+    assert rb.headers.get("x-idempotent-replay") == "true"
+    assert rb.json()["bundle_id"] == bid_rev1
+
+    # Worker A resolves TypedHole superseding rev 1 -> rev 2; Worker B MUST block second conflicting rev 2' (HTTP 409!)
+    approve_payload = {
+        "bundle_id": bid_rev1,
+        "reviewer_id": "mlro-director-m321",
+        "decision": "APPROVED",
+        "hole_resolutions": {"HOLE-SOT-1": "Verified off-ledger 314(a) match and approved filing."},
+        "log_to_scitt": True,
+    }
+    r_sup_a = client_a.post("/v1/approve", headers={"Idempotency-Key": "idem-m321-sup-a"}, json=approve_payload)
+    assert r_sup_a.status_code == 200, r_sup_a.text
+    r_sup_b = client_b.post("/v1/approve", headers={"Idempotency-Key": "idem-m321-sup-b"}, json=approve_payload)
+    assert r_sup_b.status_code == 409
+    assert r_sup_b.json()["error_code"] == "BUNDLE_ALREADY_SUPERSEDED"
+
+    # Cross-process InspectorBundleStore disk stat freshness on clean rev-1 plain approval
+    clean_led = _clean_benign_ledger("m321_fresh")
+    clean_prop, _ = compile_faq4_no_sar_clearance("CASE-M321-CLEAN", "ENT-1", clean_led)
+    rc_a = client_a.post(
+        "/v1/compile",
+        headers={"Idempotency-Key": "idem-m321-clean"},
+        json={"ledger": clean_led.to_dict(), "proposal": clean_prop.model_dump(mode="json"), "log_to_scitt": True},
+    )
+    assert rc_a.status_code == 200
+    clean_bid = rc_a.json()["bundle_id"]
+    # Worker B caches unapproved rev-1 artifact in RAM
+    vm_before = app_b.state.inspector_store.resolve_view_model(clean_bid)
+    assert vm_before is not None and vm_before.verdict == "VERIFIED_PENDING_REVIEW"
+    # Worker A approves clean_bid in-place on disk
+    r_app_a = client_a.post(
+        "/v1/approve",
+        json={"bundle_id": clean_bid, "reviewer_id": "mlro-m321-clean", "decision": "APPROVED"},
+    )
+    assert r_app_a.status_code == 200
+    # Worker B MUST reload the updated .zip from disk stat change!
+    vm_after = app_b.state.inspector_store.resolve_view_model(clean_bid)
+    assert vm_after is not None and vm_after.verdict == "VERIFIED_MLRO_APPROVED"
+
+    # Real 2-subprocess OS race test on shared _IdempotencyJournal
+    sub_dir = tmp_path / "os_sub_journal"
+    worker_code = "\n".join(
+        [
+            "import json, sys",
+            "from pathlib import Path",
+            "from argus_verify.server import _IdempotencyJournal",
+            "j = _IdempotencyJournal(journal_dir=Path(sys.argv[1]))",
+            "tag = sys.argv[2]",
+            "with j.cross_process_scope_lock('supersede:b-race'):",
+            "    prev = j.get_superseded_by('b-race')",
+            "    if prev is None:",
+            "        j.mark_superseded('b-race', f'rev2-{tag}')",
+            "        print(json.dumps({'won': True, 'winner': f'rev2-{tag}'}))",
+            "    else:",
+            "        print(json.dumps({'won': False, 'winner': prev}))",
+        ]
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-B", "-c", worker_code, str(sub_dir), "W1"],
+        cwd=str(REPO_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-B", "-c", worker_code, str(sub_dir), "W2"],
+        cwd=str(REPO_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out1, err1 = p1.communicate(timeout=20)
+    out2, err2 = p2.communicate(timeout=20)
+    assert p1.returncode == 0, err1
+    assert p2.returncode == 0, err2
+    res1 = json.loads(out1.strip())
+    res2 = json.loads(out2.strip())
+    assert (res1["won"] ^ res2["won"]) is True
+    assert res1["winner"] == res2["winner"]
+
+
+# ── M322–M323: Zero-PII SCITT Lineage, C2SP VerifiableSupersessionIndex & Rotated Append ──
+
+
+def test_m322_m323_verifiable_supersession_index_blocks_stale_rev1_offline_and_rotated_append(tmp_path: Path) -> None:
+    """Kill M322 & M323: audit_receipt lineage binding, offline stale rev-1 rejection & TrustRoot rotated append."""
+    comp_old = Ed25519Signer.generate()
+    comp_new = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
+    gov = Ed25519Signer.generate()
+    log_signer = Ed25519Signer.generate()
+    pack = us_bsa_institutional_policy_pack()
+    ledger, prop = _hole_open_sar_ledger_and_proposal()
+
+    tlog = TransparencyLog("m322-sup-log", log_signer)
+    from argus_verify.verifier import VerificationPolicy
+
+    b1 = compile_signed_bundle(
+        prop,
+        ledger,
+        comp_old,
+        policy=VerificationPolicy(bank_policy_pack=pack, allow_exact_policy_fallback=True),
+        transparency_log=tlog,
+        compiled_at_utc="2026-06-15T12:00:00Z",
+    )
+    assert b1.audit_receipt["revision_number"] == 1
+    assert b1.audit_receipt["parent_bundle_digest"] is None
+
+    z1 = tmp_path / "rev1.zip"
+    z2 = tmp_path / "rev2.zip"
+    write_bundle_zip(b1, z1)
+
+    b2, _ = resolve_typed_holes_and_reseal(
+        z1,
+        z2,
+        hole_resolutions={"HOLE-SOT-1": "MLRO verified off-ledger 314(a) inquiry."},
+        reviewer_id="mlro-m322",
+        reviewer_signer=mlro,
+        compiler_signer=comp_old,
+        compiler_public_key_pem=comp_old.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+        policy_pack=pack,
+        transparency_log=tlog,
+    )
+    assert b2.audit_receipt["revision_number"] == 2
+    assert b2.audit_receipt["parent_bundle_digest"] == b1.payload_digest
+    assert b2.audit_receipt["supersedes_bundle_id"] == b1.bundle_id
+
+    # M322: tampering audit_receipt.json revision_number or parent_bundle_digest MUST fail closed
+    m2 = read_hardened_bundle_zip(z2)
+    tampered_rcpt = dict(b2.audit_receipt)
+    tampered_rcpt["revision_number"] = 1
+    rcpt_body = {k: v for k, v in tampered_rcpt.items() if k not in ("receipt_digest", "receipt_signature")}
+    tampered_rcpt["receipt_digest"] = canonical_digest(rcpt_body, domain=RECEIPT_DIGEST_DOMAIN)
+    rep_bad_lin = verify_bundle_files(
+        narrative_bytes=m2["narrative.txt"],
+        manifest_bytes=m2["manifest.json"],
+        signatures_bytes=m2["signatures.json"],
+        fincen_xml_bytes=m2.get("fincen_sar.xml"),
+        approval_bytes=m2.get("approval.json"),
+        audit_receipt_bytes=canonical_json(tampered_rcpt),
+        policy_pack_bytes=m2.get("policy_pack.json"),
+        compiler_public_key_pem=comp_old.public_key_pem(),
+        reviewer_public_key_pem=mlro.public_key_pem(),
+        allow_exact_policy_fallback=True,
+        require_approval=True,
+    )
+    assert not rep_bad_lin.verified
+    assert any("revision_number" in e for e in rep_bad_lin.errors)
+
+    # Inject a forged unchained supersession receipt into the log — MUST be rejected into anomalies!
+    attacker = Ed25519Signer.generate()
+    fake_body = {
+        "receipt_version": "argus-audit-receipt-v1.1",
+        "bundle_id": "fake-forged-sup",
+        "compiled_at_utc": "2026-06-15T13:00:00Z",
+        "revision_number": 2,
+        "parent_bundle_digest": b2.payload_digest,
+        "payload_digest": "f" * 64,
+        "ledger_digest": b2.ledger_digest,
+        "field_merkle_root": b2.field_merkle_root,
+        "total_committed_fields": 14,
+        "compiler_key_id": attacker.key_id,
+    }
+    fake_dig = canonical_digest(fake_body, domain=RECEIPT_DIGEST_DOMAIN)
+    from argus_verify.crypto import RECEIPT_SIG_DOMAIN, serialize_signature_envelope
+
+    tlog.append_digest_leaf({
+        **fake_body,
+        "receipt_digest": fake_dig,
+        "receipt_signature": serialize_signature_envelope(attacker, RECEIPT_SIG_DOMAIN, fake_dig),
+    })
+
+    # Export C2SP tiles with signed VerifiableSupersessionIndex (verifying COMPILER signature!)
+    tile_dir = tmp_path / "tiles_sup"
+    export_c2sp_tiles(tlog, tile_dir, compiler_public_key_pem=comp_old.public_key_pem())
+    sup_path = tile_dir / "supersession_index.json"
+    assert sup_path.is_file()
+    sup_idx = VerifiableSupersessionIndex.from_dict(json.loads(sup_path.read_text("utf-8")))
+    ok_idx, idx_errs = verify_verifiable_supersession_index(sup_idx, log_public_key_pem=log_signer.public_key_pem())
+    assert ok_idx and idx_errs == []
+    assert len(sup_idx.edges) == 1
+    assert sup_idx.edges[0].parent_bundle_id == b1.bundle_id
+    assert sup_idx.edges[0].successor_bundle_id == b2.bundle_id
+    assert any("unauthorized COMPILER" in a for a in sup_idx.rejected_lineage_anomalies)
+    assert not sup_idx.is_superseded(bundle_id=b2.bundle_id)
+
+    # M323: offline audit of stale rev1.zip against supersession_index MUST fail closed!
+    rep_stale = verify_bundle_zip(
+        z1,
+        compiler_public_key_pem=comp_old.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+        allow_exact_policy_fallback=True,
+        require_approval=False,
+        supersession_index=sup_idx,
+    )
+    assert not rep_stale.verified
+    assert rep_stale.supersession_status == "SUPERSEDED"
+    assert rep_stale.superseded_by_bundle_id == b2.bundle_id
+    assert any("BUNDLE_SUPERSEDED_BY_NEWER_REVISION" in e for e in rep_stale.errors)
+
+    # Current head rev2.zip MUST pass with supersession_status == "CURRENT_HEAD"
+    rep_head = verify_bundle_zip(
+        z2,
+        compiler_public_key_pem=comp_old.public_key_pem(),
+        reviewer_public_key_pem=mlro.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+        allow_exact_policy_fallback=True,
+        require_approval=True,
+        supersession_index=sup_idx,
+    )
+    assert rep_head.verified, rep_head.errors
+    assert rep_head.supersession_status == "CURRENT_HEAD"
+
+    # C2SP tile inclusion check_not_superseded=True catches stale leaf #0, passes leaf #1
+    entries = tlog.store.load_entries()
+    ok_t0, errs_t0 = verify_c2sp_tile_inclusion(
+        tile_dir,
+        entries[0],
+        leaf_index=0,
+        log_public_key_pem=log_signer.public_key_pem(),
+        check_not_superseded=True,
+    )
+    assert not ok_t0 and any("BUNDLE_SUPERSEDED_BY_NEWER_REVISION" in e for e in errs_t0)
+    ok_t1, errs_t1 = verify_c2sp_tile_inclusion(
+        tile_dir,
+        entries[1],
+        leaf_index=1,
+        log_public_key_pem=log_signer.public_key_pem(),
+        check_not_superseded=True,
+    )
+    assert ok_t1 and errs_t1 == []
+
+    # CLI --supersession-index fails on rev1.zip (rc=1) and passes on rev2.zip (rc=0)
+    comp_pub_p = tmp_path / "comp.pub.pem"
+    rev_pub_p = tmp_path / "rev.pub.pem"
+    log_pub_p = tmp_path / "log.pub.pem"
+    comp_pub_p.write_bytes(comp_old.public_key_pem())
+    rev_pub_p.write_bytes(mlro.public_key_pem())
+    log_pub_p.write_bytes(log_signer.public_key_pem())
+    assert (
+        cli_main([
+            "verify",
+            "--bundle", str(z1),
+            "--compiler-pub", str(comp_pub_p),
+            "--log-pub", str(log_pub_p),
+            "--supersession-index", str(sup_path),
+        ])
+        == 1
+    )
+    assert (
+        cli_main([
+            "verify",
+            "--bundle", str(z2),
+            "--compiler-pub", str(comp_pub_p),
+            "--reviewer-pub", str(rev_pub_p),
+            "--log-pub", str(log_pub_p),
+            "--require-approval",
+            "--supersession-index", str(sup_path),
+        ])
+        == 0
+    )
+
+    # Rotated COMPILER receipt append via InstitutionalTrustRoot (blocks forged caller-supplied unsigned TrustRoot!)
+    tr = InstitutionalTrustRoot.build(
+        institution_id="BANK-M322",
+        issued_at_utc="2026-01-01T00:00:00Z",
+        records=(
+            KeyGovernanceRecord.create(
+                principal_id="compiler-svc",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp_old.public_key_pem(),
+                valid_from_utc="2026-01-01T00:00:00Z",
+                valid_until_utc="2026-07-01T00:00:00Z",
+            ),
+            KeyGovernanceRecord.create(
+                principal_id="compiler-svc",
+                allowed_roles=("COMPILER",),
+                public_key_pem=comp_new.public_key_pem(),
+                valid_from_utc="2026-06-20T00:00:00Z",
+            ),
+        ),
+        root_signer=gov,
+    )
+    # Without server trust_root or governance_root_public_key_pem, caller-supplied trust_root MUST be rejected (403)!
+    app_no_tr = create_sidecar_app(compiler_signer=comp_new)
+    r_forged_tr = TestClient(app_no_tr).post(
+        "/v1/transparency/append",
+        json={"leaf_payload": b1.audit_receipt, "trust_root": tr.to_dict()},
+    )
+    assert r_forged_tr.status_code == 403
+    # With pinned governance_root_public_key_pem, signed TrustRoot authorizes rotated comp_old receipt (200)!
+    app_gov = create_sidecar_app(
+        compiler_signer=comp_new,
+        governance_root_public_key_pem=gov.public_key_pem(),
+    )
+    r_rot_ok = TestClient(app_gov).post(
+        "/v1/transparency/append",
+        json={
+            "leaf_payload": b1.audit_receipt,
+            "trust_root": tr.to_dict(),
+            "trust_evaluation_time_utc": "2026-06-15T12:05:00Z",
+        },
+    )
+    assert r_rot_ok.status_code == 200, r_rot_ok.text
+
+    # Direct build_verifiable_supersession_index test
+    direct_idx = build_verifiable_supersession_index(
+        tlog,
+        compiler_public_key_pem=comp_old.public_key_pem(),
+        sth_override=sup_idx.sth,
+    )
+    assert direct_idx.index_digest == sup_idx.index_digest
+
+
+# ── M324–M326: Statutory Retention, Signed Legal Holds & Verifiable Crypto-Shredding ──
+
+
+def test_m324_m325_m326_legal_hold_and_verifiable_crypto_shredding(tmp_path: Path) -> None:
+    """Kill M324, M325 & M326: 5-year BSA/AMLR floor, active LegalHold lock, wall-clock guard, HTTP 410 & SCITT shred cert."""
+    comp = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
+    log_signer = Ed25519Signer.generate()
+    vault_dir = tmp_path / "vault"
+    store_dir = tmp_path / "store"
+    log_path = tmp_path / "scitt.jsonl"
+
+    tlog = TransparencyLog("m324-log", log_signer, store=JsonlFileLogStore(log_path))
+    app = create_sidecar_app(
+        compiler_signer=comp,
+        reviewer_signer=mlro,
+        transparency_log=tlog,
+        custodian_salts_dir=vault_dir,
+        bundle_store_dir=store_dir,
+    )
+    client = TestClient(app)
+    led = _clean_benign_ledger("m324_vault")
+    prop, _ = compile_faq4_no_sar_clearance("CASE-M324-001", "ENT-1", led)
+    sealed_ts = "2026-06-15T12:00:00Z"
+
+    r_comp = client.post(
+        "/v1/compile",
+        headers={"Idempotency-Key": "idem-m324-seal"},
+        json={
+            "ledger": led.to_dict(),
+            "proposal": prop.model_dump(mode="json"),
+            "compiled_at_utc": sealed_ts,
+            "log_to_scitt": True,
+        },
+    )
+    assert r_comp.status_code == 200, r_comp.text
+    bid = r_comp.json()["bundle_id"]
+    fmr = r_comp.json()["field_merkle_root"]
+    sth_before_shred = tlog.current_sth()
+
+    # M326: Future-skewed evaluation_time_utc WITHOUT allow_simulated_clock=True MUST be blocked (HTTP 409)
+    r_clock_attack = client.post(
+        "/v1/vault/shred",
+        json={"bundle_id": bid, "evaluation_time_utc": "2035-01-01T00:00:00Z", "allow_simulated_clock": False},
+    )
+    assert r_clock_attack.status_code == 409
+    assert r_clock_attack.json()["error_code"] == "PREMATURE_CRYPTO_SHRED_DENIED"
+
+    # M324: Shredding at Year 4 (1,460 days < 1,825-day 5-year statutory floor) MUST fail closed (HTTP 409)
+    r_premature = client.post(
+        "/v1/vault/shred",
+        json={"bundle_id": bid, "evaluation_time_utc": "2030-06-14T12:00:00Z", "allow_simulated_clock": True},
+    )
+    assert r_premature.status_code == 409
+    assert r_premature.json()["error_code"] == "PREMATURE_CRYPTO_SHRED_DENIED"
+    assert (vault_dir / f"{bid}.salts.json").is_file()
+
+    # Place signed LegalHoldRecord (FinCEN/EU FIU subpoena extending beyond Year 5)
+    hold_place = sign_legal_hold_record(
+        hold_id="HOLD-DOJ-2026-01",
+        bundle_id=bid,
+        field_merkle_root=fmr,
+        action="PLACE",
+        authority="FINCEN_314A_SUBPOENA",
+        reason="Active statutory investigation extending retention beyond 5-year baseline",
+        signer=mlro,
+        effective_at_utc="2026-07-01T00:00:00Z",
+    )
+    assert verify_legal_hold_record(hold_place, public_key_pem=mlro.public_key_pem())[0]
+    r_hold = client.post(
+        "/v1/vault/legal-hold",
+        headers={"Idempotency-Key": "idem-m325-hold-place"},
+        json={"legal_hold": hold_place.to_dict()},
+    )
+    assert r_hold.status_code == 200, r_hold.text
+    assert "HOLD-DOJ-2026-01" in r_hold.json()["active_hold_ids"]
+
+    # M325: Even AFTER 5-year statutory expiry (2031-07-01), active LegalHold MUST block shredding (HTTP 409)!
+    r_hold_blocked = client.post(
+        "/v1/vault/shred",
+        json={"bundle_id": bid, "evaluation_time_utc": "2031-07-01T00:00:00Z", "allow_simulated_clock": True},
+    )
+    assert r_hold_blocked.status_code == 409
+    assert r_hold_blocked.json()["error_code"] == "PREMATURE_CRYPTO_SHRED_DENIED"
+    assert (vault_dir / f"{bid}.salts.json").is_file()
+
+    # Release signed LegalHoldRecord, then shred lawfully post-retention (EU AMLR Art. 77)
+    hold_release = sign_legal_hold_record(
+        hold_id="HOLD-DOJ-2026-01",
+        bundle_id=bid,
+        field_merkle_root=fmr,
+        action="RELEASE",
+        authority="FINCEN_314A_SUBPOENA",
+        reason="Subpoena matter closed; mandatory post-retention erasure authorized",
+        signer=mlro,
+        effective_at_utc="2031-08-01T00:00:00Z",
+    )
+    r_rel = client.post(
+        "/v1/vault/legal-hold",
+        headers={"Idempotency-Key": "idem-m325-hold-release"},
+        json={"legal_hold": hold_release.to_dict(), "evaluation_time_utc": "2031-08-02T00:00:00Z"},
+    )
+    assert r_rel.status_code == 200 and r_rel.json()["eligible_for_shredding"] is True
+
+    r_shred = client.post(
+        "/v1/vault/shred",
+        headers={"Idempotency-Key": "idem-m324-shred"},
+        json={
+            "bundle_id": bid,
+            "evaluation_time_utc": "2031-08-02T00:00:00Z",
+            "log_to_scitt": True,
+            "allow_simulated_clock": True,
+        },
+    )
+    assert r_shred.status_code == 200, r_shred.text
+    shred_data = r_shred.json()
+    assert not (vault_dir / f"{bid}.salts.json").exists()
+    assert shred_data["bsa_tipping_off_redacted"] is True
+    assert shred_data["zero_overwrite_bytes"] > 0
+    assert hold_release.hold_digest in shred_data["cleared_legal_hold_digests"]
+
+    # Subsequent /v1/disclose MUST return structured HTTP 410 GONE (CUSTODIAN_SALTS_CRYPTO_SHREDDED)
+    r_disc = client.post(
+        "/v1/disclose",
+        json={"bundle_id": bid, "reveal_fields": ["case_id"]},
+    )
+    assert r_disc.status_code == 410
+    assert r_disc.json()["error_code"] == "CUSTODIAN_SALTS_CRYPTO_SHREDDED"
+
+    # Verify CryptoShreddingCertificate via Sidecar /v1/vault/verify-shred, SDK & CLI --verify-shred-cert
+    cert_obj = CryptoShreddingCertificate.from_dict(shred_data)
+    ok_sc, errs_sc = verify_crypto_shredding_certificate(
+        cert_obj,
+        public_key_pem=comp.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert ok_sc and errs_sc == []
+
+    r_ver_shred = client.post("/v1/vault/verify-shred", json={"certificate": cert_obj.to_dict()})
+    assert r_ver_shred.status_code == 200 and r_ver_shred.json()["verified"] is True
+
+    cert_file = tmp_path / "shred_cert.json"
+    cert_file.write_text(json.dumps(cert_obj.to_dict()), encoding="utf-8")
+    comp_pub = tmp_path / "c.pub.pem"
+    log_pub = tmp_path / "l.pub.pem"
+    comp_pub.write_bytes(comp.public_key_pem())
+    log_pub.write_bytes(log_signer.public_key_pem())
+    assert (
+        cli_main([
+            "verify",
+            "--verify-shred-cert", str(cert_file),
+            "--compiler-pub", str(comp_pub),
+            "--log-pub", str(log_pub),
+        ])
+        == 0
+    )
+
+    # Historical SCITT Merkle consistency proof across shred boundary remains 100% unbroken!
+    sth_after_shred = tlog.current_sth()
+    assert sth_after_shred.tree_size == sth_before_shred.tree_size + 1
+    cons = tlog.consistency_proof(sth_before_shred.tree_size, second_sth=sth_after_shred)
+    assert verify_consistency_proof(sth_before_shred, sth_after_shred, cons, log_signer.public_key_pem())[0]
+
+    # Direct CustodianVaultManager negative test for PrematureCryptoShredError
+    mgr = CustodianVaultManager(tmp_path / "direct_vault")
+    t_salts = canonical_json(SaltedClaimTree.build({"case_id": "C-DIRECT", "status": "PASSED"}).to_salts_dict())
+    mgr.seal_salts("B-DIRECT-1", t_salts, sealed_at_utc="2026-06-15T00:00:00Z")
+    with pytest.raises(PrematureCryptoShredError):
+        mgr.shred_expired_salts(
+            "B-DIRECT-1",
+            signer=comp,
+            evaluation_time_utc="2028-01-01T00:00:00Z",
+            allow_simulated_clock=True,
+        )
+
+    # Telemetry exposes zero-PII vault counters
+    tel = client.get("/v1/telemetry/runtime").json()
+    assert tel["vault_legal_holds_applied"] >= 2
+    assert tel["vault_shredded_bundles"] >= 1
+    assert tel["vault_premature_shred_blocked"] >= 3
+
+    # PEP-562 root SDK lazy export parity check (0 eager imports)
+    import argus_verify
+
+    for sym in (
+        "AtomicWriteConflictError",
+        "FileLockTimeoutError",
+        "StrictJsonError",
+        "atomic_write_bytes",
+        "atomic_write_secret_bytes",
+        "cross_process_file_lock",
+        "loads_strict_json",
+        "TornLogRecordError",
+        "VerifiableSupersessionIndex",
+        "build_verifiable_supersession_index",
+        "CustodianVaultManager",
+        "LegalHoldRecord",
+        "CryptoShreddingCertificate",
+        "PrematureCryptoShredError",
+    ):
+        assert hasattr(argus_verify, sym), f"Missing PEP-562 export: {sym}"

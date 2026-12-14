@@ -253,13 +253,31 @@ if TYPE_CHECKING:
         wilson_score_interval as wilson_score_interval,
     )
     from .canonical import (
+        AtomicWriteConflictError as AtomicWriteConflictError,
+    )
+    from .canonical import (
         CanonicalError as CanonicalError,
+    )
+    from .canonical import (
+        FileLockTimeoutError as FileLockTimeoutError,
+    )
+    from .canonical import (
+        StrictJsonError as StrictJsonError,
+    )
+    from .canonical import (
+        atomic_write_bytes as atomic_write_bytes,
+    )
+    from .canonical import (
+        atomic_write_secret_bytes as atomic_write_secret_bytes,
     )
     from .canonical import (
         canonical_digest as canonical_digest,
     )
     from .canonical import (
         canonical_json as canonical_json,
+    )
+    from .canonical import (
+        cross_process_file_lock as cross_process_file_lock,
     )
     from .canonical import (
         decimal_string as decimal_string,
@@ -272,6 +290,9 @@ if TYPE_CHECKING:
     )
     from .canonical import (
         exact_sum_strings as exact_sum_strings,
+    )
+    from .canonical import (
+        loads_strict_json as loads_strict_json,
     )
     from .canonical import (
         parse_positive_money as parse_positive_money,
@@ -691,6 +712,12 @@ if TYPE_CHECKING:
         FEDERATION_WITNESS_SIG_DOMAIN as FEDERATION_WITNESS_SIG_DOMAIN,
     )
     from .federation import (
+        SUPERSESSION_INDEX_DOMAIN as SUPERSESSION_INDEX_DOMAIN,
+    )
+    from .federation import (
+        SUPERSESSION_INDEX_SIG_DOMAIN as SUPERSESSION_INDEX_SIG_DOMAIN,
+    )
+    from .federation import (
         C2SPTileExportManifest as C2SPTileExportManifest,
     )
     from .federation import (
@@ -724,6 +751,12 @@ if TYPE_CHECKING:
         SCITTWitness as SCITTWitness,
     )
     from .federation import (
+        SupersessionEdge as SupersessionEdge,
+    )
+    from .federation import (
+        VerifiableSupersessionIndex as VerifiableSupersessionIndex,
+    )
+    from .federation import (
         WitnessCheckpointState as WitnessCheckpointState,
     )
     from .federation import (
@@ -740,6 +773,9 @@ if TYPE_CHECKING:
     )
     from .federation import (
         ZeroPiiDriftTelemetryPayload as ZeroPiiDriftTelemetryPayload,
+    )
+    from .federation import (
+        build_verifiable_supersession_index as build_verifiable_supersession_index,
     )
     from .federation import (
         build_zero_pii_drift_telemetry as build_zero_pii_drift_telemetry,
@@ -800,6 +836,9 @@ if TYPE_CHECKING:
     )
     from .federation import (
         verify_federated_statutory_floors as verify_federated_statutory_floors,
+    )
+    from .federation import (
+        verify_verifiable_supersession_index as verify_verifiable_supersession_index,
     )
     from .federation import (
         verify_witness_cosignature as verify_witness_cosignature,
@@ -1663,13 +1702,49 @@ if TYPE_CHECKING:
         AUDIENCE_ALLOWED_FIELDS as AUDIENCE_ALLOWED_FIELDS,
     )
     from .selective_disclosure import (
+        CRYPTO_SHRED_CERT_DOMAIN as CRYPTO_SHRED_CERT_DOMAIN,
+    )
+    from .selective_disclosure import (
+        CRYPTO_SHRED_CERT_SIG_DOMAIN as CRYPTO_SHRED_CERT_SIG_DOMAIN,
+    )
+    from .selective_disclosure import (
+        DEFAULT_STATUTORY_RETENTION_DAYS as DEFAULT_STATUTORY_RETENTION_DAYS,
+    )
+    from .selective_disclosure import (
+        MAX_AMLR_EXTENDED_HOLD_DAYS as MAX_AMLR_EXTENDED_HOLD_DAYS,
+    )
+    from .selective_disclosure import (
         SAR_EXISTENCE_PRIVILEGED_FIELDS as SAR_EXISTENCE_PRIVILEGED_FIELDS,
+    )
+    from .selective_disclosure import (
+        SD_IDEM_SEED_DOMAIN as SD_IDEM_SEED_DOMAIN,
+    )
+    from .selective_disclosure import (
+        VAULT_LEGAL_HOLD_DOMAIN as VAULT_LEGAL_HOLD_DOMAIN,
+    )
+    from .selective_disclosure import (
+        VAULT_LEGAL_HOLD_SIG_DOMAIN as VAULT_LEGAL_HOLD_SIG_DOMAIN,
+    )
+    from .selective_disclosure import (
+        CryptoShreddingCertificate as CryptoShreddingCertificate,
+    )
+    from .selective_disclosure import (
+        CustodianSaltConflictError as CustodianSaltConflictError,
+    )
+    from .selective_disclosure import (
+        CustodianVaultManager as CustodianVaultManager,
     )
     from .selective_disclosure import (
         DisclosedFieldProof as DisclosedFieldProof,
     )
     from .selective_disclosure import (
         DisclosureAudience as DisclosureAudience,
+    )
+    from .selective_disclosure import (
+        LegalHoldRecord as LegalHoldRecord,
+    )
+    from .selective_disclosure import (
+        PrematureCryptoShredError as PrematureCryptoShredError,
     )
     from .selective_disclosure import (
         SaltedClaimTree as SaltedClaimTree,
@@ -1684,10 +1759,25 @@ if TYPE_CHECKING:
         TippingOffViolationError as TippingOffViolationError,
     )
     from .selective_disclosure import (
+        VaultRetentionStatus as VaultRetentionStatus,
+    )
+    from .selective_disclosure import (
         create_selective_disclosure as create_selective_disclosure,
     )
     from .selective_disclosure import (
+        derive_enclave_idempotency_salt_seed as derive_enclave_idempotency_salt_seed,
+    )
+    from .selective_disclosure import (
+        sign_legal_hold_record as sign_legal_hold_record,
+    )
+    from .selective_disclosure import (
         validate_audience_disclosure_fields as validate_audience_disclosure_fields,
+    )
+    from .selective_disclosure import (
+        verify_crypto_shredding_certificate as verify_crypto_shredding_certificate,
+    )
+    from .selective_disclosure import (
+        verify_legal_hold_record as verify_legal_hold_record,
     )
     from .selective_disclosure import (
         verify_salted_claim_tree as verify_salted_claim_tree,
@@ -1910,6 +2000,9 @@ if TYPE_CHECKING:
     )
     from .transparency import (
         SignedTreeHead as SignedTreeHead,
+    )
+    from .transparency import (
+        TornLogRecordError as TornLogRecordError,
     )
     from .transparency import (
         TransparencyError as TransparencyError,
@@ -2269,13 +2362,20 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "wilson_score_interval",
     ),
     ".canonical": (
+        "AtomicWriteConflictError",
         "CanonicalError",
+        "FileLockTimeoutError",
+        "StrictJsonError",
+        "atomic_write_bytes",
+        "atomic_write_secret_bytes",
         "canonical_digest",
         "canonical_json",
+        "cross_process_file_lock",
         "decimal_string",
         "domain_sha256",
         "exact_sum",
         "exact_sum_strings",
+        "loads_strict_json",
         "parse_positive_money",
         "parse_utc_timestamp",
         "sha256_hex",
@@ -2468,6 +2568,12 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "verify_federated_314b_exchange",
         "verify_federated_directory_proof",
         "verify_federated_statutory_floors",
+        "SUPERSESSION_INDEX_DOMAIN",
+        "SUPERSESSION_INDEX_SIG_DOMAIN",
+        "SupersessionEdge",
+        "VerifiableSupersessionIndex",
+        "build_verifiable_supersession_index",
+        "verify_verifiable_supersession_index",
         "verify_witness_cosignature",
         "verify_witness_quorum",
         "verify_zero_pii_drift_telemetry_payload",
@@ -2789,15 +2895,32 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
     ".selective_disclosure": (
         "AUDIENCE_ALLOWED_FIELDS",
+        "CRYPTO_SHRED_CERT_DOMAIN",
+        "CRYPTO_SHRED_CERT_SIG_DOMAIN",
+        "DEFAULT_STATUTORY_RETENTION_DAYS",
+        "MAX_AMLR_EXTENDED_HOLD_DAYS",
         "SAR_EXISTENCE_PRIVILEGED_FIELDS",
+        "SD_IDEM_SEED_DOMAIN",
+        "VAULT_LEGAL_HOLD_DOMAIN",
+        "VAULT_LEGAL_HOLD_SIG_DOMAIN",
+        "CryptoShreddingCertificate",
+        "CustodianSaltConflictError",
+        "CustodianVaultManager",
         "DisclosedFieldProof",
         "DisclosureAudience",
+        "LegalHoldRecord",
+        "PrematureCryptoShredError",
         "SaltedClaimTree",
         "SaltedFieldLeaf",
         "SelectiveDisclosureProof",
         "TippingOffViolationError",
+        "VaultRetentionStatus",
         "create_selective_disclosure",
+        "derive_enclave_idempotency_salt_seed",
+        "sign_legal_hold_record",
         "validate_audience_disclosure_fields",
+        "verify_crypto_shredding_certificate",
+        "verify_legal_hold_record",
         "verify_salted_claim_tree",
         "verify_selective_disclosure",
     ),
@@ -2884,6 +3007,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "LogStore",
         "MemoryLogStore",
         "SignedTreeHead",
+        "TornLogRecordError",
         "TransparencyError",
         "TransparencyLog",
         "verify_consistency_proof",

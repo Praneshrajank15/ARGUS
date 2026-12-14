@@ -1958,7 +1958,8 @@ class _VerifyModeHandlers:
         cert_obj = CryptoShreddingCertificate.from_dict(
             loads_strict_json(Path(args.verify_shred_cert).read_bytes())
         )
-        pub_pem = Path(args.pub).read_bytes() if getattr(args, "pub", None) else None
+        pub_path = getattr(args, "compiler_pub", None) or getattr(args, "pub", None)
+        pub_pem = Path(pub_path).read_bytes() if pub_path else None
         log_pub = Path(args.log_pub).read_bytes() if getattr(args, "log_pub", None) else None
         tr_obj = load_optional_trust_root(getattr(args, "trust_root", None), verify=True)
         ok_c, errs_c = verify_crypto_shredding_certificate(

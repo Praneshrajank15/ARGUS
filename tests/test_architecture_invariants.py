@@ -578,6 +578,7 @@ def test_governance_docs_and_ci_metric_parity() -> None:
         "ADR-017",
         "ADR-018",
         "ADR-019",
+        "ADR-020",
     ):
         assert adr in arch_text, f"{adr} missing from ARCHITECTURE.md"
 

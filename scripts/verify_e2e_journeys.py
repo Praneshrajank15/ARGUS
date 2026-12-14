@@ -1,4 +1,4 @@
-"""Repeatable 33-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
+"""Repeatable 34-Journey End-to-End Verification Runner (`scripts/verify_e2e_journeys.py`).
 
 Exercises every promised actor journey across `argus-verify` v2.9 from realistic entry point
 to far-end observed effect (disk artifacts, signatures, zero-salt isolation, HTTP/TCP sockets,
@@ -4388,13 +4388,283 @@ def _journey_j33_hybrid_pqc_sidecar_flight_recorder_and_queue_sla(
     )
 
 
+def _journey_j34_crash_convergent_wal_supersession_and_crypto_shredding(
+    tmp: Path,
+    *,
+    inject_fault: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """J34: System-of-Truth crash-convergent WAL, C2SP VerifiableSupersessionIndex & EU AMLR Art. 77 crypto-shredding."""
+    from fastapi.testclient import TestClient
+
+    from argus_verify.bundle import (
+        compile_signed_bundle,
+        resolve_typed_holes_and_reseal,
+        verify_bundle_zip,
+        write_bundle_zip,
+    )
+    from argus_verify.claim_ir import (
+        AggregateMetricBinding,
+        ClaimIR,
+        EventLegBinding,
+        TypedHole,
+        compile_claim_ir_to_proposal,
+    )
+    from argus_verify.crypto import Ed25519Signer
+    from argus_verify.federation import (
+        VerifiableSupersessionIndex,
+        export_c2sp_tiles,
+        verify_c2sp_tile_inclusion,
+    )
+    from argus_verify.ledger import CanonicalLedger
+    from argus_verify.policy import us_bsa_institutional_policy_pack
+    from argus_verify.selective_disclosure import (
+        CryptoShreddingCertificate,
+        sign_legal_hold_record,
+        verify_crypto_shredding_certificate,
+    )
+    from argus_verify.server import _write_custodian_salts_atomic, create_sidecar_app
+    from argus_verify.transparency import JsonlFileLogStore, TransparencyLog, verify_consistency_proof
+    from argus_verify.verifier import VerificationPolicy
+
+    comp = Ed25519Signer.generate()
+    mlro = Ed25519Signer.generate()
+    log_signer = Ed25519Signer.generate()
+    pack = us_bsa_institutional_policy_pack()
+    salts_dir = tmp / "j34_salts"
+    store_dir = tmp / "j34_store"
+    log_path = tmp / "j34_scitt.jsonl"
+    salts_dir.mkdir()
+    store_dir.mkdir()
+
+    led = CanonicalLedger.build(
+        namespace="j34_sot",
+        entities=[
+            {"id": "E-J34", "entity_type": "BUSINESS", "name": "Meridian Horizon LLC", "country": "US"},
+            {"id": "E-CP", "entity_type": "BUSINESS", "name": "Apex Clearing Inc", "country": "US"},
+        ],
+        accounts=[
+            {"id": "A-J34", "account_type": "CHECKING", "currency": "USD"},
+            {"id": "A-CP", "account_type": "CHECKING", "currency": "USD"},
+        ],
+        relationships=[
+            {"id": "R1", "entity_id": "E-J34", "account_id": "A-J34", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+            {"id": "R2", "entity_id": "E-CP", "account_id": "A-CP", "role": "OWNER", "valid_from": "2024-01-01T00:00:00Z"},
+        ],
+        transactions=[
+            {
+                "id": "TX-J34-1",
+                "event_type": "CASH_DEPOSIT",
+                "source_account_id": None,
+                "target_account_id": "A-J34",
+                "amount": "9400.00",
+                "currency": "USD",
+                "event_at": "2026-06-15T10:00:00Z",
+                "posted_at": "2026-06-15T10:01:00Z",
+                "status": "POSTED",
+            },
+            {
+                "id": "TX-J34-2",
+                "event_type": "CASH_DEPOSIT",
+                "source_account_id": None,
+                "target_account_id": "A-J34",
+                "amount": "9500.00",
+                "currency": "USD",
+                "event_at": "2026-06-15T12:00:00Z",
+                "posted_at": "2026-06-15T12:01:00Z",
+                "status": "POSTED",
+            },
+        ],
+    )
+    ir = ClaimIR(
+        case_id="CASE-J34-001",
+        subject_id="E-J34",
+        event_legs=(
+            EventLegBinding(binding_id="L1", section="WHAT", event_id="TX-J34-1"),
+            EventLegBinding(binding_id="L2", section="WHAT", event_id="TX-J34-2"),
+        ),
+        aggregates=(
+            AggregateMetricBinding(
+                binding_id="A1",
+                section="WHAT",
+                metric="SUM_BY_CURRENCY",
+                currency="USD",
+                event_ids=("TX-J34-1", "TX-J34-2"),
+            ),
+        ),
+        typed_holes=(
+            TypedHole(
+                hole_id="HOLE-J34-1",
+                hole_kind="EXTERNAL_LAW_ENFORCEMENT_REFERRAL",
+                required_approver_role="MLRO",
+                summary="314(a) inquiry requiring MLRO resolution.",
+            ),
+        ),
+    )
+    prop, _ = compile_claim_ir_to_proposal(
+        ir,
+        led,
+        disposition="SAR_ESCALATION_DRAFT",
+        classification="BSA_PRIVILEGED_SAR_DRAFT",
+        typologies=["STRUCTURING"],
+        contributors=["agent-j34"],
+    )
+
+    # 1. Simulate post-SCITT mid-commit crash & verify Idempotency-Key crash convergence with 0 ghost leaves
+    tlog_crash = TransparencyLog("j34-log", log_signer, store=JsonlFileLogStore(log_path))
+    fixed_ts = "2026-06-15T13:00:00Z"
+    def _seal_j34_salts(bid: str, sb: bytes) -> None:
+        _write_custodian_salts_atomic(salts_dir, bid, sb)
+
+    b1_crashed = compile_signed_bundle(
+        prop,
+        led,
+        comp,
+        policy=VerificationPolicy(bank_policy_pack=pack, allow_exact_policy_fallback=True),
+        transparency_log=tlog_crash,
+        compiled_at_utc=fixed_ts,
+        on_salts_sealed=_seal_j34_salts,
+    )
+    assert tlog_crash.tree_size == 1 and not (store_dir / f"{b1_crashed.bundle_id}.zip").is_file()
+
+    tlog_live = TransparencyLog("j34-log", log_signer, store=JsonlFileLogStore(log_path))
+    app = create_sidecar_app(
+        compiler_signer=comp,
+        reviewer_signer=mlro,
+        transparency_log=tlog_live,
+        custodian_salts_dir=salts_dir,
+        bundle_store_dir=store_dir,
+    )
+    client = TestClient(app)
+    r_conv = client.post(
+        "/v1/compile",
+        headers={"Idempotency-Key": "idem-j34-crash-conv"},
+        json={
+            "ledger": led.to_dict(),
+            "proposal": prop.model_dump(mode="json"),
+            "policy_pack": pack.model_dump(mode="json"),
+            "compiled_at_utc": fixed_ts,
+            "log_to_scitt": True,
+        },
+    )
+    assert r_conv.status_code == 200 and tlog_live.tree_size == 1
+    assert (store_dir / f"{b1_crashed.bundle_id}.zip").is_file()
+
+    # 2. Reseal rev 1 -> rev 2, export C2SP tiles with VerifiableSupersessionIndex, reject stale rev 1 offline
+    z1 = tmp / "j34_rev1.zip"
+    z2 = tmp / "j34_rev2.zip"
+    write_bundle_zip(b1_crashed, z1)
+    b2, _ = resolve_typed_holes_and_reseal(
+        z1,
+        z2,
+        hole_resolutions={"HOLE-J34-1": "MLRO verified 314(a) match and approved filing."},
+        reviewer_id="mlro-j34",
+        reviewer_signer=mlro,
+        compiler_signer=comp,
+        compiler_public_key_pem=comp.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+        policy_pack=pack,
+        transparency_log=tlog_live,
+    )
+    tile_dir = tmp / "j34_tiles"
+    export_c2sp_tiles(tlog_live, tile_dir, compiler_public_key_pem=comp.public_key_pem())
+    sup_idx = VerifiableSupersessionIndex.from_dict(
+        json.loads((tile_dir / "supersession_index.json").read_text(encoding="utf-8"))
+    )
+    target_zip = z1 if inject_fault else z2
+    rep = verify_bundle_zip(
+        target_zip,
+        compiler_public_key_pem=comp.public_key_pem(),
+        reviewer_public_key_pem=mlro.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+        allow_exact_policy_fallback=True,
+        require_approval=not inject_fault,
+        supersession_index=sup_idx,
+    )
+    assert rep.verified is True and rep.supersession_status == "CURRENT_HEAD", rep.errors
+    ok_t, errs_t = verify_c2sp_tile_inclusion(
+        tile_dir,
+        tlog_live.store.load_entries()[1],
+        leaf_index=1,
+        log_public_key_pem=log_signer.public_key_pem(),
+        check_not_superseded=True,
+    )
+    assert ok_t and errs_t == []
+
+    # 3. Statutory 5-year retention + signed LegalHold + EU AMLR Art. 77 verifiable crypto-shredding
+    sth_pre = tlog_live.current_sth()
+    hold_p = sign_legal_hold_record(
+        hold_id="HOLD-J34-01",
+        bundle_id=b1_crashed.bundle_id,
+        field_merkle_root=b1_crashed.field_merkle_root,
+        action="PLACE",
+        authority="EU_AMLA_FIU",
+        reason="Active transatlantic hold",
+        signer=mlro,
+        effective_at_utc="2026-07-01T00:00:00Z",
+    )
+    assert client.post("/v1/vault/legal-hold", json={"legal_hold": hold_p.to_dict()}).status_code == 200
+    assert (
+        client.post(
+            "/v1/vault/shred",
+            json={
+                "bundle_id": b1_crashed.bundle_id,
+                "evaluation_time_utc": "2031-07-01T00:00:00Z",
+                "allow_simulated_clock": True,
+            },
+        ).status_code
+        == 409
+    )
+    hold_r = sign_legal_hold_record(
+        hold_id="HOLD-J34-01",
+        bundle_id=b1_crashed.bundle_id,
+        field_merkle_root=b1_crashed.field_merkle_root,
+        action="RELEASE",
+        authority="EU_AMLA_FIU",
+        reason="Matter closed; mandatory post-retention erasure",
+        signer=mlro,
+        effective_at_utc="2031-08-01T00:00:00Z",
+    )
+    assert client.post("/v1/vault/legal-hold", json={"legal_hold": hold_r.to_dict()}).status_code == 200
+    r_sh = client.post(
+        "/v1/vault/shred",
+        json={
+            "bundle_id": b1_crashed.bundle_id,
+            "evaluation_time_utc": "2031-08-02T00:00:00Z",
+            "log_to_scitt": True,
+            "allow_simulated_clock": True,
+        },
+    )
+    assert r_sh.status_code == 200, r_sh.text
+    cert = CryptoShreddingCertificate.from_dict(r_sh.json())
+    ok_sc, errs_sc = verify_crypto_shredding_certificate(
+        cert,
+        public_key_pem=comp.public_key_pem(),
+        log_public_key_pem=log_signer.public_key_pem(),
+    )
+    assert ok_sc and errs_sc == []
+    assert (
+        client.post("/v1/disclose", json={"bundle_id": b1_crashed.bundle_id, "reveal_fields": ["case_id"]}).status_code
+        == 410
+    )
+    sth_post = tlog_live.current_sth()
+    cons = tlog_live.consistency_proof(sth_pre.tree_size, second_sth=sth_post)
+    assert verify_consistency_proof(sth_pre, sth_post, cons, log_signer.public_key_pem())[0]
+    _ = b2
+    return (
+        ("Disk JSONL SCITT + Vault + Bundle Store", "ASGI Sidecar /v1/compile & /v1/vault/*", "Static C2SP tlog-tiles + Offline Verifier"),
+        (),
+        ("Post-SCITT crash converged with 0 ghost leaves, stale rev-1 blocked via C2SP supersession index, and EU AMLR Art. 77 crypto-shredding certified with unbroken SCITT consistency",),
+    )
+
+
 def run_all_journeys(
     *,
     prove_checks_can_fail: bool = False,
     live_swa_url: str | None = None,
     live_sidecar_url: str | None = None,
+    only_ids: set[str] | None = None,
 ) -> list[JourneyResult]:
-    """Execute all 33 ranked actor journeys, optionally proving each check fails on injected fault."""
+    """Execute all 34 ranked actor journeys (or an `--only` subset), optionally proving checks fail on injected fault."""
     specs: list[
         tuple[
             str,
@@ -4446,7 +4716,12 @@ def run_all_journeys(
         ("J31", "Decadal Examiner: Multi-Rotation InstitutionalTrustRoot + COSE SCITT + Witness Quorum Archive", "Rung 2 (E2E real disk ZIP + TrustRoot + COSE + Witness)", lambda p, f: _journey_j31_decadal_multi_rotation_trust_root_cose_quorum(p, inject_fault=f)),
         ("J32", "Adversarial Prober: TypedHole Cryptographic Binding & Empty-Window Truncation Fail-Closed Gate", "Rung 2 (E2E real ZIP reseal + completeness prover)", lambda p, f: _journey_j32_adversarial_typed_hole_forgery_and_window_truncation(p, inject_fault=f)),
         ("J33", "3 a.m. Sidecar Operator: Hybrid PQC SCITT Continuity, Host Guard, Zero-PII Flight Recorder & pi_QUEUE SLA", "Rung 3 (E2E real ASGI Sidecar + PQC COSE + pi_QUEUE)", lambda p, f: _journey_j33_hybrid_pqc_sidecar_flight_recorder_and_queue_sla(p, inject_fault=f)),
+        ("J34", "Decadal Custodian & 3 a.m. Operator: Crash-Convergent WAL, C2SP VerifiableSupersessionIndex & EU AMLR Crypto-Shredding", "Rung 2 (E2E real ASGI + Disk WAL/Vault/SCITT + C2SP Tiles)", lambda p, f: _journey_j34_crash_convergent_wal_supersession_and_crypto_shredding(p, inject_fault=f)),
     ]
+    if only_ids:
+        specs = [s for s in specs if s[0] in only_ids]
+        if not specs:
+            raise ValueError(f"No journeys matched --only filter: {sorted(only_ids)}")
 
     results: list[JourneyResult] = []
     for jid, goal, rung, fn in specs:
@@ -4493,8 +4768,9 @@ def run_all_journeys(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 33 ranked argus-verify v2.9 End-to-End actor journeys.")
+    parser = argparse.ArgumentParser(description="Run all 34 ranked argus-verify v2.9 End-to-End actor journeys.")
     parser.add_argument("--prove-checks-can-fail", action="store_true", help="Inject a concrete fault per journey and confirm every check goes red.")
+    parser.add_argument("--only", default=None, help="Comma-separated journey IDs to run (e.g. J34 or J33,J34).")
     parser.add_argument("--runs", type=int, default=1, help="Number of full consecutive runs to measure repeatability / flakiness (default: 1).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
     parser.add_argument("--live-swa-url", default=None, help="Optional live Azure SWA HTTPS URL to probe in J12.")
@@ -4503,6 +4779,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.runs < 1:
         parser.error("--runs must be >= 1")
+    only_ids: set[str] | None = (
+        {part.strip().upper() for part in str(args.only).split(",") if part.strip()}
+        if args.only
+        else None
+    )
 
     t_all = time.perf_counter()
     all_runs: list[list[JourneyResult]] = []
@@ -4512,6 +4793,7 @@ def main(argv: list[str] | None = None) -> int:
                 prove_checks_can_fail=args.prove_checks_can_fail,
                 live_swa_url=args.live_swa_url,
                 live_sidecar_url=args.live_sidecar_url,
+                only_ids=only_ids,
             )
         )
     total_ms = (time.perf_counter() - t_all) * 1000.0
@@ -4561,7 +4843,7 @@ def main(argv: list[str] | None = None) -> int:
             if item.failure_reason:
                 print(f"       FAILURE: {item.failure_reason}")
         print("-" * 104)
-        print(f"OVERALL: {'ALL 33 JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
+        print(f"OVERALL: {'ALL ' + str(len(last_run)) + ' JOURNEYS PROVEN' if all_passed else 'FAILURES DETECTED'} (rc={0 if all_passed else 1})")
 
     return 0 if all_passed else 1
 
