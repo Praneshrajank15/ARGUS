@@ -26,6 +26,7 @@ from .canonical import (
     Z_99,
     canonical_digest,
     decimal_string,
+    loads_strict_json,
     parse_utc_timestamp,
     safe_existing_dir,
     safe_existing_file,
@@ -874,7 +875,7 @@ def replay_override_fixtures(
     for raw_fx in fixtures:
         try:
             if isinstance(raw_fx, Path):
-                loaded: MLROOverrideFixture | Mapping[str, Any] = json.loads(raw_fx.read_text(encoding="utf-8"))
+                loaded: MLROOverrideFixture | Mapping[str, Any] = loads_strict_json(raw_fx.read_bytes())
             else:
                 loaded = raw_fx
             fx = loaded if isinstance(loaded, MLROOverrideFixture) else MLROOverrideFixture.from_dict(loaded)
@@ -1809,9 +1810,9 @@ def _coerce_replay_ledger(
             return load_canonical_csv_dir(existing_dir, namespace)
         existing_file = safe_existing_file(ledger)
         if existing_file is not None:
-            return CanonicalLedger.from_dict(json.loads(existing_file.read_text(encoding="utf-8")))
+            return CanonicalLedger.from_dict(loads_strict_json(existing_file.read_bytes()))
         if isinstance(ledger, str) and ledger.lstrip().startswith("{"):
-            return CanonicalLedger.from_dict(json.loads(ledger))
+            return CanonicalLedger.from_dict(loads_strict_json(ledger))
         raise FileNotFoundError(f"Ledger file or directory not found: {ledger}")
     return CanonicalLedger.from_dict(dict(ledger))
 

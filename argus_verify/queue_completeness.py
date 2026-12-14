@@ -299,6 +299,77 @@ def build_queue_case_proof_from_bundle_zip(
     return QueueCaseProofEntry(disclosure_proof=proof)
 
 
+def _verify_queue_receipt_compiler_signature(
+    *,
+    label_case: str,
+    rec_digest: str,
+    rec_sig: Mapping[str, Any],
+    sth_timestamp_utc: str,
+    compiler_public_key_pem: bytes | None,
+    trust_root: InstitutionalTrustRoot | None,
+    evaluation_time_utc: str | None,
+    allow_unverified_compiler_signatures: bool,
+) -> tuple[bool, bool, QueueViolation | None]:
+    """Verify audit_receipt COMPILER signature fail-closed; returns `(compiler_sig_ok, should_continue, violation)`."""
+    if compiler_public_key_pem is None and trust_root is None:
+        if not allow_unverified_compiler_signatures:
+            return (
+                False,
+                False,
+                QueueViolation(
+                    code="QUEUE_RECEIPT_SIGNATURE_INVALID",
+                    case_id=label_case,
+                    message=(
+                        "Audit receipt compiler signature cannot be verified without "
+                        "compiler_public_key_pem or trust_root (fail-closed)"
+                    ),
+                ),
+            )
+        return True, False, None
+
+    sig_dict = {str(k): str(v) for k, v in rec_sig.items()}
+    if trust_root is not None:
+        t_ver = trust_root.verify_role_signature(
+            sig_dict,
+            required_role="COMPILER",
+            domain=RECEIPT_SIG_DOMAIN,
+            signed_digest=rec_digest,
+            trusted_scitt_timestamp_utc=sth_timestamp_utc,
+            evaluation_time_utc=evaluation_time_utc,
+        )
+        if not t_ver.verified:
+            return (
+                False,
+                True,
+                QueueViolation(
+                    code="QUEUE_RECEIPT_SIGNATURE_INVALID",
+                    case_id=label_case,
+                    message=(
+                        f"Audit receipt trust-root COMPILER check failed [{t_ver.code}]: "
+                        f"{t_ver.detail or 'invalid'}"
+                    ),
+                ),
+            )
+    if compiler_public_key_pem is not None:
+        ok_rs, err_rs = verify_any_signature_envelope(
+            compiler_public_key_pem,
+            RECEIPT_SIG_DOMAIN,
+            rec_digest,
+            sig_dict,
+        )
+        if not ok_rs:
+            return (
+                False,
+                True,
+                QueueViolation(
+                    code="QUEUE_RECEIPT_SIGNATURE_INVALID",
+                    case_id=label_case,
+                    message=f"Audit receipt compiler signature invalid: {err_rs}",
+                ),
+            )
+    return True, False, None
+
+
 def prove_alert_queue_completeness(
     queue_manifest: AlertQueueManifest | Mapping[str, Any] | Path | str,
     case_proofs: Sequence[QueueCaseProofEntry | SelectiveDisclosureProof | Mapping[str, Any]],
@@ -313,6 +384,7 @@ def prove_alert_queue_completeness(
     require_ledger_digest_binding: bool = True,
     require_finalized_decisions: bool = True,
     allow_legacy_unfinalized_receipts: bool = False,
+    allow_unverified_compiler_signatures: bool = False,
     trust_root: InstitutionalTrustRoot | None = None,
     governance_root_public_key_pem: bytes | None = None,
     evaluation_time_utc: str | None = None,
@@ -478,45 +550,20 @@ def prove_alert_queue_completeness(
                 )
             )
             continue
-        if compiler_public_key_pem is not None or trust_root is not None:
-            sig_dict = {str(k): str(v) for k, v in rec_sig.items()}
-            if trust_root is not None:
-                t_ver = trust_root.verify_role_signature(
-                    sig_dict,
-                    required_role="COMPILER",
-                    domain=RECEIPT_SIG_DOMAIN,
-                    signed_digest=rec_digest,
-                    trusted_scitt_timestamp_utc=proof.scitt_inclusion_proof.sth.timestamp_utc,
-                    evaluation_time_utc=evaluation_time_utc,
-                )
-                if not t_ver.verified:
-                    violations.append(
-                        QueueViolation(
-                            code="QUEUE_RECEIPT_SIGNATURE_INVALID",
-                            case_id=label_case,
-                            message=(
-                                f"Audit receipt trust-root COMPILER check failed [{t_ver.code}]: "
-                                f"{t_ver.detail or 'invalid'}"
-                            ),
-                        )
-                    )
-                    continue
-            if compiler_public_key_pem is not None:
-                ok_rs, err_rs = verify_any_signature_envelope(
-                    compiler_public_key_pem,
-                    RECEIPT_SIG_DOMAIN,
-                    rec_digest,
-                    sig_dict,
-                )
-                if not ok_rs:
-                    violations.append(
-                        QueueViolation(
-                            code="QUEUE_RECEIPT_SIGNATURE_INVALID",
-                            case_id=label_case,
-                            message=f"Audit receipt compiler signature invalid: {err_rs}",
-                        )
-                    )
-                    continue
+        compiler_sig_verified, should_skip_case, sig_violation = _verify_queue_receipt_compiler_signature(
+            label_case=label_case,
+            rec_digest=rec_digest,
+            rec_sig=rec_sig,
+            sth_timestamp_utc=proof.scitt_inclusion_proof.sth.timestamp_utc,
+            compiler_public_key_pem=compiler_public_key_pem,
+            trust_root=trust_root,
+            evaluation_time_utc=evaluation_time_utc,
+            allow_unverified_compiler_signatures=allow_unverified_compiler_signatures,
+        )
+        if sig_violation is not None:
+            violations.append(sig_violation)
+            if should_skip_case:
+                continue
 
         # Cross-bind disclosed fields to SCITT-logged audit_receipt fields
         inc = proof.scitt_inclusion_proof
@@ -647,6 +694,7 @@ def prove_alert_queue_completeness(
             "sth_timestamp_utc": inc.sth.timestamp_utc,
             "bundle_id": proof.bundle_id,
             "leaf_index": inc.leaf_index,
+            "compiler_sig_verified": compiler_sig_verified,
         }
 
     # Optional C2SP k-of-n witness quorum verification on latest STH
@@ -825,7 +873,8 @@ def prove_alert_queue_completeness(
             continue
         max_latency_s = max(max_latency_s, eff_delta.total_seconds())
 
-        verified_count += 1
+        if rec_info.get("compiler_sig_verified", True):
+            verified_count += 1
 
     status = "VERIFIED" if not violations else "FAILED"
     max_lat_hours_str = f"{max_latency_s / 3600.0:.2f}"

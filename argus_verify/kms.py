@@ -40,6 +40,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .canonical import loads_strict_json
 from .crypto import (
     HYBRID_PQC_ALGORITHM,
     HYBRID_PQC_PROTOCOL_PREFIX,
@@ -276,7 +277,7 @@ def _kms_post_json(
         conn.close()
 
     try:
-        parsed_json = json.loads(raw_resp.decode("utf-8"))
+        parsed_json = loads_strict_json(raw_resp, allow_floats=True)
     except Exception as exc:
         raise KMSError(f"Malformed JSON from KMS endpoint: {exc}") from None
     if not isinstance(parsed_json, dict):

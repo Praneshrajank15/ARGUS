@@ -20,9 +20,7 @@ verification and FinCEN's October 9, 2025 Joint SAR FAQs (`31 CFR § 1020.320`, 
 """
 from __future__ import annotations
 
-import json
 import re
-import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -35,6 +33,7 @@ from .canonical import (
     canonical_digest,
     decimal_string,
     exact_sum,
+    loads_strict_json,
     parse_utc_timestamp,
     uuid7_from_digest,
 )
@@ -235,17 +234,18 @@ def extract_prior_case_anchor_from_bundle_zip(
     prior_ledger: CanonicalLedger | None = None,
 ) -> PriorCaseAnchor:
     """Verify a sealed `.zip` bundle offline and extract a cryptographically bound `PriorCaseAnchor`."""
-    from .bundle import verify_bundle_zip
+    from .bundle import read_hardened_bundle_zip, verify_bundle_zip
 
     p = Path(zip_path)
-    report = verify_bundle_zip(p, compiler_public_key_pem=compiler_public_key_pem)
+    zip_bytes = p.read_bytes()
+    report = verify_bundle_zip(zip_bytes, compiler_public_key_pem=compiler_public_key_pem)
     if not report.verified:
         raise LongitudinalError(
             f"Cannot anchor unverified prior bundle {p}: {'; '.join(report.errors)}"
         )
 
-    with zipfile.ZipFile(p, "r") as zf:
-        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+    members = read_hardened_bundle_zip(zip_bytes)
+    manifest = loads_strict_json(members["manifest.json"])
 
     case_raw = manifest.get("case")
     if not isinstance(case_raw, Mapping):

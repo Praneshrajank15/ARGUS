@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +22,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
-from .canonical import safe_existing_file, sha256_hex
+from .canonical import StrictJsonError, loads_strict_json, safe_existing_file, sha256_hex
 from .policy import (
     ALL_POLICY_METRICS,
     BankPolicyPack,
@@ -561,8 +560,8 @@ def compile_policy_from_json(
     """Compile a structured JSON SOP into a formally verified BankPolicyPack."""
     data = _to_bounded_bytes(raw)
     try:
-        parsed = json.loads(data.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = loads_strict_json(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, StrictJsonError) as exc:
         raise PolicyCompilationError(f"Malformed JSON SOP input: {exc}") from exc
     if not isinstance(parsed, dict):
         raise PolicyCompilationError("JSON SOP top-level document must be a JSON object")

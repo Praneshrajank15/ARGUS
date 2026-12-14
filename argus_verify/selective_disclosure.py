@@ -213,15 +213,32 @@ class SaltedClaimTree:
         return cls(field_merkle_root=str(data["field_merkle_root"]), leaves=leaves)
 
     @classmethod
-    def build(cls, claims: dict[str, Any], *, deterministic_salts: dict[str, str] | None = None) -> SaltedClaimTree:
+    def build(
+        cls,
+        claims: dict[str, Any],
+        *,
+        deterministic_salts: dict[str, str] | None = None,
+        salt_seed: bytes | None = None,
+    ) -> SaltedClaimTree:
         """Build a salted RFC 9162 Merkle commitment tree over sorted claim field names."""
         if not claims:
             raise ValueError("SaltedClaimTree requires at least one claim field")
+        if salt_seed is not None and len(salt_seed) < 32:
+            raise ValueError("SaltedClaimTree salt_seed must be at least 32 bytes (256 bits)")
         leaves: list[SaltedFieldLeaf] = []
         leaf_hashes: list[bytes] = []
         for idx, fname in enumerate(sorted(claims)):
             val = claims[fname]
-            salt_hex = (deterministic_salts or {}).get(fname) or secrets.token_hex(32)
+            if deterministic_salts and fname in deterministic_salts:
+                salt_hex = deterministic_salts[fname]
+            elif salt_seed is not None:
+                salt_hex = hmac.new(
+                    salt_seed,
+                    SD_COMMITMENT_DOMAIN + b":salt:" + fname.encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+            else:
+                salt_hex = secrets.token_hex(32)
             comm = _field_commitment_bytes(fname, val, salt_hex)
             lhash = merkle_leaf_hash(comm)
             leaves.append(

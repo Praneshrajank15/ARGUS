@@ -38,12 +38,10 @@ within `argus-verify`'s 4 core PyPI dependencies and 6 locked CBOM cryptographic
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.client
-import json
-import os
 import ssl
-import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -55,7 +53,17 @@ from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import serialization
 
-from .canonical import canonical_digest, canonical_json, domain_sha256, parse_utc_timestamp, sha256_hex
+from .canonical import (
+    atomic_write_bytes,
+    atomic_write_secret_bytes,
+    canonical_digest,
+    canonical_json,
+    cross_process_file_lock,
+    domain_sha256,
+    loads_strict_json,
+    parse_utc_timestamp,
+    sha256_hex,
+)
 from .crypto import (
     HYBRID_PQC_ALGORITHM,
     AnySigner,
@@ -619,10 +627,19 @@ class SCITTWitness:
         self.witness_id = _validate_single_line_id(witness_id, "witness_id")
         self._signer: AnySigner = signer
         self._state_path = state_path
+        self._state_lock_path = (
+            state_path.with_name(f"{state_path.name}.lock") if state_path is not None else None
+        )
         self._lock = threading.RLock()
         self._states: dict[str, WitnessCheckpointState] = {}
         if self._state_path is not None:
-            self._load_state_from_disk()
+            with self._cross_process_state_lock():
+                self._load_state_from_disk()
+
+    def _cross_process_state_lock(self) -> contextlib.AbstractContextManager[None]:
+        if self._state_lock_path is not None:
+            return cross_process_file_lock(self._state_lock_path)
+        return contextlib.nullcontext()
 
     @property
     def signer(self) -> AnySigner:
@@ -646,7 +663,9 @@ class SCITTWitness:
         )
 
     def get_state(self, log_id: str) -> WitnessCheckpointState | None:
-        with self._lock:
+        with self._lock, self._cross_process_state_lock():
+            if self._state_path is not None:
+                self._load_state_from_disk()
             return self._states.get(log_id)
 
     def _load_state_from_disk(self) -> None:
@@ -654,7 +673,7 @@ class SCITTWitness:
         if not self._state_path.exists():
             return
         try:
-            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            raw = loads_strict_json(self._state_path.read_bytes())
         except Exception as exc:
             raise FederationError(f"Corrupt witness state file {self._state_path}: {exc}") from None
         if not isinstance(raw, dict) or raw.get("witness_id") != self.witness_id:
@@ -675,35 +694,13 @@ class SCITTWitness:
     def _persist_state_atomic(self) -> None:
         if self._state_path is None:
             return
-        self._state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "protocol_version": FEDERATION_PROTOCOL_VERSION,
             "witness_id": self.witness_id,
             "logs": {lid: st.to_dict() for lid, st in sorted(self._states.items())},
         }
         encoded = canonical_json(payload) + b"\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=".argus_witness_", suffix=".tmp", dir=str(self._state_path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(encoded)
-                fh.flush()
-                os.fsync(fh.fileno())
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp_path, self._state_path)
-            try:
-                os.chmod(self._state_path, 0o600)
-            except OSError:
-                pass
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic_write_secret_bytes(self._state_path, encoded, fsync=True)
 
     def _build_equivocation_proof(
         self,
@@ -788,7 +785,9 @@ class SCITTWitness:
             raise FederationError(f"old_size must be a non-negative integer, got {old_size!r}")
 
         ts_unix = int(time.time()) if cosigned_at_unix is None else int(cosigned_at_unix)
-        with self._lock:
+        with self._lock, self._cross_process_state_lock():
+            if self._state_path is not None:
+                self._load_state_from_disk()
             prior = self._states.get(new_sth.log_id)
             if prior is None:
                 if old_size != 0:
@@ -1240,7 +1239,7 @@ def _witness_post_json_status(
         conn.close()
 
     try:
-        parsed_json = json.loads(raw_resp.decode("utf-8"))
+        parsed_json = loads_strict_json(raw_resp)
     except Exception as exc:
         raise FederationError(f"Malformed JSON from witness (HTTP {status_code}): {exc}") from None
     if not isinstance(parsed_json, dict):
@@ -1593,7 +1592,7 @@ class FederatedComplianceDirectory:
     def _rehydrate_from_store(self) -> None:
         entries = self._log.store.load_entries()
         for idx, raw in enumerate(entries):
-            parsed = json.loads(raw.decode("utf-8"))
+            parsed = loads_strict_json(raw)
             if not isinstance(parsed, dict):
                 raise FederationError(f"Corrupt directory leaf at index {idx}")
             self._leaves.append(parsed)
@@ -2196,8 +2195,7 @@ def export_c2sp_tiles(
 
     def _write_tile(rel_path: str, payload: bytes) -> None:
         dest = out_dir / rel_path
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(payload)
+        atomic_write_bytes(dest, payload, mode=0o644, fsync=True)
         tile_digests[rel_path] = sha256_hex(payload)
 
     # 1. Data tiles (canonical single-line LF-delimited leaf records)
@@ -2236,7 +2234,6 @@ def export_c2sp_tiles(
         if cosig.c2sp_note_line:
             note_lines.append(cosig.c2sp_note_line.rstrip("\n") + "\n")
     checkpoint_bytes = (cp_body + "\n" + "".join(note_lines) if note_lines else cp_body).encode("utf-8")
-    (out_dir / "checkpoint").write_bytes(checkpoint_bytes)
     cp_sha = sha256_hex(checkpoint_bytes)
 
     body = {
@@ -2265,7 +2262,9 @@ def export_c2sp_tiles(
         witness_cosignatures=tuple(cosignatures),
         manifest_digest=manifest_digest,
     )
-    (out_dir / "tile_manifest.json").write_bytes(canonical_json(manifest.to_dict()))
+    # Publish checkpoint & manifest atomically LAST after all data/hash tiles are durable on disk.
+    atomic_write_bytes(out_dir / "checkpoint", checkpoint_bytes, mode=0o644, fsync=True)
+    atomic_write_bytes(out_dir / "tile_manifest.json", canonical_json(manifest.to_dict()), mode=0o644, fsync=True)
     return manifest
 
 
@@ -2288,7 +2287,7 @@ def verify_c2sp_tile_inclusion(
 
     try:
         manifest_raw = manifest_path.read_bytes()
-        manifest_dict = json.loads(manifest_raw.decode("utf-8"))
+        manifest_dict = loads_strict_json(manifest_raw)
         if canonical_json(manifest_dict) != manifest_raw:
             errors.append("tile_manifest.json is not canonical RFC-8785")
         manifest = C2SPTileExportManifest.from_dict(manifest_dict)

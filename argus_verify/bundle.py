@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 import struct
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
@@ -26,6 +25,7 @@ from typing import Any
 from ._version import BUNDLE_SPEC_VERSION as BUNDLE_SPEC_VERSION
 from .adapters.csv_intake import MAX_ROWS_PER_FILE, REQUIRED_HEADERS
 from .canonical import (
+    atomic_write_bytes,
     canonical_digest,
     canonical_json,
     domain_sha256,
@@ -383,6 +383,7 @@ def compile_signed_bundle(
     witness_cosignatures: Sequence[WitnessCosignature | Mapping[str, Any]] | None = None,
     compiled_at_utc: str | None = None,
     on_salts_sealed: Callable[[str, bytes], None] | None = None,
+    salt_seed: bytes | None = None,
 ) -> CompiledBundle:
     """Verify an untrusted AI/analyst proposal and compile an Ed25519-signed Evidence Bundle.
 
@@ -664,7 +665,7 @@ def compile_signed_bundle(
         "payload_digest": payload_digest,
         "proposer_model": proposal.proposer_model,
     }
-    claim_tree = SaltedClaimTree.build(sd_claims)
+    claim_tree = SaltedClaimTree.build(sd_claims, salt_seed=salt_seed)
     salts_bytes = canonical_json(claim_tree.to_salts_dict())
 
     compiler_sig = serialize_signature_envelope(compiler_signer, BUNDLE_SIG_DOMAIN, payload_digest)
@@ -1277,9 +1278,11 @@ def write_bundle_zip(
     if effective_quorum is not None:
         members["scitt_quorum.json"] = effective_quorum
 
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arcname in sorted(members):
             _write_deterministic_zip_member(zf, arcname, members[arcname])
+    atomic_write_bytes(zip_path, buf.getvalue(), mode=0o644, fsync=True)
     return zip_path
 
 
@@ -1309,7 +1312,7 @@ def add_approval_to_bundle_zip(
     scitt_quorum_bytes = members.get("scitt_quorum.json")
     policy_pack_bytes = members.get("policy_pack.json")
 
-    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    manifest = loads_strict_json(manifest_bytes)
     if canonical_json(manifest) != manifest_bytes:
         raise BundleError("Cannot approve bundle: manifest.json is not canonical RFC-8785")
     if decision == "APPROVED":
@@ -1330,11 +1333,11 @@ def add_approval_to_bundle_zip(
                 "use resolve_typed_holes_and_reseal() or "
                 "`argus verify --bundle <in.zip> --approve-out <out.zip> --resolve-hole HOLE_ID=RATIONALE --compiler-key <pem>`"
             )
-    signatures = json.loads(signatures_bytes.decode("utf-8"))
+    signatures = loads_strict_json(signatures_bytes)
     if canonical_json(signatures) != signatures_bytes:
         raise BundleError("Cannot approve bundle: signatures.json is not canonical RFC-8785")
-    audit_receipt = json.loads(receipt_bytes.decode("utf-8"))
-    scitt_proof = InclusionProof.from_dict(json.loads(scitt_bytes.decode("utf-8"))) if scitt_bytes else None
+    audit_receipt = loads_strict_json(receipt_bytes)
+    scitt_proof = InclusionProof.from_dict(loads_strict_json(scitt_bytes)) if scitt_bytes else None
 
     narrative_hash = sha256_hex(narrative_bytes)
     manifest_hash = sha256_hex(manifest_bytes)
@@ -1366,7 +1369,7 @@ def add_approval_to_bundle_zip(
 
     if salts_bytes != b"{}":
         try:
-            claim_tree = SaltedClaimTree.from_salts_dict(json.loads(salts_bytes.decode("utf-8")))
+            claim_tree = SaltedClaimTree.from_salts_dict(loads_strict_json(salts_bytes))
         except Exception as exc:
             raise BundleError(f"Cannot approve tampered bundle: malformed salts.json ({exc})") from None
         ok_salts, salts_errs = verify_salted_claim_tree(
@@ -1460,6 +1463,11 @@ def resolve_typed_holes_and_reseal(
     allow_exact_policy_fallback: bool = True,
     compiled_at_utc: str | None = None,
     reviewed_at_utc: str | None = None,
+    on_salts_sealed: Callable[[str, bytes], None] | None = None,
+    salt_seed: bytes | None = None,
+    trust_root: InstitutionalTrustRoot | None = None,
+    governance_root_public_key_pem: bytes | None = None,
+    trust_evaluation_time_utc: str | None = None,
 ) -> tuple[CompiledBundle, SignedApproval]:
     """Independently resolve open MLRO TypedHoles on an `MLRO_HOLE_OPEN` bundle and re-seal as `rev + 1`.
 
@@ -1498,6 +1506,9 @@ def resolve_typed_holes_and_reseal(
         agent_trace_public_key_pem=agent_trace_public_key_pem,
         witness_quorum_policy=witness_quorum_policy,
         allow_exact_policy_fallback=allow_exact_policy_fallback,
+        trust_root=trust_root,
+        governance_root_public_key_pem=governance_root_public_key_pem,
+        trust_evaluation_time_utc=trust_evaluation_time_utc,
         policy_pack=policy_pack,
         require_approval=False,
         require_scitt=False,
@@ -1511,8 +1522,8 @@ def resolve_typed_holes_and_reseal(
             f"Refusing to resolve TypedHoles on invalid/tampered source bundle: {blocking_errors or prior_audit.errors}"
         )
 
-    manifest = json.loads(members["manifest.json"].decode("utf-8"))
-    signatures = json.loads(members["signatures.json"].decode("utf-8"))
+    manifest = loads_strict_json(members["manifest.json"])
+    signatures = loads_strict_json(members["signatures.json"])
     case_meta = manifest.get("case") or {}
     contributors = {
         str(c).strip()
@@ -1588,7 +1599,7 @@ def resolve_typed_holes_and_reseal(
 
     eff_pack = policy_pack
     if eff_pack is None and members.get("policy_pack.json") is not None:
-        eff_pack = BankPolicyPack.model_validate(json.loads(members["policy_pack.json"].decode("utf-8")))
+        eff_pack = BankPolicyPack.model_validate(loads_strict_json(members["policy_pack.json"]))
     manifest_pol = manifest.get("policy")
     if isinstance(manifest_pol, Mapping):
         if eff_pack is None:
@@ -1701,6 +1712,8 @@ def resolve_typed_holes_and_reseal(
         transparency_log=transparency_log,
         witness_cosignatures=witness_cosignatures,
         compiled_at_utc=compiled_at_utc,
+        on_salts_sealed=on_salts_sealed,
+        salt_seed=salt_seed,
     )
     eff_note = review_note.strip() or (
         f"Independently resolved {len(hole_resolutions)} MLRO TypedHole(s): "
@@ -3654,8 +3667,9 @@ def export_salt_redacted_bundle_zip(
     artifact so external auditors and examiners can re-verify the exported archive offline without
     holding raw 256-bit selective-disclosure salts.
     """
+    source_bytes = source_zip.read_bytes()
     audit = verify_bundle_zip(
-        source_zip,
+        source_bytes,
         compiler_public_key_pem=compiler_public_key_pem,
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
@@ -3676,22 +3690,24 @@ def export_salt_redacted_bundle_zip(
             f"Refusing to export salt-redacted copy of unverified bundle: {audit.errors[:3]}"
         )
 
-    members = read_hardened_bundle_zip(source_zip)
+    members = read_hardened_bundle_zip(source_bytes)
     had_salts = "salts.json" in members
     redacted_members = {k: v for k, v in members.items() if k != "salts.json"}
 
-    dest_zip.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for arcname in sorted(redacted_members):
             _write_deterministic_zip_member(zf, arcname, redacted_members[arcname])
+    redacted_zip_bytes = out_buf.getvalue()
+    atomic_write_bytes(dest_zip, redacted_zip_bytes, mode=0o644, fsync=True)
 
-    recheck_members = read_hardened_bundle_zip(dest_zip)
+    recheck_members = read_hardened_bundle_zip(redacted_zip_bytes)
     if "salts.json" in recheck_members:
         raise BundleSecurityError(
             "31 U.S.C. 5318(g)(2) redaction invariant violated: salts.json present in exported archive"
         )
     recheck_audit = verify_bundle_zip(
-        dest_zip,
+        redacted_zip_bytes,
         compiler_public_key_pem=compiler_public_key_pem,
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
@@ -3709,13 +3725,13 @@ def export_salt_redacted_bundle_zip(
     )
     if not recheck_audit.verified:
         raise BundleError(f"Redacted archive failed post-export offline verification: {recheck_audit.errors[:3]}")
-    sigs_obj = json.loads(recheck_members["signatures.json"].decode("utf-8"))
+    sigs_obj = loads_strict_json(recheck_members["signatures.json"])
     return {
         "status": "EXPORTED_SALT_REDACTED_BUNDLE",
         "bundle_id": str(sigs_obj.get("bundle_id") or ""),
         "source_zip": str(source_zip),
         "out_zip": str(dest_zip),
-        "out_zip_sha256": sha256_hex(dest_zip.read_bytes()),
+        "out_zip_sha256": sha256_hex(redacted_zip_bytes),
         "salts_stripped": True,
         "source_had_salts": had_salts,
         "members": sorted(recheck_members.keys()),
@@ -3744,8 +3760,9 @@ def extract_verified_fincen_xml(
     trust_evaluation_time_utc: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed extraction of `fincen_sar.xml` gated on signatures, MLRO approval & non-placeholder TINs."""
+    source_bytes = source_zip.read_bytes()
     audit = verify_bundle_zip(
-        source_zip,
+        source_bytes,
         compiler_public_key_pem=compiler_public_key_pem,
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
@@ -3771,7 +3788,7 @@ def extract_verified_fincen_xml(
             f"FinCEN SAR XML (got reviewer_signature_status={audit.reviewer_signature_status!r})"
         )
 
-    members = read_hardened_bundle_zip(source_zip)
+    members = read_hardened_bundle_zip(source_bytes)
     xml_bytes = members.get("fincen_sar.xml")
     if xml_bytes is None:
         raise BundleError(
@@ -3788,10 +3805,9 @@ def extract_verified_fincen_xml(
         )
 
     if out_xml_path is not None:
-        out_xml_path.parent.mkdir(parents=True, exist_ok=True)
-        out_xml_path.write_bytes(xml_bytes)
+        atomic_write_bytes(out_xml_path, xml_bytes, mode=0o600, fsync=True)
 
-    sigs_obj = json.loads(members["signatures.json"].decode("utf-8"))
+    sigs_obj = loads_strict_json(members["signatures.json"])
     return {
         "status": "EXTRACTED_VERIFIED_FINCEN_XML",
         "verified": True,
@@ -3840,8 +3856,9 @@ def extract_verified_goaml_xml(
         validate_goaml_str_xml,
     )
 
+    source_bytes = source_zip.read_bytes()
     audit = verify_bundle_zip(
-        source_zip,
+        source_bytes,
         compiler_public_key_pem=compiler_public_key_pem,
         reviewer_public_key_pem=reviewer_public_key_pem,
         log_public_key_pem=log_public_key_pem,
@@ -3871,8 +3888,8 @@ def extract_verified_goaml_xml(
             f"Refusing to emit goAML 5.0 STR XML for non-SAR disposition {audit.disposition!r}"
         )
 
-    members = read_hardened_bundle_zip(source_zip)
-    manifest = json.loads(members["manifest.json"].decode("utf-8"))
+    members = read_hardened_bundle_zip(source_bytes)
+    manifest = loads_strict_json(members["manifest.json"])
     narrative_text = members["narrative.txt"].decode("utf-8")
     case_meta = manifest.get("case") or {}
     if int(case_meta.get("unresolved_typed_hole_count") or 0) > 0:
@@ -3947,10 +3964,9 @@ def extract_verified_goaml_xml(
         )
 
     if out_xml_path is not None:
-        out_xml_path.parent.mkdir(parents=True, exist_ok=True)
-        out_xml_path.write_bytes(compiled.xml_bytes)
+        atomic_write_bytes(out_xml_path, compiled.xml_bytes, mode=0o600, fsync=True)
 
-    sigs_obj = json.loads(members["signatures.json"].decode("utf-8"))
+    sigs_obj = loads_strict_json(members["signatures.json"])
     return {
         "status": "EXTRACTED_VERIFIED_GOAML_XML",
         "verified": True,

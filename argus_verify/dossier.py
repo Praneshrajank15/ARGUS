@@ -17,16 +17,16 @@ from __future__ import annotations
 
 import json
 import stat
-import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from .bundle import verify_bundle_zip
+from .bundle import read_hardened_bundle_zip, verify_bundle_zip
 from .canary import CanaryEvaluationReport
 from .canonical import (
+    atomic_write_bytes,
     canonical_digest,
     loads_strict_json,
     parse_utc_timestamp,
@@ -323,8 +323,9 @@ def compile_mrm_examination_dossier(
     cases_verified = 0
     for idx, raw_zip_path in enumerate(bundle_zip_paths, 1):
         zp = Path(raw_zip_path)
+        zip_bytes = zp.read_bytes()
         audit = verify_bundle_zip(
-            zp,
+            zip_bytes,
             compiler_public_key_pem=compiler_public_key_pem,
             reviewer_public_key_pem=reviewer_public_key_pem,
             log_public_key_pem=log_public_key_pem,
@@ -343,8 +344,10 @@ def compile_mrm_examination_dossier(
 
         if eff_audience in RESTRICTED_TIPPING_OFF_AUDIENCES:
             # 31 U.S.C. § 5318(g)(2) redaction: NEVER embed salts.json, fincen_sar.xml, narrative.txt, or SAR disposition
-            with zipfile.ZipFile(zp, "r") as zf:
-                receipt_raw = zf.read("audit_receipt.json")
+            members = read_hardened_bundle_zip(zip_bytes)
+            receipt_raw = members.get("audit_receipt.json")
+            if receipt_raw is None:
+                raise DossierError(f"Verified bundle '{zp}' is missing audit_receipt.json required for restricted dossier")
             receipt_obj = loads_strict_json(receipt_raw)
             allowed_keys = AUDIENCE_ALLOWED_FIELDS[eff_audience]
             redacted_view: dict[str, Any] = {
@@ -374,7 +377,6 @@ def compile_mrm_examination_dossier(
                 digest_ref=audit.payload_digest,
             )
         else:
-            zip_bytes = zp.read_bytes()
             _add_artifact(
                 safe_case_slug,
                 "VERIFIED_BUNDLE_ZIP",
@@ -809,25 +811,25 @@ def export_mrm_examination_dossier(
 
     css_text = load_inspector_asset_text("inspector.css").replace("\r\n", "\n")
     css_bytes = css_text.encode("utf-8")
-    (out_root / "assets" / "inspector.css").write_bytes(css_bytes)
+    atomic_write_bytes(out_root / "assets" / "inspector.css", css_bytes, mode=0o644, fsync=True)
     css_sri = compute_sri_sha384(css_text)
 
-    manifest_bytes = _json_bytes(dossier.to_dict())
-    (out_root / "dossier_manifest.json").write_bytes(manifest_bytes)
-
-    html_doc = render_dossier_index_html(dossier, css_href="assets/inspector.css", css_sri=css_sri)
-    md_doc = render_dossier_index_markdown(dossier)
-    (out_root / "index.html").write_bytes(html_doc.replace("\r\n", "\n").encode("utf-8"))
-    (out_root / "index.md").write_bytes(md_doc.replace("\r\n", "\n").encode("utf-8"))
-
+    # Validate & persist all artifact files atomically FIRST before publishing manifest/indexes.
     for art in dossier.artifacts:
         safe_rel = _safe_rel_artifact_path(art.relative_path)
         raw = dossier._artifact_payloads.get(safe_rel)
         if raw is None:
             raise DossierError(f"Missing in-memory bytes for dossier artifact '{safe_rel}'")
-        target = out_root / safe_rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(raw)
+        atomic_write_bytes(out_root / safe_rel, raw, mode=0o644, fsync=True)
+
+    html_doc = render_dossier_index_html(dossier, css_href="assets/inspector.css", css_sri=css_sri)
+    md_doc = render_dossier_index_markdown(dossier)
+    atomic_write_bytes(out_root / "index.html", html_doc.replace("\r\n", "\n").encode("utf-8"), mode=0o644, fsync=True)
+    atomic_write_bytes(out_root / "index.md", md_doc.replace("\r\n", "\n").encode("utf-8"), mode=0o644, fsync=True)
+
+    # Commit dossier_manifest.json LAST so a mid-export crash never exposes a manifest referencing missing files.
+    manifest_bytes = _json_bytes(dossier.to_dict())
+    atomic_write_bytes(out_root / "dossier_manifest.json", manifest_bytes, mode=0o644, fsync=True)
 
     return {
         "output_dir": str(out_root),
