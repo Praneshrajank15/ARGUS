@@ -577,6 +577,7 @@ def test_governance_docs_and_ci_metric_parity() -> None:
         "ADR-016",
         "ADR-017",
         "ADR-018",
+        "ADR-019",
     ):
         assert adr in arch_text, f"{adr} missing from ARCHITECTURE.md"
 
@@ -798,4 +799,34 @@ print("ARCH_4DEP_ALL_OK")
     )
     assert proc.returncode == 0, f"4-dep core guard failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "ARCH_4DEP_ALL_OK" in proc.stdout
+
+
+def test_no_bare_json_loads_in_hardened_persistence_and_boundary_modules() -> None:
+    """Enforce ADR-015 / ADR-019: zero bare json.loads() calls in authoritative persistence/boundary modules."""
+    pkg_cache = _get_pkg_ast_cache()
+    guarded_modules = (
+        "transparency.py",
+        "federation.py",
+        "bundle.py",
+        "dossier.py",
+        "longitudinal.py",
+        "replay.py",
+        "policy_compiler.py",
+        "kms.py",
+        "server.py",
+    )
+    offenders: list[str] = []
+    for mod_name in guarded_modules:
+        _, tree = pkg_cache[PKG_ROOT / mod_name]
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+                and node.func.attr == "loads"
+            ):
+                offenders.append(f"argus_verify/{mod_name}:{node.lineno}")
+    assert offenders == [], f"Forbidden bare json.loads() in hardened modules (use loads_strict_json): {offenders}"
+
 

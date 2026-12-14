@@ -42,7 +42,12 @@ from .smt_policy import SMTConfig
 from .sql_proof import SQLAuditConfig, audit_sql_query, load_csv_tables_to_readonly_sqlite
 from .trajectory import AgentInvestigationTrace
 from .transparency import TransparencyLog
-from .trust_root import InstitutionalTrustRoot, load_institutional_trust_root
+from .trust_root import (
+    InstitutionalTrustRoot,
+    TrustRootError,
+    load_institutional_trust_root,
+    verify_institutional_trust_root,
+)
 from .verifier import VerificationPolicy, VerificationResult, verify_investigation
 
 
@@ -210,11 +215,18 @@ def coerce_policy_pack(
 
 def load_optional_trust_root(
     source: InstitutionalTrustRoot | Mapping[str, Any] | Path | str | None,
+    *,
+    verify: bool = False,
 ) -> InstitutionalTrustRoot | None:
     """Load an optional sovereign InstitutionalTrustRoot from object, dict, or JSON file."""
     if source is None:
         return None
-    return load_institutional_trust_root(source)
+    tr = load_institutional_trust_root(source)
+    if verify:
+        ok, errs = verify_institutional_trust_root(tr, require_root_key_if_signed=False)
+        if not ok:
+            raise TrustRootError(f"Invalid InstitutionalTrustRoot: {'; '.join(errs)}")
+    return tr
 
 
 def load_or_compile_policy_pack(source: Path | str) -> BankPolicyPack:

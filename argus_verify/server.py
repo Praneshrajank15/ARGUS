@@ -2023,9 +2023,12 @@ def create_sidecar_app(
             err_code = "INTERNAL_SERVER_ERROR"
             detail = "Internal verification error (scrubbed for 31 U.S.C. 5318(g)(2) safety)"
         request.state.error_code = err_code
+        err_headers = {k: v for k, v in SECURITY_RESPONSE_HEADERS}
+        err_headers["X-Request-ID"] = req_id
         return JSONResponse(
             status_code=status_code,
             content={"detail": detail, "error_code": err_code, "request_id": req_id},
+            headers=err_headers,
         )
 
     app.state.compiler_signer = signer
@@ -2386,7 +2389,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
         from .claim_ir import ClearanceRefutedError, compile_faq4_no_sar_clearance
 
         try:
-            load_optional_trust_root(req.trust_root)
+            load_optional_trust_root(req.trust_root, verify=True)
             ledger, _, _, _ = rt.parse_ledger(
                 req.ledger,
                 sql_public_key_pem_str=req.sql_public_key_pem,
@@ -2445,7 +2448,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
     def verify_disposition_endpoint(req: VerifyRequest) -> dict[str, Any]:
         """Verify an AI investigation or autonomous No-SAR disposition and emit repair directives if rejected."""
         try:
-            load_optional_trust_root(req.trust_root)
+            load_optional_trust_root(req.trust_root, verify=True)
             ledger, _, _, _ = rt.parse_ledger(
                 req.ledger,
                 sql_public_key_pem_str=req.sql_public_key_pem,
@@ -2538,7 +2541,7 @@ def _compile_sidecar_bundle(rt: _SidecarRuntime, req: CompileRequest) -> Any:
     inspector_store = rt.inspector_store
     default_trace_pub = rt.default_trace_pub
     try:
-        load_optional_trust_root(req.trust_root)
+        load_optional_trust_root(req.trust_root, verify=True)
         ledger, verified_sql_pub, verified_settle_pub, verified_intake_pub = rt.parse_ledger(
             req.ledger,
             sql_public_key_pem_str=req.sql_public_key_pem,

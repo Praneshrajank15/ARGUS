@@ -102,7 +102,7 @@ jobs:
         run: |
           pytest tests/ --cov=argus_verify --cov-report=term-missing --cov-report=json:/tmp/argus-coverage.json --cov-fail-under=90.0 -v
           python -B scripts/check_diff_coverage.py --coverage-json /tmp/argus-coverage.json --min-total-coverage 90.0 --min-diff-coverage 90.0 --min-module-coverage 90.0
-      - name: Run 310-mutant source-level compliance mutation gate (100% kill required)
+      - name: Run 318-mutant source-level compliance mutation gate (100% kill required)
         if: matrix.python-version == '3.12'
         env:
           PYTHONHASHSEED: "0"

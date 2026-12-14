@@ -3213,6 +3213,86 @@ MUTANTS: tuple[ComplianceMutant, ...] = (
         replacement='            if False and req_host not in allowed_hosts:',
         fast_tests=("tests/test_v29_frontier_closure.py::test_m310_sidecar_pqc_log_continuity_host_guard_and_zero_pii_telemetry",),
     ),
+    # ── v3.0 System-of-Truth Durability, Idempotency & Concurrency Mutants (M311–M318) ──
+    ComplianceMutant(
+        mutant_id="M311",
+        module="argus_verify.server",
+        description="v3.0 HTTP strict-JSON boundary regression: bypass Stratum-S0 loads_strict_json on /v1/* routes (allowing duplicate keys & floats)",
+        target="        if is_strict_json_route:\n            raw_body, exceeded_cap, strict_err = await self._buffer_and_validate_strict_json_body(receive)",
+        replacement="        if False and is_strict_json_route:\n            raw_body, exceeded_cap, strict_err = await self._buffer_and_validate_strict_json_body(receive)",
+        fast_tests=("tests/test_v30_system_of_truth_durability.py::test_m311_sidecar_http_strict_json_blocks_dup_keys_floats_nan_and_nuls",),
+    ),
+    ComplianceMutant(
+        mutant_id="M312",
+        module="argus_verify.server",
+        description="v3.0 Write-once custodian vault regression: allow silent overwrite of existing <bundle_id>.salts.json destroying leaf #0 salts",
+        target=(
+            '            raise CustodianSaltConflictError(\n'
+            '                f"Write-once custodian salt conflict for bundle_id \'{safe_id}\': refusing to overwrite "'
+        ),
+        replacement=(
+            '            return atomic_write_secret_bytes(final_path, salts_bytes, fsync=True, refuse_overwrite=False)\n'
+            '            raise CustodianSaltConflictError(\n'
+            '                f"Write-once custodian salt conflict for bundle_id \'{safe_id}\': refusing to overwrite "'
+        ),
+        fast_tests=("tests/test_v30_system_of_truth_durability.py::test_m312_write_once_custodian_vault_blocks_retry_salt_clobber_and_preserves_leaf0",),
+    ),
+    ComplianceMutant(
+        mutant_id="M313",
+        module="argus_verify.server",
+        description="v3.0 Idempotency algebra regression: skip payload-digest conflict detection when reusing Idempotency-Key with divergent payload",
+        target="        if prev_digest != req_digest:\n            telemetry.record_idempotency_conflict()",
+        replacement="        if False and prev_digest != req_digest:\n            telemetry.record_idempotency_conflict()",
+        fast_tests=("tests/test_v30_system_of_truth_durability.py::test_m313_http_and_mcp_idempotency_replay_conflict_restart_and_approval_cas",),
+    ),
+    ComplianceMutant(
+        mutant_id="M314",
+        module="argus_verify.federation",
+        description="v3.0 Cross-process SCITTWitness split-brain regression: skip cross-process lock & disk reload before evaluating monotonicity",
+        target=(
+            "        with self._lock, self._cross_process_state_lock():\n"
+            "            if self._state_path is not None:\n"
+            "                self._load_state_from_disk()\n"
+            "            prior = self._states.get(new_sth.log_id)"
+        ),
+        replacement=(
+            "        with self._lock:\n"
+            "            prior = self._states.get(new_sth.log_id)"
+        ),
+        fast_tests=("tests/test_v30_system_of_truth_durability.py::test_m314_cross_process_scitt_witness_and_jsonl_log_concurrency",),
+    ),
+    ComplianceMutant(
+        mutant_id="M315",
+        module="argus_verify.transparency",
+        description="v3.0 Anti-equivocation torn-tail recovery regression: bypass expected_sth tree_size equality check allowing silent rollback truncation",
+        target="            if len(prefix_hashes) != expected_sth.tree_size:\n                raise TransparencyError(",
+        replacement="            if False and len(prefix_hashes) != expected_sth.tree_size:\n                raise TransparencyError(",
+        fast_tests=("tests/test_v30_system_of_truth_durability.py::test_m315_jsonl_torn_tail_crash_and_sth_verified_recovery_and_cli",),
+    ),
+    ComplianceMutant(
+        mutant_id="M316",
+        module="argus_verify.queue_completeness",
+        description="v3.0 pi_QUEUE forged-receipt bypass regression: allow unverified COMPILER signatures when compiler_public_key_pem and trust_root are omitted",
+        target="    if compiler_public_key_pem is None and trust_root is None:\n        if not allow_unverified_compiler_signatures:",
+        replacement="    if compiler_public_key_pem is None and trust_root is None:\n        if False and not allow_unverified_compiler_signatures:",
+        fast_tests=("tests/test_v30_system_of_truth_durability.py::test_m316_m317_pi_queue_mandatory_compiler_sig_and_forged_append_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M317",
+        module="argus_verify.server",
+        description="v3.0 Sidecar transparency append forgery regression: allow unauthenticated argus-audit-receipt-* leaves on POST /v1/transparency/append",
+        target='            if str(payload.get("receipt_version") or "").startswith("argus-audit-receipt-"):',
+        replacement='            if False and str(payload.get("receipt_version") or "").startswith("argus-audit-receipt-"):',
+        fast_tests=("tests/test_v30_system_of_truth_durability.py::test_m316_m317_pi_queue_mandatory_compiler_sig_and_forged_append_blocked",),
+    ),
+    ComplianceMutant(
+        mutant_id="M318",
+        module="argus_verify.server",
+        description="v3.0 Sidecar compute backpressure regression: bypass HTTP 503 COMPUTE_BACKPRESSURE gate when compute semaphore is saturated",
+        target="            acquired_compute_slot = self._compute_sem.acquire(blocking=False)\n            if not acquired_compute_slot:",
+        replacement="            acquired_compute_slot = self._compute_sem.acquire(blocking=False)\n            if False and not acquired_compute_slot:",
+        fast_tests=("tests/test_v30_system_of_truth_durability.py::test_m318_sidecar_compute_backpressure_503_and_kms_dependency_failure_envelope",),
+    ),
 )
 
 _WORKER_SCRIPT = r"""

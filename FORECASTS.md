@@ -202,6 +202,16 @@
     "status": "ACTIVE"
   },
   {
+    "forecast_id": "FC-18",
+    "epistemic_label": "ALREADY_TRUE",
+    "statement": "Production AML verification sidecars and C2SP witnesses operating across scale-to-zero restarts, network retries, and multi-worker processes lose evidentiary integrity unless they enforce write-once salt protection, disk-backed idempotency keys, cross-process witness reload locks, STH-verified torn-tail recovery, and O(log N) Merkle appends.",
+    "evidence": "Pillai et al. OSDI 2014 crash-consistency findings; 2024 Synapse Financial FBO multi-write sub-ledger drift; RFC 8259 duplicate-key parser differential exploits; and 6 live baseline reproduction probes on HEAD 72e671a demonstrating HTTP duplicate-key/float acceptance, retry salt clobbering, cold-restart 404 drift, forged pi_QUEUE acceptance, multi-process witness rollback (3 -> 2), and O(N^2) Merkle cliff (8.4s for 1,600 appends).",
+    "failure_condition": "Zero institutional deployments of proof-carrying AML verifiers experience network retries, container restarts, multi-process witness concurrency, or >1,000-leaf SCITT logs through 2028-12-31.",
+    "review_by_utc": "2028-12-31T00:00:00Z",
+    "justified_change": "Implemented Stratum-S0 atomic_write_bytes/cross_process_file_lock, O(log N) cached dyadic Merkle tree + STH-verified recover_torn_tail, cross-process SCITTWitness reload, fail-closed pi_QUEUE COMPILER signature gate, HTTP strict-JSON & backpressure 503, write-once custodian salt guard, and disk-backed Idempotency-Key + cold-restart bundle persistence (ADR-019, M311-M318).",
+    "status": "ACTIVE"
+  },
+  {
     "forecast_id": "FC-HYPE-01",
     "epistemic_label": "HYPE_REJECTED",
     "statement": "Rejected embedding zero-knowledge SNARK/STARK circuits inside argus-verify core because they break 4-dep purity, blow up prover RAM/latency, and reduce examiner auditability compared to Q=2 HMAC-SHA256 SaltedClaimTree.",

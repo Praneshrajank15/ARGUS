@@ -1233,7 +1233,7 @@ class ArgusMCPServer:
 
     def _tool_verify_investigation(self, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("trust_root") is not None:
-            load_optional_trust_root(args.get("trust_root"))
+            load_optional_trust_root(args.get("trust_root"), verify=True)
         ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
         pack = coerce_policy_pack(
             policy_pack=args.get("policy_pack"),
@@ -1354,7 +1354,7 @@ class ArgusMCPServer:
 
     def _tool_seal_bundle(self, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("trust_root") is not None:
-            load_optional_trust_root(args.get("trust_root"))
+            load_optional_trust_root(args.get("trust_root"), verify=True)
         idem_key_raw = args.get("idempotency_key")
         idem_key = str(idem_key_raw).strip() if isinstance(idem_key_raw, str) and idem_key_raw.strip() else None
         idem_req_digest: str | None = None
