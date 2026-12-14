@@ -20,12 +20,12 @@ Layer-6 Hardening Guarantees:
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
 import os
 import re
-import secrets
 import sqlite3
 import tempfile
 import threading
@@ -33,7 +33,7 @@ import time
 import uuid
 import zipfile
 from collections import OrderedDict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -58,6 +58,7 @@ from .adapters.iso20022 import (
 from .adapters.tms_intake import ingest_external_tms_export
 from .bundle import (
     APPROVAL_DIGEST_DOMAIN,
+    RECEIPT_DIGEST_DOMAIN,
     BundleError,
     ReviewerIndependenceError,
     VerificationFailedError,
@@ -71,10 +72,21 @@ from .bundle import (
     verify_bundle_files,
 )
 from .canary import run_canary_evaluation
-from .canonical import canonical_json, domain_sha256
+from .canonical import (
+    AtomicWriteConflictError,
+    StrictJsonError,
+    atomic_write_secret_bytes,
+    canonical_digest,
+    canonical_json,
+    cross_process_file_lock,
+    domain_sha256,
+    loads_strict_json,
+)
 from .claim_ir import build_claim_ir_json_schema
+from .confidentiality import assert_zero_privileged_material
 from .crypto import (
     APPROVAL_SIG_DOMAIN,
+    RECEIPT_SIG_DOMAIN,
     AnySigner,
     Ed25519Signer,
     load_any_signer_from_private_pem,
@@ -105,7 +117,7 @@ from .interbank import (
     verify_travel_rule_certificate,
 )
 from .kernel import coerce_policy_pack, coerce_surface_proposal, load_optional_trust_root
-from .kms import resolve_signer_from_uri
+from .kms import KMSError, resolve_signer_from_uri
 from .ledger import CanonicalLedger
 from .mcp_server import (
     SUPPORTED_MCP_PROTOCOL_VERSIONS,
@@ -143,7 +155,15 @@ from .smt_policy import (
     verify_policy_pack_smt,
 )
 from .sql_proof import SQLAuditConfig, audit_sql_query
-from .transparency import InclusionProof, JsonlFileLogStore, LogStore, MemoryLogStore, TransparencyLog
+from .transparency import (
+    InclusionProof,
+    JsonlFileLogStore,
+    LogStore,
+    MemoryLogStore,
+    TransparencyError,
+    TransparencyLog,
+)
+from .trust_root import InstitutionalTrustRoot
 from .ui import (
     SECURITY_RESPONSE_HEADERS,
     BundleStoreSecurityError,
@@ -167,10 +187,13 @@ from .ui import (
 from .verifier import VERIFIER_VERSION, VerificationPolicy, verify_investigation
 
 DEFAULT_MAX_REQUEST_BODY_BYTES: int = 10 * 1024 * 1024  # 10 MiB = 10,485,760 bytes
+DEFAULT_MAX_CONCURRENT_COMPUTE: int = 16
 _CONTENT_LENGTH_RE = re.compile(r"^[0-9]{1,20}$")
 _RUNTIME_TAG_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _OPEN_HEALTH_PATHS: frozenset[str] = frozenset({"/health", "/api/health"})
+_COMPUTE_BACKPRESSURE_PREFIXES: tuple[str, ...] = ("/v1/", "/mcp")
 _AGENT_CONTENT_SIGNAL = "ai-train=no, search=no, ai-input=yes"
 _KNOWN_STATIC_TELEMETRY_PATHS: frozenset[str] = frozenset({
     "/",
@@ -222,6 +245,26 @@ class _RuntimeTelemetry:
         self._last_error_code: str | None = None
         self._last_error_at_utc: str | None = None
         self._last_request_id: str | None = None
+        self._strict_json_rejections: int = 0
+        self._backpressure_rejections: int = 0
+        self._idempotent_replays: int = 0
+        self._idempotency_conflicts: int = 0
+
+    def record_strict_json_rejection(self) -> None:
+        with self._lock:
+            self._strict_json_rejections += 1
+
+    def record_backpressure_rejection(self) -> None:
+        with self._lock:
+            self._backpressure_rejections += 1
+
+    def record_idempotent_replay(self) -> None:
+        with self._lock:
+            self._idempotent_replays += 1
+
+    def record_idempotency_conflict(self) -> None:
+        with self._lock:
+            self._idempotency_conflicts += 1
 
     def register_static_paths(self, paths: Sequence[str]) -> None:
         with self._lock:
@@ -284,6 +327,10 @@ class _RuntimeTelemetry:
                 "p95_latency_ms": self._percentile(samples, 0.95),
                 "last_error_code": self._last_error_code,
                 "last_error_at_utc": self._last_error_at_utc,
+                "strict_json_rejections": self._strict_json_rejections,
+                "backpressure_rejections": self._backpressure_rejections,
+                "idempotent_replays": self._idempotent_replays,
+                "idempotency_conflicts": self._idempotency_conflicts,
             }
 
     def snapshot(self) -> dict[str, Any]:
@@ -303,6 +350,10 @@ class _RuntimeTelemetry:
                 "last_error_code": self._last_error_code,
                 "last_error_at_utc": self._last_error_at_utc,
                 "last_request_id": self._last_request_id,
+                "strict_json_rejections": self._strict_json_rejections,
+                "backpressure_rejections": self._backpressure_rejections,
+                "idempotent_replays": self._idempotent_replays,
+                "idempotency_conflicts": self._idempotency_conflicts,
                 "recent_errors": list(self._recent_errors),
             }
 
@@ -379,15 +430,48 @@ class _HardenedSidecarASGIMiddleware:
         allowed_origins: Sequence[str] = (),
         allowed_mcp_hosts: Sequence[str] = (),
         telemetry: _RuntimeTelemetry | None = None,
+        max_concurrent_compute: int = DEFAULT_MAX_CONCURRENT_COMPUTE,
     ) -> None:
         if max_body_bytes < 1:
             raise ValueError("max_body_bytes must be >= 1")
+        if max_concurrent_compute < 1:
+            raise ValueError("max_concurrent_compute must be >= 1")
         self.app = app
         self.max_body_bytes = int(max_body_bytes)
         self.api_token = api_token if api_token else None
         self.allowed_origins = frozenset(o.strip().rstrip("/") for o in allowed_origins if o and o.strip())
         self.allowed_mcp_hosts = frozenset(h.strip().lower() for h in allowed_mcp_hosts if h and h.strip())
         self.telemetry = telemetry
+        self.max_concurrent_compute = int(max_concurrent_compute)
+        self._compute_sem = threading.BoundedSemaphore(self.max_concurrent_compute)
+
+    async def _buffer_and_validate_strict_json_body(
+        self,
+        receive: Receive,
+    ) -> tuple[bytes, bool, str | None]:
+        """Read streaming body under `max_body_bytes` and validate via Stratum-S0 `loads_strict_json`."""
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                break
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                if isinstance(chunk, (bytes, bytearray)) and chunk:
+                    total += len(chunk)
+                    if total > self.max_body_bytes:
+                        return b"", True, None
+                    chunks.append(bytes(chunk))
+                if not message.get("more_body", False):
+                    break
+        raw = b"".join(chunks)
+        if raw.strip():
+            try:
+                loads_strict_json(raw, max_bytes=self.max_body_bytes)
+            except StrictJsonError as exc:
+                return b"", False, str(exc)
+        return raw, False, None
 
     async def _send_json_error(
         self,
@@ -439,6 +523,7 @@ class _HardenedSidecarASGIMiddleware:
 
         auth_headers: list[str] = []
         content_lengths: list[str] = []
+        content_types: list[str] = []
         has_transfer_encoding = False
         sec_fetch_sites: list[str] = []
         origin_headers: list[str] = []
@@ -450,6 +535,8 @@ class _HardenedSidecarASGIMiddleware:
                 auth_headers.append(raw_v.decode("latin-1"))
             elif k_lower == "content-length":
                 content_lengths.append(raw_v.decode("latin-1").strip())
+            elif k_lower == "content-type":
+                content_types.append(raw_v.decode("latin-1").strip().lower())
             elif k_lower == "transfer-encoding":
                 has_transfer_encoding = True
             elif k_lower == "sec-fetch-site":
@@ -620,18 +707,86 @@ class _HardenedSidecarASGIMiddleware:
                 )
                 return
 
+        # 2b. Bounded compute backpressure admission gate (HTTP 503 + Retry-After)
+        is_compute_write = method in ("POST", "PUT", "PATCH") and path.startswith(_COMPUTE_BACKPRESSURE_PREFIXES)
+        acquired_compute_slot = False
+        if is_compute_write:
+            acquired_compute_slot = self._compute_sem.acquire(blocking=False)
+            if not acquired_compute_slot:
+                if self.telemetry is not None:
+                    self.telemetry.record_backpressure_rejection()
+                await self._send_json_error(
+                    send,
+                    status_code=503,
+                    detail="Sidecar compute capacity saturated; retry with exponential backoff",
+                    error_code="COMPUTE_BACKPRESSURE",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
+                    extra_headers=(("retry-after", "1"),),
+                )
+                return
+
+        # 2c. Stratum-S0 strict JSON boundary enforcement across HTTP JSON routes (duplicate keys, binary floats, NaN/Inf, NULs)
+        is_strict_json_route = (
+            method in ("POST", "PUT", "PATCH")
+            and path != "/mcp"
+            and (not content_types or any("json" in ct for ct in content_types))
+        )
+        buffered_strict_body: bytes | None = None
+        if is_strict_json_route:
+            raw_body, exceeded_cap, strict_err = await self._buffer_and_validate_strict_json_body(receive)
+            if exceeded_cap:
+                if acquired_compute_slot:
+                    self._compute_sem.release()
+                await self._send_json_error(
+                    send,
+                    status_code=413,
+                    detail=f"Request body exceeds maximum allowed size of {self.max_body_bytes} bytes",
+                    error_code="PAYLOAD_TOO_LARGE",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
+                )
+                return
+            if strict_err is not None:
+                if acquired_compute_slot:
+                    self._compute_sem.release()
+                if self.telemetry is not None:
+                    self.telemetry.record_strict_json_rejection()
+                await self._send_json_error(
+                    send,
+                    status_code=400,
+                    detail=f"Strict JSON boundary violation: {strict_err}",
+                    error_code="STRICT_JSON_VIOLATION",
+                    request_id=request_id,
+                    method=method,
+                    path=path,
+                    started_monotonic=started_monotonic,
+                )
+                return
+            buffered_strict_body = raw_body
+
         # 3. Pure-ASGI streaming receive() cap + response security-header & X-Request-ID injection
         bytes_received = 0
         response_started = False
         too_large_triggered = False
         sent_too_large = False
         observed_status_code = 500
+        replayed_buffered_body = False
         sec_header_names = frozenset(k.lower().encode("latin-1") for k, _ in SECURITY_RESPONSE_HEADERS) | {
             b"x-request-id"
         }
 
         async def bounded_receive() -> Message:
-            nonlocal bytes_received, too_large_triggered
+            nonlocal bytes_received, too_large_triggered, replayed_buffered_body
+            if buffered_strict_body is not None:
+                if not replayed_buffered_body:
+                    replayed_buffered_body = True
+                    return {"type": "http.request", "body": buffered_strict_body, "more_body": False}
+                return {"type": "http.request", "body": b"", "more_body": False}
             if too_large_triggered:
                 raise _RequestBodyTooLargeError()
             message = await receive()
@@ -696,6 +851,8 @@ class _HardenedSidecarASGIMiddleware:
                     started_monotonic=started_monotonic,
                 )
         finally:
+            if acquired_compute_slot:
+                self._compute_sem.release()
             is_ok_health_probe = (
                 method in ("GET", "HEAD") and path in _OPEN_HEALTH_PATHS and observed_status_code < 400
             )
@@ -739,6 +896,8 @@ class VerifyRequest(BaseModel):
     subject_id: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
+    trust_root: dict[str, Any] | None = None
+    trust_evaluation_time_utc: str | None = None
 
 
 class PolicyCheckRequest(BaseModel):
@@ -779,6 +938,10 @@ class CompileRequest(BaseModel):
     subject_id: str | None = None
     smt_rlimit: int = Field(default=2_000_000, ge=1, le=10_000_000)
     smt_timeout_ms: int = Field(default=2_000, ge=1, le=10_000)
+    compiled_at_utc: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    trust_root: dict[str, Any] | None = None
+    trust_evaluation_time_utc: str | None = None
 
 
 class ApproveBundleRequest(BaseModel):
@@ -793,6 +956,7 @@ class ApproveBundleRequest(BaseModel):
     scitt_receipt_b64: str | None = None
     scitt_cose_receipt_b64: str | None = None
     scitt_statement_b64: str | None = None
+    scitt_quorum_b64: str | None = None
     policy_pack_b64: str | None = None
     reviewer_id: str = Field(min_length=1, max_length=256)
     decision: Literal["APPROVED", "CHANGES_REQUESTED"] = "APPROVED"
@@ -810,6 +974,9 @@ class ApproveBundleRequest(BaseModel):
     log_to_scitt: bool = True
     include_fincen_xml: bool = True
     institution: dict[str, Any] | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    trust_root: dict[str, Any] | None = None
+    trust_evaluation_time_utc: str | None = None
 
 
 class ClaimIRCompileRequest(BaseModel):
@@ -887,6 +1054,7 @@ class ReconcileFboRequest(BaseModel):
     log_to_scitt: bool = True
     regulatory_profile: str = "PROPOSED_FDIC_12_CFR_PART_375_FBO"
     allow_overcollateralization: bool | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class ProveQueueRequest(BaseModel):
@@ -920,12 +1088,14 @@ class ReconcilePS01Request(BaseModel):
     reporting_period_end_utc: str | None = None
     sign: bool = True
     log_to_scitt: bool = True
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class TransparencyAppendRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     leaf_payload: dict[str, Any]
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class SelectiveDiscloseRequest(BaseModel):
@@ -1193,34 +1363,239 @@ def _validate_vault_bundle_id(bundle_id: str) -> str:
     return bundle_id
 
 
+class CustodianSaltConflictError(ValueError):
+    """Raised fail-closed when a second seal attempts to overwrite existing custodian salts with a divergent Merkle root."""
+
+
 def _write_custodian_salts_atomic(salts_sink_dir: Path, bundle_id: str, salts_bytes: bytes) -> Path:
-    """Atomically seal raw 256-bit salts inside the custodian enclave with owner-only (0o600) permissions + fsync."""
+    """Atomically write-once seal raw 256-bit salts inside the custodian enclave (`0o600` + fsync + anti-clobber)."""
     safe_id = _validate_vault_bundle_id(bundle_id)
     salts_sink_dir.mkdir(parents=True, exist_ok=True)
     final_path = salts_sink_dir / f"{safe_id}.salts.json"
-    tmp_path = salts_sink_dir / f".{safe_id}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    fd: int | None = None
-    try:
-        fd = os.open(str(tmp_path), flags, 0o600)
+    lock_path = salts_sink_dir / f".{safe_id}.salts.lock"
+    incoming_obj = loads_strict_json(salts_bytes)
+    incoming_root = str(incoming_obj.get("field_merkle_root") or "") if isinstance(incoming_obj, dict) else ""
+    with cross_process_file_lock(lock_path):
+        if final_path.is_file():
+            existing_raw = final_path.read_bytes()
+            if existing_raw == salts_bytes:
+                return final_path
+            existing_obj = loads_strict_json(existing_raw)
+            existing_root = (
+                str(existing_obj.get("field_merkle_root") or "") if isinstance(existing_obj, dict) else ""
+            )
+            raise CustodianSaltConflictError(
+                f"Write-once custodian salt conflict for bundle_id '{safe_id}': refusing to overwrite "
+                f"existing field_merkle_root={existing_root[:16]} with divergent {incoming_root[:16]}"
+            )
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fd = None
-                fh.write(salts_bytes)
-                fh.flush()
-                os.fsync(fh.fileno())
-        finally:
-            if fd is not None:
-                os.close(fd)
-        if os.name != "nt":
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, final_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-    return final_path
+            return atomic_write_secret_bytes(final_path, salts_bytes, fsync=True, refuse_overwrite=True)
+        except AtomicWriteConflictError as exc:
+            raise CustodianSaltConflictError(
+                f"Concurrent write-once custodian salt collision for bundle_id '{safe_id}'"
+            ) from exc
+
+
+class _IdempotencyJournal:
+    """Bounded, thread-safe, zero-PII idempotency & per-bundle supersession journal with optional disk persistence."""
+
+    def __init__(self, *, journal_dir: Path | None = None, max_entries: int = 1024) -> None:
+        self._lock = threading.RLock()
+        self._key_locks_guard = threading.Lock()
+        self._key_locks: dict[str, threading.RLock] = {}
+        self._max_entries = max(1, int(max_entries))
+        self._entries: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
+        self._superseded_bundles: dict[str, str] = {}
+        self._journal_path = journal_dir / "_idempotency_journal.jsonl" if journal_dir is not None else None
+        self._journal_lock_path = (
+            journal_dir / "_idempotency_journal.jsonl.lock" if journal_dir is not None else None
+        )
+        self._superseded_path = journal_dir / "_superseded_bundles.jsonl" if journal_dir is not None else None
+        self._superseded_lock_path = (
+            journal_dir / "_superseded_bundles.jsonl.lock" if journal_dir is not None else None
+        )
+        if journal_dir is not None:
+            journal_dir.mkdir(parents=True, exist_ok=True)
+            self._rehydrate_from_disk()
+
+    def _rehydrate_from_disk(self) -> None:
+        if self._journal_path is not None and self._journal_path.is_file():
+            assert self._journal_lock_path is not None
+            with cross_process_file_lock(self._journal_lock_path):
+                raw = self._journal_path.read_bytes()
+                for line in raw.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = loads_strict_json(line, allow_floats=True)
+                    except Exception:
+                        continue
+                    if (
+                        isinstance(rec, dict)
+                        and isinstance(rec.get("endpoint"), str)
+                        and isinstance(rec.get("key"), str)
+                        and isinstance(rec.get("request_digest"), str)
+                        and isinstance(rec.get("response"), dict)
+                    ):
+                        k = (rec["endpoint"], rec["key"])
+                        self._entries[k] = (rec["request_digest"], rec["response"])
+                        self._entries.move_to_end(k)
+                        while len(self._entries) > self._max_entries:
+                            self._entries.popitem(last=False)
+        if self._superseded_path is not None and self._superseded_path.is_file():
+            assert self._superseded_lock_path is not None
+            with cross_process_file_lock(self._superseded_lock_path):
+                for line in self._superseded_path.read_bytes().splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = loads_strict_json(line, allow_floats=True)
+                    except Exception:
+                        continue
+                    if (
+                        isinstance(rec, dict)
+                        and isinstance(rec.get("source_bundle_id"), str)
+                        and isinstance(rec.get("new_bundle_id"), str)
+                    ):
+                        self._superseded_bundles[rec["source_bundle_id"]] = rec["new_bundle_id"]
+
+    def key_lock(self, scope_key: str) -> threading.RLock:
+        with self._key_locks_guard:
+            lk = self._key_locks.get(scope_key)
+            if lk is None:
+                if len(self._key_locks) >= self._max_entries * 2:
+                    self._key_locks.clear()
+                lk = threading.RLock()
+                self._key_locks[scope_key] = lk
+            return lk
+
+    def get_superseded_by(self, source_bundle_id: str) -> str | None:
+        with self._lock:
+            return self._superseded_bundles.get(source_bundle_id)
+
+    def mark_superseded(self, source_bundle_id: str, new_bundle_id: str) -> None:
+        with self._lock:
+            self._superseded_bundles[source_bundle_id] = new_bundle_id
+            if self._superseded_path is not None and self._superseded_lock_path is not None:
+                rec_bytes = (
+                    canonical_json({"source_bundle_id": source_bundle_id, "new_bundle_id": new_bundle_id}) + b"\n"
+                )
+                with cross_process_file_lock(self._superseded_lock_path):
+                    with self._superseded_path.open("ab") as fh:
+                        fh.write(rec_bytes)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+
+    def lookup_or_none(
+        self,
+        *,
+        endpoint: str,
+        key: str,
+        req_digest: str,
+        response_obj: Response | None,
+        telemetry: _RuntimeTelemetry,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            existing = self._entries.get((endpoint, key))
+        if existing is None:
+            return None
+        prev_digest, prev_resp = existing
+        if prev_digest != req_digest:
+            telemetry.record_idempotency_conflict()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "IDEMPOTENCY_KEY_PAYLOAD_CONFLICT",
+                    "message": (
+                        f"Idempotency-Key '{key}' on {endpoint} was already committed with a "
+                        "different canonical request payload"
+                    ),
+                },
+            )
+        telemetry.record_idempotent_replay()
+        if response_obj is not None:
+            response_obj.headers["X-Idempotent-Replay"] = "true"
+        return copy.deepcopy(prev_resp)
+
+    def commit_entry(
+        self,
+        *,
+        endpoint: str,
+        key: str,
+        req_digest: str,
+        result: dict[str, Any],
+    ) -> None:
+        assert_zero_privileged_material(result, context="idempotency journal")
+        stored = copy.deepcopy(result)
+        with self._lock:
+            self._entries[(endpoint, key)] = (req_digest, stored)
+            self._entries.move_to_end((endpoint, key))
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+            if self._journal_path is not None and self._journal_lock_path is not None:
+                entry_line = (
+                    json.dumps(
+                        {
+                            "endpoint": endpoint,
+                            "key": key,
+                            "request_digest": req_digest,
+                            "response": stored,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                with cross_process_file_lock(self._journal_lock_path):
+                    with self._journal_path.open("ab") as fh:
+                        fh.write(entry_line)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+
+    def execute_idempotent(
+        self,
+        *,
+        endpoint: str,
+        raw_key: str | None,
+        request_payload: Mapping[str, Any],
+        response_obj: Response | None,
+        telemetry: _RuntimeTelemetry,
+        work: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        if raw_key is None or not raw_key.strip():
+            return work()
+        key = raw_key.strip()
+        if not _IDEMPOTENCY_KEY_RE.fullmatch(key):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid Idempotency-Key format (must match ^[A-Za-z0-9._:-]{1,128}$)",
+            )
+        req_digest = canonical_digest({"endpoint": endpoint, "payload": dict(request_payload)})
+        with self.key_lock(f"idem:{endpoint}:{key}"):
+            cached = self.lookup_or_none(
+                endpoint=endpoint,
+                key=key,
+                req_digest=req_digest,
+                response_obj=response_obj,
+                telemetry=telemetry,
+            )
+            if cached is not None:
+                return cached
+            result = work()
+            self.commit_entry(endpoint=endpoint, key=key, req_digest=req_digest, result=result)
+            return result
+
+
+def _extract_idempotency_key(request: Request, body_key: str | None) -> str | None:
+    hdr = request.headers.get("idempotency-key")
+    if hdr is not None and hdr.strip():
+        if body_key is not None and body_key.strip() and body_key.strip() != hdr.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Conflicting Idempotency-Key header and body idempotency_key",
+            )
+        return hdr.strip()
+    return body_key.strip() if body_key is not None and body_key.strip() else None
 
 
 def _load_signer_from_env(env_var: str) -> AnySigner | None:
@@ -1306,6 +1681,7 @@ class _SidecarRuntime:
     witness_log_keys: dict[str, bytes]
     mcp_firewall: ArgusMCPServer
     telemetry: _RuntimeTelemetry = field(default_factory=_RuntimeTelemetry)
+    idempotency: _IdempotencyJournal = field(default_factory=_IdempotencyJournal)
     replay_workpapers: OrderedDict[str, tuple[Any, bytes | None]] = field(default_factory=OrderedDict)
     replay_lock: threading.RLock = field(default_factory=threading.RLock)
     max_replay_workpapers: int = 64
@@ -1339,8 +1715,16 @@ class _SidecarRuntime:
             os.environ.get("CONTAINER_APP_REVISION") or os.environ.get("ARGUS_RUNTIME_REVISION")
         )
         build_sha = _sanitize_runtime_tag(os.environ.get("ARGUS_BUILD_SHA"))
+        log_store_healthy = True
+        log_tree_size = 0
+        try:
+            if isinstance(self.tlog.store, JsonlFileLogStore):
+                log_store_healthy, _ = self.tlog.store.verify_disk_integrity()
+            log_tree_size = self.tlog.tree_size
+        except Exception:
+            log_store_healthy = False
         return {
-            "status": "ok",
+            "status": "ok" if log_store_healthy else "degraded",
             "version": __version__,
             "verifier_version": VERIFIER_VERSION,
             "smt_available": is_smt_available(),
@@ -1348,7 +1732,8 @@ class _SidecarRuntime:
             "signer_custody_mode": str(getattr(self.signer, "custody_mode", "LOCAL_MEMORY")),
             "log_id": self.tlog.log_id,
             "log_key_id": self.tlog.signer.key_id,
-            "scitt_tree_size": self.tlog.tree_size,
+            "scitt_tree_size": log_tree_size,
+            "log_store_healthy": log_store_healthy,
             "revision": runtime_revision,
             "build_sha": build_sha,
             "runtime_telemetry": self.telemetry.health_summary(),
@@ -1500,6 +1885,7 @@ def create_sidecar_app(
     allowed_mcp_hosts: Sequence[str] | None = None,
     witness: SCITTWitness | None = None,
     trusted_witness_log_keys: Mapping[str, bytes] | None = None,
+    max_concurrent_compute: int | None = None,
 ) -> FastAPI:
     """Create the hardened argus-verify HTTP sidecar with Dual-Surface Inspector & zero-salt boundary."""
     signer: AnySigner = (
@@ -1565,11 +1951,21 @@ def create_sidecar_app(
         max_entries=effective_max_entries,
         bundle_store_dir=effective_bundle_dir,
         compiler_public_key_pem=signer.public_key_pem(),
+        reviewer_public_key_pem=(
+            default_reviewer_signer.public_key_pem() if default_reviewer_signer is not None else None
+        ),
         log_public_key_pem=tlog.signer.public_key_pem(),
         sql_public_key_pem=default_sql_pub or signer.public_key_pem(),
         settlement_public_key_pem=default_settle_pub or signer.public_key_pem(),
         intake_public_key_pem=default_intake_pub or signer.public_key_pem(),
         agent_trace_public_key_pem=default_trace_pub,
+    )
+
+    env_max_compute = os.environ.get("ARGUS_MAX_CONCURRENT_COMPUTE", "").strip()
+    eff_max_compute = (
+        int(max_concurrent_compute)
+        if max_concurrent_compute is not None
+        else (int(env_max_compute) if env_max_compute.isdigit() and int(env_max_compute) >= 1 else DEFAULT_MAX_CONCURRENT_COMPUTE)
     )
 
     app = FastAPI(
@@ -1594,6 +1990,7 @@ def create_sidecar_app(
         allowed_origins=list(allowed_origins) if allowed_origins is not None else env_origins,
         allowed_mcp_hosts=list(allowed_mcp_hosts) if allowed_mcp_hosts is not None else env_hosts,
         telemetry=telemetry,
+        max_concurrent_compute=eff_max_compute,
     )
 
     @app.exception_handler(HTTPException)
@@ -1608,6 +2005,27 @@ def create_sidecar_app(
             status_code=exc.status_code,
             content={"detail": exc.detail, "error_code": err_code, "request_id": req_id},
             headers=exc.headers,
+        )
+
+    @app.exception_handler(Exception)
+    async def _structured_unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        req_id = str(getattr(request.state, "request_id", "") or uuid.uuid4().hex)
+        if isinstance(exc, KMSError):
+            status_code = 503
+            err_code = "KMS_DEPENDENCY_ERROR"
+            detail = "External KMS/HSM signing dependency failed (details scrubbed for 31 U.S.C. 5318(g)(2) safety)"
+        elif isinstance(exc, TransparencyError):
+            status_code = 503
+            err_code = "TRANSPARENCY_LOG_ERROR"
+            detail = "SCITT transparency log persistence or integrity error (inspect /health and log store)"
+        else:
+            status_code = 500
+            err_code = "INTERNAL_SERVER_ERROR"
+            detail = "Internal verification error (scrubbed for 31 U.S.C. 5318(g)(2) safety)"
+        request.state.error_code = err_code
+        return JSONResponse(
+            status_code=status_code,
+            content={"detail": detail, "error_code": err_code, "request_id": req_id},
         )
 
     app.state.compiler_signer = signer
@@ -1638,6 +2056,7 @@ def create_sidecar_app(
     app.state.trusted_witness_log_keys = witness_log_keys
 
     mcp_firewall = ArgusMCPServer(signer=signer, transparency_log=tlog, allow_filesystem_paths=False)
+    idempotency_journal = _IdempotencyJournal(journal_dir=effective_bundle_dir)
     rt = _SidecarRuntime(
         app=app,
         signer=signer,
@@ -1653,6 +2072,7 @@ def create_sidecar_app(
         witness_log_keys=witness_log_keys,
         mcp_firewall=mcp_firewall,
         telemetry=telemetry,
+        idempotency=idempotency_journal,
     )
     _register_discovery_and_inspector_routes(rt)
     _register_core_verify_and_compile_routes(rt)
@@ -1835,10 +2255,7 @@ def _register_discovery_and_inspector_routes(rt: _SidecarRuntime) -> None:
 def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
     app = rt.app
     signer = rt.signer
-    tlog = rt.tlog
-    salts_sink_dir = rt.salts_sink_dir
     default_trace_pub = rt.default_trace_pub
-    inspector_store = rt.inspector_store
 
     @app.post("/v1/policy/check")
     def policy_check_endpoint(req: PolicyCheckRequest) -> dict[str, Any]:
@@ -1969,6 +2386,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
         from .claim_ir import ClearanceRefutedError, compile_faq4_no_sar_clearance
 
         try:
+            load_optional_trust_root(req.trust_root)
             ledger, _, _, _ = rt.parse_ledger(
                 req.ledger,
                 sql_public_key_pem_str=req.sql_public_key_pem,
@@ -2027,6 +2445,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
     def verify_disposition_endpoint(req: VerifyRequest) -> dict[str, Any]:
         """Verify an AI investigation or autonomous No-SAR disposition and emit repair directives if rejected."""
         try:
+            load_optional_trust_root(req.trust_root)
             ledger, _, _, _ = rt.parse_ledger(
                 req.ledger,
                 sql_public_key_pem_str=req.sql_public_key_pem,
@@ -2066,109 +2485,169 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
         return out
 
     @app.post("/v1/compile")
-    def compile_endpoint(req: CompileRequest) -> dict[str, Any]:
-        try:
-            ledger, verified_sql_pub, verified_settle_pub, verified_intake_pub = rt.parse_ledger(
-                req.ledger,
-                sql_public_key_pem_str=req.sql_public_key_pem,
-                settlement_public_key_pem_str=req.settlement_public_key_pem,
-                intake_public_key_pem_str=req.intake_public_key_pem,
-                require_verified_sql_proof=req.require_verified_sql_proof,
-                require_verified_settlement_anchor=req.require_verified_settlement_anchor,
-                require_verified_intake_mapping=req.require_verified_intake_mapping,
-            )
-            inst = FilingInstitutionConfig(**req.institution) if req.institution else None
-            pack = coerce_policy_pack(policy_pack=req.policy_pack)
-            smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
-            trace_pub_comp = req.agent_trace_public_key_pem.encode("utf-8") if req.agent_trace_public_key_pem else default_trace_pub
-            if req.auto_clear_no_sar:
-                from .claim_ir import ClearanceRefutedError, compile_faq4_no_sar_clearance
-
-                if not req.case_id or not req.subject_id:
-                    raise ValueError("auto_clear_no_sar=True requires case_id and subject_id")
-                try:
-                    proposal, _ = compile_faq4_no_sar_clearance(
-                        req.case_id,
-                        req.subject_id,
-                        ledger,
-                        policy_pack=pack,
-                        smt_config=smt_cfg,
-                        allow_exact_policy_fallback=True,
-                        agent_trace=req.agent_trace,
-                        agent_trace_public_key_pem=trace_pub_comp,
-                        knowledge_cutoff_utc=req.knowledge_cutoff_utc,
-                    )
-                except ClearanceRefutedError as exc:
-                    raise VerificationFailedError(exc.verification_result) from None
-            else:
-                proposal = coerce_surface_proposal(ledger, proposal_input=req.proposal, claim_ir_input=req.claim_ir)
-        except VerificationFailedError as exc:
+    def compile_endpoint(req: CompileRequest, request: Request, response: Response) -> dict[str, Any]:
+        idem_key = _extract_idempotency_key(request, req.idempotency_key)
+        req_dict_for_idem = req.model_dump(mode="json", exclude={"idempotency_key"})
+        if idem_key is not None and not _IDEMPOTENCY_KEY_RE.fullmatch(idem_key):
             raise HTTPException(
-                status_code=422,
-                detail={
-                    "error": "VERIFICATION_FAILED",
-                    "verification": exc.result.to_dict(),
-                },
-            ) from None
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid compile input: {exc}") from None
-
-        pol = (
-            VerificationPolicy(
-                require_structural_claim_ir=req.require_structural_claim_ir,
-                bank_policy_pack=pack,
-                smt_config=smt_cfg,
-                allow_exact_policy_fallback=req.auto_clear_no_sar,
-                knowledge_cutoff_utc=req.knowledge_cutoff_utc,
-                agent_trace=req.agent_trace,
-                agent_trace_public_key_pem=trace_pub_comp,
+                status_code=400,
+                detail="Invalid Idempotency-Key format (must match ^[A-Za-z0-9._:-]{1,128}$)",
             )
-            if (
-                pack is not None
-                or req.knowledge_cutoff_utc is not None
-                or req.require_structural_claim_ir
-                or req.agent_trace is not None
-            )
+        req_digest_idem = (
+            canonical_digest({"endpoint": "POST /v1/compile", "payload": req_dict_for_idem})
+            if idem_key is not None
             else None
         )
-        try:
-            def _persist_enclave_salts(bid: str, sb: bytes) -> None:
-                assert salts_sink_dir is not None
-                _write_custodian_salts_atomic(salts_sink_dir, bid, sb)
-
-            bundle = compile_signed_bundle(
-                proposal,
-                ledger,
-                signer,
-                policy=pol,
-                include_fincen_xml=req.include_fincen_xml,
-                institution=inst,
-                transparency_log=tlog if req.log_to_scitt else None,
-                on_salts_sealed=_persist_enclave_salts if salts_sink_dir is not None else None,
-            )
-        except SMTUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from None
-        except VerificationFailedError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "error": "VERIFICATION_FAILED",
-                    "verification": exc.result.to_dict(),
-                },
-            ) from None
-
-        # Index strictly salt-free public artifact inside bounded inspector store (bundle_id + case_id),
-        # automatically propagating the verified public keys for any embedded pi_SQL / pi_SETTLE certs.
-        inspector_store.put_compiled_bundle(
-            bundle,
-            compiler_public_key_pem=signer.public_key_pem(),
-            log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
-            sql_public_key_pem=verified_sql_pub,
-            settlement_public_key_pem=verified_settle_pub,
-            intake_public_key_pem=verified_intake_pub,
-            agent_trace_public_key_pem=trace_pub_comp if req.agent_trace is not None else None,
+        lock_ctx = (
+            rt.idempotency.key_lock(f"idem:POST /v1/compile:{idem_key}")
+            if idem_key is not None
+            else None
         )
+        if lock_ctx is not None:
+            lock_ctx.acquire()
+        try:
+            if idem_key is not None and req_digest_idem is not None:
+                cached = rt.idempotency.lookup_or_none(
+                    endpoint="POST /v1/compile",
+                    key=idem_key,
+                    req_digest=req_digest_idem,
+                    response_obj=response,
+                    telemetry=rt.telemetry,
+                )
+                if cached is not None:
+                    return cached
+            bundle = _compile_sidecar_bundle(rt, req)
+            result = _build_compile_http_response(bundle, signer.key_id)
+            if idem_key is not None and req_digest_idem is not None:
+                rt.idempotency.commit_entry(
+                    endpoint="POST /v1/compile",
+                    key=idem_key,
+                    req_digest=req_digest_idem,
+                    result=result,
+                )
+            return result
+        finally:
+            if lock_ctx is not None:
+                lock_ctx.release()
 
+
+def _compile_sidecar_bundle(rt: _SidecarRuntime, req: CompileRequest) -> Any:
+    signer = rt.signer
+    tlog = rt.tlog
+    salts_sink_dir = rt.salts_sink_dir
+    inspector_store = rt.inspector_store
+    default_trace_pub = rt.default_trace_pub
+    try:
+        load_optional_trust_root(req.trust_root)
+        ledger, verified_sql_pub, verified_settle_pub, verified_intake_pub = rt.parse_ledger(
+            req.ledger,
+            sql_public_key_pem_str=req.sql_public_key_pem,
+            settlement_public_key_pem_str=req.settlement_public_key_pem,
+            intake_public_key_pem_str=req.intake_public_key_pem,
+            require_verified_sql_proof=req.require_verified_sql_proof,
+            require_verified_settlement_anchor=req.require_verified_settlement_anchor,
+            require_verified_intake_mapping=req.require_verified_intake_mapping,
+        )
+        inst = FilingInstitutionConfig(**req.institution) if req.institution else None
+        pack = coerce_policy_pack(policy_pack=req.policy_pack)
+        smt_cfg = SMTConfig(rlimit=req.smt_rlimit, timeout_ms=req.smt_timeout_ms) if pack is not None else None
+        trace_pub_comp = req.agent_trace_public_key_pem.encode("utf-8") if req.agent_trace_public_key_pem else default_trace_pub
+        if req.auto_clear_no_sar:
+            from .claim_ir import ClearanceRefutedError, compile_faq4_no_sar_clearance
+
+            if not req.case_id or not req.subject_id:
+                raise ValueError("auto_clear_no_sar=True requires case_id and subject_id")
+            try:
+                proposal, _ = compile_faq4_no_sar_clearance(
+                    req.case_id,
+                    req.subject_id,
+                    ledger,
+                    policy_pack=pack,
+                    smt_config=smt_cfg,
+                    allow_exact_policy_fallback=True,
+                    agent_trace=req.agent_trace,
+                    agent_trace_public_key_pem=trace_pub_comp,
+                    knowledge_cutoff_utc=req.knowledge_cutoff_utc,
+                )
+            except ClearanceRefutedError as exc:
+                raise VerificationFailedError(exc.verification_result) from None
+        else:
+            proposal = coerce_surface_proposal(ledger, proposal_input=req.proposal, claim_ir_input=req.claim_ir)
+    except VerificationFailedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "VERIFICATION_FAILED",
+                "verification": exc.result.to_dict(),
+            },
+        ) from None
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid compile input: {exc}") from None
+
+    pol = (
+        VerificationPolicy(
+            require_structural_claim_ir=req.require_structural_claim_ir,
+            bank_policy_pack=pack,
+            smt_config=smt_cfg,
+            allow_exact_policy_fallback=req.auto_clear_no_sar,
+            knowledge_cutoff_utc=req.knowledge_cutoff_utc,
+            agent_trace=req.agent_trace,
+            agent_trace_public_key_pem=trace_pub_comp,
+        )
+        if (
+            pack is not None
+            or req.knowledge_cutoff_utc is not None
+            or req.require_structural_claim_ir
+            or req.agent_trace is not None
+        )
+        else None
+    )
+    try:
+        def _persist_enclave_salts(bid: str, sb: bytes) -> None:
+            assert salts_sink_dir is not None
+            _write_custodian_salts_atomic(salts_sink_dir, bid, sb)
+
+        bundle = compile_signed_bundle(
+            proposal,
+            ledger,
+            signer,
+            policy=pol,
+            include_fincen_xml=req.include_fincen_xml,
+            institution=inst,
+            transparency_log=tlog if req.log_to_scitt else None,
+            compiled_at_utc=req.compiled_at_utc,
+            on_salts_sealed=_persist_enclave_salts if salts_sink_dir is not None else None,
+        )
+    except CustodianSaltConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "CUSTODIAN_SALT_CONFLICT", "message": str(exc)},
+        ) from None
+    except SMTUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except VerificationFailedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "VERIFICATION_FAILED",
+                "verification": exc.result.to_dict(),
+            },
+        ) from None
+
+    inspector_store.put_compiled_bundle(
+        bundle,
+        compiler_public_key_pem=signer.public_key_pem(),
+        log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
+        sql_public_key_pem=verified_sql_pub,
+        settlement_public_key_pem=verified_settle_pub,
+        intake_public_key_pem=verified_intake_pub,
+        agent_trace_public_key_pem=trace_pub_comp if req.agent_trace is not None else None,
+    )
+    return bundle
+
+
+def _build_compile_http_response(bundle: Any, compiler_key_id: str) -> dict[str, Any]:
+    if True:
         # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
         return {
             "bundle_id": bundle.bundle_id,
@@ -2180,7 +2659,7 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
             "ledger_digest": bundle.ledger_digest,
             "policy_digest": bundle.policy_digest,
             "field_merkle_root": bundle.field_merkle_root,
-            "compiler_key_id": signer.key_id,
+            "compiler_key_id": compiler_key_id,
             "verification": bundle.verification.to_dict(),
             "audit_receipt": bundle.audit_receipt,
             "signatures": bundle.signatures,
@@ -2218,6 +2697,7 @@ class _LoadedApprovalSource:
     scitt_receipt_bytes: bytes | None
     scitt_cose_bytes: bytes | None
     scitt_statement_bytes: bytes | None
+    scitt_quorum_bytes: bytes | None
     policy_pack_bytes: bytes | None
     src_bundle_id: str
     src_case_id: str
@@ -2228,6 +2708,9 @@ class _LoadedApprovalSource:
     eff_log_pub: bytes | None
     eff_sql_pub: bytes | None
     eff_settle_pub: bytes | None
+    eff_intake_pub: bytes | None
+    eff_trace_pub: bytes | None
+    trust_root_obj: InstitutionalTrustRoot | None
 
 
 def _load_approval_source(rt: _SidecarRuntime, req: ApproveBundleRequest) -> _LoadedApprovalSource:
@@ -2256,6 +2739,11 @@ def _load_approval_source(rt: _SidecarRuntime, req: ApproveBundleRequest) -> _Lo
         scitt_receipt_bytes = src_artifact.scitt_receipt_bytes
         scitt_cose_bytes = src_artifact.scitt_cose_bytes
         scitt_statement_bytes = src_artifact.scitt_statement_bytes
+        scitt_quorum_bytes = (
+            base64.b64decode(req.scitt_quorum_b64)
+            if req.scitt_quorum_b64
+            else src_artifact.scitt_quorum_bytes
+        )
         policy_pack_bytes = src_artifact.policy_pack_bytes
         eff_comp_pub = (
             req.compiler_public_key_pem.encode("utf-8")
@@ -2277,6 +2765,16 @@ def _load_approval_source(rt: _SidecarRuntime, req: ApproveBundleRequest) -> _Lo
             if req.settlement_public_key_pem
             else src_artifact.settlement_public_key_pem
         )
+        eff_intake_pub = (
+            req.intake_public_key_pem.encode("utf-8")
+            if req.intake_public_key_pem
+            else src_artifact.intake_public_key_pem
+        )
+        eff_trace_pub = (
+            req.agent_trace_public_key_pem.encode("utf-8")
+            if req.agent_trace_public_key_pem
+            else src_artifact.agent_trace_public_key_pem
+        )
     else:
         if not (req.narrative_b64 and req.manifest_b64 and req.signatures_b64):
             raise HTTPException(
@@ -2292,6 +2790,7 @@ def _load_approval_source(rt: _SidecarRuntime, req: ApproveBundleRequest) -> _Lo
             scitt_receipt_bytes = base64.b64decode(req.scitt_receipt_b64) if req.scitt_receipt_b64 else None
             scitt_cose_bytes = base64.b64decode(req.scitt_cose_receipt_b64) if req.scitt_cose_receipt_b64 else None
             scitt_statement_bytes = base64.b64decode(req.scitt_statement_b64) if req.scitt_statement_b64 else None
+            scitt_quorum_bytes = base64.b64decode(req.scitt_quorum_b64) if req.scitt_quorum_b64 else None
             policy_pack_bytes = base64.b64decode(req.policy_pack_b64) if req.policy_pack_b64 else None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Malformed base64 bundle member: {exc}") from None
@@ -2311,10 +2810,13 @@ def _load_approval_source(rt: _SidecarRuntime, req: ApproveBundleRequest) -> _Lo
             if req.settlement_public_key_pem
             else rt.default_settle_pub
         )
+        eff_intake_pub = req.intake_public_key_pem.encode("utf-8") if req.intake_public_key_pem else rt.default_intake_pub
+        eff_trace_pub = req.agent_trace_public_key_pem.encode("utf-8") if req.agent_trace_public_key_pem else rt.default_trace_pub
 
     try:
-        manifest_obj = json.loads(manifest_bytes.decode("utf-8"))
-        sigs_obj = json.loads(signatures_bytes.decode("utf-8"))
+        trust_root_obj = load_optional_trust_root(req.trust_root)
+        manifest_obj = loads_strict_json(manifest_bytes)
+        sigs_obj = loads_strict_json(signatures_bytes)
         if not isinstance(manifest_obj, dict) or not isinstance(sigs_obj, dict):
             raise ValueError("manifest.json and signatures.json must be JSON objects")
         src_bundle_id = str(sigs_obj["bundle_id"])
@@ -2327,6 +2829,10 @@ def _load_approval_source(rt: _SidecarRuntime, req: ApproveBundleRequest) -> _Lo
             parse_public_key_pem_bundle(eff_sql_pub)
         if eff_settle_pub is not None:
             parse_public_key_pem_bundle(eff_settle_pub)
+        if eff_intake_pub is not None:
+            parse_public_key_pem_bundle(eff_intake_pub)
+        if eff_trace_pub is not None:
+            parse_public_key_pem_bundle(eff_trace_pub)
         parse_public_key_pem_bundle(eff_comp_pub)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid source bundle metadata or public key PEM: {exc}") from None
@@ -2341,6 +2847,7 @@ def _load_approval_source(rt: _SidecarRuntime, req: ApproveBundleRequest) -> _Lo
         scitt_receipt_bytes=scitt_receipt_bytes,
         scitt_cose_bytes=scitt_cose_bytes,
         scitt_statement_bytes=scitt_statement_bytes,
+        scitt_quorum_bytes=scitt_quorum_bytes,
         policy_pack_bytes=policy_pack_bytes,
         src_bundle_id=src_bundle_id,
         src_case_id=src_case_id,
@@ -2351,6 +2858,9 @@ def _load_approval_source(rt: _SidecarRuntime, req: ApproveBundleRequest) -> _Lo
         eff_log_pub=eff_log_pub,
         eff_sql_pub=eff_sql_pub,
         eff_settle_pub=eff_settle_pub,
+        eff_intake_pub=eff_intake_pub,
+        eff_trace_pub=eff_trace_pub,
+        trust_root_obj=trust_root_obj,
     )
 
 
@@ -2449,12 +2959,17 @@ def _approve_bundle_detached(
                 scitt_receipt_bytes=src.scitt_receipt_bytes,
                 scitt_cose_bytes=src.scitt_cose_bytes,
                 scitt_statement_bytes=src.scitt_statement_bytes,
+                scitt_quorum_bytes=src.scitt_quorum_bytes,
                 policy_pack_bytes=src.policy_pack_bytes,
                 compiler_public_key_pem=src.eff_comp_pub,
                 reviewer_public_key_pem=rev_pub_bytes,
                 log_public_key_pem=src.eff_log_pub,
                 sql_public_key_pem=src.eff_sql_pub,
                 settlement_public_key_pem=src.eff_settle_pub,
+                intake_public_key_pem=src.eff_intake_pub,
+                agent_trace_public_key_pem=src.eff_trace_pub,
+                trust_root=src.trust_root_obj,
+                trust_evaluation_time_utc=req.trust_evaluation_time_utc,
                 require_approval=True,
             )
         except SMTUnavailableError as exc:
@@ -2466,7 +2981,12 @@ def _approve_bundle_detached(
             )
 
     updated_art = (
-        replace(src.src_artifact, approval_bytes=approval_bytes, reviewer_public_key_pem=rev_pub_bytes)
+        replace(
+            src.src_artifact,
+            approval_bytes=approval_bytes,
+            reviewer_public_key_pem=rev_pub_bytes,
+            scitt_quorum_bytes=src.scitt_quorum_bytes or src.src_artifact.scitt_quorum_bytes,
+        )
         if src.src_artifact is not None
         else SealedInspectorArtifact(
             bundle_id=src.src_bundle_id,
@@ -2481,12 +3001,15 @@ def _approve_bundle_detached(
             scitt_receipt_bytes=src.scitt_receipt_bytes,
             scitt_cose_bytes=src.scitt_cose_bytes,
             scitt_statement_bytes=src.scitt_statement_bytes,
+            scitt_quorum_bytes=src.scitt_quorum_bytes,
             policy_pack_bytes=src.policy_pack_bytes,
             compiler_public_key_pem=src.eff_comp_pub,
             reviewer_public_key_pem=rev_pub_bytes,
             log_public_key_pem=src.eff_log_pub,
             sql_public_key_pem=src.eff_sql_pub,
             settlement_public_key_pem=src.eff_settle_pub,
+            intake_public_key_pem=src.eff_intake_pub,
+            agent_trace_public_key_pem=src.eff_trace_pub,
         )
     )
     rt.inspector_store.put_artifact(updated_art)
@@ -2545,6 +3068,8 @@ def _approve_bundle_enclave(
         zip_members["scitt_receipt.cose"] = src.scitt_cose_bytes
     if src.scitt_statement_bytes is not None:
         zip_members["scitt_statement.cose"] = src.scitt_statement_bytes
+    if src.scitt_quorum_bytes is not None:
+        zip_members["scitt_quorum.json"] = src.scitt_quorum_bytes
     if src.policy_pack_bytes is not None:
         zip_members["policy_pack.json"] = src.policy_pack_bytes
     if salts_sink_dir is not None:
@@ -2569,120 +3094,138 @@ def _approve_bundle_enclave(
                     status_code=400,
                     detail=f"hole_resolutions requires decision='APPROVED' (got {req.decision!r})",
                 )
-            try:
-                eff_intake_pub = (
-                    req.intake_public_key_pem.encode("utf-8")
-                    if req.intake_public_key_pem
-                    else (src.src_artifact.intake_public_key_pem if src.src_artifact is not None else rt.default_intake_pub)
-                )
-                eff_trace_pub = (
-                    req.agent_trace_public_key_pem.encode("utf-8")
-                    if req.agent_trace_public_key_pem
-                    else (src.src_artifact.agent_trace_public_key_pem if src.src_artifact is not None else rt.default_trace_pub)
-                )
-                resealed, approval = resolve_typed_holes_and_reseal(
-                    src_zip,
-                    dst_zip,
-                    hole_resolutions=req.hole_resolutions,
-                    reviewer_id=req.reviewer_id,
-                    reviewer_signer=rev_signer,
-                    compiler_signer=signer,
-                    compiler_public_key_pem=src.eff_comp_pub,
-                    log_public_key_pem=src.eff_log_pub,
+            with rt.idempotency.key_lock(f"supersede:{src.src_bundle_id}"):
+                prior_successor = rt.idempotency.get_superseded_by(src.src_bundle_id)
+                if prior_successor is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "BUNDLE_ALREADY_SUPERSEDED",
+                            "source_bundle_id": src.src_bundle_id,
+                            "superseded_by": prior_successor,
+                            "message": (
+                                f"Bundle '{src.src_bundle_id}' was already resolved and superseded by "
+                                f"rev+1 bundle '{prior_successor}'"
+                            ),
+                        },
+                    )
+                try:
+                    eff_intake_pub = src.eff_intake_pub
+                    eff_trace_pub = src.eff_trace_pub
+
+                    def _persist_rev2_salts(bid: str, sb: bytes) -> None:
+                        assert salts_sink_dir is not None
+                        _write_custodian_salts_atomic(salts_sink_dir, bid, sb)
+
+                    resealed, approval = resolve_typed_holes_and_reseal(
+                        src_zip,
+                        dst_zip,
+                        hole_resolutions=req.hole_resolutions,
+                        reviewer_id=req.reviewer_id,
+                        reviewer_signer=rev_signer,
+                        compiler_signer=signer,
+                        compiler_public_key_pem=src.eff_comp_pub,
+                        log_public_key_pem=src.eff_log_pub,
+                        sql_public_key_pem=src.eff_sql_pub,
+                        settlement_public_key_pem=src.eff_settle_pub,
+                        intake_public_key_pem=eff_intake_pub,
+                        agent_trace_public_key_pem=eff_trace_pub,
+                        review_note=req.review_note,
+                        transparency_log=tlog if req.log_to_scitt else None,
+                        institution=inst,
+                        include_fincen_xml=req.include_fincen_xml,
+                        on_salts_sealed=_persist_rev2_salts if salts_sink_dir is not None else None,
+                        trust_root=src.trust_root_obj,
+                        trust_evaluation_time_utc=req.trust_evaluation_time_utc,
+                    )
+                except CustodianSaltConflictError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"error": "CUSTODIAN_SALT_CONFLICT", "message": str(exc)},
+                    ) from None
+                except ReviewerIndependenceError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from None
+                except SMTUnavailableError as exc:
+                    raise HTTPException(status_code=503, detail=str(exc)) from None
+                except VerificationFailedError as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"error": "VERIFICATION_FAILED", "verification": exc.result.to_dict()},
+                    ) from None
+                except (BundleError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+
+                resealed_approval_bytes = canonical_json({
+                    "envelope": approval.envelope,
+                    "envelope_digest": approval.envelope_digest,
+                    "signature": approval.signature,
+                })
+                rt.inspector_store.put_compiled_bundle(
+                    resealed,
+                    compiler_public_key_pem=signer.public_key_pem(),
+                    log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
                     sql_public_key_pem=src.eff_sql_pub,
                     settlement_public_key_pem=src.eff_settle_pub,
                     intake_public_key_pem=eff_intake_pub,
                     agent_trace_public_key_pem=eff_trace_pub,
-                    review_note=req.review_note,
-                    transparency_log=tlog if req.log_to_scitt else None,
-                    institution=inst,
-                    include_fincen_xml=req.include_fincen_xml,
+                    approval_bytes=resealed_approval_bytes,
+                    reviewer_public_key_pem=rev_signer.public_key_pem(),
                 )
-            except ReviewerIndependenceError as exc:
-                raise HTTPException(status_code=403, detail=str(exc)) from None
-            except SMTUnavailableError as exc:
-                raise HTTPException(status_code=503, detail=str(exc)) from None
-            except VerificationFailedError as exc:
-                raise HTTPException(
-                    status_code=422,
-                    detail={"error": "VERIFICATION_FAILED", "verification": exc.result.to_dict()},
-                ) from None
-            except (BundleError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from None
-
-            if salts_sink_dir is not None:
-                _write_custodian_salts_atomic(salts_sink_dir, resealed.bundle_id, resealed.salts_bytes)
-
-            resealed_approval_bytes = canonical_json({
-                "envelope": approval.envelope,
-                "envelope_digest": approval.envelope_digest,
-                "signature": approval.signature,
-            })
-            rt.inspector_store.put_compiled_bundle(
-                resealed,
-                compiler_public_key_pem=signer.public_key_pem(),
-                log_public_key_pem=tlog.signer.public_key_pem() if req.log_to_scitt else None,
-                sql_public_key_pem=src.eff_sql_pub,
-                settlement_public_key_pem=src.eff_settle_pub,
-                intake_public_key_pem=eff_intake_pub,
-                agent_trace_public_key_pem=eff_trace_pub,
-                approval_bytes=resealed_approval_bytes,
-                reviewer_public_key_pem=rev_signer.public_key_pem(),
-            )
-            raw_resealed_case = resealed.manifest.get("case")
-            resealed_case: dict[str, Any] = raw_resealed_case if isinstance(raw_resealed_case, dict) else {}
-            # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
-            return {
-                "status": "HOLES_RESOLVED_AND_APPROVED",
-                "bundle_id": resealed.bundle_id,
-                "case_id": str(resealed_case.get("case_id") or src.src_case_id),
-                "revision_number": resealed_case.get("revision_number"),
-                "parent_bundle_digest": resealed_case.get("parent_bundle_digest"),
-                "inspector_url": f"/inspector/{resealed.bundle_id}",
-                "inspector_md_url": f"/inspector/{resealed.bundle_id}/md",
-                "disposition": resealed.disposition,
-                "classification": resealed.classification,
-                "payload_digest": resealed.payload_digest,
-                "ledger_digest": resealed.ledger_digest,
-                "policy_digest": resealed.policy_digest,
-                "field_merkle_root": resealed.field_merkle_root,
-                "compiler_key_id": signer.key_id,
-                "decision": approval.envelope["decision"],
-                "reviewer_id": approval.envelope["reviewer_id"],
-                "reviewer_key_id": rev_signer.key_id,
-                "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
-                "envelope_digest": approval.envelope_digest,
-                "approval_b64": base64.b64encode(resealed_approval_bytes).decode("ascii"),
-                "audit_receipt": resealed.audit_receipt,
-                "signatures": resealed.signatures,
-                "scitt_inclusion_proof": (
-                    resealed.scitt_inclusion_proof.to_dict() if resealed.scitt_inclusion_proof else None
-                ),
-                "scitt_cose_receipt_b64": (
-                    base64.b64encode(resealed.scitt_cose_bytes).decode("ascii")
-                    if resealed.scitt_cose_bytes is not None
-                    else None
-                ),
-                "scitt_statement_b64": (
-                    base64.b64encode(resealed.scitt_statement_bytes).decode("ascii")
-                    if resealed.scitt_statement_bytes is not None
-                    else None
-                ),
-                "policy_pack_b64": (
-                    base64.b64encode(resealed.policy_pack_bytes).decode("ascii")
-                    if resealed.policy_pack_bytes is not None
-                    else None
-                ),
-                "narrative_b64": base64.b64encode(resealed.narrative_bytes).decode("ascii"),
-                "manifest_b64": base64.b64encode(resealed.manifest_bytes).decode("ascii"),
-                "signatures_b64": base64.b64encode(resealed.signatures_bytes).decode("ascii"),
-                "audit_receipt_b64": base64.b64encode(resealed.audit_receipt_bytes).decode("ascii"),
-                "fincen_xml_b64": (
-                    base64.b64encode(resealed.fincen_xml_bytes).decode("ascii")
-                    if resealed.fincen_xml_bytes is not None
-                    else None
-                ),
-            }
+                rt.idempotency.mark_superseded(src.src_bundle_id, resealed.bundle_id)
+                raw_resealed_case = resealed.manifest.get("case")
+                resealed_case: dict[str, Any] = raw_resealed_case if isinstance(raw_resealed_case, dict) else {}
+                # 31 U.S.C. § 5318(g)(2) tipping-off boundary: NEVER return raw 256-bit salts over HTTP.
+                return {
+                    "status": "HOLES_RESOLVED_AND_APPROVED",
+                    "bundle_id": resealed.bundle_id,
+                    "case_id": str(resealed_case.get("case_id") or src.src_case_id),
+                    "revision_number": resealed_case.get("revision_number"),
+                    "parent_bundle_digest": resealed_case.get("parent_bundle_digest"),
+                    "inspector_url": f"/inspector/{resealed.bundle_id}",
+                    "inspector_md_url": f"/inspector/{resealed.bundle_id}/md",
+                    "disposition": resealed.disposition,
+                    "classification": resealed.classification,
+                    "payload_digest": resealed.payload_digest,
+                    "ledger_digest": resealed.ledger_digest,
+                    "policy_digest": resealed.policy_digest,
+                    "field_merkle_root": resealed.field_merkle_root,
+                    "compiler_key_id": signer.key_id,
+                    "decision": approval.envelope["decision"],
+                    "reviewer_id": approval.envelope["reviewer_id"],
+                    "reviewer_key_id": rev_signer.key_id,
+                    "reviewer_public_key_pem": rev_signer.public_key_pem().decode("utf-8"),
+                    "envelope_digest": approval.envelope_digest,
+                    "approval_b64": base64.b64encode(resealed_approval_bytes).decode("ascii"),
+                    "audit_receipt": resealed.audit_receipt,
+                    "signatures": resealed.signatures,
+                    "scitt_inclusion_proof": (
+                        resealed.scitt_inclusion_proof.to_dict() if resealed.scitt_inclusion_proof else None
+                    ),
+                    "scitt_cose_receipt_b64": (
+                        base64.b64encode(resealed.scitt_cose_bytes).decode("ascii")
+                        if resealed.scitt_cose_bytes is not None
+                        else None
+                    ),
+                    "scitt_statement_b64": (
+                        base64.b64encode(resealed.scitt_statement_bytes).decode("ascii")
+                        if resealed.scitt_statement_bytes is not None
+                        else None
+                    ),
+                    "policy_pack_b64": (
+                        base64.b64encode(resealed.policy_pack_bytes).decode("ascii")
+                        if resealed.policy_pack_bytes is not None
+                        else None
+                    ),
+                    "narrative_b64": base64.b64encode(resealed.narrative_bytes).decode("ascii"),
+                    "manifest_b64": base64.b64encode(resealed.manifest_bytes).decode("ascii"),
+                    "signatures_b64": base64.b64encode(resealed.signatures_bytes).decode("ascii"),
+                    "audit_receipt_b64": base64.b64encode(resealed.audit_receipt_bytes).decode("ascii"),
+                    "fincen_xml_b64": (
+                        base64.b64encode(resealed.fincen_xml_bytes).decode("ascii")
+                        if resealed.fincen_xml_bytes is not None
+                        else None
+                    ),
+                }
 
         try:
             approval = add_approval_to_bundle_zip(
@@ -2703,7 +3246,12 @@ def _approve_bundle_enclave(
         approval_bytes = dst_members["approval.json"]
 
     updated_art = (
-        replace(src.src_artifact, approval_bytes=approval_bytes, reviewer_public_key_pem=rev_signer.public_key_pem())
+        replace(
+            src.src_artifact,
+            approval_bytes=approval_bytes,
+            reviewer_public_key_pem=rev_signer.public_key_pem(),
+            scitt_quorum_bytes=src.scitt_quorum_bytes or src.src_artifact.scitt_quorum_bytes,
+        )
         if src.src_artifact is not None
         else SealedInspectorArtifact(
             bundle_id=src.src_bundle_id,
@@ -2718,12 +3266,15 @@ def _approve_bundle_enclave(
             scitt_receipt_bytes=src.scitt_receipt_bytes,
             scitt_cose_bytes=src.scitt_cose_bytes,
             scitt_statement_bytes=src.scitt_statement_bytes,
+            scitt_quorum_bytes=src.scitt_quorum_bytes,
             policy_pack_bytes=src.policy_pack_bytes,
             compiler_public_key_pem=src.eff_comp_pub,
             reviewer_public_key_pem=rev_signer.public_key_pem(),
             log_public_key_pem=src.eff_log_pub,
             sql_public_key_pem=src.eff_sql_pub,
             settlement_public_key_pem=src.eff_settle_pub,
+            intake_public_key_pem=src.eff_intake_pub,
+            agent_trace_public_key_pem=src.eff_trace_pub,
         )
     )
     rt.inspector_store.put_artifact(updated_art)
@@ -2750,21 +3301,38 @@ def _register_approval_and_bundle_routes(rt: _SidecarRuntime) -> None:
     salts_sink_dir = rt.salts_sink_dir
 
     @app.post("/v1/approve")
-    def approve_bundle_endpoint(req: ApproveBundleRequest) -> dict[str, Any]:
+    def approve_bundle_endpoint(
+        req: ApproveBundleRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
         """Independent MLRO sign-off & TypedHole resolution (`rev + 1` reseal), strictly zero-salt over HTTP."""
-        src = _load_approval_source(rt, req)
-        has_presigned = any(
-            x is not None for x in (req.approval_envelope, req.approval_signature, req.reviewer_public_key_pem)
-        )
-        if has_presigned and req.reviewer_private_key_pem is not None:
-            raise HTTPException(
-                status_code=400,
-                detail="Supply either detached pre-signed (approval_envelope, approval_signature, reviewer_public_key_pem) "
-                "or enclave reviewer_private_key_pem, not both",
+        idem_key = _extract_idempotency_key(request, req.idempotency_key)
+        req_dict_for_idem = req.model_dump(mode="json", exclude={"idempotency_key", "reviewer_private_key_pem"})
+
+        def _do_approve() -> dict[str, Any]:
+            src = _load_approval_source(rt, req)
+            has_presigned = any(
+                x is not None for x in (req.approval_envelope, req.approval_signature, req.reviewer_public_key_pem)
             )
-        if has_presigned:
-            return _approve_bundle_detached(rt, req, src)
-        return _approve_bundle_enclave(rt, req, src)
+            if has_presigned and req.reviewer_private_key_pem is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Supply either detached pre-signed (approval_envelope, approval_signature, reviewer_public_key_pem) "
+                    "or enclave reviewer_private_key_pem, not both",
+                )
+            if has_presigned:
+                return _approve_bundle_detached(rt, req, src)
+            return _approve_bundle_enclave(rt, req, src)
+
+        return rt.idempotency.execute_idempotent(
+            endpoint="POST /v1/approve",
+            raw_key=idem_key,
+            request_payload=req_dict_for_idem,
+            response_obj=response,
+            telemetry=rt.telemetry,
+            work=_do_approve,
+        )
 
     @app.post("/v1/verify-bundle")
     def verify_bundle_endpoint(req: VerifyBundleRequest) -> dict[str, Any]:
@@ -2840,30 +3408,99 @@ def _register_approval_and_bundle_routes(rt: _SidecarRuntime) -> None:
         return res.to_dict()
 
     @app.post("/v1/reconcile/fbo")
-    def reconcile_fbo_endpoint(req: ReconcileFboRequest) -> dict[str, Any]:
-        try:
-            stmt = parse_iso20022_camt053(req.camt053_xml.encode("utf-8"))
-            wire_ledger = parse_iso20022_pacs008(req.pacs008_xml.encode("utf-8")) if req.pacs008_xml else None
-            att = reconcile_custodial_fbo(
-                stmt,
-                req.owner_balances,
-                wire_ledger=wire_ledger,
-                signer=signer if req.sign else None,
-                transparency_log=tlog if req.log_to_scitt else None,
-                regulatory_profile=req.regulatory_profile,
-                allow_overcollateralization=req.allow_overcollateralization,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid ISO 20022 or FBO reconciliation input: {exc}") from None
-        return att.to_dict()
+    def reconcile_fbo_endpoint(
+        req: ReconcileFboRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        idem_key = _extract_idempotency_key(request, req.idempotency_key)
+        req_dict_for_idem = req.model_dump(mode="json", exclude={"idempotency_key"})
+
+        def _do_reconcile_fbo() -> dict[str, Any]:
+            try:
+                stmt = parse_iso20022_camt053(req.camt053_xml.encode("utf-8"))
+                wire_ledger = parse_iso20022_pacs008(req.pacs008_xml.encode("utf-8")) if req.pacs008_xml else None
+                att = reconcile_custodial_fbo(
+                    stmt,
+                    req.owner_balances,
+                    wire_ledger=wire_ledger,
+                    signer=signer if req.sign else None,
+                    transparency_log=tlog if req.log_to_scitt else None,
+                    regulatory_profile=req.regulatory_profile,
+                    allow_overcollateralization=req.allow_overcollateralization,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid ISO 20022 or FBO reconciliation input: {exc}") from None
+            return att.to_dict()
+
+        return rt.idempotency.execute_idempotent(
+            endpoint="POST /v1/reconcile/fbo",
+            raw_key=idem_key,
+            request_payload=req_dict_for_idem,
+            response_obj=response,
+            telemetry=rt.telemetry,
+            work=_do_reconcile_fbo,
+        )
 
     @app.post("/v1/transparency/append")
-    def transparency_append_endpoint(req: TransparencyAppendRequest) -> dict[str, Any]:
-        try:
-            _, proof = tlog.append_digest_leaf(req.leaf_payload)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid transparency leaf payload: {exc}") from None
-        return proof.to_dict()
+    def transparency_append_endpoint(
+        req: TransparencyAppendRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        idem_key = _extract_idempotency_key(request, req.idempotency_key)
+        req_dict_for_idem = req.model_dump(mode="json", exclude={"idempotency_key"})
+
+        def _do_append() -> dict[str, Any]:
+            payload = req.leaf_payload
+            if str(payload.get("receipt_version") or "").startswith("argus-audit-receipt-"):
+                rec_body = {k: v for k, v in payload.items() if k not in ("receipt_digest", "receipt_signature")}
+                rec_sig = payload.get("receipt_signature")
+                try:
+                    rec_digest = canonical_digest(rec_body, domain=RECEIPT_DIGEST_DOMAIN)
+                except Exception:
+                    rec_digest = ""
+                if (
+                    not rec_digest
+                    or payload.get("receipt_digest") != rec_digest
+                    or not isinstance(rec_sig, Mapping)
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": "FORGED_AUDIT_RECEIPT_REJECTED",
+                            "message": "Audit receipt leaf rejected: missing or invalid receipt_digest/receipt_signature",
+                        },
+                    )
+                sig_dict = {str(k): str(v) for k, v in rec_sig.items()}
+                ok_rs, err_rs = verify_any_signature_envelope(
+                    signer.public_key_pem(),
+                    RECEIPT_SIG_DOMAIN,
+                    rec_digest,
+                    sig_dict,
+                )
+                if not ok_rs:
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": "FORGED_AUDIT_RECEIPT_REJECTED",
+                            "message": f"Audit receipt leaf compiler signature invalid: {err_rs}",
+                        },
+                    )
+            try:
+                _, proof = tlog.append_digest_leaf(payload)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid transparency leaf payload: {exc}") from None
+            return proof.to_dict()
+
+        return rt.idempotency.execute_idempotent(
+            endpoint="POST /v1/transparency/append",
+            raw_key=idem_key,
+            request_payload=req_dict_for_idem,
+            response_obj=response,
+            telemetry=rt.telemetry,
+            work=_do_append,
+        )
 
     @app.get("/v1/transparency/sth")
     def transparency_sth_endpoint() -> dict[str, Any]:
@@ -2881,7 +3518,7 @@ def _register_approval_and_bundle_routes(rt: _SidecarRuntime) -> None:
                 vault_file = salts_sink_dir / f"{safe_id}.salts.json"
                 if not vault_file.is_file():
                     raise ValueError(f"Custodian salts vault entry not found for bundle_id '{safe_id}'")
-                salts_payload = json.loads(vault_file.read_bytes().decode("utf-8"))
+                salts_payload = loads_strict_json(vault_file.read_bytes())
             tree = SaltedClaimTree.from_salts_dict(salts_payload)
             scitt_proof = InclusionProof.from_dict(req.scitt_inclusion_proof) if req.scitt_inclusion_proof else None
             cose_raw = base64.b64decode(req.scitt_cose_receipt_b64) if req.scitt_cose_receipt_b64 else None
@@ -3515,34 +4152,51 @@ def _register_cohort_and_governance_routes(rt: _SidecarRuntime) -> None:
             raise HTTPException(status_code=400, detail=f"Alert queue completeness audit failed: {exc}") from None
 
     @app.post("/v1/reconcile/ps01")
-    def reconcile_ps01_endpoint(req: ReconcilePS01Request) -> dict[str, Any]:
+    def reconcile_ps01_endpoint(
+        req: ReconcilePS01Request,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
         """Enacted OCC Final Rule 12 CFR Part 15 weekly Form PS-01 prudential reserve & par-redemption prover."""
         from .reconciliation import audit_occ_part15_ps01_reserves
 
-        try:
-            stmt = parse_iso20022_camt053(req.camt053_xml.encode("utf-8")) if req.camt053_xml else None
-            att = audit_occ_part15_ps01_reserves(
-                req.issuer_id,
-                req.total_outstanding_token_liabilities,
-                req.reserve_holdings,
-                redemption_records=req.redemption_records,
-                camt053_statement=stmt,
-                currency=req.currency,
-                min_daily_liquidity_ratio=req.min_daily_liquidity_ratio,
-                max_tbill_maturity_days=req.max_tbill_maturity_days,
-                max_redemption_business_days=req.max_redemption_business_days,
-                business_day_tz=req.business_day_tz,
-                reporting_period_end_utc=req.reporting_period_end_utc,
-                signer=signer if req.sign else None,
-                transparency_log=tlog if req.log_to_scitt else None,
-            )
-            out = att.to_dict()
-            out["verified"] = att.status == "COMPLIANT"
-            if req.sign:
-                out["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
-            return out
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"OCC Form PS-01 prudential audit failed: {exc}") from None
+        idem_key = _extract_idempotency_key(request, req.idempotency_key)
+        req_dict_for_idem = req.model_dump(mode="json", exclude={"idempotency_key"})
+
+        def _do_ps01() -> dict[str, Any]:
+            try:
+                stmt = parse_iso20022_camt053(req.camt053_xml.encode("utf-8")) if req.camt053_xml else None
+                att = audit_occ_part15_ps01_reserves(
+                    req.issuer_id,
+                    req.total_outstanding_token_liabilities,
+                    req.reserve_holdings,
+                    redemption_records=req.redemption_records,
+                    camt053_statement=stmt,
+                    currency=req.currency,
+                    min_daily_liquidity_ratio=req.min_daily_liquidity_ratio,
+                    max_tbill_maturity_days=req.max_tbill_maturity_days,
+                    max_redemption_business_days=req.max_redemption_business_days,
+                    business_day_tz=req.business_day_tz,
+                    reporting_period_end_utc=req.reporting_period_end_utc,
+                    signer=signer if req.sign else None,
+                    transparency_log=tlog if req.log_to_scitt else None,
+                )
+                out = att.to_dict()
+                out["verified"] = att.status == "COMPLIANT"
+                if req.sign:
+                    out["signer_public_key_pem"] = signer.public_key_pem().decode("utf-8")
+                return out
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"OCC Form PS-01 prudential audit failed: {exc}") from None
+
+        return rt.idempotency.execute_idempotent(
+            endpoint="POST /v1/reconcile/ps01",
+            raw_key=idem_key,
+            request_payload=req_dict_for_idem,
+            response_obj=response,
+            telemetry=rt.telemetry,
+            work=_do_ps01,
+        )
 
     @app.post("/v1/goaml-xml/validate")
     def validate_goaml_xml_endpoint(req: VerifyXMLRequest) -> dict[str, Any]:

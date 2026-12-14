@@ -13,11 +13,13 @@ Authoritative trust boundary:
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
 import tempfile
 import threading
+import zipfile
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -29,12 +31,13 @@ from ..bundle import (
     BundleSecurityError,
     CompiledBundle,
     OfflineAuditReport,
+    _write_deterministic_zip_member,
     compute_bundle_payload_digest,
     read_hardened_bundle_zip,
     verify_bundle_files,
     write_bundle_zip,
 )
-from ..canonical import canonical_digest, decimal_string, parse_utc_timestamp, sha256_hex
+from ..canonical import atomic_write_bytes, canonical_digest, decimal_string, parse_utc_timestamp, sha256_hex
 from ..confidentiality import assert_zero_privileged_material
 from ..federation import WitnessQuorumPolicy
 from ..ledger import CanonicalLedger, SourceFileMeta
@@ -1994,6 +1997,7 @@ class InspectorBundleStore:
         max_entries: int = 128,
         bundle_store_dir: Path | None = None,
         compiler_public_key_pem: bytes | None = None,
+        reviewer_public_key_pem: bytes | None = None,
         log_public_key_pem: bytes | None = None,
         sql_public_key_pem: bytes | None = None,
         settlement_public_key_pem: bytes | None = None,
@@ -2007,6 +2011,7 @@ class InspectorBundleStore:
         self._max_entries = int(max_entries)
         self._bundle_store_dir = bundle_store_dir
         self._compiler_pub = compiler_public_key_pem
+        self._reviewer_pub = reviewer_public_key_pem
         self._log_pub = log_public_key_pem
         self._sql_pub = sql_public_key_pem
         self._settlement_pub = settlement_public_key_pem
@@ -2057,8 +2062,43 @@ class InspectorBundleStore:
         )
         return self.put_artifact(artifact)
 
+    def persist_redacted_artifact_zip(self, artifact: SealedInspectorArtifact) -> Path | None:
+        """Persist a strictly salt-free deterministic `.zip` to `bundle_store_dir` atomically (31 U.S.C. 5318(g)(2))."""
+        if self._bundle_store_dir is None:
+            return None
+        safe_id = validate_inspector_id(artifact.bundle_id)
+        members: dict[str, bytes] = {
+            "narrative.txt": artifact.narrative_bytes,
+            "manifest.json": artifact.manifest_bytes,
+            "signatures.json": artifact.signatures_bytes,
+        }
+        if artifact.audit_receipt_bytes is not None:
+            members["audit_receipt.json"] = artifact.audit_receipt_bytes
+        if artifact.fincen_xml_bytes is not None:
+            members["fincen_sar.xml"] = artifact.fincen_xml_bytes
+        if artifact.approval_bytes is not None:
+            members["approval.json"] = artifact.approval_bytes
+        if artifact.scitt_receipt_bytes is not None:
+            members["scitt_receipt.json"] = artifact.scitt_receipt_bytes
+        if artifact.scitt_cose_bytes is not None:
+            members["scitt_receipt.cose"] = artifact.scitt_cose_bytes
+        if artifact.scitt_statement_bytes is not None:
+            members["scitt_statement.cose"] = artifact.scitt_statement_bytes
+        if artifact.scitt_quorum_bytes is not None:
+            members["scitt_quorum.json"] = artifact.scitt_quorum_bytes
+        if artifact.policy_pack_bytes is not None:
+            members["policy_pack.json"] = artifact.policy_pack_bytes
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for arcname in sorted(members):
+                _write_deterministic_zip_member(zf, arcname, members[arcname])
+        dest = self._bundle_store_dir / f"{safe_id}.zip"
+        return atomic_write_bytes(dest, buf.getvalue(), mode=0o600, fsync=True)
+
     def put_artifact(self, artifact: SealedInspectorArtifact) -> SealedInspectorArtifact:
-        """Insert a salt-free `SealedInspectorArtifact`, evicting the oldest user entry beyond `max_entries`."""
+        """Insert a salt-free `SealedInspectorArtifact`, persisting atomically to disk when configured."""
+        if self._bundle_store_dir is not None:
+            self.persist_redacted_artifact_zip(artifact)
         with self._lock:
             self._seq += 1
             bid = artifact.bundle_id
@@ -2122,8 +2162,53 @@ class InspectorBundleStore:
             })
         return items
 
+    def _load_artifact_from_bundle_dir(self, safe_id: str) -> SealedInspectorArtifact | None:
+        if self._bundle_store_dir is None or not self._bundle_store_dir.is_dir():
+            return None
+        zip_file = _resolve_safe_store_zip_path(self._bundle_store_dir, safe_id)
+        if zip_file is None:
+            return None
+        members = read_hardened_bundle_zip(zip_file)
+        manifest_obj = _safe_json_loads_dict(members.get("manifest.json"))
+        sigs_obj = _safe_json_loads_dict(members.get("signatures.json"))
+        case_obj: dict[str, Any] = _as_dict(manifest_obj.get("case"))
+        recon_obj: dict[str, Any] = _as_dict(_as_dict(manifest_obj.get("ledger")).get("reconciliation"))
+        rev_raw = case_obj.get("revision_number", 1)
+        rev = int(rev_raw) if isinstance(rev_raw, int) and not isinstance(rev_raw, bool) and rev_raw >= 1 else 1
+        sql_pub = self._sql_pub if isinstance(recon_obj.get("sql_proof"), Mapping) else None
+        settle_pub = self._settlement_pub if isinstance(recon_obj.get("settlement_anchor"), Mapping) else None
+        intake_pub = self._intake_pub if isinstance(recon_obj.get("intake_mapping"), Mapping) else None
+        trace_pub = self._agent_trace_pub if isinstance(case_obj.get("agent_trace"), Mapping) else None
+        has_scitt = any(
+            members.get(k) is not None
+            for k in ("scitt_receipt.json", "scitt_receipt.cose", "scitt_statement.cose")
+        )
+        return SealedInspectorArtifact(
+            bundle_id=str(sigs_obj.get("bundle_id") or zip_file.stem),
+            case_id=str(case_obj.get("case_id") or zip_file.stem),
+            revision_number=rev,
+            narrative_bytes=members["narrative.txt"],
+            manifest_bytes=members["manifest.json"],
+            signatures_bytes=members["signatures.json"],
+            audit_receipt_bytes=members.get("audit_receipt.json"),
+            fincen_xml_bytes=members.get("fincen_sar.xml"),
+            approval_bytes=members.get("approval.json"),
+            scitt_receipt_bytes=members.get("scitt_receipt.json"),
+            scitt_cose_bytes=members.get("scitt_receipt.cose"),
+            scitt_statement_bytes=members.get("scitt_statement.cose"),
+            scitt_quorum_bytes=members.get("scitt_quorum.json"),
+            policy_pack_bytes=members.get("policy_pack.json"),
+            compiler_public_key_pem=self._compiler_pub,
+            reviewer_public_key_pem=self._reviewer_pub if members.get("approval.json") is not None else None,
+            log_public_key_pem=self._log_pub if has_scitt else None,
+            sql_public_key_pem=sql_pub,
+            settlement_public_key_pem=settle_pub,
+            intake_public_key_pem=intake_pub,
+            agent_trace_public_key_pem=trace_pub,
+        )
+
     def get_artifact(self, raw_target_id: str) -> SealedInspectorArtifact | None:
-        """Look up a salt-free `SealedInspectorArtifact` by `bundle_id` or `case_id` (excluding showcase slugs)."""
+        """Look up a salt-free `SealedInspectorArtifact` by `bundle_id`, `case_id`, or persisted disk `.zip`."""
         safe_id = validate_inspector_id(raw_target_id)
         with self._lock:
             if safe_id in self._artifacts:
@@ -2132,6 +2217,15 @@ class InspectorBundleStore:
             if safe_id in self._case_latest:
                 latest_bid = self._case_latest[safe_id][2]
                 return self._artifacts.get(latest_bid)
+        disk_art = self._load_artifact_from_bundle_dir(safe_id)
+        if disk_art is not None:
+            with self._lock:
+                self._seq += 1
+                self._artifacts[disk_art.bundle_id] = disk_art
+                self._artifacts.move_to_end(disk_art.bundle_id)
+                while len(self._artifacts) > self._max_entries:
+                    self._artifacts.popitem(last=False)
+            return disk_art
         return None
 
     def resolve_view_model(self, raw_target_id: str) -> InspectorViewModel | None:

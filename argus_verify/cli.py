@@ -549,14 +549,18 @@ class _VerifyModeHandlers:
             for zp in sorted(qp_p.glob("*.zip")):
                 qproofs.append(build_queue_case_proof_from_bundle_zip(zp))
         else:
-            raw_qp = json.loads(qp_p.read_text(encoding="utf-8"))
+            from .canonical import loads_strict_json
+
+            raw_qp = loads_strict_json(qp_p.read_bytes())
             items = raw_qp.get("case_proofs", raw_qp) if isinstance(raw_qp, dict) else raw_qp
             if not isinstance(items, list):
                 raise ValueError("--queue-proofs JSON must be a list of QueueCaseProofEntry objects")
             qproofs = [QueueCaseProofEntry.from_dict(p) for p in items]
         auth_pols_arg = getattr(args, "authorized_policy_digest", None)
+        from .canonical import loads_strict_json as _load_q_strict
+
         qpol_q = (
-            WitnessQuorumPolicy.from_dict(json.loads(Path(args.quorum_policy).read_text(encoding="utf-8")))
+            WitnessQuorumPolicy.from_dict(_load_q_strict(Path(args.quorum_policy).read_bytes()))
             if getattr(args, "quorum_policy", None)
             else None
         )
@@ -565,13 +569,14 @@ class _VerifyModeHandlers:
             getattr(args, "kms_uri", None),
             allow_insecure_loopback_http=bool(getattr(args, "allow_insecure_loopback_http", False)),
         )
+        eff_comp_pub_q = comp_pub_q or (q_signer.public_key_pem() if (q_signer is not None and trust_root_q is None) else None)
         qcert = prove_alert_queue_completeness(
             qman,
             qproofs,
             log_public_key_pem=log_pub_q,
             authorized_policy_digests=tuple(auth_pols_arg) if auth_pols_arg else None,
             max_decision_latency_hours=int(getattr(args, "max_decision_latency_hours", 720)),
-            compiler_public_key_pem=comp_pub_q,
+            compiler_public_key_pem=eff_comp_pub_q,
             witness_quorum_policy=qpol_q,
             signer=q_signer,
             trust_root=trust_root_q,
@@ -1907,6 +1912,35 @@ class _VerifyModeHandlers:
         return 0 if ok_t else 1
 
     @staticmethod
+    def recover_log_tail(args: argparse.Namespace, fmt: str) -> int:
+        from pathlib import Path
+
+        from .canonical import loads_strict_json
+        from .transparency import JsonlFileLogStore, SignedTreeHead, TransparencyError
+
+        if not getattr(args, "expected_sth", None) or not getattr(args, "log_pub", None):
+            msg = "--recover-log-tail requires --expected-sth <sth.json> and --log-pub <log.pub.pem>"
+            _emit({"error": msg, "recovered": False}, fmt=fmt, text_summary=f"ERROR: {msg}", err=True)
+            return 2
+        sth_obj = SignedTreeHead.from_dict(loads_strict_json(Path(args.expected_sth).read_bytes()))
+        log_pub_bytes = Path(args.log_pub).read_bytes()
+        store = JsonlFileLogStore(Path(args.recover_log_tail), fsync=True)
+        try:
+            report = store.recover_torn_tail(expected_sth=sth_obj, log_public_key_pem=log_pub_bytes)
+        except TransparencyError as exc:
+            _emit({"error": str(exc), "recovered": False}, fmt=fmt, text_summary=f"RECOVERY REFUSED: {exc}", err=True)
+            return 1
+        _emit(
+            report,
+            fmt=fmt,
+            text_summary=(
+                f"LOG RECOVERY {report['status']} "
+                f"(tree_size={report['verified_tree_size']}, quarantined={report['quarantined_bytes']}B)"
+            ),
+        )
+        return 0
+
+    @staticmethod
     def fbo(args: argparse.Namespace, fmt: str) -> int:
         import json
         from pathlib import Path
@@ -1986,6 +2020,7 @@ _VERIFY_MODE_DISPATCH: tuple[tuple[str, Callable[[argparse.Namespace, str], int]
     ("agent_mandate", _VerifyModeHandlers.agent_mandate),
     ("drift_check", _VerifyModeHandlers.drift_check),
     ("verify_tiles", _VerifyModeHandlers.verify_tiles),
+    ("recover_log_tail", _VerifyModeHandlers.recover_log_tail),
     ("fbo", _VerifyModeHandlers.fbo),
 )
 
@@ -1999,6 +2034,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     agent_mandate_mode = bool(getattr(args, "agent_mandate", None))
     drift_check_mode = bool(getattr(args, "drift_check", False))
     verify_tiles_mode = bool(getattr(args, "verify_tiles", None))
+    recover_log_tail_mode = bool(getattr(args, "recover_log_tail", None))
     dossier_mode = bool(getattr(args, "dossier", None))
     prove_queue_mode = bool(getattr(args, "prove_queue", None) or getattr(args, "queue_manifest", None))
     queue_cert_mode = bool(getattr(args, "queue_cert", None))
@@ -2055,6 +2091,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             agent_mandate_mode,
             drift_check_mode,
             verify_tiles_mode,
+            recover_log_tail_mode,
             dossier_mode,
             prove_queue_mode,
             queue_cert_mode,
@@ -2092,6 +2129,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return 2
 
     mode_flags: dict[str, bool] = {
+        "recover_log_tail": recover_log_tail_mode,
         "dossier": dossier_mode,
         "prove_queue": prove_queue_mode,
         "queue_cert": queue_cert_mode,
@@ -2442,6 +2480,7 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
 
+    from .canonical import atomic_write_bytes, atomic_write_secret_bytes
     from .crypto import AnySigner, Ed25519Signer, HybridEd25519MLDSA65Signer, is_mldsa65_available
 
     out_dir = Path(args.out_dir)
@@ -2456,8 +2495,9 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
         signer = Ed25519Signer.generate()
     priv_path = out_dir / f"{args.name}.pem"
     pub_path = out_dir / f"{args.name}.pub.pem"
-    priv_path.write_bytes(signer.private_key_pem())
-    pub_path.write_bytes(signer.public_key_pem())
+    refuse_overwrite = not bool(getattr(args, "force", False))
+    atomic_write_secret_bytes(priv_path, signer.private_key_pem(), fsync=True, refuse_overwrite=refuse_overwrite)
+    atomic_write_bytes(pub_path, signer.public_key_pem(), mode=0o644, fsync=True, refuse_overwrite=refuse_overwrite)
     print(json.dumps({
         "key_id": signer.key_id,
         "algorithm": signer.algorithm,
@@ -2984,6 +3024,7 @@ def _cmd_log_verify_consistency(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
 
+    from .canonical import loads_strict_json
     from .transparency import (
         ConsistencyProof,
         JsonlFileLogStore,
@@ -2992,12 +3033,12 @@ def _cmd_log_verify_consistency(args: argparse.Namespace) -> int:
         verify_consistency_proof,
     )
 
-    first_sth = SignedTreeHead.from_dict(json.loads(Path(args.first_sth).read_text(encoding="utf-8")))
+    first_sth = SignedTreeHead.from_dict(loads_strict_json(Path(args.first_sth).read_bytes()))
     log_pub = Path(args.log_pub).read_bytes()
 
     if args.proof and args.second_sth:
-        second_sth = SignedTreeHead.from_dict(json.loads(Path(args.second_sth).read_text(encoding="utf-8")))
-        proof = ConsistencyProof.from_dict(json.loads(Path(args.proof).read_text(encoding="utf-8")))
+        second_sth = SignedTreeHead.from_dict(loads_strict_json(Path(args.second_sth).read_bytes()))
+        proof = ConsistencyProof.from_dict(loads_strict_json(Path(args.proof).read_bytes()))
     elif args.log_file and args.log_key:
         log_signer = _load_log_signing_key(args.log_key)
         tlog = TransparencyLog(first_sth.log_id, log_signer, store=JsonlFileLogStore(Path(args.log_file)))
@@ -3749,6 +3790,16 @@ def _register_verify_subparser(sub: Any, argparse_mod: Any) -> None:
         help="Allow plaintext HTTP strictly on 127.0.0.1/::1/localhost KMS/enclave emulators (non-production testing only)",
     )
     g_keys.add_argument("--log-file", default=None, help="Optional SCITT JSONL transparency log path")
+    g_keys.add_argument(
+        "--recover-log-tail",
+        default=None,
+        help="Quarantine and recover an uncommitted torn crash tail on a JsonlFileLogStore verified against --expected-sth and --log-pub",
+    )
+    g_keys.add_argument(
+        "--expected-sth",
+        default=None,
+        help="SignedTreeHead JSON file pinning the verified intact prefix for --recover-log-tail",
+    )
     g_keys.add_argument("--log-key", default=None, help="Ed25519 or Hybrid private key PEM for SCITT log")
     g_keys.add_argument("--log-id", default="argus-local-log")
     g_keys.add_argument("--out", default=None, help="Optional output path for ledger, canary, or reconciliation JSON")
@@ -3863,6 +3914,7 @@ def _register_legacy_alias_subparsers(sub: Any) -> None:
     p_key.add_argument("--out-dir", required=True)
     p_key.add_argument("--name", default="compiler")
     p_key.add_argument("--hybrid", action="store_true", help="Generate Hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 keypair")
+    p_key.add_argument("--force", action="store_true", help="Allow overwriting an existing keypair file atomically")
     p_key.set_defaults(func=_cmd_keygen)
 
     p_pc = sub.add_parser("policy-check")

@@ -341,6 +341,11 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "auto_clear_no_sar": {"type": "boolean", "default": False},
                     "case_id": {"type": "string"},
                     "subject_id": {"type": "string"},
+                    "trust_root": {
+                        "type": "object",
+                        "description": "Optional signed InstitutionalTrustRoot JSON governing key roles, validity windows, and revocations.",
+                    },
+                    "trust_evaluation_time_utc": {"type": "string"},
                 },
             },
         },
@@ -383,6 +388,15 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
                     "auto_clear_no_sar": {"type": "boolean", "default": False},
                     "case_id": {"type": "string"},
                     "subject_id": {"type": "string"},
+                    "idempotency_key": {
+                        "type": "string",
+                        "description": "Optional caller idempotency key preventing duplicate SCITT appends on retry; conflicting payloads fail closed.",
+                    },
+                    "trust_root": {
+                        "type": "object",
+                        "description": "Optional signed InstitutionalTrustRoot JSON governing key roles, validity windows, and revocations.",
+                    },
+                    "trust_evaluation_time_utc": {"type": "string"},
                 },
             },
         },
@@ -810,6 +824,9 @@ class ArgusMCPServer:
         self._max_steps_per_session = int(max_steps_per_session)
         self._trace_lock = threading.Lock()
         self._session_traces: OrderedDict[tuple[str, str], AgentInvestigationTrace] = OrderedDict()
+        self._seal_idempotency_lock = threading.Lock()
+        self._seal_idempotency: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
+        self._max_seal_idempotency_entries = 256
 
     def get_session_trace(
         self,
@@ -1215,6 +1232,8 @@ class ArgusMCPServer:
         return compiled.to_dict()
 
     def _tool_verify_investigation(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("trust_root") is not None:
+            load_optional_trust_root(args.get("trust_root"))
         ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
         pack = coerce_policy_pack(
             policy_pack=args.get("policy_pack"),
@@ -1334,6 +1353,28 @@ class ArgusMCPServer:
         return out
 
     def _tool_seal_bundle(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("trust_root") is not None:
+            load_optional_trust_root(args.get("trust_root"))
+        idem_key_raw = args.get("idempotency_key")
+        idem_key = str(idem_key_raw).strip() if isinstance(idem_key_raw, str) and idem_key_raw.strip() else None
+        idem_req_digest: str | None = None
+        if idem_key is not None:
+            idem_req_digest = canonical_digest(
+                {"tool": "argus_seal_bundle", "args": {k: v for k, v in args.items() if k != "idempotency_key"}}
+            )
+            with self._seal_idempotency_lock:
+                cached = self._seal_idempotency.get(idem_key)
+                if cached is not None:
+                    prev_digest, prev_resp = cached
+                    if prev_digest != idem_req_digest:
+                        raise ValueError(
+                            f"IDEMPOTENCY_KEY_PAYLOAD_CONFLICT: idempotency_key '{idem_key}' was previously "
+                            "committed with a different argus_seal_bundle payload"
+                        )
+                    self._seal_idempotency.move_to_end(idem_key)
+                    replayed = dict(prev_resp)
+                    replayed["idempotent_replay"] = True
+                    return replayed
         ledger = CanonicalLedger.from_dict(dict(args["ledger"]))
         pack = coerce_policy_pack(
             policy_pack=args.get("policy_pack"),
@@ -1466,6 +1507,23 @@ class ArgusMCPServer:
             )
             vm = build_inspector_view_model(artifact)
             out["inspector_markdown"] = render_inspector_markdown(vm)
+        if idem_key is not None and idem_req_digest is not None:
+            with self._seal_idempotency_lock:
+                existing = self._seal_idempotency.get(idem_key)
+                if existing is not None:
+                    prev_digest, prev_resp = existing
+                    if prev_digest != idem_req_digest:
+                        raise ValueError(
+                            f"IDEMPOTENCY_KEY_PAYLOAD_CONFLICT: idempotency_key '{idem_key}' was previously "
+                            "committed with a different argus_seal_bundle payload"
+                        )
+                    replayed = dict(prev_resp)
+                    replayed["idempotent_replay"] = True
+                    return replayed
+                self._seal_idempotency[idem_key] = (idem_req_digest, dict(out))
+                self._seal_idempotency.move_to_end(idem_key)
+                while len(self._seal_idempotency) > self._max_seal_idempotency_entries:
+                    self._seal_idempotency.popitem(last=False)
         return out
 
     def _tool_replay_cohort(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1496,7 +1554,11 @@ class ArgusMCPServer:
                 else (None if trust_root_obj is not None else self._tlog.signer.public_key_pem())
             )
             comp_pub_raw = args.get("compiler_public_key_pem")
-            eff_comp_pub = str(comp_pub_raw).encode("utf-8") if comp_pub_raw else None
+            eff_comp_pub = (
+                str(comp_pub_raw).encode("utf-8")
+                if comp_pub_raw
+                else (None if trust_root_obj is not None else self._signer.public_key_pem())
+            )
             want_sign_q = bool(args.get("sign_btl", True))
             qcert = prove_alert_queue_completeness(
                 qman,
