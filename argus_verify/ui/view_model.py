@@ -2020,6 +2020,7 @@ class InspectorBundleStore:
         self._showcase_loader = showcase_loader
         self._showcase_cache: dict[str, SealedInspectorArtifact] | None = None
         self._artifacts: OrderedDict[str, SealedInspectorArtifact] = OrderedDict()
+        self._artifact_disk_sig: dict[str, tuple[int, int]] = {}
         self._case_latest: dict[str, tuple[int, int, str]] = {}
         self._seq = 0
 
@@ -2097,14 +2098,21 @@ class InspectorBundleStore:
 
     def put_artifact(self, artifact: SealedInspectorArtifact) -> SealedInspectorArtifact:
         """Insert a salt-free `SealedInspectorArtifact`, persisting atomically to disk when configured."""
+        persisted_path: Path | None = None
         if self._bundle_store_dir is not None:
-            self.persist_redacted_artifact_zip(artifact)
+            persisted_path = self.persist_redacted_artifact_zip(artifact)
+        disk_sig: tuple[int, int] | None = None
+        if persisted_path is not None and persisted_path.is_file():
+            st = persisted_path.stat()
+            disk_sig = (st.st_mtime_ns, st.st_size)
         with self._lock:
             self._seq += 1
             bid = artifact.bundle_id
             if bid in self._artifacts:
                 self._artifacts.move_to_end(bid)
             self._artifacts[bid] = artifact
+            if disk_sig is not None:
+                self._artifact_disk_sig[bid] = disk_sig
 
             prev = self._case_latest.get(artifact.case_id)
             if prev is None or (artifact.revision_number, self._seq) >= (prev[0], prev[1]):
@@ -2112,6 +2120,7 @@ class InspectorBundleStore:
 
             while len(self._artifacts) > self._max_entries:
                 evicted_bid, evicted_art = self._artifacts.popitem(last=False)
+                self._artifact_disk_sig.pop(evicted_bid, None)
                 cur_entry = self._case_latest.get(evicted_art.case_id)
                 if cur_entry is not None and cur_entry[2] == evicted_bid:
                     # Re-point case_id to highest remaining revision if any, else drop cleanly
@@ -2207,41 +2216,69 @@ class InspectorBundleStore:
             agent_trace_public_key_pem=trace_pub,
         )
 
+    def _disk_zip_sig(self, safe_id: str) -> tuple[int, int] | None:
+        if self._bundle_store_dir is None or not self._bundle_store_dir.is_dir():
+            return None
+        zip_file = _resolve_safe_store_zip_path(self._bundle_store_dir, safe_id)
+        if zip_file is None:
+            return None
+        try:
+            st = zip_file.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def get_artifact(self, raw_target_id: str) -> SealedInspectorArtifact | None:
         """Look up a salt-free `SealedInspectorArtifact` by `bundle_id`, `case_id`, or persisted disk `.zip`."""
         safe_id = validate_inspector_id(raw_target_id)
         with self._lock:
+            cached_art: SealedInspectorArtifact | None = None
+            cached_bid: str | None = None
             if safe_id in self._artifacts:
-                self._artifacts.move_to_end(safe_id)
-                return self._artifacts[safe_id]
-            if safe_id in self._case_latest:
+                cached_bid = safe_id
+                cached_art = self._artifacts[safe_id]
+            elif safe_id in self._case_latest:
                 latest_bid = self._case_latest[safe_id][2]
-                return self._artifacts.get(latest_bid)
+                cached_bid = latest_bid
+                cached_art = self._artifacts.get(latest_bid)
+            cached_sig = self._artifact_disk_sig.get(cached_bid) if cached_bid is not None else None
+        if cached_art is not None and cached_bid is not None:
+            live_sig = self._disk_zip_sig(cached_bid)
+            if live_sig is None or cached_sig == live_sig:
+                with self._lock:
+                    if cached_bid in self._artifacts:
+                        self._artifacts.move_to_end(cached_bid)
+                return cached_art
+            refreshed = self._load_artifact_from_bundle_dir(cached_bid)
+            if refreshed is not None:
+                with self._lock:
+                    self._artifacts[refreshed.bundle_id] = refreshed
+                    self._artifact_disk_sig[refreshed.bundle_id] = live_sig
+                    self._artifacts.move_to_end(refreshed.bundle_id)
+                return refreshed
         disk_art = self._load_artifact_from_bundle_dir(safe_id)
         if disk_art is not None:
+            live_sig = self._disk_zip_sig(disk_art.bundle_id)
             with self._lock:
                 self._seq += 1
                 self._artifacts[disk_art.bundle_id] = disk_art
+                if live_sig is not None:
+                    self._artifact_disk_sig[disk_art.bundle_id] = live_sig
                 self._artifacts.move_to_end(disk_art.bundle_id)
                 while len(self._artifacts) > self._max_entries:
-                    self._artifacts.popitem(last=False)
+                    ev_bid, _ = self._artifacts.popitem(last=False)
+                    self._artifact_disk_sig.pop(ev_bid, None)
             return disk_art
         return None
 
     def resolve_view_model(self, raw_target_id: str) -> InspectorViewModel | None:
         """Resolve a showcase slug, `bundle_id`, `case_id`, or `ARGUS_BUNDLE_STORE_DIR` `.zip` into a verified VM."""
         safe_id = validate_inspector_id(raw_target_id)
-        artifact: SealedInspectorArtifact | None = None
         with self._lock:
             showcase = self._ensure_showcase_loaded_locked()
             if safe_id in showcase:
-                artifact = showcase[safe_id]
-            elif safe_id in self._artifacts:
-                artifact = self._artifacts[safe_id]
-                self._artifacts.move_to_end(safe_id)
-            elif safe_id in self._case_latest:
-                latest_bid = self._case_latest[safe_id][2]
-                artifact = self._artifacts.get(latest_bid)
+                return build_inspector_view_model(showcase[safe_id])
+        artifact = self.get_artifact(safe_id)
         if artifact is not None:
             return build_inspector_view_model(artifact)
 

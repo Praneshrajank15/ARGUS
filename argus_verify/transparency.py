@@ -75,6 +75,7 @@ class _IncrementalMerkleTree:
     def __init__(self) -> None:
         # levels[0] stores 32-byte leaf hashes; levels[k] stores complete 2^k subtree hashes.
         self._levels: list[list[bytes]] = []
+        self._leaf_hash_to_index: dict[bytes, int] = {}
 
     @property
     def size(self) -> int:
@@ -82,15 +83,21 @@ class _IncrementalMerkleTree:
 
     def reset(self) -> None:
         self._levels.clear()
+        self._leaf_hash_to_index.clear()
 
     def leaf_at(self, index: int) -> bytes:
         return self._levels[0][index]
+
+    def find_leaf_hash_index(self, leaf_hash: bytes) -> int | None:
+        """O(1) lookup of the first leaf index matching `leaf_hash` (for idempotent crash recovery)."""
+        return self._leaf_hash_to_index.get(leaf_hash)
 
     def append_leaf_hash(self, leaf_hash: bytes) -> int:
         if not self._levels:
             self._levels.append([])
         idx = len(self._levels[0])
         self._levels[0].append(leaf_hash)
+        self._leaf_hash_to_index.setdefault(leaf_hash, idx)
         lvl = 0
         while True:
             cur = self._levels[lvl]
@@ -788,6 +795,45 @@ class JsonlFileLogStore:
             assert self._entries is not None
             return len(self._entries)
 
+    def append_entry_idempotent(self, entry_bytes: bytes) -> tuple[int, bool]:
+        """Atomically append `entry_bytes` or return `(existing_index, False)` under cross-process file lock."""
+        with self._lock, _advisory_file_lock(self._lock_path):
+            self._validate_jsonl_entry(entry_bytes)
+            self._sync_from_disk()
+            assert self._entries is not None and self._hashes is not None
+            cand_hash = merkle_leaf_hash(entry_bytes)
+            for existing_idx, existing_hash in enumerate(self._hashes):
+                if existing_hash == cand_hash and self._entries[existing_idx] == entry_bytes:
+                    return existing_idx, False
+            idx = len(self._entries)
+            pre_offset = self._offset
+            record = entry_bytes + b"\n"
+            mode = "r+b" if self.path.exists() else "wb"
+            with self.path.open(mode) as fh:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() != pre_offset:
+                    raise TransparencyError(
+                        f"Concurrent external modification detected on JSONL log ({fh.tell()} != {pre_offset}): {self.path}"
+                    )
+                try:
+                    fh.write(record)
+                    fh.flush()
+                    if self._fsync:
+                        os.fsync(fh.fileno())
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        fh.seek(pre_offset)
+                        fh.truncate(pre_offset)
+                        fh.flush()
+                        if self._fsync:
+                            os.fsync(fh.fileno())
+                    raise
+            self._entries.append(entry_bytes)
+            self._hashes.append(cand_hash)
+            self._advance_rolling_hash(record)
+            self._offset = pre_offset + len(record)
+            return idx, True
+
     def append_entry(self, entry_bytes: bytes) -> int:
         with self._lock, _advisory_file_lock(self._lock_path):
             self._validate_jsonl_entry(entry_bytes)
@@ -925,41 +971,80 @@ class TransparencyLog:
             size = self._sync_merkle_tree()
             return self._sth_from_root(size, self._merkle.root(size).hex(), timestamp_utc=timestamp_utc)
 
+    def _build_inclusion_proof_locked(
+        self,
+        leaf_index: int,
+        size: int,
+        *,
+        timestamp_utc: str | None = None,
+    ) -> InclusionProof:
+        root_bytes = self._merkle.root(size)
+        sth = self._sth_from_root(size, root_bytes.hex(), timestamp_utc=timestamp_utc)
+        audit_nodes = self._merkle.inclusion_path(leaf_index, size)
+        cose_bytes: bytes | None = None
+        if self._can_sign_cose():
+            cose_bytes = encode_cose_inclusion_receipt(
+                self.signer,
+                log_id=self.log_id,
+                tree_size=size,
+                leaf_index=leaf_index,
+                root_hash_bytes=root_bytes,
+                audit_path_bytes=audit_nodes,
+                timestamp_utc=sth.timestamp_utc,
+            )
+        return InclusionProof(
+            log_id=self.log_id,
+            leaf_index=leaf_index,
+            tree_size=size,
+            leaf_hash=self._merkle.leaf_at(leaf_index).hex(),
+            audit_path=[h.hex() for h in audit_nodes],
+            sth=sth,
+            cose_receipt_bytes=cose_bytes,
+        )
+
+    def inclusion_proof(
+        self,
+        leaf_index: int,
+        *,
+        timestamp_utc: str | None = None,
+    ) -> InclusionProof:
+        """Build an RFC 9162 + RFC 9942/9964 COSE inclusion proof for an existing leaf index."""
+        with self._lock:
+            size = self._sync_merkle_tree()
+            if not (0 <= leaf_index < size):
+                raise TransparencyError(f"leaf_index {leaf_index} out of bounds for tree_size {size}")
+            return self._build_inclusion_proof_locked(leaf_index, size, timestamp_utc=timestamp_utc)
+
     def append_digest_leaf(
         self,
         leaf_payload: dict[str, Any],
         *,
         timestamp_utc: str | None = None,
+        deduplicate_identical_leaf: bool = False,
     ) -> tuple[bytes, InclusionProof]:
-        """Atomically append a canonical digest-only leaf (zero PII) and return (leaf_bytes, InclusionProof + COSE)."""
+        """Atomically append a canonical digest-only leaf (zero PII) and return (leaf_bytes, InclusionProof + COSE).
+
+        When `deduplicate_identical_leaf=True` (idempotent crash-retry mode), if the exact canonical leaf bytes
+        were already committed at leaf `#k`, returns the inclusion proof for `#k` without appending a duplicate leaf.
+        """
         leaf_bytes = canonical_json(leaf_payload)
         with self._lock:
+            if deduplicate_identical_leaf:
+                if isinstance(self.store, JsonlFileLogStore):
+                    leaf_index, _ = self.store.append_entry_idempotent(leaf_bytes)
+                    size = self._sync_merkle_tree()
+                    return leaf_bytes, self._build_inclusion_proof_locked(
+                        leaf_index, size, timestamp_utc=timestamp_utc
+                    )
+                size = self._sync_merkle_tree()
+                existing_idx = self._merkle.find_leaf_hash_index(merkle_leaf_hash(leaf_bytes))
+                if existing_idx is not None:
+                    return leaf_bytes, self._build_inclusion_proof_locked(
+                        existing_idx, size, timestamp_utc=timestamp_utc
+                    )
             leaf_index = self.store.append_entry(leaf_bytes)
             size = self._sync_merkle_tree()
-            root_bytes = self._merkle.root(size)
-            sth = self._sth_from_root(size, root_bytes.hex(), timestamp_utc=timestamp_utc)
-            audit_nodes = self._merkle.inclusion_path(leaf_index, size)
-            cose_bytes: bytes | None = None
-            if self._can_sign_cose():
-                cose_bytes = encode_cose_inclusion_receipt(
-                    self.signer,
-                    log_id=self.log_id,
-                    tree_size=size,
-                    leaf_index=leaf_index,
-                    root_hash_bytes=root_bytes,
-                    audit_path_bytes=audit_nodes,
-                    timestamp_utc=sth.timestamp_utc,
-                )
-            proof = InclusionProof(
-                log_id=self.log_id,
-                leaf_index=leaf_index,
-                tree_size=size,
-                leaf_hash=self._merkle.leaf_at(leaf_index).hex(),
-                audit_path=[h.hex() for h in audit_nodes],
-                sth=sth,
-                cose_receipt_bytes=cose_bytes,
-            )
-            return leaf_bytes, proof
+            return leaf_bytes, self._build_inclusion_proof_locked(leaf_index, size, timestamp_utc=timestamp_utc)
 
     def consistency_proof(self, first_size: int, *, second_sth: SignedTreeHead | None = None) -> ConsistencyProof:
         """Generate an RFC 9162 consistency proof (+ RFC 9942/9964 COSE receipt) from an earlier tree_size."""

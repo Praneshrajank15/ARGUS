@@ -20,12 +20,14 @@ Layer-6 Hardening Guarantees:
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import tempfile
 import threading
@@ -136,10 +138,14 @@ from .replay import (
     replay_historical_cohort,
 )
 from .selective_disclosure import (
+    CustodianSaltConflictError as CustodianSaltConflictError,
+)
+from .selective_disclosure import (
     DisclosureAudience,
     SaltedClaimTree,
     TippingOffViolationError,
     create_selective_disclosure,
+    derive_enclave_idempotency_salt_seed,
 )
 from .settlement_anchor import (
     EvmBlockAnchor,
@@ -249,6 +255,7 @@ class _RuntimeTelemetry:
         self._backpressure_rejections: int = 0
         self._idempotent_replays: int = 0
         self._idempotency_conflicts: int = 0
+        self._idempotent_crash_recoveries: int = 0
 
     def record_strict_json_rejection(self) -> None:
         with self._lock:
@@ -265,6 +272,10 @@ class _RuntimeTelemetry:
     def record_idempotency_conflict(self) -> None:
         with self._lock:
             self._idempotency_conflicts += 1
+
+    def record_idempotent_crash_recovery(self) -> None:
+        with self._lock:
+            self._idempotent_crash_recoveries += 1
 
     def register_static_paths(self, paths: Sequence[str]) -> None:
         with self._lock:
@@ -331,6 +342,7 @@ class _RuntimeTelemetry:
                 "backpressure_rejections": self._backpressure_rejections,
                 "idempotent_replays": self._idempotent_replays,
                 "idempotency_conflicts": self._idempotency_conflicts,
+                "idempotent_crash_recoveries": self._idempotent_crash_recoveries,
             }
 
     def snapshot(self) -> dict[str, Any]:
@@ -354,6 +366,7 @@ class _RuntimeTelemetry:
                 "backpressure_rejections": self._backpressure_rejections,
                 "idempotent_replays": self._idempotent_replays,
                 "idempotency_conflicts": self._idempotency_conflicts,
+                "idempotent_crash_recoveries": self._idempotent_crash_recoveries,
                 "recent_errors": list(self._recent_errors),
             }
 
@@ -1363,8 +1376,53 @@ def _validate_vault_bundle_id(bundle_id: str) -> str:
     return bundle_id
 
 
-class CustodianSaltConflictError(ValueError):
-    """Raised fail-closed when a second seal attempts to overwrite existing custodian salts with a divergent Merkle root."""
+def _load_or_create_enclave_salt_secret(salts_sink_dir: Path) -> bytes:
+    """Persist or reload the enclave's 256-bit idempotency salt-seed secret (`0o600`, write-once)."""
+    salts_sink_dir.mkdir(parents=True, exist_ok=True)
+    key_path = salts_sink_dir / "_enclave_salt_seed.key"
+    lock_path = salts_sink_dir / "._enclave_salt_seed.lock"
+    with cross_process_file_lock(lock_path):
+        if key_path.is_file():
+            raw = bytes.fromhex(key_path.read_text(encoding="ascii").strip())
+            if len(raw) >= 32:
+                return raw
+        secret_bytes = secrets.token_bytes(32)
+        try:
+            atomic_write_secret_bytes(
+                key_path,
+                (secret_bytes.hex() + "\n").encode("ascii"),
+                fsync=True,
+                refuse_overwrite=True,
+            )
+            return secret_bytes
+        except AtomicWriteConflictError:
+            return bytes.fromhex(key_path.read_text(encoding="ascii").strip())
+
+
+def _recover_matching_vault_salts(
+    salts_sink_dir: Path,
+    bundle_id: str,
+    sd_claims: Mapping[str, Any],
+) -> dict[str, str] | None:
+    """Recover exact on-disk per-field salts iff existing `<bundle_id>.salts.json` commits identical `sd_claims`."""
+    safe_id = _validate_vault_bundle_id(bundle_id)
+    final_path = salts_sink_dir / f"{safe_id}.salts.json"
+    lock_path = salts_sink_dir / f".{safe_id}.salts.lock"
+    if not final_path.is_file():
+        return None
+    with cross_process_file_lock(lock_path):
+        if not final_path.is_file():
+            return None
+        try:
+            existing_obj = loads_strict_json(final_path.read_bytes())
+            if not isinstance(existing_obj, dict):
+                return None
+            tree = SaltedClaimTree.from_salts_dict(existing_obj)
+            if tree.verify_matches_claims(sd_claims):
+                return tree.deterministic_salt_map()
+        except Exception:
+            return None
+    return None
 
 
 def _write_custodian_salts_atomic(salts_sink_dir: Path, bundle_id: str, salts_bytes: bytes) -> Path:
@@ -1397,7 +1455,7 @@ def _write_custodian_salts_atomic(salts_sink_dir: Path, bundle_id: str, salts_by
 
 
 class _IdempotencyJournal:
-    """Bounded, thread-safe, zero-PII idempotency & per-bundle supersession journal with optional disk persistence."""
+    """Bounded, cross-process linearizable zero-PII WAL idempotency & per-bundle supersession journal."""
 
     def __init__(self, *, journal_dir: Path | None = None, max_entries: int = 1024) -> None:
         self._lock = threading.RLock()
@@ -1405,59 +1463,122 @@ class _IdempotencyJournal:
         self._key_locks: dict[str, threading.RLock] = {}
         self._max_entries = max(1, int(max_entries))
         self._entries: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
+        self._prepared_digests: dict[tuple[str, str], str] = {}
         self._superseded_bundles: dict[str, str] = {}
+        self._journal_dir = journal_dir
         self._journal_path = journal_dir / "_idempotency_journal.jsonl" if journal_dir is not None else None
         self._journal_lock_path = (
             journal_dir / "_idempotency_journal.jsonl.lock" if journal_dir is not None else None
         )
+        self._journal_offset: int = 0
         self._superseded_path = journal_dir / "_superseded_bundles.jsonl" if journal_dir is not None else None
         self._superseded_lock_path = (
             journal_dir / "_superseded_bundles.jsonl.lock" if journal_dir is not None else None
         )
+        self._superseded_offset: int = 0
         if journal_dir is not None:
             journal_dir.mkdir(parents=True, exist_ok=True)
             self._rehydrate_from_disk()
 
+    def _apply_journal_bytes_locked(self, raw: bytes) -> None:
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = loads_strict_json(line, allow_floats=True)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            ep = rec.get("endpoint")
+            key = rec.get("key")
+            rd = rec.get("request_digest")
+            if not (isinstance(ep, str) and isinstance(key, str) and isinstance(rd, str)):
+                continue
+            k = (ep, key)
+            if rec.get("status") == "PREPARED":
+                self._prepared_digests.setdefault(k, rd)
+            elif isinstance(rec.get("response"), dict):
+                self._prepared_digests.pop(k, None)
+                self._entries[k] = (rd, rec["response"])
+                self._entries.move_to_end(k)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
+
+    def _sync_journal_from_disk_locked(self) -> None:
+        """Incrementally read newly appended journal tail bytes in O(delta) under cross-process lock."""
+        if self._journal_path is None or self._journal_lock_path is None:
+            return
+        if not self._journal_path.is_file():
+            return
+        with cross_process_file_lock(self._journal_lock_path):
+            if not self._journal_path.is_file():
+                return
+            size = self._journal_path.stat().st_size
+            if size < self._journal_offset:
+                self._journal_offset = 0
+                self._entries.clear()
+                self._prepared_digests.clear()
+            if size == self._journal_offset:
+                return
+            with self._journal_path.open("rb") as fh:
+                fh.seek(self._journal_offset)
+                delta = fh.read()
+            last_nl = delta.rfind(b"\n")
+            if last_nl < 0:
+                return
+            complete = delta[: last_nl + 1]
+            self._apply_journal_bytes_locked(complete)
+            self._journal_offset += len(complete)
+
+    def _sync_superseded_from_disk_locked(self) -> None:
+        """Incrementally read newly appended supersession edges in O(delta) under cross-process lock."""
+        if self._superseded_path is None or self._superseded_lock_path is None:
+            return
+        if not self._superseded_path.is_file():
+            return
+        with cross_process_file_lock(self._superseded_lock_path):
+            if not self._superseded_path.is_file():
+                return
+            size = self._superseded_path.stat().st_size
+            if size < self._superseded_offset:
+                self._superseded_offset = 0
+                self._superseded_bundles.clear()
+            if size == self._superseded_offset:
+                return
+            with self._superseded_path.open("rb") as fh:
+                fh.seek(self._superseded_offset)
+                delta = fh.read()
+            last_nl = delta.rfind(b"\n")
+            if last_nl < 0:
+                return
+            complete = delta[: last_nl + 1]
+            for line in complete.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = loads_strict_json(line, allow_floats=True)
+                except Exception:
+                    continue
+                if (
+                    isinstance(rec, dict)
+                    and isinstance(rec.get("source_bundle_id"), str)
+                    and isinstance(rec.get("new_bundle_id"), str)
+                ):
+                    self._superseded_bundles[rec["source_bundle_id"]] = rec["new_bundle_id"]
+            self._superseded_offset += len(complete)
+
     def _rehydrate_from_disk(self) -> None:
-        if self._journal_path is not None and self._journal_path.is_file():
-            assert self._journal_lock_path is not None
-            with cross_process_file_lock(self._journal_lock_path):
-                raw = self._journal_path.read_bytes()
-                for line in raw.splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        rec = loads_strict_json(line, allow_floats=True)
-                    except Exception:
-                        continue
-                    if (
-                        isinstance(rec, dict)
-                        and isinstance(rec.get("endpoint"), str)
-                        and isinstance(rec.get("key"), str)
-                        and isinstance(rec.get("request_digest"), str)
-                        and isinstance(rec.get("response"), dict)
-                    ):
-                        k = (rec["endpoint"], rec["key"])
-                        self._entries[k] = (rec["request_digest"], rec["response"])
-                        self._entries.move_to_end(k)
-                        while len(self._entries) > self._max_entries:
-                            self._entries.popitem(last=False)
-        if self._superseded_path is not None and self._superseded_path.is_file():
-            assert self._superseded_lock_path is not None
-            with cross_process_file_lock(self._superseded_lock_path):
-                for line in self._superseded_path.read_bytes().splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        rec = loads_strict_json(line, allow_floats=True)
-                    except Exception:
-                        continue
-                    if (
-                        isinstance(rec, dict)
-                        and isinstance(rec.get("source_bundle_id"), str)
-                        and isinstance(rec.get("new_bundle_id"), str)
-                    ):
-                        self._superseded_bundles[rec["source_bundle_id"]] = rec["new_bundle_id"]
+        with self._lock:
+            self._sync_journal_from_disk_locked()
+            self._sync_superseded_from_disk_locked()
+
+    def cross_process_scope_lock(self, scope_key: str) -> contextlib.AbstractContextManager[None]:
+        """Acquire a cross-process file lock for `scope_key` when disk-backed, else a no-op context."""
+        if self._journal_dir is None:
+            return contextlib.nullcontext()
+        tag = hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:24]
+        return cross_process_file_lock(self._journal_dir / f".scope_{tag}.lock")
 
     def key_lock(self, scope_key: str) -> threading.RLock:
         with self._key_locks_guard:
@@ -1471,10 +1592,12 @@ class _IdempotencyJournal:
 
     def get_superseded_by(self, source_bundle_id: str) -> str | None:
         with self._lock:
+            self._sync_superseded_from_disk_locked()
             return self._superseded_bundles.get(source_bundle_id)
 
     def mark_superseded(self, source_bundle_id: str, new_bundle_id: str) -> None:
         with self._lock:
+            self._sync_superseded_from_disk_locked()
             self._superseded_bundles[source_bundle_id] = new_bundle_id
             if self._superseded_path is not None and self._superseded_lock_path is not None:
                 rec_bytes = (
@@ -1485,6 +1608,57 @@ class _IdempotencyJournal:
                         fh.write(rec_bytes)
                         fh.flush()
                         os.fsync(fh.fileno())
+                    self._superseded_offset = self._superseded_path.stat().st_size
+
+    def record_prepare(
+        self,
+        *,
+        endpoint: str,
+        key: str,
+        req_digest: str,
+        telemetry: _RuntimeTelemetry,
+    ) -> bool:
+        """Persist a write-ahead PREPARED intent before side-effects; returns True if resuming a crashed attempt."""
+        k = (endpoint, key)
+        with self._lock:
+            self._sync_journal_from_disk_locked()
+            prev_prep = self._prepared_digests.get(k)
+            if prev_prep is not None:
+                if prev_prep != req_digest:
+                    telemetry.record_idempotency_conflict()
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "IDEMPOTENCY_KEY_PAYLOAD_CONFLICT",
+                            "message": (
+                                f"Idempotency-Key '{key}' on {endpoint} has an in-flight/prepared intent "
+                                "for a different canonical request payload"
+                            ),
+                        },
+                    )
+                return True
+            self._prepared_digests[k] = req_digest
+            if self._journal_path is not None and self._journal_lock_path is not None:
+                prep_line = (
+                    json.dumps(
+                        {
+                            "status": "PREPARED",
+                            "endpoint": endpoint,
+                            "key": key,
+                            "request_digest": req_digest,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                with cross_process_file_lock(self._journal_lock_path):
+                    with self._journal_path.open("ab") as fh:
+                        fh.write(prep_line)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    self._journal_offset = self._journal_path.stat().st_size
+            return False
 
     def lookup_or_none(
         self,
@@ -1496,6 +1670,7 @@ class _IdempotencyJournal:
         telemetry: _RuntimeTelemetry,
     ) -> dict[str, Any] | None:
         with self._lock:
+            self._sync_journal_from_disk_locked()
             existing = self._entries.get((endpoint, key))
         if existing is None:
             return None
@@ -1528,6 +1703,8 @@ class _IdempotencyJournal:
         assert_zero_privileged_material(result, context="idempotency journal")
         stored = copy.deepcopy(result)
         with self._lock:
+            self._sync_journal_from_disk_locked()
+            self._prepared_digests.pop((endpoint, key), None)
             self._entries[(endpoint, key)] = (req_digest, stored)
             self._entries.move_to_end((endpoint, key))
             while len(self._entries) > self._max_entries:
@@ -1536,6 +1713,7 @@ class _IdempotencyJournal:
                 entry_line = (
                     json.dumps(
                         {
+                            "status": "COMMITTED",
                             "endpoint": endpoint,
                             "key": key,
                             "request_digest": req_digest,
@@ -1551,6 +1729,7 @@ class _IdempotencyJournal:
                         fh.write(entry_line)
                         fh.flush()
                         os.fsync(fh.fileno())
+                    self._journal_offset = self._journal_path.stat().st_size
 
     def execute_idempotent(
         self,
@@ -1571,7 +1750,8 @@ class _IdempotencyJournal:
                 detail="Invalid Idempotency-Key format (must match ^[A-Za-z0-9._:-]{1,128}$)",
             )
         req_digest = canonical_digest({"endpoint": endpoint, "payload": dict(request_payload)})
-        with self.key_lock(f"idem:{endpoint}:{key}"):
+        scope = f"idem:{endpoint}:{key}"
+        with self.key_lock(scope), self.cross_process_scope_lock(scope):
             cached = self.lookup_or_none(
                 endpoint=endpoint,
                 key=key,
@@ -1581,8 +1761,16 @@ class _IdempotencyJournal:
             )
             if cached is not None:
                 return cached
+            was_recovery = self.record_prepare(
+                endpoint=endpoint,
+                key=key,
+                req_digest=req_digest,
+                telemetry=telemetry,
+            )
             result = work()
             self.commit_entry(endpoint=endpoint, key=key, req_digest=req_digest, result=result)
+            if was_recovery:
+                telemetry.record_idempotent_crash_recovery()
             return result
 
 
@@ -2501,14 +2689,12 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
             if idem_key is not None
             else None
         )
-        lock_ctx = (
-            rt.idempotency.key_lock(f"idem:POST /v1/compile:{idem_key}")
-            if idem_key is not None
-            else None
-        )
-        if lock_ctx is not None:
-            lock_ctx.acquire()
-        try:
+        scope = f"idem:POST /v1/compile:{idem_key}" if idem_key is not None else None
+        with (
+            rt.idempotency.key_lock(scope) if scope is not None else contextlib.nullcontext(),
+            rt.idempotency.cross_process_scope_lock(scope) if scope is not None else contextlib.nullcontext(),
+        ):
+            was_recovery = False
             if idem_key is not None and req_digest_idem is not None:
                 cached = rt.idempotency.lookup_or_none(
                     endpoint="POST /v1/compile",
@@ -2519,7 +2705,18 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
                 )
                 if cached is not None:
                     return cached
-            bundle = _compile_sidecar_bundle(rt, req)
+                was_recovery = rt.idempotency.record_prepare(
+                    endpoint="POST /v1/compile",
+                    key=idem_key,
+                    req_digest=req_digest_idem,
+                    telemetry=rt.telemetry,
+                )
+            bundle, recovered_vault = _compile_sidecar_bundle(
+                rt,
+                req,
+                idempotency_key=idem_key,
+                request_digest=req_digest_idem,
+            )
             result = _build_compile_http_response(bundle, signer.key_id)
             if idem_key is not None and req_digest_idem is not None:
                 rt.idempotency.commit_entry(
@@ -2528,13 +2725,18 @@ def _register_core_verify_and_compile_routes(rt: _SidecarRuntime) -> None:
                     req_digest=req_digest_idem,
                     result=result,
                 )
+                if was_recovery or recovered_vault:
+                    rt.telemetry.record_idempotent_crash_recovery()
             return result
-        finally:
-            if lock_ctx is not None:
-                lock_ctx.release()
 
 
-def _compile_sidecar_bundle(rt: _SidecarRuntime, req: CompileRequest) -> Any:
+def _compile_sidecar_bundle(
+    rt: _SidecarRuntime,
+    req: CompileRequest,
+    *,
+    idempotency_key: str | None = None,
+    request_digest: str | None = None,
+) -> tuple[Any, bool]:
     signer = rt.signer
     tlog = rt.tlog
     salts_sink_dir = rt.salts_sink_dir
@@ -2605,11 +2807,31 @@ def _compile_sidecar_bundle(rt: _SidecarRuntime, req: CompileRequest) -> Any:
         )
         else None
     )
+    recovered_existing_vault_salts = False
     try:
         def _persist_enclave_salts(bid: str, sb: bytes) -> None:
             assert salts_sink_dir is not None
             _write_custodian_salts_atomic(salts_sink_dir, bid, sb)
 
+        idem_salt_seed: bytes | None = None
+        if idempotency_key is not None and request_digest is not None and salts_sink_dir is not None:
+            enclave_secret = _load_or_create_enclave_salt_secret(salts_sink_dir)
+            idem_salt_seed = derive_enclave_idempotency_salt_seed(
+                enclave_secret,
+                endpoint="POST /v1/compile",
+                idempotency_key=idempotency_key,
+                request_digest=request_digest,
+            )
+
+        def _recover_enclave_salts(bid: str, sd_claims: Mapping[str, Any]) -> dict[str, str] | None:
+            nonlocal recovered_existing_vault_salts
+            assert salts_sink_dir is not None
+            found = _recover_matching_vault_salts(salts_sink_dir, bid, sd_claims)
+            if found is not None:
+                recovered_existing_vault_salts = True
+            return found
+
+        is_idempotent_req = idempotency_key is not None and request_digest is not None
         bundle = compile_signed_bundle(
             proposal,
             ledger,
@@ -2620,6 +2842,11 @@ def _compile_sidecar_bundle(rt: _SidecarRuntime, req: CompileRequest) -> Any:
             transparency_log=tlog if req.log_to_scitt else None,
             compiled_at_utc=req.compiled_at_utc,
             on_salts_sealed=_persist_enclave_salts if salts_sink_dir is not None else None,
+            salt_seed=idem_salt_seed,
+            salt_recovery_provider=(
+                _recover_enclave_salts if (is_idempotent_req and salts_sink_dir is not None) else None
+            ),
+            deduplicate_scitt_leaf=is_idempotent_req,
         )
     except CustodianSaltConflictError as exc:
         raise HTTPException(
@@ -2646,7 +2873,7 @@ def _compile_sidecar_bundle(rt: _SidecarRuntime, req: CompileRequest) -> Any:
         intake_public_key_pem=verified_intake_pub,
         agent_trace_public_key_pem=trace_pub_comp if req.agent_trace is not None else None,
     )
-    return bundle
+    return bundle, recovered_existing_vault_salts
 
 
 def _build_compile_http_response(bundle: Any, compiler_key_id: str) -> dict[str, Any]:
@@ -3036,6 +3263,9 @@ def _approve_bundle_enclave(
     rt: _SidecarRuntime,
     req: ApproveBundleRequest,
     src: _LoadedApprovalSource,
+    *,
+    idempotency_key: str | None = None,
+    request_digest: str | None = None,
 ) -> dict[str, Any]:
     signer = rt.signer
     tlog = rt.tlog
@@ -3097,7 +3327,8 @@ def _approve_bundle_enclave(
                     status_code=400,
                     detail=f"hole_resolutions requires decision='APPROVED' (got {req.decision!r})",
                 )
-            with rt.idempotency.key_lock(f"supersede:{src.src_bundle_id}"):
+            supersede_scope = f"supersede:{src.src_bundle_id}"
+            with rt.idempotency.key_lock(supersede_scope), rt.idempotency.cross_process_scope_lock(supersede_scope):
                 prior_successor = rt.idempotency.get_superseded_by(src.src_bundle_id)
                 if prior_successor is not None:
                     raise HTTPException(
@@ -3120,6 +3351,21 @@ def _approve_bundle_enclave(
                         assert salts_sink_dir is not None
                         _write_custodian_salts_atomic(salts_sink_dir, bid, sb)
 
+                    rev2_salt_seed: bytes | None = None
+                    is_idem_approve = idempotency_key is not None and request_digest is not None
+                    if is_idem_approve and salts_sink_dir is not None:
+                        assert idempotency_key is not None and request_digest is not None
+                        rev2_salt_seed = derive_enclave_idempotency_salt_seed(
+                            _load_or_create_enclave_salt_secret(salts_sink_dir),
+                            endpoint="POST /v1/approve",
+                            idempotency_key=idempotency_key,
+                            request_digest=request_digest,
+                        )
+
+                    def _recover_rev2_salts(bid: str, sd_claims: Mapping[str, Any]) -> dict[str, str] | None:
+                        assert salts_sink_dir is not None
+                        return _recover_matching_vault_salts(salts_sink_dir, bid, sd_claims)
+
                     resealed, approval = resolve_typed_holes_and_reseal(
                         src_zip,
                         dst_zip,
@@ -3138,6 +3384,11 @@ def _approve_bundle_enclave(
                         institution=inst,
                         include_fincen_xml=req.include_fincen_xml,
                         on_salts_sealed=_persist_rev2_salts if salts_sink_dir is not None else None,
+                        salt_seed=rev2_salt_seed,
+                        salt_recovery_provider=(
+                            _recover_rev2_salts if (is_idem_approve and salts_sink_dir is not None) else None
+                        ),
+                        deduplicate_scitt_leaf=is_idem_approve,
                         trust_root=src.trust_root_obj,
                         trust_evaluation_time_utc=req.trust_evaluation_time_utc,
                     )
@@ -3326,7 +3577,18 @@ def _register_approval_and_bundle_routes(rt: _SidecarRuntime) -> None:
                 )
             if has_presigned:
                 return _approve_bundle_detached(rt, req, src)
-            return _approve_bundle_enclave(rt, req, src)
+            approve_req_digest = (
+                canonical_digest({"endpoint": "POST /v1/approve", "payload": req_dict_for_idem})
+                if idem_key is not None
+                else None
+            )
+            return _approve_bundle_enclave(
+                rt,
+                req,
+                src,
+                idempotency_key=idem_key,
+                request_digest=approve_req_digest,
+            )
 
         return rt.idempotency.execute_idempotent(
             endpoint="POST /v1/approve",

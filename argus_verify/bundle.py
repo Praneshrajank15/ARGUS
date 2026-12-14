@@ -384,6 +384,8 @@ def compile_signed_bundle(
     compiled_at_utc: str | None = None,
     on_salts_sealed: Callable[[str, bytes], None] | None = None,
     salt_seed: bytes | None = None,
+    salt_recovery_provider: Callable[[str, Mapping[str, Any]], Mapping[str, str] | None] | None = None,
+    deduplicate_scitt_leaf: bool = False,
 ) -> CompiledBundle:
     """Verify an untrusted AI/analyst proposal and compile an Ed25519-signed Evidence Bundle.
 
@@ -665,7 +667,16 @@ def compile_signed_bundle(
         "payload_digest": payload_digest,
         "proposer_model": proposal.proposer_model,
     }
-    claim_tree = SaltedClaimTree.build(sd_claims, salt_seed=salt_seed)
+    recovered_salts = (
+        dict(salt_recovery_provider(bundle_id, sd_claims) or {})
+        if salt_recovery_provider is not None
+        else None
+    )
+    claim_tree = SaltedClaimTree.build(
+        sd_claims,
+        deterministic_salts=recovered_salts or None,
+        salt_seed=salt_seed,
+    )
     salts_bytes = canonical_json(claim_tree.to_salts_dict())
 
     compiler_sig = serialize_signature_envelope(compiler_signer, BUNDLE_SIG_DOMAIN, payload_digest)
@@ -781,7 +792,11 @@ def compile_signed_bundle(
     scitt_statement_bytes: bytes | None = None
     scitt_quorum_bytes: bytes | None = None
     if transparency_log is not None:
-        _, scitt_proof = transparency_log.append_digest_leaf(audit_receipt, timestamp_utc=compiled_at)
+        _, scitt_proof = transparency_log.append_digest_leaf(
+            audit_receipt,
+            timestamp_utc=compiled_at,
+            deduplicate_identical_leaf=deduplicate_scitt_leaf,
+        )
         scitt_cose_bytes = scitt_proof.cose_receipt_bytes
         can_cose_stmt = False
         stmt_issuer = compiler_signer.key_id
@@ -1465,6 +1480,8 @@ def resolve_typed_holes_and_reseal(
     reviewed_at_utc: str | None = None,
     on_salts_sealed: Callable[[str, bytes], None] | None = None,
     salt_seed: bytes | None = None,
+    salt_recovery_provider: Callable[[str, Mapping[str, Any]], Mapping[str, str] | None] | None = None,
+    deduplicate_scitt_leaf: bool = False,
     trust_root: InstitutionalTrustRoot | None = None,
     governance_root_public_key_pem: bytes | None = None,
     trust_evaluation_time_utc: str | None = None,
@@ -1714,6 +1731,8 @@ def resolve_typed_holes_and_reseal(
         compiled_at_utc=compiled_at_utc,
         on_salts_sealed=on_salts_sealed,
         salt_seed=salt_seed,
+        salt_recovery_provider=salt_recovery_provider,
+        deduplicate_scitt_leaf=deduplicate_scitt_leaf,
     )
     eff_note = review_note.strip() or (
         f"Independently resolved {len(hole_resolutions)} MLRO TypedHole(s): "

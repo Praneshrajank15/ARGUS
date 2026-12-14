@@ -38,6 +38,7 @@ from .transparency import (
 )
 
 SD_COMMITMENT_DOMAIN = b"argus.sd.field.v1\x00"
+SD_IDEM_SEED_DOMAIN = b"argus.sd.idem_seed.v1"
 
 DisclosureAudience = Literal[
     "PUBLIC_SCITT_VERIFIER",
@@ -124,6 +125,38 @@ AUDIENCE_ALLOWED_FIELDS: Mapping[str, frozenset[str]] = {
 
 class TippingOffViolationError(ValueError):
     """Raised fail-closed when a selective disclosure violates 31 U.S.C. § 5318(g)(2) audience rules."""
+
+
+class CustodianSaltConflictError(ValueError):
+    """Raised fail-closed when a second seal attempts to overwrite existing custodian salts with a divergent Merkle root."""
+
+
+def derive_enclave_idempotency_salt_seed(
+    enclave_secret: bytes,
+    *,
+    endpoint: str,
+    idempotency_key: str,
+    request_digest: str,
+) -> bytes:
+    """Derive a deterministic 256-bit `salt_seed` via HMAC-SHA256 for crash-convergent idempotent retries.
+
+    External observers without `enclave_secret` cannot distinguish derived per-field salts from uniform
+    256-bit CSPRNG entropy (`31 U.S.C. § 5318(g)(2)`), while retrying an interrupted idempotent commit
+    recomputes the exact committed `field_merkle_root` and `audit_receipt` leaf.
+    """
+    if not isinstance(enclave_secret, (bytes, bytearray)) or len(enclave_secret) < 32:
+        raise ValueError("enclave_secret must be at least 32 bytes (256 bits)")
+    ep = endpoint.strip()
+    key = idempotency_key.strip()
+    rd = request_digest.strip()
+    if not ep or not key or not rd:
+        raise ValueError("endpoint, idempotency_key, and request_digest must be non-empty")
+    msg = SD_IDEM_SEED_DOMAIN + b"\x00" + canonical_json({
+        "endpoint": ep,
+        "idempotency_key": key,
+        "request_digest": rd,
+    })
+    return hmac.new(bytes(enclave_secret), msg, hashlib.sha256).digest()
 
 
 def validate_audience_disclosure_fields(
@@ -253,6 +286,20 @@ class SaltedClaimTree:
             leaf_hashes.append(lhash)
         root_hex = compute_merkle_root(leaf_hashes).hex()
         return cls(field_merkle_root=root_hex, leaves=leaves)
+
+    def deterministic_salt_map(self) -> dict[str, str]:
+        """Return `{field_name: salt_hex}` for exact crash-recovery reconstruction of this claim tree."""
+        return {lf.field_name: lf.salt_hex for lf in self.leaves}
+
+    def verify_matches_claims(self, claims: Mapping[str, Any]) -> bool:
+        """Return True iff this claim tree is cryptographically valid and commits the exact canonical `claims`."""
+        ok_tree, _ = verify_salted_claim_tree(self, expected_total_fields=len(claims))
+        if not ok_tree:
+            return False
+        expected_names = sorted(claims)
+        if [lf.field_name for lf in self.leaves] != expected_names:
+            return False
+        return all(canonical_json(lf.value) == canonical_json(claims[lf.field_name]) for lf in self.leaves)
 
 
 @dataclass(frozen=True)
